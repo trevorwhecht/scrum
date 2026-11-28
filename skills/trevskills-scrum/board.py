@@ -3689,6 +3689,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         resume += nxt - at if nxt else 0
     stall_cell += [f"limit {_mins(nxt - w) if nxt else 'open'}" for nxt, w in sorted(limits.items(), key=lambda x: x[1])]
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
+    if not rounds and human and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, overlaps once, are its Human wait (job 1691)
+        spent = _union_secs([(max(a, created), min(b, done)) for a, b in human])
+        if spent:
+            hwaits, pre_human = [spent], 0
     if pre_human:  # the stop-to-rework span lies before round 1: it is the first round's Human wait
         hwaits = [(hwaits[0] if hwaits else 0) + pre_human, *hwaits[1:]]
     if queue and wall is not None:  # Queue is part of Wall, never more

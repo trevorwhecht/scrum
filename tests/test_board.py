@@ -6243,6 +6243,17 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells[7], "20m")
         self.assertEqual(cells[6], "1h00m")
 
+    def test_timing_no_round_folder_shows_human_wait(self):  # an ops or lilguy job with one answered ask (job 1691)
+        t0 = 1_700_000_000
+        for rel in ("feature.md",):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0, t0))
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 36000, timezone.utc).isoformat()}
+        spans = [(t0 + 3600, t0 + 32400), (t0 + 7200, t0 + 9000), (t0 + 35000, t0 + 40000)]  # overlap counts once; the last is clipped to done
+        cells = board._timing_row(self.root, "j", job, {}, (), spans)[0]
+        self.assertEqual(cells[7], "8h17m")  # 3600..32400 = 8h00m, plus 35000..36000 = 16m40s
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][7], "-")
+
     def test_timing_queue_never_exceeds_wall(self):
         t0 = 1_700_000_000
         for rel in ("feature.md", "spec.md"):
