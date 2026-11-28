@@ -577,7 +577,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertNotIn("sent", cur["other"])
 
     def test_unready_flap_within_repeat_window_texts_once(self):
-        """Job 1629: ready keeps sent; a new outage inside STUCK_ALERT_REPEAT_S stays quiet, after it texts, a new part texts."""
+        """Job 1629: ready keeps sent; a new outage inside STUCK_ALERT_REPEAT_S stays quiet, after SHOP_UNREADY_REPEAT_S it texts, a new part texts."""
         f, sent = self.state_file(), []
         f.unlink(missing_ok=True)
         self.tick_unready("down", 0.0, sent)
@@ -589,11 +589,25 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.tick_unready(None, 7600.0, sent)
         self.tick_unready("down", 14000.0, sent)
-        self.assertIsNotNone(self.tick_unready("down", 17601.0, sent))
+        self.assertIsNone(self.tick_unready("down", 17601.0, sent))
+        self.assertIsNotNone(self.tick_unready("down", 90002.0, sent))
         self.assertEqual(len(sent), 2)
-        self.tick_unready(None, 17700.0, sent)
-        self.tick_unready("gh not logged in", 17800.0, sent)
-        self.assertIsNotNone(self.tick_unready("gh not logged in", 21401.0, sent))
+        self.tick_unready(None, 90100.0, sent)
+        self.tick_unready("gh not logged in", 90200.0, sent)
+        self.assertIsNotNone(self.tick_unready("gh not logged in", 93801.0, sent))
+        self.assertEqual(len(sent), 3)
+
+    def test_unready_repeat_is_once_a_day(self):
+        """Job 1694: still down 3 h after the last text sends nothing, 24 h after sends once, a new part texts at once."""
+        sent = []
+        self.state_file().unlink(missing_ok=True)
+        self.tick_unready("down", 0.0, sent)
+        self.assertIsNotNone(self.tick_unready("down", 3601.0, sent))
+        self.assertIsNone(self.tick_unready("down", 3601.0 + 3 * 3600, sent))
+        self.assertIsNone(self.tick_unready("down", 3601.0 + 24 * 3600 - 1, sent))
+        self.assertIsNotNone(self.tick_unready("down", 3601.0 + 24 * 3600, sent))
+        self.assertEqual(len(sent), 2)
+        self.assertIsNotNone(self.tick_unready("gh not logged in", 3601.0 + 24 * 3600 + 60, sent))
         self.assertEqual(len(sent), 3)
 
     def test_unready_state_file_corrupt_is_empty(self):

@@ -3011,6 +3011,7 @@ SHOP_SLOW_TICK = 5  # seconds: a dispatching shop_tick pass longer than this pri
 SHOP_WHY = {}
 SHOP_ENDED = "requeue: shop session ended without a PR"
 SHOP_UNREADY_S = 3600  # shop_unready_tick: a worker not ready this long texts once (job 1618)
+SHOP_UNREADY_REPEAT_S = 24 * 3600  # shop_unready_tick: still down this long after the last text: text once more (job 1694)
 def shop_unready_part(r: dict) -> str:
     """The first failed part of a shop.ready() result, as text: down, gh not logged in, node missing, claude missing,
     no account answering."""
@@ -3039,9 +3040,9 @@ def shop_unready_load(path: Path) -> dict:
 def shop_unready_tick(alias: str, part: str | None, now: float, send=None, background=None) -> str | None:
     """Jobs 1618, 1629: track how long worker `alias` has stayed not ready (part = shop_unready_part, None = ready) in
     shop-unready.json, so a serve.py restart keeps the hour. Ready drops `since` and keeps `sent` (an entry whose `sent` is
-    older than STUCK_ALERT_REPEAT_S goes). Not ready for over SHOP_UNREADY_S: one text through alert_dispatch naming
+    older than SHOP_UNREADY_REPEAT_S goes). Not ready for over SHOP_UNREADY_S: one text through alert_dispatch naming
     the worker and part, never `<word>:` first, unless the last text for this worker and part is under
-    STUCK_ALERT_REPEAT_S old. `sent` is written by stuck_mark only once the text went out. Returns the text sent inline, else None."""
+    SHOP_UNREADY_REPEAT_S old. `sent` is written by stuck_mark only once the text went out. Returns the text sent inline, else None."""
     path = board.pulse_path().with_name("shop-unready.json")
     with STUCK_LOCK:
         old = shop_unready_load(path)
@@ -3049,7 +3050,7 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
         rec = state.get(alias, {})
         if part is None:
             rec.pop("since", None)
-            if board.is_num(rec.get("sent")) and now - rec["sent"] < STUCK_ALERT_REPEAT_S:
+            if board.is_num(rec.get("sent")) and now - rec["sent"] < SHOP_UNREADY_REPEAT_S:
                 state[alias] = rec
             else:
                 state.pop(alias, None)
@@ -3061,7 +3062,7 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
         rec.setdefault("since", now)
         state[alias] = rec
         stuck_write_to(path, state, old)
-        if now - rec["since"] <= SHOP_UNREADY_S or (board.is_num(rec.get("sent")) and now - rec["sent"] < STUCK_ALERT_REPEAT_S):
+        if now - rec["since"] <= SHOP_UNREADY_S or (board.is_num(rec.get("sent")) and now - rec["sent"] < SHOP_UNREADY_REPEAT_S):
             return None
     text = f"Shop worker {alias} has not been ready for over an hour: {part}. Shop jobs are waiting on it."
     return alert_dispatch(path, now, f"shop {alias} {part}", text, alias, send, background)
