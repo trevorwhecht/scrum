@@ -6251,7 +6251,7 @@ class BoardTest(unittest.TestCase):
         job = {"updatedAt": datetime.fromtimestamp(t0 + 36000, timezone.utc).isoformat()}
         spans = [(t0 + 3600, t0 + 32400), (t0 + 7200, t0 + 9000), (t0 + 35000, t0 + 40000)]  # overlap counts once; the last is clipped to done
         cells = board._timing_row(self.root, "j", job, {}, (), spans)[0]
-        self.assertEqual(cells[7], "8h20m")  # 3600..32400 = 8h00m, plus 35000..36000 = 16m40s -> 8h17m rounds below
+        self.assertEqual(cells[7], "8h17m")  # 3600..32400 = 8h00m, plus 35000..36000 = 16m40s
         self.assertEqual(board._timing_row(self.root, "j", job, {})[0][7], "-")
 
     def test_timing_queue_never_exceeds_wall(self):
