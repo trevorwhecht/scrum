@@ -2530,8 +2530,9 @@ def auto_resume(project, root, jobs):
     run (board.LOAD_SOLO_WAIT) resumes only when board.live_sessions() is 0, no full E2E runs (E2E_FULL) and nothing
     refuses it; board.mark_solo_run reserves the Mac for it first (board.solo_hold), and no other job resumes after it
     in this call (noted solo_run), nor, inside a tick, in any later project (RESUME_ROOM = 0). A check that failed at
-    load5 over cores (board.QUIET_CHECK_WAIT, job 1536) re-runs, spending no try, only once board.cpu_load_pct() is at
-    most 100 and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
+    load5 over cores (board.QUIET_CHECK_WAIT, job 1536) re-runs, spending no try, once board.cpu_load_pct() is at
+    most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
+    for an hour), and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
     hold when its probe passed; a stall in a WATCHED stage whose log tail holds the subscription refusal (billing_in) is
     held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent."""
     global E2E_RESUMED, RESUME_ROOM
@@ -2643,7 +2644,8 @@ def auto_resume(project, root, jobs):
                 resume_job(project, root, job, jobs)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.QUIET_CHECK_WAIT):  # job 1536: no try spent, never spent
-            if (board.cpu_load_pct() or 0) > 100:  # the gates pass up to MAX_CPU_LOAD_PCT; these checks failed above the cores
+            load = board.cpu_load_pct() or 0  # the gates pass up to MAX_CPU_LOAD_PCT; these checks failed above the cores
+            if load > 100 and not (load <= 200 and board.live_sessions() == 0):  # job 1696: no session running, so the load is not ours
                 note_stall_hold(root, job["id"], "quiet_wait")
             elif refused(job) is None and room(job):
                 busy = True

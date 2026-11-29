@@ -8718,6 +8718,20 @@ class AutoResumeTest(unittest.TestCase):
         resume.assert_not_called()
         hold.assert_called_once_with(self.root, "chk", "quiet_wait")
 
+    def test_auto_resume_quiet_check_wait_reruns_when_no_session_and_load_at_most_200(self):
+        """Job 1696: load 196% with 0 live sessions held a job an hour; it now re-runs, but 250% still holds."""
+        s = self.serve
+        with mock.patch.object(s.board, "live_sessions", return_value=0):
+            resume, hold = self.quiet_sweep(196)
+            resume.assert_called_once()
+            hold.assert_not_called()
+            resume, hold = self.quiet_sweep(250)
+            resume.assert_not_called()
+            hold.assert_called_once_with(self.root, "chk", "quiet_wait")
+        with mock.patch.object(s.board, "live_sessions", return_value=2):
+            resume, _ = self.quiet_sweep(196)
+            resume.assert_not_called()
+
     def test_auto_resume_quiet_check_wait_holds_on_gate_refusal(self):
         resume, _ = self.quiet_sweep(40, self.serve.board.MACHINE_WAIT + "free RAM 1 GB")
         resume.assert_not_called()
