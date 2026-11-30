@@ -3025,8 +3025,8 @@ def shop_unready_part(r: dict) -> str:
 
 
 def shop_unready_load(path: Path) -> dict:
-    """shop-unready.json as {alias: {"since": num, "part": str, "sent": num}}; a missing or corrupt file, a non-dict
-    entry or a non-number time reads as empty (that key or the whole file). Never raises."""
+    """shop-unready.json as {alias: {"since": num, "part": str, "sent": num, "parts": {part: num}}}; a missing or corrupt file, a non-dict
+    entry, a non-dict `parts` or a non-number time reads as empty (that key or the whole file). Never raises."""
     try:
         cur = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -3036,6 +3036,10 @@ def shop_unready_load(path: Path) -> dict:
         if isinstance(rec, dict):
             out[alias] = {k: v for k, v in rec.items()
                           if (k in ("since", "sent") and board.is_num(v)) or (k == "part" and isinstance(v, str))}
+            if isinstance(rec.get("parts"), dict):  # job 1700: each part's own last text time
+                parts = {k: v for k, v in rec["parts"].items() if isinstance(k, str) and board.is_num(v)}
+                if parts:
+                    out[alias]["parts"] = parts
     return out
 
 
@@ -3052,19 +3056,31 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
         rec = state.get(alias, {})
         if part is None:
             rec.pop("since", None)
-            if board.is_num(rec.get("sent")) and now - rec["sent"] < SHOP_UNREADY_REPEAT_S:
+            parts = {k: v for k, v in rec.get("parts", {}).items() if now - v < SHOP_UNREADY_REPEAT_S}
+            if parts:
+                rec["parts"] = parts
+            else:
+                rec.pop("parts", None)
+            if parts or (board.is_num(rec.get("sent")) and now - rec["sent"] < SHOP_UNREADY_REPEAT_S):
                 state[alias] = rec
             else:
                 state.pop(alias, None)
             stuck_write_to(path, state, old)
             return None
-        if rec.get("part") != part:
-            rec.pop("sent", None)  # a different part is a different problem
+        parts = dict(rec.get("parts", {}))
+        prev = rec.get("part")
+        if prev is not None and prev != part and board.is_num(rec.get("sent")):
+            parts.setdefault(prev, rec["sent"])  # job 1700: a legacy `sent` belongs to the part it was sent for
+        if parts:
+            rec["parts"] = parts
+        if prev != part:
+            rec.pop("sent", None)
         rec["part"] = part
+        last = parts.get(part, rec.get("sent") if prev == part else None)
         rec.setdefault("since", now)
         state[alias] = rec
         stuck_write_to(path, state, old)
-        if now - rec["since"] <= SHOP_UNREADY_S or (board.is_num(rec.get("sent")) and now - rec["sent"] < SHOP_UNREADY_REPEAT_S):
+        if now - rec["since"] <= SHOP_UNREADY_S or (board.is_num(last) and now - last < SHOP_UNREADY_REPEAT_S):
             return None
     text = f"Shop worker {alias} has not been ready for over an hour: {part}. Shop jobs are waiting on it."
     return alert_dispatch(path, now, f"shop {alias} {part}", text, alias, send, background)
@@ -5911,7 +5927,10 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         if path.name == "shop-unready.json":  # job 1629: key is the worker alias; its entry gets sent = now
             cur = shop_unready_load(path)
             if key in cur:
-                stuck_write_to(path, {**cur, key: {**cur[key], "sent": now}}, cur)
+                rec = {**cur[key], "sent": now}
+                if isinstance(rec.get("part"), str):  # job 1700: also this part's own last text time
+                    rec["parts"] = {**rec.get("parts", {}), rec["part"]: now}
+                stuck_write_to(path, {**cur, key: rec}, cur)
             return
         try:
             cur = json.loads(path.read_text(encoding="utf-8"))

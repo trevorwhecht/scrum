@@ -570,10 +570,12 @@ class ShopTickTest(unittest.TestCase):
         f.write_text(json.dumps({"shopmac": {"since": 1000, "part": "down"}, "other": {"since": 1, "part": "down"}}))
         self.tick_unready("down", 5000.0, sent, ok=False)
         self.assertNotIn("sent", json.loads(f.read_text())["shopmac"])
+        self.assertNotIn("parts", json.loads(f.read_text())["shopmac"])
         self.tick_unready("down", 5060.0, sent)
         self.assertEqual(len(sent), 2)
         cur = json.loads(f.read_text())
         self.assertEqual(cur["shopmac"]["sent"], 5060.0)
+        self.assertEqual(cur["shopmac"]["parts"], {"down": 5060.0})
         self.assertNotIn("sent", cur["other"])
 
     def test_unready_flap_within_repeat_window_texts_once(self):
@@ -583,7 +585,7 @@ class ShopTickTest(unittest.TestCase):
         self.tick_unready("down", 0.0, sent)
         self.assertIsNotNone(self.tick_unready("down", 3601.0, sent))
         self.tick_unready(None, 3700.0, sent)
-        self.assertEqual(json.loads(f.read_text())["shopmac"], {"part": "down", "sent": 3601.0})
+        self.assertEqual(json.loads(f.read_text())["shopmac"], {"part": "down", "sent": 3601.0, "parts": {"down": 3601.0}})
         self.tick_unready("down", 3800.0, sent)
         self.assertIsNone(self.tick_unready("down", 7500.0, sent))
         self.assertEqual(len(sent), 1)
@@ -596,6 +598,38 @@ class ShopTickTest(unittest.TestCase):
         self.tick_unready("gh not logged in", 90200.0, sent)
         self.assertIsNotNone(self.tick_unready("gh not logged in", 93801.0, sent))
         self.assertEqual(len(sent), 3)
+
+    def test_unready_flap_between_two_parts_texts_each_once(self):
+        """Job 1700: a, b, a inside the repeat window texts twice; a texts again 24 h after its own text."""
+        f, sent = self.state_file(), []
+        f.unlink(missing_ok=True)
+        a, b = "no account answering", "down"
+        self.tick_unready(a, 0.0, sent)
+        self.assertIsNotNone(self.tick_unready(a, 3601.0, sent))
+        self.assertIsNotNone(self.tick_unready(b, 3700.0, sent))
+        self.assertIsNone(self.tick_unready(a, 3800.0, sent))
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(json.loads(f.read_text())["shopmac"]["parts"], {a: 3601.0, b: 3700.0})
+        self.assertIsNone(self.tick_unready(a, 3601.0 + 24 * 3600 - 1, sent))
+        self.assertIsNotNone(self.tick_unready(a, 3601.0 + 24 * 3600, sent))
+        self.assertEqual(len(sent), 3)
+        self.tick_unready(None, 3700.0 + 24 * 3600, sent)  # b is now a day old and goes, a stays
+        self.assertEqual(json.loads(f.read_text())["shopmac"]["parts"], {a: 3601.0 + 24 * 3600})
+
+    def test_unready_legacy_file_without_parts_keeps_sent_for_its_part(self):
+        """Job 1700: an old file with only part/sent loads; sent silences its part, also after a flap away and back."""
+        f, sent = self.state_file(), []
+        f.write_text(json.dumps({"shopmac": {"since": 1000, "part": "down", "sent": 4000}}))
+        self.assertIsNone(self.tick_unready("down", 5000.0, sent))
+        self.assertIsNotNone(self.tick_unready("gh not logged in", 5100.0, sent))
+        self.assertIsNone(self.tick_unready("down", 5200.0, sent))
+        self.assertEqual(len(sent), 1)
+
+    def test_unready_corrupt_parts_read_as_empty(self):
+        f, sent = self.state_file(), []
+        for parts in ("x", ["a"], {"down": "y"}):
+            f.write_text(json.dumps({"shopmac": {"since": 1000, "part": "down", "parts": parts}}))
+            self.assertIsNotNone(self.tick_unready("down", 5000.0, sent))
 
     def test_unready_repeat_is_once_a_day(self):
         """Job 1694: still down 3 h after the last text sends nothing, 24 h after sends once, a new part texts at once."""
