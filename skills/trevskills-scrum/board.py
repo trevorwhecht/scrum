@@ -3682,11 +3682,16 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     seen = seen if isinstance(seen, dict) else {}
     secs = lambda v: v["held"] if isinstance(v, dict) and type(v.get("held")) in (int, float) and v["held"] > 0 else 0
     held = {g: secs(seen.get(g.split("(", 1)[0])) for g in gates}
-    stall_cell, resume = [], 0
+    stall_cell, stall_spans = [], []
     for at in sorted(stalls.get(job_id, ()), key=lambda t: (t is None, t or 0)):  # dated in order, then undated
         nxt = None if at is None else after(at)
-        stall_cell.append("?" if at is None else "open" if nxt is None else _mins(nxt - at))
-        resume += nxt - at if nxt else 0
+        cell = "?" if at is None else "open" if nxt is None else _mins(nxt - at)
+        if nxt and (slept := _asleep_secs(asleep, [(at, nxt)])) > 0 and _mins(slept) != "0m":  # the Mac asleep inside the stall
+            cell += f" (asleep {_mins(slept)})"
+        stall_cell.append(cell)
+        if nxt:
+            stall_spans.append((at, nxt))
+    resume = max(_union_secs(stall_spans) - _asleep_secs(asleep, stall_spans), 0)  # overlapping stalls count once, the Mac asleep not at all
     stall_cell += [f"limit {_mins(nxt - w) if nxt else 'open'}" for nxt, w in sorted(limits.items(), key=lambda x: x[1])]
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
     if not rounds and human and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, overlaps once, are its Human wait (job 1691)
