@@ -6349,6 +6349,21 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {})[0]  # no gaps: the cells are as before
         self.assertEqual((cells[2], cells[4]), ("1h00m", "unnamed 1h00m"))
 
+    def test_timing_stalls_count_union_less_asleep(self):
+        t0 = 1_700_000_000
+        for at, rel in ((0, "feature.md"), (600, "spec.md"), (10800, "round-1/head.txt")):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0 + at, t0 + at))
+        (self.root / "runs").mkdir()
+        (self.root / "runs" / (datetime.fromtimestamp(t0 + 7200, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-resume-j.log")).write_text("x")
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 10800, timezone.utc).isoformat()}
+        stalls = {"j": [t0 + 1800, t0 + 3600]}  # two stalls ending at the same resume: 1h30m and 1h00m, overlapping
+        row = board._timing_row(self.root, "j", job, stalls, asleep=[(t0 + 4000, t0 + 5200)])  # 20m asleep, inside both
+        self.assertEqual(row[0][10], "1h30m (asleep 20m), 1h00m (asleep 20m)")
+        self.assertEqual(row[5], 90 * 60 - 20 * 60)  # union 1h30m less 20m asleep
+        row = board._timing_row(self.root, "j", job, stalls)  # no gaps: the union alone
+        self.assertEqual((row[0][10], row[5]), ("1h30m, 1h00m", 90 * 60))
+
     def test_timing_asleep_inside_depends_on_wait_not_taken_twice(self):
         t0 = 1_700_000_000
         for at, rel in ((0, "feature.md"), (7200, "spec.md"), (9000, "round-1/head.txt")):
