@@ -15247,6 +15247,15 @@ class E2eFullTest(unittest.TestCase):
             {"spec": "e2e/pricing.spec.ts", "line": 12, "title": "Pricing › shows price"},
             {"spec": "e2e/admin/orders.spec.ts", "line": 8, "title": "orders list"}])
 
+    def test_spec_path_printed_from_repo_root_is_kept(self):
+        out = ("  2 failed\n    [chromium] › e2e/quote-builder-390.spec.ts:52:5 › quote builder\n"
+               "    [chromium] › admin/orders.spec.ts:8:5 › orders list\n")
+        self.assertEqual([f["spec"] for f in self.serve.e2e_full_failures(out, "e2e")],
+                         ["e2e/quote-builder-390.spec.ts", "e2e/admin/orders.spec.ts"])
+        detail = ("  1) [chromium] › e2e/quote-builder-390.spec.ts:52:5 › quote builder\n"
+                  "    Test timeout of 30000ms exceeded.\n")
+        self.assertEqual(self.serve.e2e_full_timed_out(detail, "e2e"), {("e2e/quote-builder-390.spec.ts", 52)})
+
     def run_suite(self, out, code, last_green=None):
         (self.wt / "out.txt").write_text(out)
         (self.wt / "run-e2e.sh").write_text(f"cat out.txt; exit {code}\n")

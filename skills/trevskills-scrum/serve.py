@@ -1455,6 +1455,11 @@ def e2e_full_due(record, head, merges, now, settled=False) -> bool:
                                            or now - (record.get("at") or 0) >= E2E_FULL_EVERY)
 
 
+def e2e_full_spec(test_dir, path) -> str:
+    """A printed spec path under `test_dir`: kept as printed when the runner already prints it from the repo root."""
+    return path if path.startswith(f"{test_dir}/") else f"{test_dir}/{path}"
+
+
 def e2e_full_failures(output, test_dir) -> list[dict]:
     """The tests under Playwright's `N failed` summary as {"spec": "<test_dir>/<file>", "line", "title"}; the flaky
     block and every other block are ignored."""
@@ -1463,7 +1468,7 @@ def e2e_full_failures(output, test_dir) -> list[dict]:
         if E2E_FULL_FAILED_RE.match(line):
             inside = True
         elif inside and (m := E2E_FULL_ENTRY_RE.match(line)):
-            out.append({"spec": f"{test_dir}/{m[1]}", "line": int(m[2]), "title": m[3]})
+            out.append({"spec": e2e_full_spec(test_dir, m[1]), "line": int(m[2]), "title": m[3]})
         else:
             inside = False
     return out
@@ -1475,7 +1480,7 @@ def e2e_full_timed_out(output, test_dir) -> set[tuple[str, int]]:
     out, key = set(), None
     for line in ANSI_RE.sub("", output).splitlines():
         if (d := E2E_FULL_DETAIL_RE.match(line)) and (m := E2E_FULL_ENTRY_RE.match(d[1])):
-            key = (f"{test_dir}/{m[1]}", int(m[2]))
+            key = (e2e_full_spec(test_dir, m[1]), int(m[2]))
         elif E2E_FULL_FAILED_RE.match(line):
             key = None
         elif key and E2E_FULL_TIMEOUT_RE.search(line):
