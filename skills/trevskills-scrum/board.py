@@ -6623,19 +6623,23 @@ def text_files(root, text, spec=False):
     root = Path(root)
     tracked = git_tracked(root)
     # a path that exists on disk as written (even git-ignored, like scrum/backlog.md) is never remapped
+    # a folder named in prose (`src/lib/`, a place to look) would hold every file under it, so only a Likely files heading may name one
     return {p if p in tracked or (root / p).exists() or len(m := [t for t in tracked if t.endswith("/" + p)]) != 1 else m[0]
-            for p in prose_paths(text) if "/" in p} | bare_name_paths(text, tracked)
+            for p in prose_paths(text) if "/" in p and not p.endswith("/")} | bare_name_paths(text, tracked)
 
 
 def holder_files(jobs_dir, job):
     """An outside holder's files while it has no spec.md: the backticked PATH_RE paths in its feature.md, plus the
-    paths its worktree diff touches (_route_diff). Prose words are never read, so an unwritten spec holds nothing."""
+    paths its worktree diff touches (_route_diff). Prose words are never read, so an unwritten spec holds nothing; a folder
+    (path ending /) is kept only when feature.md lists it under a Likely files heading."""
     try:
         text = (Path(jobs_dir) / job["id"] / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
     diff = _route_diff(job) if job.get("worktree") else None
-    return {p for p in re.findall(r"`([^`\s]+)`", text) if PATH_RE.match(p) and repo_path(p)} | set(diff[1] if diff else ())
+    folders = likely_files(text)  # a folder (path ending /) counts only under a Likely files heading, never named in prose
+    return {p for p in re.findall(r"`([^`\s]+)`", text) if PATH_RE.match(p) and repo_path(p) and (not p.endswith("/") or p in folders)} \
+        | set(diff[1] if diff else ())
 
 
 def strip_line_ref(token):
