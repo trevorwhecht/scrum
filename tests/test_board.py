@@ -6363,6 +6363,23 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {})[0]  # no gaps: the cells are as before
         self.assertEqual((cells[2], cells[4]), ("1h00m", "unnamed 1h00m"))
 
+    def test_timing_setup_done_gate_comes_off_unnamed(self):
+        t0 = 1_700_000_000
+        for at, rel in ((0, "feature.md"), (7200, "spec.md"), (10800, "round-1/head.txt")):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0 + at, t0 + at))
+        (self.root / "jobs/j/claimed-at.txt").write_text(f"{t0 + 3600}\n")  # Queue 0-1h, Spec 1h-2h
+        (self.root / "runs").mkdir()
+        (self.root / "runs" / (datetime.fromtimestamp(t0 + 7200, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 10800, timezone.utc).isoformat()}
+        (self.root / "jobs/j/setup-done-at.txt").write_text(f"{t0 + 2400}\n")  # Trevor's click 40m after feature.md
+        cells = board._timing_row(self.root, "j", job, {})[0]
+        self.assertEqual((cells[3], cells[4]), ("1h00m", "setup 40m, unnamed 20m"))
+        (self.root / "jobs/j/setup-done-at.txt").write_text(f"{t0 + 9000}\n")  # past the Queue: clipped to it
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][4], "setup 1h00m")
+        (self.root / "jobs/j/setup-done-at.txt").unlink()  # no file: today's cells
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][4], "unnamed 1h00m")
+
     def test_timing_stalls_count_union_less_asleep(self):
         t0 = 1_700_000_000
         for at, rel in ((0, "feature.md"), (600, "spec.md"), (10800, "round-1/head.txt")):
