@@ -738,6 +738,9 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.stage_of(c2)["stage"], "waiting")
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.args[2:], (c1, "start", f"/trevskills-scrum start {c1}"))
+        stamp = self.root / "jobs" / c1 / "setup-done-at.txt"
+        self.assertLess(abs(float(stamp.read_text()) - time.time()), 60)
+        self.assertFalse((self.root / "jobs" / c2 / "setup-done-at.txt").exists())
 
     def test_setup_done_refuses_non_waiting_job(self):
         parent, c1, c2 = self.bigboy()
@@ -748,6 +751,7 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{job_id}/setup-done", {})[0], 409, job_id)
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{c1}/setup-done", {})[0], 200)
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{c1}/setup-done", {})[0], 409)  # already done
+        self.assertFalse((self.root / "jobs" / c2 / "setup-done-at.txt").exists())
         self.assertEqual(spawn.call_count, 1)
         self.assertEqual(self.stage_of(c2)["setup"], None)
 

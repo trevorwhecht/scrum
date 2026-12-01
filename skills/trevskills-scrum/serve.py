@@ -551,6 +551,10 @@ def setup_done(project, root, job_id):
         ok = job.get("parent") and job["stage"] == "waiting" and job.get("setup") == "pending"
         if ok:
             job.update(setup="done", updatedAt=board.now())
+            try:  # board._timing_row prints feature.md's mtime to this time as the `setup` Queue gate
+                (Path(root) / "jobs" / job_id / "setup-done-at.txt").write_text(f"{time.time():.0f}\n", encoding="utf-8")
+            except OSError:
+                pass
     if not ok:
         return 409, {"error": "job isn't a BigBoy child waiting on Human setup"}
     return 200, {"id": job_id, **start_ready(project, root, job["parent"], manual=True)}

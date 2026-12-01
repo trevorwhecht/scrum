@@ -3728,11 +3728,18 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     head_spans = [sp for g in gates if not g.startswith("depends_on:") for sp in _head_spans(seen.get(g.split("(", 1)[0]))]
     other = _union_secs(head_spans)  # job 1593: heads held at different times add up; overlaps count once
     queue_sleep = min(queue_sleep, queue or 0)
+    try:  # serve.py setup_done: a BigBoy child's Human setup wait, feature.md to Trevor's click, is its own Queue gate (job 1710)
+        setup_at = float((folder / "setup-done-at.txt").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        setup_at = None
+    setup_wait = min(max(setup_at - created, 0), queue) if setup_at and created and queue else 0
     gated_sleep = min(_asleep_secs(asleep, [*dep_spans, *head_spans]), queue_sleep)  # already inside dep_wait or a head's span
     queue_sleep -= gated_sleep  # only the sleep outside the named gates is its own gate, taken off the unnamed rest
+    if setup_wait and _mins(setup_wait) != "0m":
+        cells_g.append(f"setup {_mins(setup_wait)}")
     if queue_sleep and _mins(queue_sleep) != "0m":
         cells_g.append(f"asleep {_mins(queue_sleep)}")
-    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
+    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
         cells_g.append(f"unnamed {_mins(rest)}")
     gate_cell = ", ".join(cells_g) or "-"
     queue_cell = _mins(queue)
