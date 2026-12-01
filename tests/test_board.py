@@ -7391,6 +7391,18 @@ class BoardTest(unittest.TestCase):
         board.cmd_watchdog(self.root, alive=lambda job: False)
         self.assertEqual([self.get(j)["stage"] for j in (a, b)], ["needs-human", "needs-human"])
 
+    def test_watchdog_net_leaves_a_job_waiting_behind_a_closed_done_aborted_dependency(self):
+        """Job 1717: an obsolete: or looks already fixed: aborted sibling satisfies depends_on, as dep_met says."""
+        before = None
+        for reason in ("obsolete: nothing left to do", "looks already fixed: on main"):
+            done = self.aged("Closed " + reason[:3], 1, stage="aborted", reason=reason)
+            kid = self.aged("On closed " + reason[:3], 25 * 60, stage="waiting", depends_on=[done])
+            before = self.get(kid)
+            board.cmd_watchdog(self.root, alive=lambda job: False)
+            self.assertEqual(self.get(kid)["stage"], "waiting", reason)
+        self.assertIsNone(board.dead_wait_cause({"depends_on": ["x"]}, {"x": {"stage": "aborted", "reason": "obsolete: y"}}))
+        self.assertTrue(board.dead_wait_cause({"depends_on": ["x"]}, {"x": {"stage": "aborted", "reason": "skipped"}}))
+
     def test_watchdog_net_leaves_live_waiting_shapes_alone(self):
         """onewitharts 1215, 1763, 1765: a live sibling unmerged, setup pending; a paused job; one updated 23 h ago."""
         sib = self.aged("Sibling", 25 * 60, stage="build", paused=True)
