@@ -5608,6 +5608,14 @@ class BoardTest(unittest.TestCase):
         text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n"), "b.scss": ("a\nb\n", "a\nB\n")}, ["code", "ui"])
         self.assertEqual(text, "- 200-bug ← 100-origin · 2 lines in a.py, b.scss · passed by: code, ui\n")
 
+    def test_digest_start_escapes_ux_scope(self):
+        text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n")}, ["code", "ux"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in a.py · passed by: code\n")
+
+    def test_digest_start_escapes_ux_scope_ui_file_keeps_ux(self):
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ux"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code, ux\n")
+
     def test_digest_start_escapes_ui_scope_none(self):
         text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n")}, ["ui"])
         self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in a.py · passed by: none\n")
