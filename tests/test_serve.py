@@ -12316,6 +12316,17 @@ class IdleClaimTest(unittest.TestCase):
         got, spawn = self.claim()
         self.assertEqual((got, self.started(spawn)), (True, [("003-small", "start", True)]))
 
+    def test_waiting_child_behind_obsolete_dep_is_held_work(self):
+        """Job 1715: a dep aborted `obsolete:` or `looks already fixed:` counts as done for held_work; another abort does not."""
+        s = self.serve
+        jobs = self.write(kids={"002-big": ["a.py"]})
+        jobs[1]["depends_on"] = ["009-dep"]
+        for reason, want in (("obsolete: done", ["002-big"]), ("looks already fixed: x", ["002-big"]),
+                             ("Aborted by Trevor", [])):
+            dep = {"id": "009-dep", "stage": "aborted", "reason": reason, "updatedAt": self.board.now()}
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs + [dep]}))
+            self.assertEqual([j["id"] for j in s.held_work("ic", self.jobs())], want, reason)
+
     def test_idle_claim_claims_the_cpu_first_head(self):
         """Job 1222: a light waiting child at the head of cpu_first (a current vm_pressure hold) is claimed even when
         another held child has fewer Likely files, so the head is never a job no path starts."""

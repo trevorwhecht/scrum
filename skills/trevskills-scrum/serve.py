@@ -1024,7 +1024,7 @@ def held_work(project, jobs) -> list[dict]:
         return k.get("stage") == "waiting" and p.get("stage") == "running" and not p.get("paused") \
             and not board.child_specs_pending(p) \
             and p.get("lane") in ("runall", "bigboy") and k.get("setup") != "pending" and not k.get("wake") \
-            and all(by_id.get(d, {}).get("stage") == "done" for d in k.get("depends_on") or [])
+            and all(board.dep_met(by_id.get(d)) for d in k.get("depends_on") or [])
 
     return [j for j in jobs if (launch := j.get("queued_launch")) and j.get("stage") == launch.get("stage")
             and not running(project, j["id"]) or waiting_child(j)]

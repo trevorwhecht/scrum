@@ -7615,6 +7615,16 @@ class Blocker(str):
         return self
 
 
+CLOSED_DONE = ("obsolete:", "looks already fixed:")  # an abort reason for work already done (job 1715)
+
+
+def dep_met(job) -> bool:
+    """True when a depends_on job lets its dependents start: done, or aborted with a CLOSED_DONE reason (its work was
+    already done, so a BigBoy child that closed itself that way never blocks its siblings)."""
+    return bool(job) and (job.get("stage") == "done"
+                          or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
+
+
 def parked_bigboy(k, by_id, live, root) -> bool:
     """A running, unpaused BigBoy job that runs no session: it has children, all idle and none live, and none waits
     to start (a waiting child with setup not pending and every depends_on job done is about to be claimed), and no
@@ -7623,7 +7633,7 @@ def parked_bigboy(k, by_id, live, root) -> bool:
     kids = [by_id[c] for c in k.get("children") or [] if c in by_id]
     # A waiting child behind a not-done sibling (e.g. one with setup pending) can't be claimed, so it isn't starting.
     starts = lambda c: c.get("stage") == "waiting" and c.get("setup") != "pending" \
-        and all(by_id.get(d, {}).get("stage") == "done" for d in c.get("depends_on") or [])
+        and all(dep_met(by_id.get(d)) for d in c.get("depends_on") or [])
     return k.get("lane") == "bigboy" and k.get("stage") == "running" and not k.get("paused") and bool(kids) \
         and all(idle(c) and c["id"] not in live and not starts(c) for c in kids) and not chain_lock_live(root, k["id"])
 
@@ -7798,6 +7808,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             raise SystemExit(f"job {parent_id} has no children")
         sibs = {k["id"] for k in kids}
         stage = {j["id"]: j["stage"] for j in board["jobs"]}  # a non-sibling dep (a Terminal batch) counts by its stage
+        met = {j["id"] for j in board["jobs"] if dep_met(j)}  # done, or aborted obsolete:/looks already fixed:
         runall = parent.get("lane") == "runall"  # aborted children count as finished
         reason = parent.get("reason") or ""
         # A legacy needs-human parent (blocked before WAITING_ON existed, or parked on the chain lock) is
@@ -7883,7 +7894,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                     continue
             light = (k.get("lane") or header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
                      or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) in LIGHT_LANES
-            undone = [dep for dep in k.get("depends_on") or [] if stage.get(dep) != "done"]
+            undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
             if len(ready) >= room:  # machine_ok passed for the first claim only: never burst past the free RAM
                 # standard room spent; a light kid may still fit the light share, as spawn sizes it, but only as the
                 # call's first claim: spawn counts each earlier claim as a young standard session
@@ -7974,7 +7985,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             waits = waits or list(dict.fromkeys(  # a live outside job a waiting child depends on; a missing one blocks
                 d for k in kids if k["stage"] == "waiting" for d in k.get("depends_on") or []
                 if d not in sibs and stage.get(d) not in (None, "done", "aborted")))
-            aborted = [k["id"] for k in kids if k["stage"] == "aborted"]
+            aborted = [k["id"] for k in kids if k["stage"] == "aborted" and k["id"] not in met]
             if waits:  # every action is on a child, so the parent keeps running and names them
                 new = "running", WAITING_ON + ", ".join(waits)
             elif overlap:  # another tree's job holds the files; sweep_parents' start_ready retries each tick

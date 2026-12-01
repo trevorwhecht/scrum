@@ -1611,6 +1611,37 @@ class BoardTest(unittest.TestCase):
         board.cmd_set(self.root, out, ["stage=done"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
+    def test_ready_child_starts_after_dep_aborted_obsolete(self):
+        """Job 1715: a dep aborted `obsolete:` or `looks already fixed:` lets its dependent start like a done one."""
+        for reason in ("obsolete: nothing to do", "looks already fixed: shipped in 12"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                parent, (c1, c2, c3) = self.three()
+                self.spec(c3, "src/c3.py")
+                board.cmd_abort(self.root, c1, False, reason)
+                board.cmd_set(self.root, c2, ["stage=done"])
+                self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c3])
+                self.assertEqual(self.child(parent)["stage"], "running")
+
+    def test_ready_child_still_blocked_after_dep_aborted_other_reason(self):
+        parent, (c1, c2, c3) = self.three()
+        self.spec(c3, "src/c3.py")
+        board.cmd_abort(self.root, c1, False, "Aborted by Trevor")
+        board.cmd_set(self.root, c2, ["stage=done"])
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [])
+        p = self.child(parent)
+        self.assertEqual(p["stage"], "needs-human")
+        self.assertTrue(p["reason"].startswith(board.BLOCKED), p["reason"])
+
+    def test_parked_bigboy_waiting_child_behind_obsolete_dep_is_starting(self):
+        by_id = {"p": {"id": "p", "lane": "bigboy", "stage": "running", "children": ["a", "b"]},
+                 "a": {"id": "a", "stage": "aborted", "reason": "obsolete: done already"},
+                 "b": {"id": "b", "stage": "waiting", "depends_on": ["a"]}}
+        with mock.patch.object(board, "chain_lock_live", return_value=False):
+            self.assertFalse(board.parked_bigboy(by_id["p"], by_id, set(), self.root))
+            by_id["a"]["reason"] = "Aborted by Trevor"
+            self.assertTrue(board.parked_bigboy(by_id["p"], by_id, set(), self.root))
+
     def test_ready_child_outside_dep_missing_still_blocked(self):
         parent, (c1, c2, c3) = self.three()
         self.outside(parent, c1, "999-gone")
