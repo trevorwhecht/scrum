@@ -5205,6 +5205,21 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("`B lane-read`", "`lanes/review.md` and `lanes/merge.md` whole"):
             self.assertNotIn(phrase, start)
 
+    def test_digester_code_hygiene_contract(self):
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertEqual(digester.count("**Code hygiene.**"), 1)
+        self.assertLess(digester.index("**Backlog fallback.**"), digester.index("**Code hygiene.**"))
+        self.assertLess(digester.index("**Code hygiene.**"), digester.index("**New skill.**"))
+        self.assertLess(digester.index("Code hygiene"), digester.index("**Weekly mode**"))
+        weekly = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
+        self.assertNotIn("Code hygiene", weekly)
+        hygiene = digester[digester.index("**Code hygiene.**"):digester.index("**New skill.**")]
+        for phrase in ("Dead code:", "Duplicate abstractions:", "at most 2", '"kind": "backlog"', "at-most-8 cap",
+                       "after every proposal drawn from `notes.md`", "backticked repo paths", "quotes the Grep",
+                       "found zero hits", "names each path and function", "open `- [ ]` item", "`history.md`",
+                       "never Weekly mode"):
+            self.assertIn(phrase, hygiene, phrase)
+
 
 if __name__ == "__main__":
     unittest.main()

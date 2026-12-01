@@ -97,6 +97,13 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Skip the entry when `scrum/backlog.md` already holds an open `- [ ]` item for that cause (read it first).
 - It counts toward the at-most-8 cap.
 
+**Code hygiene.** In a normal digest (never Weekly mode), use Grep, Glob and Read on the repo whose `PROJECT` you were given and propose at most 2 `"kind": "backlog"` proposals, from these two routines:
+- Dead code: a function, constant or file with no caller, no test and no doc reference. The `why` quotes the Grep that found zero hits.
+- Duplicate abstractions: two or more helpers doing the same job. The `why` names each path and function.
+- Each `backlog` line names the files as backticked repo paths, says "delete" or "merge into <one>", and follows the **Backlog fallback**'s `Lane:` sizing rules.
+- Hygiene proposals come last, after every proposal drawn from `notes.md`, count toward the at-most-8 cap, and are skipped when the cap is full.
+- Skip a candidate when `scrum/backlog.md` already holds an open `- [ ]` item for it, or when `history.md` lists an earlier hygiene proposal for the same path or function (proposed, queued, applied or closed).
+
 **New skill.** From `notes.md`'s `## Rediscovery` section only, you may propose a new skill: a short reference an agent reads up front so it stops re-deriving the same facts.
 - Propose a skill only from a `## Rediscovery` entry. When that section is `None`, propose no skill.
 - Prefer a one-sentence edit to an existing agent, rule or skill. Propose a skill only when no such edit would hold the facts.
