@@ -8423,9 +8423,10 @@ def wake_waiting(root, room=None, hold=None) -> dict:
         return {"ready": ready, "lost": []}
     with locked_board(root) as board:
         stage = {j["id"]: j["stage"] for j in board["jobs"]}
+        by_id = {j["id"]: j for j in board["jobs"]}
         for j in filter(parked_waiting, board["jobs"]):
             deps = j["depends_on"]
-            gone = [d for d in deps if stage.get(d) in (None, "aborted")]
+            gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))]
             if gone:
                 lost[j["id"]] = (gone[0], j.pop("wake", None))
             elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
@@ -9593,7 +9594,8 @@ def dead_wait_cause(job, by_id):
     parent = job.get("parent")
     if parent and (by_id.get(parent) or {}).get("stage") in (None, "done", "aborted"):
         return f"its parent {parent} is {(by_id.get(parent) or {}).get('stage') or 'gone'}"
-    gone = next((d for d in job.get("depends_on") or () if (by_id.get(d) or {}).get("stage") in (None, "aborted")), None)
+    gone = next((d for d in job.get("depends_on") or ()
+                 if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))), None)
     return f"{gone} was aborted or removed" if gone else None
 
 
