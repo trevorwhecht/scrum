@@ -202,6 +202,22 @@ class JevGateTest(unittest.TestCase):
                     out, f = self.gate("spec-model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
                     self.assertEqual(out, "opus")
 
+    def test_spec_model_prod_error_skips_jev(self):
+        (self.job / "feature.md").write_text("Prod error on `/api/x`: boom\n\n## Detail\nmore")
+        out, f = self.gate("spec-model")
+        self.assertEqual((out, f[2], f[3], f[4]), ("sonnet", "-", "Prod error", "sonnet"))
+        self.assertEqual(self.sent, [])
+        for text in ("# Feature\nProd error on `/api/x`", "Spec writer ... Prod error on `/api/x`"):
+            with self.subTest(text=text):
+                (self.job / "feature.md").write_text(text)
+                out, f = self.gate("spec-model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
+                self.assertEqual(out, "opus")
+        self.sent.clear()
+        (self.job / "feature.md").write_text("Prod error on `/api/x`: boom")
+        with self.subTest(step="model"):
+            self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
+            self.assertTrue(self.sent)
+
     def test_spec_model_missing_feature(self):
         out, f = self.gate("spec-model")
         self.assertEqual((out, f[1], f[2], f[3], f[4]), ("opus", "spec-model", "-", "-", "opus"))
