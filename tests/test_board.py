@@ -6629,11 +6629,20 @@ class BoardTest(unittest.TestCase):
         for at in (1000.0, 1100.0, 1200.0 + board.GATE_HELD_GAP_SECS * 2):
             with mock.patch("time.time", return_value=at):
                 board.note_current_gate(self.root, "j", "swap")
-        self.assertEqual(spans(), [[1000.0, 1100.0], [1800.0, 1800.0]])
+        self.assertEqual(spans(), [[1000.0, 1100.0], [1200.0 + board.GATE_HELD_GAP_SECS * 2] * 2])
         self.write("j/current-gates.json", json.dumps({"swap": {"at": 1800.0, "spans": "bad", "held": 5}}))
         with mock.patch("time.time", return_value=1850.0):
             board.note_current_gate(self.root, "j", "swap")
         self.assertEqual(spans(), [[1850.0, 1850.0]])
+
+    def test_note_current_gate_gap_spans_546_but_not_700(self):
+        """Job 1712: hits 546 s apart (digest 192's bigboy_sibling gaps) extend one span; hits 700 s apart open a second."""
+        (self.root / "jobs/j").mkdir(parents=True, exist_ok=True)
+        spans = lambda: json.loads((self.root / "jobs/j/current-gates.json").read_text())["swap"]["spans"]
+        for at in (1000.0, 1546.0, 2246.0):
+            with mock.patch("time.time", return_value=at):
+                board.note_current_gate(self.root, "j", "swap")
+        self.assertEqual(spans(), [[1000.0, 1546.0], [2246.0, 2246.0]])
 
     def test_note_current_gate_seeds_spans_from_legacy_held(self):
         """Job 1595: an old-format entry (held seconds, no spans) hit again seeds spans with [last - held, last]
@@ -8382,7 +8391,7 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual(read()["heavy_cap"]["at"], 50.0)
 
     def test_note_current_gate_adds_held_seconds(self):
-        """Job 1485: a hit under 5 min after the head's last one adds the gap to its "held" seconds; a longer gap,
+        """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
         with tempfile.TemporaryDirectory() as t:
             folder = Path(t) / "jobs" / "002-x"
@@ -8397,11 +8406,12 @@ class CurrentGateTextTest(unittest.TestCase):
                                                    "spans": [[1000.0, 1000.0]]}})
             hit(1060.0)
             self.assertEqual(read()["vm_pressure"]["held"], 60.0)
-            hit(1300.0)  # 240 s later: still under 5 min
+            hit(1300.0)  # 240 s later: still under the gap
             self.assertEqual(read()["vm_pressure"]["held"], 300.0)
-            hit(1600.0)  # exactly 5 min: not under, so not held
-            self.assertEqual(read()["vm_pressure"], {"at": 1600.0, "text": "vm_pressure(77%)", "held": 300.0,
-                                                          "spans": [[1000.0, 1300.0], [1600.0, 1600.0]]})
+            again = 1300.0 + board.GATE_HELD_GAP_SECS
+            hit(again)  # exactly the gap: not under, so not held
+            self.assertEqual(read()["vm_pressure"], {"at": again, "text": "vm_pressure(77%)", "held": 300.0,
+                                                     "spans": [[1000.0, 1300.0], [again, again]]})
             hit(9000.0)  # hours later: a new hold, the gap is not counted
             hit(9100.0)
             self.assertEqual(read()["vm_pressure"]["held"], 400.0)
