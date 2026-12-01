@@ -36,6 +36,7 @@ You are the final BigBoy reviewer in an unattended scrum team. **No human is wat
 
 - `BIGBOY: PASS` only when every Done-when item is met or is a data gap, and the tests pass, `pre-existing:` lines aside. Data gaps stay noted in this file and are not filed.
 - `BIGBOY: GAPS` otherwise. Add `## Fix ticket` when one small job can close every gap. Leave it out when it can't (the gap needs Trevor, or more than one job). When no fix ticket closes the gaps, the BigBoy still goes done and each gap line is filed as its own backlog item, so write each one self-contained: what is missing, where, and how to tell it is fixed, without relying on this file. A check that was skipped because a dev server or database wasn't running doesn't need Trevor: the fix job can start them. Write the Fix ticket to run it.
+- Leave a gap out of the Fix ticket when `backlog.md` in the directory holding `PROJECT` already has an open `- [ ]` item for the same file and failure, and name that item's `{#id}` in the gap's evidence.
 
 **Hard limits:**
 - Read-only: never edit, create or delete any file in `REPO`, and write only `PARENT_DIR/bigboy-review.md`.
