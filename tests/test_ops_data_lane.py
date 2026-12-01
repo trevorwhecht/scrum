@@ -89,7 +89,7 @@ class OpsDataLane(unittest.TestCase):
     def test_datafix_job(self):
         s = step(1)
         for p in ("`Datafix:` line", "- datafix: <text>", "stage=build", "--title DATA_RUN", "I ran it on dev and prod, mark finished=approve $ID",
-                  "requeue: <unmet condition>", "{setup: <condition>}", "has no `--recommend`",
+                  "requeue: <unmet condition>", "{setup: <condition>}", "has no `--recommend`", "--a \"Open the datafix in a Terminal window=datafix $ID\" --b \"I ran it on dev",
                   "steps 2 to 6 never run", "`prod-ok` is never called"):
             self.assertIn(p, s, p)
 
