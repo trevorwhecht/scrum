@@ -1190,7 +1190,7 @@ def abort_job(project, root, job_id, requeue, cascade=False):
 
 def option_command(command):
     """(verb, arg) for a closed-question option's command (board.py ask), or None when it is none of
-    approve/rework/followup/abort/resume/lilguy/apply/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None) or the shell
+    approve/rework/followup/abort/resume/lilguy/apply/datafix/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None) or the shell
     command."""
     if not isinstance(command, str):
         return None
@@ -1201,7 +1201,7 @@ def option_command(command):
         words = shlex.split(command)
     except ValueError:
         return None
-    if len(words) == 2 and words[0] in ("approve", "resume", "lilguy", "apply"):
+    if len(words) == 2 and words[0] in ("approve", "resume", "lilguy", "apply", "datafix"):
         return words[0], None
     if len(words) == 3 and words[0] in ("rework", "followup") and board.clean(words[2]):
         return words[0], words[2]
@@ -1223,6 +1223,16 @@ def refused(root, job_id, refusal):
         fcntl.flock(guard, fcntl.LOCK_EX)
         board.log_stop(root, job_id, "refused", str(refusal))
     return 409, {"error": refusal}
+
+
+def datafix_text(root, job_id):
+    """The `- datafix:` text of the job's runs.md on one line, or None when the file or line is missing or empty."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "runs.md").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^- datafix:[ \t]*(.*(?:\n(?![-#]).+)*)", text, re.M)
+    return " ".join(m.group(1).split()) if m else None
 
 
 def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False):
@@ -1251,6 +1261,11 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 202, {"id": job_id, "action": "answer", "command": "resume", "queued": True, "message": PLAY_QUEUED}
     if option_command(opt.get("command"))[0] == "apply":  # writes the global file itself, then records the pick
         return weekly_apply(project, root, job_id, key)
+    if option_command(opt.get("command"))[0] == "datafix":  # opens the window only: no pick is recorded, so approve still finishes the job
+        if not (text := datafix_text(root, job_id)):
+            return 409, {"error": "runs.md has no `- datafix:` text to run"}
+        return run_terminal([(osa_job_window(root.parent, job_id, "env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, CLAUDE,
+                                             f"/trevskills-datafix {text}", raise_window=raise_window), "Opened in a Terminal window.")])
     picked = board.cmd_answer(root, job_id, key, **typed)
     parsed = option_command(picked.get("command"))
     if not parsed:

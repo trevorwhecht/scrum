@@ -2024,6 +2024,36 @@ class ServeTest(unittest.TestCase):
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
 
+    def test_option_command_datafix(self):
+        self.assertEqual(self.serve.option_command("datafix 012"), ("datafix", None))
+        self.assertIsNone(self.serve.option_command("datafix 012 x"))
+        self.assertIsNone(self.serve.option_command("datafix"))
+
+    def test_answer_datafix_opens_terminal_without_pick(self):
+        job_id = self.asked("datafix 77", "approve 77")
+        folder = self.root / "jobs" / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "runs.md").write_text("# Runs\n- datafix: fix the tee\n  framing on dev, then prod\n- other: x\n")
+        tries = []
+        with mock.patch.object(self.serve, "run_terminal",
+                               side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Terminal window."})):
+            code, out, m = self.answer(job_id, {"key": "a"})
+        self.assertEqual((code, out), (200, {"message": "Opened in a Terminal window."}))
+        script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise", "env",
+                                    "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE,
+                                    "/trevskills-datafix fix the tee framing on dev, then prod"], "Opened in a Terminal window.")]])
+        self.assert_nothing_ran(m)
+        self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
+
+    def test_answer_datafix_without_runs_text_is_409(self):
+        job_id = self.asked("datafix 77", "approve 77")
+        with mock.patch.object(self.serve, "run_terminal") as term:
+            code, out, m = self.answer(job_id, {"key": "a"})
+        self.assertEqual(code, 409)
+        term.assert_not_called()
+        self.assert_nothing_ran(m)
+
     def test_osa_job_window_keeps_background_unless_raised(self):
         self.assertEqual(self.serve.osa_job_window("/d", "7", "x")[3:5], ["7", "keep"])  # watchdog open
         self.assertEqual(self.serve.osa_job_window("/d", "7", "x", raise_window=True)[3:5], ["7", "raise"])  # Trevor's click

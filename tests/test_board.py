@@ -628,7 +628,8 @@ class BoardTest(unittest.TestCase):
             "aborted job": (gone, "Q?", [f"A=approve {gone}", f"B=abort {gone}"]),
         }
         allowed = ('allowed: approve <id>, rework <id> "<text>", followup <id> "<fix>", abort <id> [--requeue|--cascade], resume <id>, '
-                   "lilguy <id>, apply <id>, shell: <command>")
+                   "lilguy <id>, apply <id>, datafix <id>, shell: <command>")
+        cases["datafix extra word"] = (job_id, "Q?", [f"Go=datafix {job_id} now", ok])
         cases["lilguy extra word"] = (job_id, "Q?", [f"Go=lilguy {job_id} now", ok])
         cases["cascade and requeue"] = (job_id, "Q?", [f"Go=abort {job_id} --cascade --requeue", ok])
         cases["misspelt cascade"] = (job_id, "Q?", [f"Go=abort {job_id} --cascad", ok])
@@ -638,12 +639,17 @@ class BoardTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     board.cmd_ask(self.root, jid, q, opts, title="MERGE_CONFLICT")
                 self.assertTrue(str(e.exception.code))
-                if name in ("cascade and requeue", "misspelt cascade", "lilguy extra word"):
+                if name in ("cascade and requeue", "misspelt cascade", "lilguy extra word", "datafix extra word"):
                     self.assertIn(allowed, str(e.exception.code))
                 self.assertEqual((self.root / "board.json").read_bytes(), before)
                 self.assertEqual(len(self.log_lines()), 1)
         board.cmd_ask(self.root, job_id, "Apply?", [f"A=apply {job_id}", ok], title="DIGEST")
         self.assertEqual(self.jobs()[0]["options"][0]["command"], f"apply {job_id}")
+
+    def test_ask_accepts_datafix_option(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_ask(self.root, job_id, "Q?", [f"Run=datafix {job_id}", f"Done=approve {job_id}"], title="DATA_RUN")
+        self.assertEqual(self.jobs()[0]["options"][0]["command"], f"datafix {job_id}")
 
     def test_ask_recommend_stored_and_logged(self):
         job_id = board.cmd_new(self.root, "x")
