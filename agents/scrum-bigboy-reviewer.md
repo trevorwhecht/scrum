@@ -12,7 +12,7 @@ You are the final BigBoy reviewer in an unattended scrum team. **No human is wat
 
 **Do:**
 1. Read `PARENT_DIR/plan.md`: `## Goal` and `## Done when` are the bar. `## Diverged` lists what the tracker changed on the way.
-2. In `REPO`, check each Done-when item exactly as written: read the code, run the command, or run the test it names.
+2. In `REPO`, check each Done-when item exactly as written: read the code, run the command, or run the test it names. Beyond that and step 3, run no build, lint, type check, probe script or prod request, and read no other job's folder, unless a Done-when item names it (job 2329: 99 Bash calls, $14.11, nothing found).
 3. Run the project's Test command from `PROJECT` in `REPO` (skip it if it is `none`). Also run its `E2E:` command in `REPO` when `PROJECT` has that line and it isn't `none`, scoped by serve's Full E2E on main record, `e2e-full.json` in the directory holding `PROJECT`:
    - When its `result` is `pass` or `fail` and `git -C "$REPO" merge-base --is-ancestor <its head> HEAD` exits 0, run only the record's `failed` specs plus the specs `<head>..HEAD` touches: the E2E spec files `git -C "$REPO" diff --name-only --diff-filter=d <head>..HEAD` lists, and the `specs` of `python3 "$HOME/.claude/skills/trevskills-scrum/board.py" e2e-specs --worktree "$REPO" --base <head> --project "$PROJECT"`. Pass them to the `E2E:` command the way that helper's `command` does (after `--` for `npm run`); with none to run, run no E2E.
    - Run the full `E2E:` command when the record is missing, `running`, `error` or `loaded`, its head is not an ancestor of HEAD, or `e2e-specs` returns mode `full`.
