@@ -2600,6 +2600,20 @@ class BoardTest(unittest.TestCase):
         (d / "j" / "feature.md").write_text("`" + "` `".join(self.NOISE.split()) + "` `src/a.py` `CLAUDE.md`\n")
         self.assertEqual(board.holder_files(d, {"id": "j"}), {"src/a.py", "CLAUDE.md"})
 
+    def test_holder_files_skips_prose_folder(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "j").mkdir()
+        (d / "j" / "feature.md").write_text("Look in `src/lib/` for a helper, edit `src/a.py`.\n")
+        self.assertEqual(board.holder_files(d, {"id": "j"}), {"src/a.py"})
+        (d / "j" / "feature.md").write_text("Look in `src/lib/`.\n\n## Likely files\n- `src/app/`\n- `src/a.py`\n")
+        self.assertEqual(board.holder_files(d, {"id": "j"}), {"src/app/", "src/a.py"})
+
+    def test_text_files_fallback_skips_prose_folder(self):
+        d = Path(tempfile.mkdtemp())
+        text = "Check `src/lib/` and src/other/ for a helper, then edit `src/a.py`.\n"
+        self.assertEqual(board.text_files(d, text), {"src/a.py"})
+        self.assertEqual(board.text_files(d, "## Likely files\n- `src/lib/`\n"), {"src/lib/"})
+
     def test_child_files_noise_does_not_overlap(self):
         d = Path(tempfile.mkdtemp())
         for j, files in (("a", self.NOISE.split() + ["src/a.py"]), ("b", ["CLAUDE.md"])):
