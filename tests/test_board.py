@@ -113,6 +113,12 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(board.backlog_op(self.root, "add", text="Fix inv (from 2409-abc)"))
         self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 2)
 
+    def test_add_skips_long_item_whose_from_suffix_is_past_300_chars(self):
+        item = "w" * 400 + " (from 2409-abc)"
+        self.backlog(f"# Backlog\n- [ ] {item}\n")
+        self.assertIsNone(board.backlog_op(self.root, "add", text=item))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 1)
+
     def test_add_keeps_item_with_other_job_or_no_from(self):
         self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n")
         self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv (from 2410-xyz)"))

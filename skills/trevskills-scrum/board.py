@@ -692,10 +692,11 @@ FROM_JOB_RE = re.compile(r"[ \t]\(from \d+-[\w-]+\)")
 def held_from_prefix(items, text):
     """True when an open or claimed (`→ <job>`) item's text starts with `text` up to and including its last
     ` (from <job id>)` (job 1726: a resumed job re-filing its follow-ups). False when text has no such suffix."""
-    ms = list(FROM_JOB_RE.finditer(clean(text or "")))
+    t = clean(text or "", ITEM_MAX)
+    ms = list(FROM_JOB_RE.finditer(t))
     if not ms:
         return False
-    key = clean(text)[:ms[-1].end()]
+    key = t[:ms[-1].end()]
     return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
 
 
