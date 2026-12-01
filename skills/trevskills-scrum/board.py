@@ -7680,7 +7680,7 @@ def overlap_gate(holder, mine, theirs):
 
 
 CURRENT_GATES = "current-gates.json"  # {gate head: {"at": epoch seconds last hit, "text": why, "held": secs held, "spans": [[start, end], ...]}} (a bare epoch number is the old shape); serve.py gate_heads reads it (job 1408)
-GATE_HELD_GAP_SECS = 300  # note_current_gate: a hit this soon after the head's last one adds the gap to its "held" secs (job 1485)
+GATE_HELD_GAP_SECS = 600  # note_current_gate: a hit this soon after the head's last one adds the gap to its "held" secs (job 1485)
 
 
 def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -> None:
