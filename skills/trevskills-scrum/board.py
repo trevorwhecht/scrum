@@ -1761,6 +1761,8 @@ def cmd_digest_start(root):
         d = Path(root) / "digests" / digest_id
         d.joinpath("jobs.txt").write_text("".join(f"{j}\n" for j in jobs))
         d.joinpath("questions.lines").write_text(f"{questions_lines(root)}\n")
+        if (caller := caller_claude_pid()) is not None:  # serve.py digest_ended skips this folder while that session lives
+            d.joinpath("pid").write_text(f"{caller}\n")
         names, cards, seen, w = [], [], claimed_windows(root), Path(root) / "windows"
         for p in sorted(w.iterdir()) if w.is_dir() else []:
             if not WINDOW_FILE_RE.fullmatch(p.name) or p.name in seen:

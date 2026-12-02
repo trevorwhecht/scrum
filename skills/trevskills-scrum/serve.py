@@ -9753,6 +9753,16 @@ def newest_digest(d: Path, listed: bool = False) -> Path | None:
     return next((x for x in names if not listed or (x / "jobs.txt").read_text(errors="replace").strip()), None)
 
 
+def digest_pid_alive(folder) -> bool:
+    """Job 1770: True when folder/pid (written by board.cmd_digest_start: the claude session that started the digest)
+    names a live process. A missing, unreadable or non-numeric pid is False."""
+    try:
+        pid = int((Path(folder) / "pid").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return pid > 1 and not e2e_full_pid_gone(pid)
+
+
 def digest_ended(project, root, now: float | None = None) -> None:
     """Job 1733: a digest session (running(project, "digest"); for the registered trevskills-scrum project also the weekly
     one, running(project, "weekly")) that is no longer running while its newest digest folder (root/digests, or
@@ -9770,6 +9780,8 @@ def digest_ended(project, root, now: float | None = None) -> None:
             if f is None or running(project, key) or (f / "proposals.json").exists() or (f / "error.md").exists():
                 continue
             if now - max(x.stat().st_mtime for x in f.iterdir()) < DIGEST_ENDED_GRACE:
+                continue
+            if digest_pid_alive(f):
                 continue
             (f / "error.md").write_text(DIGEST_ENDED_LINE + "\n")
             if key == "weekly":  # log_process takes a literal name (tests/test_processes.py)

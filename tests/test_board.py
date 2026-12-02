@@ -5330,6 +5330,19 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn(aborted[0], (self.root / "digests" / "002" / "jobs.txt").read_text())
         self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 0, "questionsGrowth": 0, "reason": None})
 
+    def test_digest_start_writes_caller_pid(self):
+        """Job 1770: digests/<NNN>/pid holds the calling claude session's pid, so the watchdog can see it is alive."""
+        self.done_jobs(1)
+        with mock.patch.object(board, "caller_claude_pid", return_value=424242):
+            out = board.cmd_digest_start(self.root)
+        self.assertEqual((self.root / "digests" / out["id"] / "pid").read_text(), "424242\n")
+
+    def test_digest_start_no_pid_without_claude_caller(self):
+        self.done_jobs(1)
+        with mock.patch.object(board, "caller_claude_pid", return_value=None):
+            out = board.cmd_digest_start(self.root)
+        self.assertFalse((self.root / "digests" / out["id"] / "pid").exists())
+
     def codex_line(self, job_id, outcome="invalid-artifact", runner="codex", secs=600):
         d = self.root / "jobs" / job_id
         d.mkdir(parents=True, exist_ok=True)
