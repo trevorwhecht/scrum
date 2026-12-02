@@ -56,6 +56,15 @@ class RunTest(ShopCase):
         self.assertIsInstance(r, subprocess.CompletedProcess)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hi\n", ""))
 
+    def test_dead_link_and_stalled_fetch_give_up_early(self):
+        # Job 1777's clone sat 600 s on a dead link / stalled GitHub fetch: ssh needs keepalives, git a low-speed cutoff.
+        opts = " ".join(shop.SSH_OPTS)
+        self.assertIn("ServerAliveInterval=15", opts)
+        self.assertIn("ServerAliveCountMax=4", opts)
+        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 2)
+        self.assertIn('git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch', shop.CLONE)
+        self.assertIn("git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone", shop.CLONE)
+
     def test_alias_in_argv_and_bad_alias_refused(self):
         self.answer(0, b"hi\n")
         shop.run("echo hi", 7, alias="newmac.local")
