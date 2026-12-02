@@ -9758,17 +9758,20 @@ DIGEST_ENDED_LINE = "session ended without proposals.json"
 DIGEST_ENDED_GRACE = 600  # seconds a digest folder must sit untouched before digest_ended calls its session gone (spawn lag, a restart)
 
 
-def newest_digest(d: Path) -> Path | None:
-    """The highest-numbered digest folder in d that has a jobs.txt, or None."""
+def newest_digest(d: Path, listed: bool = False) -> Path | None:
+    """The highest-numbered digest folder in d that has a jobs.txt, or None. listed (the weekly kind) also needs a jobs.txt
+    naming a job: board.cmd_weekly_start claims a window with no done job as `window` plus an empty jobs.txt and spawns no
+    session, so that folder is passed over (a per-project empty jobs.txt is a questions-only digest that does run)."""
     names = sorted((x for x in d.iterdir() if x.is_dir() and board.DIGEST_RE.fullmatch(x.name) and (x / "jobs.txt").is_file()),
                    reverse=True) if d.is_dir() else []
-    return names[0] if names else None
+    return next((x for x in names if not listed or (x / "jobs.txt").read_text(errors="replace").strip()), None)
 
 
 def digest_ended(project, root, now: float | None = None) -> None:
     """Job 1733: a digest session (running(project, "digest"); for the registered trevskills-scrum project also the weekly
     one, running(project, "weekly")) that is no longer running while its newest digest folder (root/digests, or
-    board.weekly_dir()) holds neither proposals.json nor error.md has died silently (a refused Write). Writes
+    board.weekly_dir(); a weekly folder whose jobs.txt names no job had no session, see newest_digest) holds neither
+    proposals.json nor error.md has died silently (a refused Write). Writes
     error.md with the line DIGEST_ENDED_LINE and logs one board.log_process("Digest" or "Weekly digest", "failed") line.
     A folder touched in the last DIGEST_ENDED_GRACE seconds is left alone. Never raises past an OSError on one folder."""
     now = time.time() if now is None else now
@@ -9777,7 +9780,7 @@ def digest_ended(project, root, now: float | None = None) -> None:
         kinds.append(("Weekly digest", "weekly", board.weekly_dir()))
     for name, key, d in kinds:
         try:
-            f = newest_digest(d)
+            f = newest_digest(d, listed=key == "weekly")
             if f is None or running(project, key) or (f / "proposals.json").exists() or (f / "error.md").exists():
                 continue
             if now - max(x.stat().st_mtime for x in f.iterdir()) < DIGEST_ENDED_GRACE:
@@ -9793,14 +9796,15 @@ def digest_ended(project, root, now: float | None = None) -> None:
 
 def digest_alerts(project, root) -> list[str]:
     """The board's digest alert lines: for the newest digest folder of each kind that holds error.md with DIGEST_ENDED_LINE
-    and no proposals.json (a later digest of that kind writing proposals.json moves the newest folder on and clears it)."""
+    and no proposals.json (a later digest of that kind writing proposals.json moves the newest folder on and clears it; an
+    empty weekly window does not, see newest_digest)."""
     out = []
     kinds = [("Digest", Path(root) / "digests")]
     if (home := research_home()) and home[0] == project:
         kinds.append(("Weekly digest", board.weekly_dir()))
     for name, d in kinds:
         try:
-            f = newest_digest(d)
+            f = newest_digest(d, listed=name == "Weekly digest")
             if f and not (f / "proposals.json").exists() and (f / "error.md").read_text(errors="replace").strip() == DIGEST_ENDED_LINE:
                 out.append(f"{name} {f.name}: {DIGEST_ENDED_LINE}")
         except OSError:

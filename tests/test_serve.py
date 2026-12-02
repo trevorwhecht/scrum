@@ -6099,10 +6099,33 @@ class DigestTest(unittest.TestCase):
             self.assertEqual(lines, [], "logged once")
             self.assertEqual(self.serve.digest_alerts("reg", self.scrum),
                              ["Weekly digest 004: session ended without proposals.json"])
-            self.weekly_digest([], "005")  # a later weekly digest writes proposals.json: the alert clears
+            self.weekly_digest([], "005", jobs=["/x/002-b"])  # a later weekly digest writes proposals.json: the alert clears
             self.assertEqual(self.serve.digest_alerts("reg", self.scrum), [])
 
+    def test_digest_ended_skips_empty_weekly_window(self):
+        """Job 1733 round 1: a window with no done job gets `window` and an empty jobs.txt and no session
+        (board.cmd_weekly_start returns id None), so it is never called a dead session, and an earlier failed week's
+        alert stays."""
+        d = self.serve.board.weekly_dir() / "005"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text("\n")
+        (d / "window").write_text("1700604800\n")
+        self.aged(d)
+        with mock.patch.object(self.serve, "research_home", return_value=("reg", self.scrum)), \
+                mock.patch.object(self.serve, "running", return_value=False):
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertFalse((d / "error.md").exists(), "no session ran for an empty window")
+            self.assertEqual(lines, [])
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum), [])
+            old = self.serve.board.weekly_dir() / "004"
+            old.mkdir()
+            (old / "jobs.txt").write_text("/x/001-a\n")
+            (old / "error.md").write_text("session ended without proposals.json\n")
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum),
+                             ["Weekly digest 004: session ended without proposals.json"])
+
     def test_digest_ended_project_digest(self):
+        """An empty per-project jobs.txt is a questions-only digest (board.cmd_digest_start spawns it), so it still counts."""
         d = self.scrum / "digests" / "001"
         d.mkdir(parents=True)
         (d / "jobs.txt").write_text("")
