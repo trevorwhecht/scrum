@@ -12,6 +12,7 @@ const MIN_DIFF_PIXELS = 10;
 const PAIR_CAP = 6;
 const THRESHOLD = 0.1;
 const TRIES = 3;
+const SHOT_TIMEOUT = 30000;
 const PAD = 40;
 const MAX_CROP_H = 1600;
 const HIDE_CSS = "nextjs-portal, [data-nextjs-dev-tools-button] { display: none !important; }\n"
@@ -87,15 +88,21 @@ async function shoot(page, url, maskSelectors, sharp) {
       continue;
     }
     await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
-    await page.evaluate(() => document.fonts.ready.then(() => true));
-    await page.addStyleTag({ content: HIDE_CSS });
-    const opts = { fullPage: true, animations: "disabled", caret: "hide",
-      mask: maskSelectors.map((s) => page.locator(s)) };
-    const a = await page.screenshot(opts);
-    await page.waitForTimeout(500);
-    const b = await page.screenshot(opts);
+    let a, b;
+    try {
+      await page.evaluate(() => document.fonts.ready.then(() => true));
+      await page.addStyleTag({ content: HIDE_CSS });
+      const opts = { fullPage: true, animations: "disabled", caret: "hide", timeout: SHOT_TIMEOUT,
+        mask: maskSelectors.map((s) => page.locator(s)) };
+      a = await page.screenshot(opts);
+      await page.waitForTimeout(500);
+      b = await page.screenshot(opts);
+      if (a.equals(b) && await flat(sharp, b)) { why = "blank"; continue; }
+    } catch (e) {
+      why = `error: ${String(e.message || e).split("\n")[0]}`;
+      continue;
+    }
     if (!a.equals(b)) { why = "still moving"; continue; }
-    if (await flat(sharp, b)) { why = "blank"; continue; }
     return { buf: b, finalPath: new URL(page.url()).pathname };
   }
   return { why };
