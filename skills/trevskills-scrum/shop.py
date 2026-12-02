@@ -26,7 +26,7 @@ from collections import namedtuple
 from pathlib import Path
 
 ALIAS = "shopmac"
-SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")  # after the alias: they win over ~/.ssh/config
+SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4")  # after the alias: they win over ~/.ssh/config; the keepalives end a dead link in 60 s, not INSTALL_TIMEOUT
 PATH_PREFIX = 'export PATH="$HOME/.local/bin:$PATH"; '  # node, gh and claude live there; a non-interactive shell lacks it
 PROBE_CMD = "sysctl -n vm.loadavg hw.ncpu; command -v node gh claude; true"  # `true`: a missing tool is not a down Mac
 PROBE_TIMEOUT = 10
@@ -199,11 +199,11 @@ for f in (os.path.expanduser("~/.claude-owa/.claude.json"), os.path.expanduser("
 TRUST = "python3 -c '" + TRUST_PY + "' \"$d\""
 # An existing clone is put back on origin's default branch first (a lilguy shop job leaves it on scrum/<id>).
 # The raw origin URL (config, not `remote get-url`, which expands insteadOf) must equal the one asked for. Never resets.
-# fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
+# lowSpeed: git gives up on a fetch or clone under 1 KB/s for 60 s. fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
 CLONE = ('d="$HOME/scrum-work/{p}"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
-         ' || exit 3; git -C "$d" fetch -q origin && git -C "$d" checkout -q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
+         ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
          ' | sed "s,^origin/,,")" && git -C "$d" merge --ff-only refs/remotes/origin/HEAD;'
-         ' else mkdir -p "$HOME/scrum-work" && git clone -- {u} "$d"; fi && ' + TRUST)
+         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi && ' + TRUST)
 WHY_MAX = 300  # clone()'s why: git's stderr on one line, cut here so a shop line stays one line
 # The clone's modified or staged tracked files go into one named stash (git diff HEAD); untracked files stay. Never
 # resets, cleans, checks files out, pops or drops. Paths follow the STASHED marker, so shell startup output is skipped.
