@@ -1986,7 +1986,8 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'TYPESAFE_API_KEY="$(cat "$HOME/.config/typesafe/key")"; export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME='
          '"$HOME/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/Google Chrome for Testing.app/Contents/'
          'MacOS/Google Chrome for Testing" SCRUM_SHOP=1 '
-         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; nohup claude -p "$(cat '
+         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; [ ! -f scrum/backlog.md ] || : > scrum/backlog.md; '
+         'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
 CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
@@ -2083,6 +2084,37 @@ class DispatchTest(SetupCase):
                 self.assertTrue(self.calls[0][0].startswith(
                     "cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop && cat > "
                     '.git/scrum-shop/964-shop-x.prompt) || exit 1; [ -r "$HOME/.claude/oauth-token" ] && '), self.calls)
+
+    def test_start_empties_the_clone_backlog_only_when_it_exists(self):
+        h = Path(self.home)
+        clone = h / "scrum-work" / "onewitharts"
+        (clone / ".git").mkdir(parents=True)
+        (h / ".local" / "bin").mkdir(parents=True)
+        claude = h / ".local" / "bin" / "claude"
+        claude.write_text('#!/bin/sh\ntouch "$HOME/done"\n')
+        claude.chmod(0o755)
+        (h / ".claude-owa").mkdir()
+        (h / ".claude-owa" / "oauth-token").write_text("tok\n")
+
+        def start():
+            (h / "done").unlink(missing_ok=True)
+            self.shop(("nohup claude", LOCAL, ""))
+            pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa")
+            deadline = time.monotonic() + 30
+            while not (h / "done").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue((h / "done").exists())
+            return pid
+        self.assertIsNotNone(start())  # no scrum/ dir: starts, creates nothing
+        self.assertFalse((clone / "scrum").exists())
+        (clone / "scrum").mkdir()
+        self.assertIsNotNone(start())  # scrum/ without a backlog: none created
+        self.assertFalse((clone / "scrum" / "backlog.md").exists())
+        (clone / "scrum" / "backlog.md").write_text("- [ ] x {#bbvk}\n")
+        (clone / "scrum" / "other.md").write_text("keep\n")
+        self.assertIsNotNone(start())
+        self.assertEqual((clone / "scrum" / "backlog.md").stat().st_size, 0)
+        self.assertEqual((clone / "scrum" / "other.md").read_text(), "keep\n")
 
     def test_start_refuses_bad_names(self):
         self.shop()
