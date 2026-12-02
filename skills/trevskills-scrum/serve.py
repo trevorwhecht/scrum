@@ -1562,8 +1562,14 @@ def e2e_full_tick(project, repo, root) -> None:
     for other in board.projects().values():
         if (rec := e2e_full_record(other / "scrum")) and rec.get("result") == "running":
             if not (stopped := e2e_full_stop_orphan(other, other / "scrum", rec)):
-                rec = {**rec, "result": "error"}
+                why = "serve.py reloaded before the run started"
+                try:  # a log older than `at` (or none): it died in e2e_full_worktree setup, before the ctx handover
+                    pre = (other / "scrum" / "e2e-full.log").stat().st_mtime < (rec.get("at") or 0)
+                except OSError:
+                    pre = True
+                rec = {**rec, "result": "busy" if pre and not rec.get("retried") else "error"}
                 write_e2e_full(other / "scrum", rec)
+                board.log_process("Full E2E on main", rec["result"], repo=str(other), head=rec.get("head"), reason=why)
             else:
                 rec = stopped
         if rec and rec.get("result") == "error" and rec.get("exit") is None:
@@ -1586,11 +1592,12 @@ def e2e_full_tick(project, repo, root) -> None:
             or board.vm_pressure_reason():
         return
     last_green = (record or {}).get("lastGreen")
+    retried = (record or {}).get("result") == "busy" and (record or {}).get("head") == head
     loads = (record or {}).get("loads")  # the run's loaded count carries, whatever the HEAD (job 1512)
     write_e2e_full(root, {"at": now, "head": head, "result": "running", "exit": None, "failed": [],
-                          "lastGreen": last_green, **({"loads": loads} if loads else {})})
+                          "lastGreen": last_green, **({"loads": loads} if loads else {}),
+                          **({"retried": True} if retried else {})})
     E2E_FULL["running"] = project
-    retried = (record or {}).get("result") == "busy" and (record or {}).get("head") == head
     threading.Thread(target=e2e_full_run, args=(repo, root, cmd, head, now, last_green),
                      kwargs={"retried": retried}, daemon=True).start()
 
@@ -2329,10 +2336,11 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
                 e2e_full_backlog(repo, root, again, last_green, head,
                                  timeouts_only=bool(again) and all((f["spec"], f["line"]) in timed_out for f in again))
         return rec
-    except Exception:
+    except Exception as e:
         if rec is None:  # the tick's `running` record is still on disk
             write_e2e_full(root, {"at": at, "head": head, "result": "error", "exit": None, "failed": [],
                                   "lastGreen": last_green})
+            board.log_process("Full E2E on main", "error", repo=str(repo), head=head, reason=repr(e))
         raise
     finally:
         E2E_FULL["running"] = None

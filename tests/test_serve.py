@@ -15178,12 +15178,14 @@ class E2eFullTest(unittest.TestCase):
         (Path(self.tmp.name) / "projects.json").write_text(json.dumps([str(self.repo), str(other)]))
         (other / "scrum" / "e2e-full.json").write_text(json.dumps(
             {"at": at, "head": "abc", "result": "running", "exit": None, "failed": [], "lastGreen": "def"}))
+        (other / "scrum" / "e2e-full.log").write_text("started\n")  # written since `at`: the run got going (job 1763)
         self.assertEqual(self.tick(), 1, "another project's orphan no longer blocks this one")
         self.assertEqual(json.loads((other / "scrum" / "e2e-full.json").read_text()),
                          {"at": at, "head": "abc", "result": "error", "exit": None, "failed": [], "lastGreen": "def"})
         self.serve.E2E_FULL["running"] = None
         (self.root / "e2e-full.json").write_text(json.dumps(
             {"at": at, "head": self.base, "result": "running", "exit": None, "failed": [], "lastGreen": "lg"}))
+        (self.root / "e2e-full.log").write_text("started\n")
         self.assertEqual(self.tick(), 0, "an error record on an unchanged HEAD is not due")
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text()),
                          {"at": at, "head": self.base, "result": "error", "exit": None, "failed": [], "lastGreen": "lg"})
@@ -15369,6 +15371,56 @@ class E2eFullTest(unittest.TestCase):
                 mock.patch.object(self.serve.threading, "Thread") as thread:
             self.serve.e2e_full_tick("p", self.repo, self.root)
         self.assertEqual(thread.call_args.kwargs["kwargs"], {"retried": False})
+
+    def orphan_tick(self, rec, log_age=None):
+        """Write rec as the `running` record, optionally an e2e-full.log log_age seconds before rec's `at`, and run one
+        tick with no child found; returns (the record on disk, the processes.log lines)."""
+        (self.root / "e2e-full.json").write_text(json.dumps(rec))
+        log = self.root / "e2e-full.log"
+        log.unlink(missing_ok=True)
+        if log_age is not None:
+            log.write_text("starting\n")
+            os.utime(log, (rec["at"] - log_age, rec["at"] - log_age))
+        with mock.patch.object(self.serve, "e2e_full_stop_orphan", return_value=None), \
+                mock.patch.object(self.serve, "e2e_queue_free", return_value=False):
+            _, lines = processes_logged(lambda: self.serve.e2e_full_tick("p", self.repo, self.root))
+        return json.loads((self.root / "e2e-full.json").read_text()), lines
+
+    def test_orphan_log_reason_and_missing_log(self):
+        rec = {"at": time.time() - 600, "head": self.base, "result": "running", "exit": None, "failed": [], "lastGreen": None}
+        (self.root / "e2e-full.log").write_text("x\n")
+        got, lines = self.orphan_tick(rec)
+        self.assertEqual(got["result"], "busy", "no log at all: it died before the run started")
+        got, lines = self.orphan_tick(rec, log_age=-5)
+        self.assertEqual(got["result"], "error")
+        self.assertEqual([(l["process"], l["result"], l["reason"]) for l in lines],
+                         [("Full E2E on main", "error", "serve.py reloaded before the run started")])
+
+    def test_orphan_with_a_log_older_than_its_start_is_busy_once(self):
+        rec = {"at": time.time() - 600, "head": self.base, "result": "running", "exit": None, "failed": [], "lastGreen": None}
+        got, lines = self.orphan_tick(rec, log_age=3600)
+        self.assertEqual((got["result"], got["exit"]), ("busy", None))
+        self.assertEqual([l["result"] for l in lines], ["busy"])
+        self.assertTrue(self.serve.e2e_full_due(got, self.base, 0, time.time()), "busy is retried at once")
+        got, lines = self.orphan_tick({**rec, "retried": True}, log_age=3600)
+        self.assertEqual(got["result"], "error", "the retry's orphan is not retried again")
+        self.assertEqual(lines[0]["result"], "error")
+
+    def test_tick_marks_a_retried_running_record(self):
+        (self.root / "e2e-full.json").write_text(json.dumps(
+            {"at": time.time() - 60, "head": self.base, "result": "busy", "exit": None, "failed": [], "lastGreen": None}))
+        self.tick()
+        self.assertTrue(json.loads((self.root / "e2e-full.json").read_text())["retried"])
+
+    def test_run_exception_logs_an_error_line_with_the_reason(self):
+        with mock.patch.object(self.serve, "e2e_full_worktree", side_effect=RuntimeError("worktree boom")):
+            def go():
+                with self.assertRaises(RuntimeError):
+                    self.serve.e2e_full_run(self.repo, self.root, "sh run-e2e.sh", self.base, 123.0, None)
+            _, lines = processes_logged(go)
+        self.assertEqual([(l["process"], l["result"], l["reason"]) for l in lines],
+                         [("Full E2E on main", "error", "RuntimeError('worktree boom')")])
+        self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], "error")
 
     def test_failures_parse_failed_block_only(self):
         self.assertEqual(self.serve.e2e_full_failures(E2E_LIST_OUTPUT, "e2e"), [
