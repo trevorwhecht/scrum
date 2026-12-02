@@ -6293,7 +6293,10 @@ class BoardTest(unittest.TestCase):
         (runs / f"{stamp(t0 + 1800)}-cloud-home-j.log").write_text("x")  # 20 min after the dispatch
         (runs / f"{stamp(t0 + 1800 + 18000)}-rework-j.log").write_text("x")  # 5 h later
         job = {"worker": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 30000, timezone.utc).isoformat()}
-        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "20m")  # not 5h20m
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "0m")  # no start log: the shop run is Cloud, not Queue (not 20m, not 5h20m)
+        (runs / f"{stamp(t0 + 1800)}-start-j.log").write_text("x")
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "20m")  # a start log still ends Queue
+        (runs / f"{stamp(t0 + 1800)}-start-j.log").unlink()
         self.assertEqual(board._run_starts(self.root, "j"), [t0 + 1800, t0 + 19800])
 
     def test_take_spec_stamps_take_time_and_timing_prints_no_unnamed(self):

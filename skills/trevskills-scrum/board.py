@@ -3631,7 +3631,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     else:  # no start log (a Run all or BigBoy child): round 1 starts at the claim or first run log after spec.md, the gap is Queue
         runs = _run_starts(root, job_id, ("resume",))  # a resume continues a session, it never starts round 1
         claim = claimed
-        first = None if start or not qfrom else claim if claim and claim > qfrom else next((r for r in runs if r > qfrom), None)
+        first = None if start or not qfrom or cloud else claim if claim and claim > qfrom else next((r for r in runs if r > qfrom), None)  # a shop run with no start log: the span after shop-at.txt is the shop run (Cloud), not Queue
         start, queue = (first, first - qfrom) if first else (spec_at, 0 if spec_at else None)
     pieces = [(qfrom, qfrom + queue)] if queue else []  # each (from, to) the Queue adds up, for `after depends_on`
     times, hwaits, heads, prev = [], [], [], start or created
