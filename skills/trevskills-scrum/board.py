@@ -8136,12 +8136,15 @@ def no_pr_job(job: dict) -> bool:
     return job.get("lane") == "ops"
 
 
+NO_PR_REFUSAL = "not done: no PR recorded"
+
+
 def merge_refusal(job: dict) -> str | None:
     """Why `job` may not move to done, or None. Its PR must be MERGED; a PR-less job may finish only on a parent
     (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR) or a lilguy job in the main checkout."""
     pr = job.get("pr")
     if not pr:
-        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or lilguy_in_checkout(job) else "not done: no PR recorded"
+        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or lilguy_in_checkout(job) else NO_PR_REFUSAL
     m = re.fullmatch(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", pr)
     if not m:
         return f"not done: could not confirm PR {pr} is merged: not a GitHub pull request URL"
@@ -8550,8 +8553,11 @@ def cmd_followup(root, job_id, fix):
         raise SystemExit("followup needs the fix text")
     if len(item) > ITEM_MAX:
         raise SystemExit(f"followup fix text is too long; the backlog item must fit {ITEM_MAX} characters")
-    live(read_board(root), job_id)  # an unknown or aborted job files nothing
+    job = live(read_board(root), job_id)  # an unknown or aborted job files nothing
     cmd_backlog_add(root, [item], unless_open=item)
+    if not job.get("pr") and merge_refusal(job) == NO_PR_REFUSAL:  # a weekly job before Build it: abort keeps its spec.md
+        cmd_abort(root, job_id, False, reason="filed on the backlog")
+        return
     cmd_set(root, job_id, ["stage=done", f"reason={FOLLOWUP_REASON}"])
 
 

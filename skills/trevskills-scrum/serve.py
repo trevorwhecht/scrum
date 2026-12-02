@@ -9988,8 +9988,11 @@ def weekly_ask(digest_id: str) -> dict:
                                    f"- Old text:\n\n```\n{p['old']}\n```\n\n- New text:\n\n```\n{p['new']}\n```\n", encoding="utf-8")
         if where:
             (d / "spec.md").write_text(digest_item_spec(f"weekly-{digest_id}", p, rel, repo=repo), encoding="utf-8")
+            tail = f" (from {job_id})"  # the backlog item must fit board.ITEM_MAX with this; double quotes would break the command shape
+            fix = board.clean(f"{title}: {p['why']}".replace('"', "'"), board.ITEM_MAX - len(tail))
             board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
-                          "The reason and the exact edit are in the stop.md tab. Build it runs it as a normal job, Skip it drops it.", [f"Build it=resume {job_id}", f"Skip it=abort {job_id}"],
+                          "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
+                          [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
                           title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal

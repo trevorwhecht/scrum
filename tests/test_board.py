@@ -620,6 +620,17 @@ class BoardTest(unittest.TestCase):
         job = self.jobs()[0]
         self.assertEqual((job["stage"], job["reason"]), ("done", "prod check failed; fix filed on the backlog"))
 
+    def test_followup_prless_job_aborts_and_keeps_spec(self):
+        job_id = board.cmd_new(self.root, "x")
+        (self.root / "jobs" / job_id / "spec.md").write_text("# exact edit\n")
+        board.cmd_ask(self.root, job_id, "Q?", [f"Go=resume {job_id}", f'Fix=followup {job_id} "fix it"'], title="DIGEST")
+        with mock.patch.object(board, "merge_refusal", return_value="not done: no PR recorded"):  # what the real one says for a PR-less fast job
+            board.main(["--dir", str(self.root), "followup", job_id, "fix it"])
+        self.assertEqual([i["text"] for i in board.read_backlog(self.root)[1]], [f"fix it (from {job_id})"])
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["reason"]), ("aborted", "filed on the backlog"))
+        self.assertEqual((self.root / "jobs" / job_id / "spec.md").read_text(), "# exact edit\n")
+
     def test_followup_no_duplicate_item(self):
         job_id = board.cmd_new(self.root, "x")
         board.cmd_ask(self.root, job_id, "Q?", [f"Go=resume {job_id}", f'Fix=followup {job_id} "fix it"'],
