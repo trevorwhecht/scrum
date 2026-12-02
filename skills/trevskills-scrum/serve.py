@@ -9981,19 +9981,21 @@ def weekly_ask(digest_id: str) -> dict:
         if not (job_id := board.cmd_new(scrum, title, unique=True)):
             skip(p, "already asked")
             continue
-        why = " ".join(p["why"].replace('"', "").replace("`", "").split()).rstrip(".")
+        stem = Path(rel).stem  # the questions name the target by its stem: a path makes them unreadable (stops.md)
         d = scrum / "jobs" / job_id
         (d / "feature.md").write_text(f"# {title}\n\n{p['why'].strip()}\n\nFrom weekly digest {digest_id}.\n", encoding="utf-8")
+        (d / "stop.md").write_text(f"# Weekly digest {digest_id} {p['id']}\n\n- Target: {rel}\n- Why: {p['why'].strip()}\n"
+                                   f"- Old text:\n\n```\n{p['old']}\n```\n\n- New text:\n\n```\n{p['new']}\n```\n", encoding="utf-8")
         if where:
             (d / "spec.md").write_text(digest_item_spec(f"weekly-{digest_id}", p, rel, repo=repo), encoding="utf-8")
-            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to {rel} in {project}: {why}. "
-                          "Build it runs it as a normal job, Skip it drops it.", [f"Build it=resume {job_id}", f"Skip it=abort {job_id}"],
+            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
+                          "The reason and the exact edit are in the stop.md tab. Build it runs it as a normal job, Skip it drops it.", [f"Build it=resume {job_id}", f"Skip it=abort {job_id}"],
                           title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
             (d / "weekly.json").write_text(json.dumps({"digest": digest_id, "pid": p["id"], "target": p["target"]}) + "\n")
-            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to the global file {rel}: {why}. "
-                          "Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
+            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to the global file {stem}. "
+                          "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
                           title="DIGEST")
         out["asked"].append({"id": p["id"], "project": project, "job": job_id})
         weekly_set_status(path, p["id"], "queued", f"asked: {project} {job_id}")

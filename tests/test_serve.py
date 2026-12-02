@@ -13942,11 +13942,15 @@ class WeeklyTest(unittest.TestCase):
                                "skipped": []})
         job = self.board.read_board(self.scrum)["jobs"][0]
         self.assertEqual((job["title"], job["stage"], job["stopTitle"]), ("Weekly digest 001 p1: CLAUDE.md", "needs-human", "DIGEST"))
-        self.assertEqual(job["reason"], "Weekly digest 001 p1 proposes an edit to CLAUDE.md in reg: Seen in reg and other (p1). "
-                                        "Build it runs it as a normal job, Skip it drops it.")
+        self.assertEqual(job["reason"], "Weekly digest 001 p1 proposes an edit to CLAUDE in reg. The reason and the exact edit are in "
+                                        "the stop.md tab. Build it runs it as a normal job, Skip it drops it.")
+        self.assertFalse(self.board.unreadable_question(job["reason"]))
         self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
                          [("Build it", "resume 001-weekly-digest-001-p1-claude-md"), ("Skip it", "abort 001-weekly-digest-001-p1-claude-md")])
         jd = self.scrum / "jobs" / "001-weekly-digest-001-p1-claude-md"
+        stop = (jd / "stop.md").read_text()
+        self.assertIn("- Why: Seen in \"reg\" and `other` (p1).", stop)
+        self.assertIn("- Target: CLAUDE.md", stop)
         self.assertEqual((jd / "feature.md").read_text(),
                          "# Weekly digest 001 p1: CLAUDE.md\n\nSeen in \"reg\" and `other` (p1).\n\nFrom weekly digest 001.\n")
         spec = (jd / "spec.md").read_text()
@@ -14037,8 +14041,9 @@ class WeeklyTest(unittest.TestCase):
         shown = self.serve.home_short(str(rule))
         title = f"Weekly digest 001 p1: {shown}"[:60]
         self.assertEqual((job["title"], job["stage"], job["stopTitle"], job["lane"]), (title, "needs-human", "DIGEST", "lilguy"))
-        self.assertEqual(job["reason"], f"Weekly digest 001 p1 proposes an edit to the global file {shown}: Seen in reg and other "
-                                        "(p1). Apply it writes it now after a backup, Skip it drops it.")
+        self.assertEqual(job["reason"], f"Weekly digest 001 p1 proposes an edit to the global file {Path(shown).stem}. The reason and "
+                                        "the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.")
+        self.assertFalse(self.board.unreadable_question(job["reason"]))
         jid = job["id"]
         self.assertEqual([(o["label"], o["command"]) for o in job["options"]], [("Apply it", f"apply {jid}"), ("Skip it", f"abort {jid}")])
         jd = self.scrum / "jobs" / jid
