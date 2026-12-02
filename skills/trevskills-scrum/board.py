@@ -769,7 +769,10 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             if (ITEM_RE.match(line) or [None] * 4)[3] != item["text"]:
                 line = format_item(item)  # out-of-order markers: rewrite in order first
             m = ITEM_RE.match(line)  # cut just the marker, so the rest of the line stays byte for byte
-            lines[item["line"]] = line[:m.start(7) - len(" {setup: ")] + line[m.end(7) + 1:]
+            line = line[:m.start(7) - len(" {setup: ")] + line[m.end(7) + 1:]
+            if "close it by hand" in item["text"].lower() and line.startswith("- [ ] "):
+                line = "- [x] " + line[6:]  # a no-code gate: closed, never claimed, so its {needs} items release
+            lines[item["line"]] = line
         elif op == "priority":
             if priority is None:
                 raise SystemExit("priority must be 1-5")
