@@ -5202,7 +5202,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         line = lines[0]
         for phrase in ("prod migrated before Merge", "never stop",
                        "never run `prisma migrate deploy` or `db push` again",
-                       "still writes `migrated.md`"):
+                       "still writes `migrated.md`", "a stale one counting for nothing"):
             self.assertIn(phrase, line)
 
     # --- job 832: Dev migrate never writes the prod marker ---
