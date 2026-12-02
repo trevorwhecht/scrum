@@ -1280,6 +1280,17 @@ class BacklogTest(unittest.TestCase):
             self.assertEqual(self.text(), before)
         self.assertEqual(board.cmd_next(self.root)["feature"], "Parked")
 
+    def test_setup_done_close_it_by_hand_marks_item_done(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] Gate (Trevor: Close it by hand) {#75z3} {p:4} {setup: Do it} <!-- why -->\n"
+            "- [ ] Waits {needs #75z3}\n- [ ] Plain gate {#pg} {setup: Step}\n")
+        board.backlog_op(self.root, "setup-done", index=0)
+        self.assertEqual(self.text(), "# Backlog\n- [x] Gate (Trevor: Close it by hand) {#75z3} {p:4} <!-- why -->\n"
+                                      "- [ ] Waits {needs #75z3}\n- [ ] Plain gate {#pg} {setup: Step}\n")
+        self.assertEqual(board.cmd_next(self.root)["feature"], "Waits")  # the gate released its needs and was not claimed
+        board.backlog_op(self.root, "setup-done", index=2)  # no `close it by hand`: only the marker is cut, stays open
+        self.assertIn("- [ ] Plain gate {#pg}\n", self.text())
+
     # --- {p:N} importance marker ---
     def test_priority_marker_round_trip(self):
         backlog = ("# Backlog\n"
