@@ -1669,6 +1669,15 @@ class ContractTest(unittest.TestCase):
         self.assertIn(p1, self.section(text, "2. Implement the spec.", "3. For each acceptance criterion:"))
         self.assertEqual(text.count("never offers the action where the guard refuses it"), 1)
 
+    def test_builder_rules_digest_001_002(self):
+        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        for phrase in ("re-checks right before sending that the reason it was queued still holds",
+                       "asserts nothing is sent",
+                       "A test never reads the real machine",
+                       "no hard-coded home folder",
+                       "never the default 1 s `waitFor`"):
+            self.assertIn(phrase, text, phrase)
+
     def test_builder_no_base_behind_ruling(self):
         text = (ROOT / "agents" / "scrum-builder.md").read_text()
         self.assertNotIn("When it is behind `BASE`, say so in build.md", text)
