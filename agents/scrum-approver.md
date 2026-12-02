@@ -32,7 +32,7 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
     ## Rulings
     - <reviewer> finding K: fixed | defer | override — reason
     ## Follow-ups
-    - <one-line backlog item>      ← deferred work; the orchestrator appends these to backlog.md
+    - <one-line backlog item naming each repo file it changes>      ← appended to backlog.md
     ## Dropped
     - <follow-up dropped — short reason>      ← optional; left out when nothing is dropped
     ## Manual checks
