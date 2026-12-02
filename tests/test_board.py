@@ -8788,6 +8788,12 @@ print("stub err", file=sys.stderr)
             with self.assertRaises(board.HeldStart):
                 board.spawn(self.root, job_id, "start")
         self.assertEqual(self.job_row(job_id)["play_queued"], first, "a second held call keeps the first time")
+        gates = self.root / "jobs" / job_id / "queue-gates.txt"
+        self.assertEqual(gates.read_text(), "hot_mac\n", "job 1780: board.spawn names the hold itself")
+        current = json.loads((self.root / "jobs" / job_id / "current-gates.json").read_text())
+        self.assertEqual(current["hot_mac"]["text"], f"job {job_id} queued, not started on this Mac: CPU load 400% of "
+                         f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
+                         "here once this Mac's guard clears")
 
     def test_spawn_refused_at_hard_stop(self):
         """Trevor 2026-11-20: at HARD_STOP_PCT 7d spawn refuses every launch on that account, a click's too, before the
