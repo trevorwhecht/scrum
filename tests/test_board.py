@@ -6281,6 +6281,21 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {})[0]  # no needs-human stop: Queue runs from the dispatch as before
         self.assertEqual((cells[3], cells[7]), ("1h30m", "0m"))
 
+    def test_timing_shop_queue_ends_at_hyphenated_cloud_home_log(self):
+        t0 = 1_700_000_000
+        stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        for at, rel in ((0, "feature.md"), (30000, "spec.md"), (30000, "round-1/head.txt")):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0 + at, t0 + at))
+        (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
+        runs = self.root / "runs"
+        runs.mkdir()
+        (runs / f"{stamp(t0 + 1800)}-cloud-home-j.log").write_text("x")  # 20 min after the dispatch
+        (runs / f"{stamp(t0 + 1800 + 18000)}-rework-j.log").write_text("x")  # 5 h later
+        job = {"worker": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 30000, timezone.utc).isoformat()}
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "20m")  # not 5h20m
+        self.assertEqual(board._run_starts(self.root, "j"), [t0 + 1800, t0 + 19800])
+
     def test_take_spec_stamps_take_time_and_timing_prints_no_unnamed(self):
         t0 = int(time.time()) - 5
         (self.root / "backlog-specs").mkdir(parents=True, exist_ok=True)
