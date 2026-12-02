@@ -6158,6 +6158,34 @@ class DigestTest(unittest.TestCase):
             (d / "proposals.json").write_text('{"proposals": []}')
             self.assertEqual(self.serve.digest_alerts("reg", self.scrum), [])
 
+    def test_digest_ended_skips_folder_with_live_pid(self):
+        """Job 1770: a digest run inside a job's claude session has no serve.py run, but digests/<NNN>/pid names a live
+        session, so the aged folder is not failed; a dead or unreadable pid is failed as before."""
+        d = self.scrum / "digests" / "001"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text("")
+        (d / "pid").write_text("777001\n")
+        self.aged(d)
+        alive = {777001}
+        def kill(pid, sig):
+            if pid not in alive:
+                raise ProcessLookupError
+        with mock.patch.object(self.serve, "research_home", return_value=None), \
+                mock.patch.object(self.serve, "running", return_value=False), \
+                mock.patch.object(self.serve.os, "kill", side_effect=kill):
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertFalse((d / "error.md").exists())
+            self.assertEqual(lines, [])
+            alive.clear()
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertEqual(len(lines), 1)
+            self.assertTrue((d / "error.md").exists())
+            (d / "error.md").unlink()
+            (d / "pid").write_text("junk\n")
+            self.aged(d)
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertEqual(len(lines), 1)
+
     def test_weekly_malformed_proposals_skipped(self):
         rule = self.rule()
         self.weekly_digest("{not json", "001")
