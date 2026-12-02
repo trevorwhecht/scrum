@@ -161,6 +161,21 @@ class RunawayTest(Base):
         serve.e2e_runaway_tick(now=456.0, footprint=lambda p: 13.0)
         self.assertEqual(json.loads(self.marker.read_text()), {"reason": "memory", "count": 2, "at": 456.0})
 
+    def test_rerun_after_recent_memory_marker_stops_at_once(self):
+        self.marker.write_text(json.dumps({"reason": "memory", "count": 1, "at": 1000.0}))
+        h, child = self.holder()
+        out = serve.e2e_runaway_tick(now=1000.0 + 29 * 60, footprint=lambda p: self.fail("footprint"))
+        self.assertEqual(out, [f"{h.pid}:memory"])
+        self.assertTrue(gone(h.pid) and gone(child))
+        self.assertEqual(json.loads(self.marker.read_text()), {"reason": "memory", "count": 2, "at": 1000.0 + 29 * 60})
+
+    def test_rerun_after_old_memory_marker_is_measured(self):
+        self.marker.write_text(json.dumps({"reason": "memory", "count": 1, "at": 1000.0}))
+        h, child = self.holder()
+        self.assertEqual(serve.e2e_runaway_tick(now=1000.0 + 31 * 60, footprint=lambda p: 2.0), [])
+        self.assertTrue(alive(h.pid) and alive(child))
+        self.assertEqual(json.loads(self.marker.read_text())["count"], 1)
+
     def test_main_checkout_run_stops_without_marker(self):
         other = self.tmp / "main"
         other.mkdir()

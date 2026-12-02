@@ -1973,6 +1973,7 @@ def hot_stop_tick() -> list[str]:
 
 
 E2E_MAX_FOOTPRINT_GB = 12  # e2e_runaway_tick: a job E2E's dev server over this footprint is stopped
+E2E_RERUN_STOP_SECS = 30 * 60  # e2e_runaway_tick: a re-run under a job's own memory marker this young is stopped at once
 E2E_MIN_FREE_DISK_GB = 3  # e2e_runaway_tick stops a live E2E under this; disk_alert_tick texts on 2 pulses in a row
 FOOTPRINT_RE = re.compile(r"Footprint:\s*([\d.]+)\s*(B|KB|MB|GB|TB)\b")
 E2E_SERVER_RE = re.compile(r"next-server|\bnext dev\b|\bnext\b.*\bdev\b")
@@ -2020,7 +2021,8 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
     holder, one processes() snapshot gives its descendant tree; the measured process is the largest-footprint descendant
     whose command line matches E2E_SERVER_RE (next-server, next dev), read with `footprint` (footprint_gb; tests
     replace it), never RSS. None (unreadable) stops nothing. The holder's group is stopped (stop_group, its tree goes
-    with it) when that footprint is over E2E_MAX_FOOTPRINT_GB (reason memory), or board.free_disk_gb of the first
+    with it) when that footprint is over E2E_MAX_FOOTPRINT_GB (reason memory), at once with no footprint read when the
+    holder's job e2e-stopped.json says memory and its "at" is under E2E_RERUN_STOP_SECS old (job 1758), or board.free_disk_gb of the first
     registered repo is under E2E_MIN_FREE_DISK_GB (reason disk). Never a pid outside the holder's tree, never a session,
     never serve; a tree holding a pid that listens on board.KEEP_PORTS or 3000 is left alone. Before stopping, the job whose
     worktree holds the holder's cwd gets jobs/<id>/e2e-stopped.json {"reason", "count", "at"} (count + 1 on each stop);
@@ -2058,24 +2060,26 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
             if p not in tree and p != os.getpid():
                 tree.add(p)
                 todo.extend(kids.get(p, []))
-        sizes = [g for p in sorted(tree) if E2E_SERVER_RE.search(cmds.get(p, "")) and not board._is_claude(cmds.get(p, ""))
+        root, job = job_root_for_cwd(cwd)
+        marker = root / "jobs" / str(job["id"]) / "e2e-stopped.json" if job else None
+        try:
+            old = json.loads(marker.read_text(encoding="utf-8")) if marker else None
+        except (OSError, ValueError):
+            old = None
+        old = old if isinstance(old, dict) else {}
+        recent = (old.get("reason") == "memory" and board.is_num(old.get("at")) and 0 <= now - old["at"] < E2E_RERUN_STOP_SECS)
+        sizes = [] if recent else [g for p in sorted(tree) if E2E_SERVER_RE.search(cmds.get(p, "")) and not board._is_claude(cmds.get(p, ""))
                  and (g := footprint(p)) is not None]
         gb = max(sizes) if sizes else None
-        reason = ("memory" if gb is not None and gb > E2E_MAX_FOOTPRINT_GB
+        reason = ("memory" if recent or gb is not None and gb > E2E_MAX_FOOTPRINT_GB
                   else "disk" if free is not None and free < E2E_MIN_FREE_DISK_GB else None)
         if not reason:
             continue
         if tree & port_listeners():
             print(f"watchdog: e2e runaway: holder {pid} tree listens on a kept port, not stopped", file=sys.stderr, flush=True)
             continue
-        root, job = job_root_for_cwd(cwd)
         if job:
-            marker = root / "jobs" / str(job["id"]) / "e2e-stopped.json"
-            try:
-                old = json.loads(marker.read_text(encoding="utf-8"))
-                count = old["count"] if isinstance(old, dict) and board.is_num(old.get("count")) else 0
-            except (OSError, ValueError):
-                count = 0
+            count = old["count"] if board.is_num(old.get("count")) else 0
             try:
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 tmp = marker.with_name("e2e-stopped.json.tmp")
