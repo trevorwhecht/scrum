@@ -110,6 +110,39 @@ class VisualDiffTest(unittest.TestCase):
         (proj / "package.json").write_text('{"name": "p"}\n')
         return proj
 
+    def test_one_page_screenshot_timeout_skips_only_that_page(self):
+        proj = self.tmp / "fakeproj"
+        stubs = {
+            "playwright": "module.exports = { chromium: { async launch() { return {\n"
+            "  async close() {},\n"
+            "  async newContext() { return { async newPage() { let u = '';\n"
+            "    return { async setViewportSize() {}, async goto(x) { u = x; return { status: () => 200 }; },\n"
+            "      url: () => u, async waitForLoadState() {}, async evaluate() {}, async addStyleTag() {},\n"
+            "      async waitForTimeout() {}, locator: (s) => s,\n"
+            "      async screenshot() { if (u.includes('/bad')) throw new Error('page.screenshot: Timeout 30000ms exceeded.\\nCall log: x');\n"
+            "        return Buffer.from('shot'); } }; } }; } }; } } };\n",
+            "odiff-bin": "module.exports = { async compare() { return { match: true }; } };\n",
+            "sharp": "module.exports = () => ({ async stats() { return { channels: [{ min: 0, max: 1 }] }; } });\n",
+        }
+        for name, body in stubs.items():
+            d = proj / "node_modules" / name
+            d.mkdir(parents=True)
+            (d / "index.js").write_text(body)
+        (proj / "package.json").write_text('{"name": "p"}\n')
+        out = self.tmp / "r" / "visual"
+        env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+        r = subprocess.run([NODE, str(SCRIPT), "--base", "http://127.0.0.1:9", "--head", "http://127.0.0.1:9",
+                            "--out", str(out), "--project-dir", str(proj), "/bad", "/good"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = {(p["path"], p["width"]): p for p in json.loads((out / "results.json").read_text())["pairs"]}
+        for w in (390, 1440):
+            bad = got[("/bad", w)]
+            self.assertEqual(bad["status"], "unscored")
+            self.assertEqual(bad["why"], "base error: page.screenshot: Timeout 30000ms exceeded.; "
+                                         "head error: page.screenshot: Timeout 30000ms exceeded.")
+            self.assertEqual(got[("/good", w)]["status"], "same")
+
     def run_stub(self, chrome, **kw):
         proj = self.stub_project(**kw)
         log = self.tmp / "launches.json"
