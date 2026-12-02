@@ -8352,7 +8352,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         if not sep or not label:
             raise SystemExit(f"bad option {raw!r}; expected label=command")
         if not ASK_COMMAND_RE.fullmatch(command):
-            raise SystemExit(f"bad option command {command!r}; allowed: approve <id> [--migrated], rework <id> \"<text>\", "
+            raise SystemExit(f"bad option command {command!r}; allowed: approve <id>, rework <id> \"<text>\", "
                              "followup <id> \"<fix>\", abort <id> [--requeue|--cascade], resume <id>, lilguy <id>, apply <id>, datafix <id>, shell: <command>")
         parsed.append({"key": key, "label": label, "command": command})
     if recommend is not None:
