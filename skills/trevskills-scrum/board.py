@@ -3703,6 +3703,17 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     seen = seen if isinstance(seen, dict) else {}
     secs = lambda v: v["held"] if isinstance(v, dict) and type(v.get("held")) in (int, float) and v["held"] > 0 else 0
     held = {g: secs(seen.get(g.split("(", 1)[0])) for g in gates}
+    bridged = {}  # job 1728: gate -> the gap spans between two spans of one head that no other head's span touches
+    real = {g: _head_spans(seen.get(g.split("(", 1)[0])) for g in gates if not g.startswith("depends_on:")
+            and isinstance(seen.get(g.split("(", 1)[0]), dict) and isinstance(seen[g.split("(", 1)[0]].get("spans"), list)}
+    for g, sp in real.items():
+        sp = sorted(sp)
+        others = [x for h, v in real.items() if h != g for x in v]
+        gaps = [(a[1], b[0]) for a, b in zip(sp, sp[1:]) if b[0] > a[1]
+                and not any(c < b[0] and d > a[1] for c, d in others)]  # hits just over GATE_HELD_GAP_SECS apart (2387)
+        if gaps:
+            bridged[g] = gaps
+            held[g] += sum(b - a for a, b in gaps)
     stall_cell, stall_spans = [], []
     for at in sorted(stalls.get(job_id, ()), key=lambda t: (t is None, t or 0)):  # dated in order, then undated
         nxt = None if at is None else after(at)
@@ -3746,7 +3757,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         held = {g: min(h, queue) for g, h in held.items()}
     cells_g = [f"{g} {_mins(held[g])}" for g in sorted(gates, key=lambda g: -held[g])]
     dep_wait = max((h for g, h in held.items() if g.startswith("depends_on:")), default=0)  # blockers overlap: never summed
-    head_spans = [sp for g in gates if not g.startswith("depends_on:") for sp in _head_spans(seen.get(g.split("(", 1)[0]))]
+    head_spans = [sp for g in gates if not g.startswith("depends_on:") for sp in [*_head_spans(seen.get(g.split("(", 1)[0])), *bridged.get(g, ())]]
     other = _union_secs(head_spans)  # job 1593: heads held at different times add up; overlaps count once
     queue_sleep = min(queue_sleep, queue or 0)
     try:  # serve.py setup_done: a BigBoy child's Human setup wait, feature.md to Trevor's click, is its own Queue gate (job 1710)
