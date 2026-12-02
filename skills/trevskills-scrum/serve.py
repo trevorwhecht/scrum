@@ -8285,7 +8285,7 @@ def board_with_activity(root, project):
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
     (job_costs). A needs-human job in lane `edit` with files in its preview.md gets `preview` (edit_preview). The board gets a top-level `checkoutAlert` (checkout_alert: the live checkout
-    cannot go live, or None), `hogAlert` (hog_alert, or None), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
+    cannot go live, or None), `hogAlert` (hog_alert, or None), `digestAlerts` (digest_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
@@ -8351,6 +8351,7 @@ def board_with_activity(root, project):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = checkout_alert(root.parent, data.get("jobs", []))
     data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
+    data["digestAlerts"] = digest_alerts(project, root)  # job 1733: digest_ended's error.md lines, from the files
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
     rec = e2e_full_record(root)  # the dashboard's "E2E main" header line
     data["e2eFull"] = {k: rec.get(k) for k in ("at", "head", "result", "failed")} if rec else None
@@ -9753,6 +9754,60 @@ def digest_note(root, digest_id, pids, **fields):
         os.replace(tmp, path)
 
 
+DIGEST_ENDED_LINE = "session ended without proposals.json"
+DIGEST_ENDED_GRACE = 600  # seconds a digest folder must sit untouched before digest_ended calls its session gone (spawn lag, a restart)
+
+
+def newest_digest(d: Path) -> Path | None:
+    """The highest-numbered digest folder in d that has a jobs.txt, or None."""
+    names = sorted((x for x in d.iterdir() if x.is_dir() and board.DIGEST_RE.fullmatch(x.name) and (x / "jobs.txt").is_file()),
+                   reverse=True) if d.is_dir() else []
+    return names[0] if names else None
+
+
+def digest_ended(project, root, now: float | None = None) -> None:
+    """Job 1733: a digest session (running(project, "digest"); for the registered trevskills-scrum project also the weekly
+    one, running(project, "weekly")) that is no longer running while its newest digest folder (root/digests, or
+    board.weekly_dir()) holds neither proposals.json nor error.md has died silently (a refused Write). Writes
+    error.md with the line DIGEST_ENDED_LINE and logs one board.log_process("Digest" or "Weekly digest", "failed") line.
+    A folder touched in the last DIGEST_ENDED_GRACE seconds is left alone. Never raises past an OSError on one folder."""
+    now = time.time() if now is None else now
+    kinds = [("Digest", "digest", Path(root) / "digests")]
+    if (home := research_home()) and home[0] == project:
+        kinds.append(("Weekly digest", "weekly", board.weekly_dir()))
+    for name, key, d in kinds:
+        try:
+            f = newest_digest(d)
+            if f is None or running(project, key) or (f / "proposals.json").exists() or (f / "error.md").exists():
+                continue
+            if now - max(x.stat().st_mtime for x in f.iterdir()) < DIGEST_ENDED_GRACE:
+                continue
+            (f / "error.md").write_text(DIGEST_ENDED_LINE + "\n")
+            if key == "weekly":  # log_process takes a literal name (tests/test_processes.py)
+                board.log_process("Weekly digest", "failed", digest=f.name, reason=DIGEST_ENDED_LINE)
+            else:
+                board.log_process("Digest", "failed", digest=f.name, reason=DIGEST_ENDED_LINE)
+        except OSError as e:
+            print(f"watchdog: {project}: {name} ended: {e}", file=sys.stderr, flush=True)
+
+
+def digest_alerts(project, root) -> list[str]:
+    """The board's digest alert lines: for the newest digest folder of each kind that holds error.md with DIGEST_ENDED_LINE
+    and no proposals.json (a later digest of that kind writing proposals.json moves the newest folder on and clears it)."""
+    out = []
+    kinds = [("Digest", Path(root) / "digests")]
+    if (home := research_home()) and home[0] == project:
+        kinds.append(("Weekly digest", board.weekly_dir()))
+    for name, d in kinds:
+        try:
+            f = newest_digest(d)
+            if f and not (f / "proposals.json").exists() and (f / "error.md").read_text(errors="replace").strip() == DIGEST_ENDED_LINE:
+                out.append(f"{name} {f.name}: {DIGEST_ENDED_LINE}")
+        except OSError:
+            continue
+    return out
+
+
 def digest_retry_tick(project, repo, root):
     """Re-run digest_apply for repo edit proposals held as queued `uncommitted changes` in root/digests, once their target repo's
     checkout is clean (the target may be another registered repo than `repo`), and for ones held as `push failed`, at most
@@ -9761,6 +9816,7 @@ def digest_retry_tick(project, repo, root):
     push-failed hold whose recorded job is aborted on its target repo's board (Abort or Remove this job) is not retried. A
     landed one becomes applied; stale old text is skipped; a contract-test failure becomes a backlog item; a board job,
     commit or push failure keeps its new reason so it is not retried. Any other refusal leaves it queued for the next tick. Status writes are under DIGEST_LOCK with from_status="queued"."""
+    digest_ended(project, root)
     held = {}  # (digest id, target repo) -> props: a digest in this root may target another registered repo
     pushed = {}  # (digest id, proposal id) -> its raw entry, for a hold queued as `push failed`
     for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:

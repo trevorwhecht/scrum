@@ -6067,6 +6067,58 @@ class DigestTest(unittest.TestCase):
             {"id": "p1", "target": str(rule), "why": "Seen in 001-a and 002-b (p1).", "old": "old line", "new": "new line",
              "status": "queued", "reason": "needs a human", "kind": "edit"}]})
 
+    def test_weekly_dir_outside_claude_home(self):
+        """Job 1733: headless sessions cannot Write under ~/.claude, so the default weekly folder is the repo's scrum/weekly."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_REGISTRY", None)
+            d = self.serve.board.weekly_dir()
+        self.assertNotIn(Path.home() / ".claude", d.parents)
+        self.assertEqual(d.parent.name + "/" + d.name, "scrum/weekly")
+
+    def aged(self, folder, secs=3600):
+        for f in folder.iterdir():
+            os.utime(f, (time.time() - secs,) * 2)
+
+    def test_digest_ended_weekly_without_proposals(self):
+        """Job 1733: a weekly folder with only jobs.txt and window, its run over, gets error.md, one failed log line and an alert."""
+        d = self.serve.board.weekly_dir() / "004"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text("/x/001-a\n")
+        (d / "window").write_text("1700000000\n")
+        self.aged(d)
+        with mock.patch.object(self.serve, "research_home", return_value=("reg", self.scrum)):
+            with mock.patch.object(self.serve, "running", side_effect=lambda p, k: k == "weekly"):
+                _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+                self.assertFalse((d / "error.md").exists(), "still running")
+                self.assertEqual(lines, [])
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertEqual((d / "error.md").read_text(), "session ended without proposals.json\n")
+            self.assertEqual(lines, [{"process": "Weekly digest", "result": "failed", "digest": "004",
+                                      "reason": "session ended without proposals.json"}])
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertEqual(lines, [], "logged once")
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum),
+                             ["Weekly digest 004: session ended without proposals.json"])
+            self.weekly_digest([], "005")  # a later weekly digest writes proposals.json: the alert clears
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum), [])
+
+    def test_digest_ended_project_digest(self):
+        d = self.scrum / "digests" / "001"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text("")
+        with mock.patch.object(self.serve, "research_home", return_value=None), \
+                mock.patch.object(self.serve, "running", return_value=False):
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertFalse((d / "error.md").exists(), "just written: inside the grace")
+            self.aged(d)
+            _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
+            self.assertEqual(lines, [{"process": "Digest", "result": "failed", "digest": "001",
+                                      "reason": "session ended without proposals.json"}])
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum),
+                             ["Digest 001: session ended without proposals.json"])
+            (d / "proposals.json").write_text('{"proposals": []}')
+            self.assertEqual(self.serve.digest_alerts("reg", self.scrum), [])
+
     def test_weekly_malformed_proposals_skipped(self):
         rule = self.rule()
         self.weekly_digest("{not json", "001")

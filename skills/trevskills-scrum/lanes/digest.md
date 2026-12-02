@@ -22,12 +22,14 @@ Each registered project's questions.log holds stop lines: kind `ask`, `stall`, `
 4. If the `proposals` list is empty, run `B digest-trim <id>`. Otherwise run `python3 ~/.claude/skills/trevskills-scrum/serve.py --digest-auto <id> --dir $F`. It prints `{"applied": [{"id", "target", "why"}], "queued": [{"id", "target", "why", "reason"}], "skipped": [{"id", "target", "reason"}], "job"}` and trims the digest. `applied` proposals are already edited (repo edits committed and pushed to origin under board job `job`, then main fast-forwarded; global files and git-ignored `scrum/*.md` files written in place after a backup); `queued` ones became backlog items; `skipped` ones were not applied and never will be. Report each applied proposal as `<pid> → <target>: <why>` and the commit's job id, then each queued proposal as `<pid> → <target> queued: <reason>`, then each skipped proposal as `<pid> → <target> skipped: <reason>`.
 5. After step 4 (either branch), run `B rank-backlog --all` (Bash timeout 600000). It re-ranks every open backlog item under the source rule: Trevor's items stay at p:4 or p:5, back items at p:1, agent items at most p:3 unless Jev confirms a `Critical:` one, and an item Jev finds unnecessary drops to p1 (Trevor's keep their floor). A failure or timeout is named in the report only; the digest is already done.
 
+**A refused write** (Digest and Weekly): when a write into the digest folder is refused, never save the work to `/tmp`; put the whole proposals JSON in your final report instead. serve.py writes `error.md` (`session ended without proposals.json`) for a session that ends with neither file.
+
 ## Weekly
 
 The cross-project weekly digest. serve.py's watchdog (`weekly_tick`) claims it in the last 2 days of the 7-day usage window, only while Fable has room, and starts `/trevskills-scrum weekly-digest <NNN>` headless in the trevskills-scrum project. It reads that week's done jobs from every registered project. It runs from the main checkout like **Digest**, and never edits an agent, skill, rule or memory file, pushes, merges or opens a PR. Every proposal goes to Trevor as a question; none is applied here. A repo edit gets **Build it** / **Skip it** on its repo's board, and a global edit (`~/.claude/CLAUDE.md`, `~/.claude/rules/`, the repos-level `.claude/rules/`) gets **Apply it** / **Skip it** on the trevskills-scrum board. It never runs steps 1, 2 or 4 above, so no per-project digest is started, trimmed or applied.
 
-1. `W=<weekly_dir>/<NNN>`, where `<weekly_dir>` is `$HOME/.claude/trevskills-scrum/weekly` (board.py `weekly_dir()`, beside `projects.json`). If `$W/jobs.txt` is missing, say there is no such weekly digest and stop.
-2. Spawn `scrum-digester` with Agent override `model: "claude-fable-5-1"` and wait for it. Prompt:
+1. `W=<weekly_dir>/<NNN>`, where `<weekly_dir>` is `<trevskills-scrum repo>/scrum/weekly`, the git-excluded folder beside `scrum/digests/` (board.py `weekly_dir()`; headless sessions cannot Write under `~/.claude`). If `$W/jobs.txt` is missing, say there is no such weekly digest and stop.
+2. Spawn `scrum-digester` with Agent override `model: "fable"` and wait for it. Prompt:
    ```
    WEEKLY_DIR=$W
    Write proposals.json for this weekly digest.
