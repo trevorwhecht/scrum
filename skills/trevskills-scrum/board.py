@@ -3714,6 +3714,13 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         if gaps:
             bridged[g] = gaps
             held[g] += sum(b - a for a, b in gaps)
+    reach = None  # job 1731: heads take turns, so a gap under GATE_HELD_GAP_SECS from one span's end to the next span's start, of any head, is held by the earlier head
+    for a, b, g in sorted((a, b, g) for g, sp in real.items() for a, b in sp):
+        if reach and a > reach[0] and a - reach[0] < GATE_HELD_GAP_SECS and (reach[0], a) not in bridged.get(reach[1], ()):
+            bridged.setdefault(reach[1], []).append((reach[0], a))
+            held[reach[1]] += a - reach[0]
+        if not reach or b > reach[0]:
+            reach = (b, g)
     stall_cell, stall_spans = [], []
     for at in sorted(stalls.get(job_id, ()), key=lambda t: (t is None, t or 0)):  # dated in order, then undated
         nxt = None if at is None else after(at)
