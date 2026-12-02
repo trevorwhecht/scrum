@@ -176,30 +176,10 @@ LAUNCH_LOCK = threading.Lock()  # spawn's room check and its Popen run as one st
 GATED = ("start", "resume", "approve", "rework")  # the job launches spawn's gate holds to board.ram_room(floor=0)
 
 
-def note_queue_gate(root, job_id, gate, name="queue-gates.txt", reason=None):
-    """Add `gate` (board.ram_room_reason's ram_room(<readings>), ram_room:<live id> or cpu_load(<pct>%)) to
-    jobs/<id>/<name> (queue-gates.txt) once per name (the text before `(`), so a job held twice keeps its first readings, for
-    timing.md's Queue gate column. It outlives the launch, unlike play_queued. For queue-gates.txt it also stamps the head
-    in current-gates.json (board.note_current_gate, with `reason` as its text, else `gate`), which gate_heads reads. Called under LAUNCH_LOCK; a write error
-    never blocks the queue."""
-    path = Path(root) / "jobs" / job_id / name
-    head = lambda g: g.split("(", 1)[0]
-    try:
-        if head(gate) not in (map(head, path.read_text(encoding="utf-8").split()) if path.exists() else []):
-            with path.open("a", encoding="utf-8") as f:
-                f.write(gate + "\n")
-        else:
-            os.utime(path)  # held again: the mtime is when a gate was last hit (gate_heads' fallback with no current-gates.json)
-    except OSError:
-        pass
-    if name == "queue-gates.txt":
-        board.note_current_gate(root, job_id, gate, reason)
-
-
 def note_stall_hold(root, job_id, token):
     """note_queue_gate into jobs/<id>/stall-holds.txt: a hold auto_resume passed a stalled job over for, for
     timing.md's Stalls cell."""
-    note_queue_gate(root, job_id, token, name="stall-holds.txt")
+    board.note_queue_gate(root, job_id, token, name="stall-holds.txt")
 
 
 def cpu_text():
@@ -459,7 +439,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 gates = (["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
                          if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else ["cpu_queue"])
                 for gate in gates:
-                    note_queue_gate(root, job_id, gate, reason=(
+                    board.note_queue_gate(root, job_id, gate, reason=(
                         f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
                         else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down" else None))
                 if ram_short and not net_short:
@@ -479,7 +459,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     refused_live = e
                 except (board.HeldStart, board.HardStop) as e:  # job 1312: a hot Mac queued this start for the shop Mac
                     proc, held = None, e  # a HardStop stays queued the same way, so it starts once the stop lifts
-                    note_queue_gate(root, job_id, "hard_stop" if isinstance(e, board.HardStop)
+                    board.note_queue_gate(root, job_id, "hard_stop" if isinstance(e, board.HardStop)
                                     else "heavy_cap" if "heavy_cap(" in str(e) else "hot_mac", reason=str(e))
         if refused_live:  # not started and not queued: play_queue_tick would retry it every tick
             print(f"spawn refused: {project}/{job_id} {action}: {refused_live}", file=sys.stderr, flush=True)
@@ -617,7 +597,7 @@ def note_held(root, reason, job_ids, text=None):
     """note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
     `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any."""
     for job_id in job_ids:
-        note_queue_gate(root, job_id, reason, reason=text)
+        board.note_queue_gate(root, job_id, reason, reason=text)
     if job_ids:
         note_hold(root, reason, text)
 
@@ -3204,7 +3184,7 @@ def passed_over(root, pool, gates, why=None):
         if board.stored_runs_on(root, job) == "main":
             continue
         for gate in gates:
-            note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
+            board.note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
 
 
 def shop_tick(project, repo, root) -> bool:

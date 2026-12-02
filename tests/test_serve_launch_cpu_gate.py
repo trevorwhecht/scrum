@@ -186,7 +186,7 @@ class LaunchCpuGate(ServeBase):
         """Job 1222: a waiting child's vm_pressure line from an earlier launch (hours old) is no current hold."""
         child = self.waiting_child_with_gate("vm_pressure(80%)", 20 * 3600)
         self.assertIsNone(self.cpu_first_here())
-        self.serve.note_queue_gate(self.root, child, "vm_pressure(70%)")  # held again now: the line is current
+        self.serve.board.note_queue_gate(self.root, child, "vm_pressure(70%)")  # held again now: the line is current
         self.assertEqual(tuple(self.cpu_first_here()), ("repo", child))
 
     def test_cpu_first_skips_waiting_child_while_hand_start_queued(self):

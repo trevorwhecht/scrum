@@ -11039,12 +11039,12 @@ class WatchdogIdleParentTest(unittest.TestCase):
         """Job 1408: both note_queue_gate writers stamp the gate's head in current-gates.json each call; the log is unchanged."""
         (self.root / "jobs" / "002-second").mkdir(parents=True)
         with mock.patch("time.time", return_value=1000.0):
-            self.serve.note_queue_gate(self.root, "002-second", "ram_room(free=10%)")
+            self.board.note_queue_gate(self.root, "002-second", "ram_room(free=10%)")
             self.board.note_queue_gate(self.root, "002-second", "depends_on:001-first")
         self.assertEqual(self.current_gates("002-second"), {"ram_room": {"at": 1000.0, "text": "ram_room(free=10%)", "spans": [[1000.0, 1000.0]]},
                                                             "depends_on:001-first": {"at": 1000.0, "text": "depends_on:001-first", "spans": [[1000.0, 1000.0]]}})
         with mock.patch("time.time", return_value=2000.0):
-            self.serve.note_queue_gate(self.root, "002-second", "ram_room(free=5%)", reason="ram_room(free=5%): low")
+            self.board.note_queue_gate(self.root, "002-second", "ram_room(free=5%)", reason="ram_room(free=5%): low")
             self.board.note_queue_gate(self.root, "002-second", "depends_on:001-first", "waits for 001-first")
             self.board.note_queue_gate(self.root, "002-second", "heavy_cap", reason="heavy_cap(2/2): ids")
         self.assertEqual(self.current_gates("002-second"), {"ram_room": {"at": 2000.0, "text": "ram_room(free=5%): low", "spans": [[1000.0, 1000.0], [2000.0, 2000.0]]},
@@ -11141,11 +11141,11 @@ class WatchdogIdleParentTest(unittest.TestCase):
         os.utime(d / "queue-gates.txt", (old, old))
         self.assertEqual(self.serve.gate_heads(self.root, job), set())
         # the job folder is missing, or current-gates.json is a directory: no raise
-        self.serve.note_queue_gate(self.root, "404-gone", "cpu_load(600%)")
+        self.board.note_queue_gate(self.root, "404-gone", "cpu_load(600%)")
         self.board.note_queue_gate(self.root, "404-gone", "heavy_cap")
         (d / "current-gates.json").unlink()
         (d / "current-gates.json").mkdir()
-        self.serve.note_queue_gate(self.root, "002-second", "heavy_cap")
+        self.board.note_queue_gate(self.root, "002-second", "heavy_cap")
         self.board.note_queue_gate(self.root, "002-second", "depends_on:001-first")
         self.assertTrue((d / "current-gates.json").is_dir())
 
