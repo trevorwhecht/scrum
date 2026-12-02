@@ -686,10 +686,25 @@ def check_points(points):
         raise SystemExit(f"points must be one of {FIB} or null, got {points!r}")
 
 
+FROM_JOB_RE = re.compile(r"[ \t]\(from \d+-[\w-]+\)")
+
+
+def held_from_prefix(items, text):
+    """True when an open or claimed (`→ <job>`) item's text starts with `text` up to and including its last
+    ` (from <job id>)` (job 1726: a resumed job re-filing its follow-ups). False when text has no such suffix."""
+    t = clean(text or "", ITEM_MAX)
+    ms = list(FROM_JOB_RE.finditer(t))
+    if not ms:
+        return False
+    key = t[:ms[-1].end()]
+    return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
+
+
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
                by=None, critical=False, unless_open=None, id=None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
+    add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
     add with top inserts the item above the first item line with {p:5}, so next claims it first (newest top wins).
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
@@ -702,6 +717,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             if not clean(text or ""):
                 raise SystemExit("backlog item text is empty")
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
+                return None
+            if held_from_prefix(items, text):
                 return None
             if points is not KEEP:
                 check_points(points)
@@ -1516,7 +1533,7 @@ def cmd_backlog_spec(root, job_id):
     alone and counted nowhere. "moved" is in the result only when something was filed in another project."""
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
-    worker, adds = on_worker(), []
+    worker, adds, dupes = on_worker(), [], 0
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -1535,10 +1552,14 @@ def cmd_backlog_spec(root, job_id):
                 out["updated"].append(text)
             else:
                 text = clean(text + f" (from {job_id})", ITEM_MAX)
+                if held_from_prefix(items, text):
+                    dupes += 1  # a resumed job's replay: the item is already open or claimed (job 1726)
+                    continue
+                items.append({"done": False, "job": None, "text": text})
                 lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None}))
                 out["added"].append(text)
             specs[text] = body
-        if not specs and not adds:
+        if not specs and not adds and not dupes:
             raise SystemExit(f"backlog-spec {job_id}: no usable followups/*.md; backlog.md was not touched")
         if out["added"]:
             write_backlog(root, lines)

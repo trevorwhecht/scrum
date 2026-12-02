@@ -106,6 +106,38 @@ class BoardTest(unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "backlog.md").write_text(text)
 
+    # --- job 1726: a resumed job's re-filed follow-up is not added twice ---
+    def test_add_skips_item_held_by_open_or_claimed_from_text(self):
+        self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n- [x] Fix inv (from 2409-abc) \u2192 2424-fix-inv\n")
+        self.assertIsNone(board.backlog_op(self.root, "add", text="Fix conv (from 2409-abc) extra tail"))
+        self.assertIsNone(board.backlog_op(self.root, "add", text="Fix inv (from 2409-abc)"))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 2)
+
+    def test_add_skips_long_item_whose_from_suffix_is_past_300_chars(self):
+        item = "w" * 400 + " (from 2409-abc)"
+        self.backlog(f"# Backlog\n- [ ] {item}\n")
+        self.assertIsNone(board.backlog_op(self.root, "add", text=item))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 1)
+
+    def test_add_keeps_item_with_other_job_or_no_from(self):
+        self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n")
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv (from 2410-xyz)"))
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv"))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("- [ ] Fix conv"), 3)
+
+    def test_backlog_spec_replay_files_no_second_copy(self):
+        self.backlog("# Backlog\n- [x] Fix conv (from 2409-abc) \u2192 2417-fix\n")
+        d = self.root / "jobs" / "2409-abc" / "followups"
+        d.mkdir(parents=True)
+        (d / "a.md").write_text("Backlog: new\nItem: Fix conv\n\nBody\n")
+        (d / "b.md").write_text("Backlog: new\nItem: Fresh one\n\nBody\n")
+        out = board.cmd_backlog_spec(self.root, "2409-abc")
+        self.assertEqual(out["added"], ["Fresh one (from 2409-abc)"])
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("Fix conv"), 1)
+        out = board.cmd_backlog_spec(self.root, "2409-abc")  # all duplicates: no SystemExit, nothing added
+        self.assertEqual(out["added"], [])
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("Fresh one"), 1)
+
     def test_priority_op_raises(self):
         self.backlog("# Backlog\n\n- [ ] [3] Alpha {#aaaa} {p:2} {by:t} <!-- why -->\n- [ ] Beta {#bbbb}\nnote line\n")
         items = board.backlog_op(self.root, "priority", id="aaaa", priority=4)
