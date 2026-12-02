@@ -6810,6 +6810,21 @@ class BoardTest(unittest.TestCase):
         current((40000, 30000, 0))
         self.assertEqual(cell(), ["3h05m", "swap 3h05m, vm_pressure 3h05m, shop_full:shopmac 0m"])
 
+    def test_timing_row_bridges_gap_between_one_heads_spans(self):
+        """Job 1728: two hits of one head just over GATE_HELD_GAP_SECS apart leave the gap between its spans unnamed
+        (2387's vm_pressure spans 603 to 1738 s apart); the gap counts as that head's held time unless another head's
+        span falls inside it."""
+        self.claim_clock_job(1_700_000_000)  # Queue 3h05m
+        cell = lambda: board._timing_row(self.root, "j", {}, {})[0][4]
+        self.write("j/queue-gates.txt", "vm_pressure\nswap\n")
+        put = lambda swap: self.write("j/current-gates.json", json.dumps({  # spans as note_current_gate writes them: one point per far-apart hit
+            "vm_pressure": {"at": 3000.0, "text": "vm_pressure", "spans": [[0, 0], [1000, 1000], [3000, 3000]]},
+            "swap": {"at": 1.0, "text": "swap", "spans": swap}}))
+        put([])
+        self.assertEqual(cell(), "vm_pressure 50m, swap 0m, unnamed 2h15m")  # gaps 1000 + 2000 s
+        put([[1500, 1500]])  # a swap hit inside the second gap: only the first gap is bridged
+        self.assertEqual(cell(), "vm_pressure 17m, swap 0m, unnamed 2h48m")  # the first gap, 1000 s
+
     def test_timing_row_stall_holds_cell(self):
         """Job 927: stall-holds.txt (serve.py note_stall_hold) names what held the job's stalls in its Stalls cell."""
         self.write("j/spec.md", "s\n")
