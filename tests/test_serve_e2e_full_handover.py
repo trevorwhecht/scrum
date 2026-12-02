@@ -275,6 +275,7 @@ class RealRestartTest(Base):
         (self.bin / "buildlock.py").write_text(BUILDLOCK)
         serve.write_e2e_full(self.root, {"at": 123.0, "head": "h1", "result": "running", "exit": None, "failed": [],
                                          "lastGreen": "lg", "loads": 1})
+        (self.root / "e2e-full.log").write_text("started\n")  # written since `at`: a real orphan, not one that died in setup (job 1763)
         # the tick returns right after its orphan pass: this project's sweep holds the checkout
         (self.root / "ui-sweep.json").write_text(json.dumps({"at": time.time(), "result": "running"}))
 
