@@ -3490,7 +3490,7 @@ def _run_starts(root, job_id, skip=()):
     """Sorted epoch secs of every runs/<YYYYMMDD-HHMMSS>-<action>-<job_id>.log (one per board.spawn), any action but `skip`."""
     out = []
     for p in (Path(root) / "runs").glob(f"*-{job_id}.log"):
-        if (m := re.fullmatch(r"\d{8}-\d{6}-([a-z]+)-" + re.escape(job_id) + r"\.log", p.name)) and m[1] not in skip:
+        if (m := re.fullmatch(r"\d{8}-\d{6}-([a-z]+(?:-[a-z]+)*)-" + re.escape(job_id) + r"\.log", p.name)) and m[1] not in skip:
             try:
                 out.append(datetime.strptime(p.name[:15], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp())
             except ValueError:
