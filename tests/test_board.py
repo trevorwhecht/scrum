@@ -6822,8 +6822,24 @@ class BoardTest(unittest.TestCase):
             "swap": {"at": 1.0, "text": "swap", "spans": swap}}))
         put([])
         self.assertEqual(cell(), "vm_pressure 50m, swap 0m, unnamed 2h15m")  # gaps 1000 + 2000 s
-        put([[1500, 1500]])  # a swap hit inside the second gap: only the first gap is bridged
+        put([[1900, 1900]])  # a swap hit inside the second gap, over GATE_HELD_GAP_SECS from both ends: only the first gap is bridged
         self.assertEqual(cell(), "vm_pressure 17m, swap 0m, unnamed 2h48m")  # the first gap, 1000 s
+
+    def test_timing_row_bridges_gap_between_alternating_heads(self):
+        """Job 1731: gate heads take turns, so their hits land under GATE_HELD_GAP_SECS apart across the whole wait
+        (2390-2392 read about 6h unnamed); each such gap is held by the head whose span ends it, even with a third
+        head's single hit between them, and no unnamed time prints."""
+        self.claim_clock_job(1_700_000_000)  # Queue 3h05m = 11100 s
+        cell = lambda: board._timing_row(self.root, "j", {}, {})[0][4]
+        self.write("j/queue-gates.txt", "vm_pressure\nswap\nfinish_first\n")
+        put = lambda extra: self.write("j/current-gates.json", json.dumps({  # vm_pressure at 0, 800, ...; swap 400 s after each
+            "vm_pressure": {"at": 1.0, "text": "vm_pressure", "spans": [[t, t] for t in range(0, 12000, 800)]},
+            "swap": {"at": 1.0, "text": "swap", "spans": [[t, t] for t in range(400, 12000, 800)]},
+            "finish_first": {"at": 1.0, "text": "finish_first", "spans": extra}}))
+        put([[600, 600]])  # a third head's single hit between the two
+        self.assertNotIn("unnamed", cell())
+        self.assertIn("finish_first 3m", cell())  # 600 to 800 s
+        self.assertEqual(cell(), "vm_pressure 1h40m, swap 1h30m, finish_first 3m")  # each head holds the 400 s after its hit
 
     def test_timing_row_stall_holds_cell(self):
         """Job 927: stall-holds.txt (serve.py note_stall_hold) names what held the job's stalls in its Stalls cell."""
