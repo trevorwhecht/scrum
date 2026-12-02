@@ -5922,19 +5922,10 @@ STUCK_SEND: threading.Thread | None = None  # the one send in flight, else None 
 
 
 def stuck_write_to(path: Path, state: dict, old: dict) -> None:
-    """stuck_write for any file name: tmp + os.replace beside path, only when state differs from old. The caller holds STUCK_LOCK."""
+    """Write state to path (tmp + os.replace, the tmp named <name>.tmp beside it) only when state differs from old. The caller holds STUCK_LOCK."""
     if state != old:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(state))
-        os.replace(tmp, path)
-
-
-def stuck_write(path: Path, state: dict, old: dict) -> None:
-    """Write stuck-alert.json (tmp + os.replace) only when state differs from old. The caller holds STUCK_LOCK."""
-    if state != old:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name("stuck-alert.json.tmp")
         tmp.write_text(json.dumps(state))
         os.replace(tmp, path)
 
@@ -5958,7 +5949,7 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         own = (path.name == "signin-alert.json" or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
-            stuck_write(path, {**cur, key: now}, cur)
+            stuck_write_to(path, {**cur, key: now}, cur)
 
 
 def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent") -> str | None:
@@ -6103,7 +6094,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent)) if v is not None})
         state.update({k: old[k] for k in ("dlow", "dclear", "dsent") if k in old})  # disk_alert_tick's keys
-        stuck_write(path, state, old)
+        stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
     if not (fire or idle_fire) or busy or send is None and "unittest" in sys.modules:
         return None
@@ -6195,7 +6186,7 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
     """Text Trevor once an episode when free disk (board.free_disk_gb of the first registered repo) is under
     E2E_MIN_FREE_DISK_GB on DISK_ALERT_PULSES pulses in a row, whatever is live (job 1497). State keys `dlow` (low pulses
     in a row, capped), `dclear` (clear pulses in a row, capped at STUCK_ALERT_CLEAR) and `dsent` live in stuck-alert.json
-    beside the stuck keys, written under STUCK_LOCK (stuck_write); STUCK_ALERT_CLEAR clear pulses end the episode and
+    beside the stuck keys, written under STUCK_LOCK (stuck_write_to); STUCK_ALERT_CLEAR clear pulses end the episode and
     drop `dsent`. `dsent` is written only after a send exits 0 (stuck_deliver key="dsent"), so a failed text is retried
     on the next low pulse. The text names largest_process and never starts `<word>:`. An unreadable disk is no pulse
     either way. Missing alert-to.txt or script: alert_dispatch's unsent path. Returns the text sent inline, else None."""
@@ -6219,7 +6210,7 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
         state.update({"dlow": dlow, "dclear": dclear})
         if dsent is not None:
             state["dsent"] = dsent
-        stuck_write(path, state, old)
+        stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
     if not (dlow >= DISK_ALERT_PULSES and dsent is None) or busy:
         return None
