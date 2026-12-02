@@ -19121,3 +19121,36 @@ class MachineHoldTest(unittest.TestCase):
         self.serve.note_machine_hold(self.root, "001-edit", self.CPU)
         self.serve.note_machine_hold(self.root, "404-gone", self.CPU)  # gone from the board: no error
         self.assertNotIn("machine_hold", self.job("001-edit"))
+
+
+class DedupedHelpersTest(unittest.TestCase):
+    """Job 1760: job_for_cwd is job_root_for_cwd's job; prod_errors_enabled reads its line through e2e_command."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.repo = self.base / "repo"
+        self.root = self.repo / "scrum"
+        self.root.mkdir(parents=True)
+        self.wt = self.base / "wt"
+        self.wt.mkdir()
+        (self.wt / "sub").mkdir()
+        self.job = {"id": "001-x", "stage": "build", "worktree": str(self.wt)}
+
+    def test_job_for_cwd_matches_job_root_for_cwd(self):
+        with mock.patch.object(self.serve.board, "projects", return_value={"p": self.repo}), \
+                mock.patch.object(self.serve, "cached_board", return_value={"jobs": [self.job]}):
+            self.assertEqual(self.serve.job_root_for_cwd(self.wt / "sub"), (self.root, self.job))
+            self.assertEqual(self.serve.job_for_cwd(self.wt / "sub"), self.job)
+            self.assertEqual(self.serve.job_root_for_cwd(self.base), (None, None))
+            self.assertIsNone(self.serve.job_for_cwd(self.base))
+
+    def test_prod_errors_enabled(self):
+        pm = self.root / "project.md"
+        self.assertFalse(self.serve.prod_errors_enabled(self.root))  # no project.md
+        for text, want in (("- Prod errors: YES\n", True), ("- Prod errors: no\n", False), ("- Stack: x\n", False)):
+            pm.write_text(text)
+            self.assertIs(self.serve.prod_errors_enabled(self.root), want, text)

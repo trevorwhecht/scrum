@@ -4136,9 +4136,7 @@ PROD_ID_SEGMENT_RE = re.compile(r"\d+|[0-9a-f]{8,}|(?=[a-z0-9]*\d)[a-z0-9]{8,}",
 
 def prod_errors_enabled(root) -> bool:
     """True when root/project.md has a `- Prod errors: yes` line (any case)."""
-    m = re.search(r"^\s*-\s*Prod errors:(.*)$", (root / "project.md").read_text(errors="replace"), re.M) \
-        if (root / "project.md").is_file() else None
-    return bool(m) and m[1].strip().lower() == "yes"
+    return e2e_command(root, "Prod errors").lower() == "yes"
 
 
 def prod_error_signature(row: dict) -> tuple[str, str, str]:
@@ -7772,15 +7770,7 @@ def read_holder(slot):
 
 def job_for_cwd(cwd):
     """The job on any registered board whose worktree holds cwd; None when none does."""
-    for repo in board.projects().values():
-        try:
-            jobs = cached_board(repo / "scrum").get("jobs", [])
-        except (OSError, ValueError):
-            continue
-        for j in jobs:
-            if j.get("worktree") and in_tree(cwd, j["worktree"]):
-                return j
-    return None
+    return job_root_for_cwd(cwd)[1]
 
 
 def e2e_wait_info(job, now):
