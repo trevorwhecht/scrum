@@ -2218,7 +2218,7 @@ class ContractTest(unittest.TestCase):
 
     def test_weekly_digest_lane(self):
         weekly = self.h2(self.lane("digest"), "## Weekly")
-        for phrase in ('Agent override `model: "claude-fable-5-1"`', "   WEEKLY_DIR=$W\n   Write proposals.json for this weekly digest.\n",
+        for phrase in ('Agent override `model: "fable"`', "   WEEKLY_DIR=$W\n   Write proposals.json for this weekly digest.\n",
                        "write `$W/error.md` containing the one line `fable unavailable` and stop",
                        "Never respawn it without the override", "once more with the same override",
                        "`digester produced no valid proposals`", "serve.py --weekly-ask <NNN>", "`W=<weekly_dir>/<NNN>`",
@@ -2228,7 +2228,10 @@ class ContractTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("board_weekly", BOARD_PY)
         board = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(board)
-        self.assertIn(f'model: "{board.FABLE_MODEL}"', weekly)
+        self.assertNotIn(board.FABLE_MODEL, weekly)  # the Agent tool accepts only the `fable` alias (job 1733)
+        digest = self.lane("digest")
+        for phrase in ("**A refused write**", "never save the work to `/tmp`", "whole proposals JSON in your final report"):
+            self.assertIn(phrase, digest, phrase)
         for phrase in ("--digest-auto", "B digest-start", "B digest-trim"):
             self.assertNotIn(phrase, weekly, phrase)
         commands = self.lane("commands")

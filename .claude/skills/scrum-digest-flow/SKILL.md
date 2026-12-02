@@ -47,7 +47,7 @@ Find each name with `grep -n '<name>'`; never trust a line number. Every serve.p
 - Any read-modify-write you add re-checks the live status under `DIGEST_LOCK` right before writing.
 
 ## Weekly
-- The cross-project weekly digest lives in `board.weekly_dir()` (`~/.claude/trevskills-scrum/weekly/<NNN>/`, beside `projects.json`; `SCRUM_REGISTRY` moves both). It never touches a project's `scrum/digests/`.
+- The cross-project weekly digest lives in `board.weekly_dir()` (the trevskills-scrum repo's git-excluded `scrum/weekly/<NNN>/`, since headless sessions cannot Write under `~/.claude`; `SCRUM_REGISTRY` moves it beside that `projects.json`). serve.py `digest_ended` writes `error.md` (`session ended without proposals.json`) for a digest or weekly session that ends with neither file, and the board's `digestAlerts` show it. It never touches a project's `scrum/digests/`.
 - `board.cmd_weekly_start(resets_at, now)` claims, under `registry_lock()`, every registered project's done jobs updated in the 7d window that no earlier `weekly/*/jobs.txt` lists; it writes `window` (the integer `resets_at`) even when none qualify. `board.weekly_ran(resets_at)` reads those markers.
 - serve.py `weekly_tick()` (watchdog, after `window_tick()`) runs it in the last `board.WEEKLY_LATE_SECS` of the window, only when `board.fable_ok`, once per window, and spawns `/trevskills-scrum weekly-digest <NNN>` in `research_home()`'s project.
 - `lanes/digest.md` `## Weekly` runs `scrum-digester` (**Weekly mode**, `WEEKLY_DIR`) on `board.FABLE_MODEL` with no Opus fallback, then `serve.py --weekly-ask <NNN>`.

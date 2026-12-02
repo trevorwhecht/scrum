@@ -221,7 +221,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REVIEWERS = ("security", "ux", "ui", "code")
-FABLE_MODEL = "claude-fable-5-1"  # the weekly digester's override (lanes/digest.md), a full model id
+FABLE_MODEL = "claude-fable-5-1"  # a full model id for --model callers; the weekly digester Agent override is the alias `fable` (lanes/digest.md)
 FABLE_AGENT = "fable"  # fable-ok and spec-models print this: the Agent tool takes only sonnet, opus, haiku or fable (job 1461)
 FABLE_WARN_5H_PCT = 65  # used % at which Fable is near its limit: fable-ok answers none, the weekly digest keeps Fable
 FABLE_WARN_7D_PCT = 75
@@ -1855,8 +1855,12 @@ WEEKLY_LATE_SECS = 172800  # serve.py weekly_tick runs the cross-project Fable d
 
 
 def weekly_dir():
-    """The cross-project weekly digests, beside projects.json (SCRUM_REGISTRY moves both)."""
-    return registry_path().parent / "weekly"
+    """The cross-project weekly digests: the trevskills-scrum repo's git-excluded scrum/weekly/ (beside scrum/digests/),
+    because headless sessions cannot Write under ~/.claude (job 1733). SCRUM_REGISTRY, when set, moves it to a `weekly`
+    folder beside that projects.json (test isolation)."""
+    if os.environ.get("SCRUM_REGISTRY"):
+        return registry_path().parent / "weekly"
+    return Path(__file__).resolve().parents[2] / "scrum" / "weekly"
 
 
 PULSE_KEEP_SECS = 14 * 86400  # serve.py pulse_tick keeps this much of pulse.log
@@ -1892,7 +1896,8 @@ PROCESSES = (
     ("E2E runaway stop", ("e2e_runaway_tick",), ()),
     ("Agent links", ("agent_links_tick",), ()),
     ("Digest retry", ("digest_retry_tick",), ()),
-    ("Weekly digest", ("weekly_tick",), ()),
+    ("Digest", ("digest_ended",), ()),
+    ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
     ("Cloud jobs", ("cloud_tick", "cmd_cloud_sync", "cmd_cloud_claim", "shop_tick", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
