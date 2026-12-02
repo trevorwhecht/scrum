@@ -3697,7 +3697,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     if spec and spec_at:
         spec_sleep = min(_asleep_secs(asleep, [(spec_from, spec_at)]) - _asleep_secs(asleep, [s for s in dep_pieces if s[0] >= spec_from]), spec)
     queue_sleep = _asleep_secs(asleep, pieces) if queue else 0
-    try:  # serve.py note_queue_gate: the launch gates that queued it
+    try:  # note_queue_gate: the launch gates that queued it
         gates = list(dict.fromkeys((folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()))
     except OSError:
         gates = []
@@ -7785,19 +7785,24 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
         pass
 
 
-def note_queue_gate(root, job_id, gate, reason=None):
-    """Add `gate` to jobs/<id>/queue-gates.txt once, for timing.md's Queue gate column (serve.py's note_queue_gate
-    writes ram_room and cpu_load the same way), and stamp it in current-gates.json (note_current_gate, with the optional
-    `reason` text, else the gate string). A write error
-    never blocks the queue."""
-    path = Path(root) / "jobs" / job_id / "queue-gates.txt"
+def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
+    """Add `gate` (ram_room(<readings>), ram_room:<live id>, cpu_load(<pct>%), depends_on:<id>) to jobs/<id>/<name>
+    (queue-gates.txt) once per head (the text before `(`), so a job held twice keeps its first readings, for timing.md's
+    Queue gate column; a repeat hold touches the file's mtime (gate_heads' fallback with no current-gates.json). For
+    queue-gates.txt it also stamps the head in current-gates.json (note_current_gate, with the optional `reason` text,
+    else the gate string). A write error never blocks the queue."""
+    path = Path(root) / "jobs" / job_id / name
+    head = lambda g: g.split("(", 1)[0]
     try:
-        if gate not in (path.read_text(encoding="utf-8").split() if path.exists() else []):
+        if head(gate) not in (map(head, path.read_text(encoding="utf-8").split()) if path.exists() else []):
             with path.open("a", encoding="utf-8") as f:
                 f.write(gate + "\n")
+        else:
+            os.utime(path)  # held again: the mtime is when a gate was last hit
     except OSError:
         pass
-    note_current_gate(root, job_id, gate, reason)
+    if name == "queue-gates.txt":
+        note_current_gate(root, job_id, gate, reason)
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,

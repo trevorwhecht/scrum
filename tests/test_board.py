@@ -8536,6 +8536,17 @@ class CurrentGateTextTest(unittest.TestCase):
                                                        "spans": [[50.0, 60.0]]})
             self.assertEqual(read()["heavy_cap"]["at"], 50.0)
 
+    def test_note_queue_gate_repeat_head_adds_no_line_and_touches_file(self):
+        """Job 1749: ram_room(free=4%) after ram_room(free=10%) adds no line (same head) and refreshes the mtime."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            board.note_queue_gate(t, "002-x", "ram_room(free=10%)")
+            os.utime(folder / "queue-gates.txt", (1000, 1000))
+            board.note_queue_gate(t, "002-x", "ram_room(free=4%)")
+            self.assertEqual((folder / "queue-gates.txt").read_text(), "ram_room(free=10%)\n")
+            self.assertGreater((folder / "queue-gates.txt").stat().st_mtime, 1000)
+
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
