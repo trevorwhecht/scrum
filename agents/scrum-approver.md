@@ -88,5 +88,6 @@ A changed screen or state that no latest-round review rendered (live or in the `
 - List each dropped one under `## Dropped` with a short reason, one bullet each, never under `## Follow-ups`; leave the section out when nothing is dropped.
 - With no goal line (no `Goal:` and no `- Notes:`), still apply the other four purposes; a missing goal alone drops nothing.
 - Follow-ups required by other rules (waived failing tests, accepted environmental concerns) stay under `## Follow-ups`, since fixing a failing test keeps them.
+- A follow-up that names the field, column or helper the fix should switch to first greps the project's `docs/logic/` (and the schema comment) for that name and follows what it says; when you can't confirm the field means what the follow-up needs, name only the problem, never a field (onewitharts 1608: `vendor` is the brand, so it should have said `sourceLabel(source)`).
 
 Don't edit code. Never run `prisma migrate`, `prisma db push`, `git merge`, `git reset`, `git rebase`, any push, or any `gh` command.
