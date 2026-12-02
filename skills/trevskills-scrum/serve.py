@@ -3883,9 +3883,11 @@ def project_notes_tick(project, root, jobs) -> None:
 
 
 def claimable_count(root: Path) -> int:
-    """Backlog lines `next` could claim: open, no Human setup, no open prerequisite, no open origin job."""
+    """Backlog lines `next` could claim: open, no Human setup, no open prerequisite, no open origin job;
+    in a Git: none project only a `Kind: knowledge` item (board.auto_claim_ok)."""
     state = board.read_board(root)
     return sum(not i["done"] and not i["setup"] and not i["waits"] and not board.origin_open(i, state)
+               and board.auto_claim_ok(root, i["text"])
                for i in board.backlog_items(root))
 
 
