@@ -14,7 +14,7 @@ import shop  # noqa: E402
 
 REAL_RUN = subprocess.run  # ShopCase patches the subprocess module's run; local-shell checks use this one
 
-ARGV = ["ssh", "shopmac", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+ARGV = ["ssh", "shopmac", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 LIVE = "{ 2.96 2.42 2.26 }\n8\n/Users/x/.local/bin/gh\n/Users/x/.local/bin/claude\n"  # measured on the shop Mac 2026-11-17
 UP = {"up": True, "load": 37.0, "tools": {"node": False, "gh": True, "claude": True}}
 DOWN = {"up": False, "load": None, "tools": {"node": False, "gh": False, "claude": False}}
@@ -56,11 +56,21 @@ class RunTest(ShopCase):
         self.assertIsInstance(r, subprocess.CompletedProcess)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hi\n", ""))
 
+    def test_dead_link_and_stalled_fetch_give_up_early(self):
+        # Job 1777's clone sat 600 s on a dead link / stalled GitHub fetch: ssh needs keepalives, git a low-speed cutoff.
+        opts = " ".join(shop.SSH_OPTS)
+        self.assertIn("ServerAliveInterval=15", opts)
+        self.assertIn("ServerAliveCountMax=4", opts)
+        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 2)
+        self.assertIn('git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch', shop.CLONE)
+        self.assertIn("git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone", shop.CLONE)
+
     def test_alias_in_argv_and_bad_alias_refused(self):
         self.answer(0, b"hi\n")
         shop.run("echo hi", 7, alias="newmac.local")
         self.assertEqual(self.sp.call_args.args,
                          (["ssh", "newmac.local", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                            'export PATH="$HOME/.local/bin:$PATH"; echo hi'],))
         self.sp.reset_mock()
         for bad in ("-oProxyCommand=x", "user@host", "", "a b", ".hidden", "new mac", "x\n"):
@@ -118,7 +128,7 @@ class UnreachableWorkerTest(ShopCase):
         self.ssh = []
 
         def fake(argv, **kw):
-            self.ssh.append(argv[6])
+            self.ssh.append(argv[-1])
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         self.sp.side_effect = fake
 
@@ -455,14 +465,14 @@ class SetupCase(ShopCase):
                 if isinstance(answer, BaseException):
                     raise answer
                 return subprocess.CompletedProcess(argv, answer[0], answer[1], "")
-            self.assertEqual(argv[:6], ["ssh", self.alias, *ARGV[2:]])
-            self.assertTrue(argv[6].startswith(shop.PATH_PREFIX), argv[6])
-            cmd = argv[6][len(shop.PATH_PREFIX):]
+            self.assertEqual(argv[:len(ARGV)], ["ssh", self.alias, *ARGV[2:]])
+            self.assertTrue(argv[-1].startswith(shop.PATH_PREFIX), argv[-1])
+            cmd = argv[-1][len(shop.PATH_PREFIX):]
             self.calls.append((cmd, kw["timeout"], kw.get("input")))
             for key, rc, out in answers:
                 if key in cmd:
                     if rc == LOCAL:
-                        r = REAL_RUN(["/bin/sh", "-c", argv[6]], input=kw.get("input"), capture_output=True,
+                        r = REAL_RUN(["/bin/sh", "-c", argv[-1]], input=kw.get("input"), capture_output=True,
                                      env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
                         return subprocess.CompletedProcess(argv, r.returncode, r.stdout, r.stderr)
                     if isinstance(rc, BaseException):
@@ -1991,9 +2001,9 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
 CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
-         '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" fetch -q origin && git -C "$d" checkout '
+         '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
          '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
-         '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git clone -- '
+         '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
          'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.TRUST)
 ENDED = ('ps -p 4242 -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/onewitharts/.git/scrum-shop/964-shop-x.log";'
          ' [ -f "$f" ] || exit 0; tail -c 8192 "$f"')
