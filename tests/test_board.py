@@ -15560,6 +15560,21 @@ class TranscriptTokensTest(unittest.TestCase):
                                (5, "subagent", "125-z", "trevskills-scrum"),
                                (6, "subagent", None, None)])
 
+    def test_transcript_tokens_digest_subagent_keeps_no_job(self):
+        wt = self.repo / ".claude" / "worktrees" / "scrum-300-wt"
+        wt.mkdir(parents=True)
+        self.write("p/s1.jsonl", [prompt("<command-name>/trevskills-scrum</command-name>"
+                                         "<command-args>approve 125-z</command-args>"),
+                                  reply(T0, "m", input_tokens=1)])
+        self.write("p/s1/subagents/agent-aa.jsonl", [prompt("DIGEST_DIR=/r/scrum/digests/042"),
+                                                     reply(T0 + 1, "x", input_tokens=2, cwd=str(wt))])
+        self.write("p/s1/subagents/agent-bb.jsonl", [prompt("WEEKLY_DIR=/r/scrum/weekly/9"),
+                                                     reply(T0 + 2, "y", input_tokens=3)])
+        self.write("p/s1/subagents/agent-cc.jsonl", [prompt("JOB_DIR=/r/scrum/jobs/200-own"),
+                                                     reply(T0 + 3, "z", input_tokens=4)])
+        self.assertEqual({r["input_tokens"]: r["job"] for r in self.rows()},
+                         {1: "125-z", 2: None, 3: None, 4: "200-own"})
+
     def test_transcript_tokens_symlinked_project_dir_read_once(self):
         self.write("p/s1.jsonl", [prompt("hi"), reply(T0, "m", input_tokens=1)])
         self.write("p/s1/subagents/agent-aa.jsonl", [reply(T0 + 1, "x", input_tokens=2)])

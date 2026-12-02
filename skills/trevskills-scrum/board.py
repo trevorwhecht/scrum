@@ -6225,9 +6225,12 @@ def transcript_tokens(start, end, projects_dir=None):
         job, skill = first_prompt_tags(first)
         prompt_job = job or None
         rnd = prompt_round(first)
+        digest = False
         if path.parent.name == "subagents":
             pjob, skill = tags.get(path.parent.parent.with_suffix(".jsonl"), (None, None))
-            job = job or pjob
+            # a digest agent is no job's spend: no fallback to its parent session's job or its worktree's job
+            digest = re.search(r"(?<![\w])(?:DIGEST_DIR|WEEKLY_DIR)=", first) is not None
+            job = None if digest else job or pjob
             try:
                 meta = json.loads(path.with_name(path.stem + ".meta.json").read_text())
                 agent = meta["agentType"] if isinstance(meta.get("agentType"), str) else "subagent"
@@ -6239,7 +6242,7 @@ def transcript_tokens(start, end, projects_dir=None):
         for row in rows.values():
             if start <= row["ts"] < end:
                 project, wt = place(row.pop("cwd"))
-                out.append({**row, "project": project, "job": wt or job, "agent": agent, "skill": skill,
+                out.append({**row, "project": project, "job": None if digest else wt or job, "agent": agent, "skill": skill,
                             "round": rnd, "prompt_job": prompt_job, "transcript": str(path)})
     return sorted(out, key=lambda r: r["ts"])
 
