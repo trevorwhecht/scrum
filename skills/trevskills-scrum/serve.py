@@ -1170,8 +1170,8 @@ def abort_job(project, root, job_id, requeue, cascade=False):
 
 def option_command(command):
     """(verb, arg) for a closed-question option's command (board.py ask), or None when it is none of
-    approve/rework/followup/abort/resume/lilguy/apply/datafix/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None) or the shell
-    command."""
+    approve/rework/followup/abort/resume/lilguy/apply/datafix/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None),
+    "migrated" for `approve <id> --migrated` (no migration to run, as the dashboard's ticked box says) or the shell command."""
     if not isinstance(command, str):
         return None
     if command.startswith("shell:"):  # passed on to the resumed session as text; never run here
@@ -1183,6 +1183,8 @@ def option_command(command):
         return None
     if len(words) == 2 and words[0] in ("approve", "resume", "lilguy", "apply", "datafix"):
         return words[0], None
+    if words[:1] == ["approve"] and words[2:] == ["--migrated"]:
+        return "approve", "migrated"
     if len(words) == 3 and words[0] in ("rework", "followup") and board.clean(words[2]):
         return words[0], words[2]
     if len(words) in (2, 3) and words[0] == "abort" and words[2:] in ([], ["--requeue"], ["--cascade"]):
@@ -1260,7 +1262,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         board.cmd_followup(root, job_id, arg)
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
     if verb == "approve":
-        started = approve_job(project, root, job_id)
+        started = approve_job(project, root, job_id, migrated=arg == "migrated")
     elif verb == "rework":
         started = rework_job(project, root, job_id, note if board.clean(note or "") else arg)
     elif verb == "resume":

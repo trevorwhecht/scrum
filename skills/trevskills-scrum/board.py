@@ -8,7 +8,7 @@
                                    clears the pause
   board.py ask <id> "<q>" --a "Label=command" --b "Label=command" [--c ...] --title TITLE [--recommend KEY WHY]  park
                                    the job at needs-human with a closed question (command: approve|resume|abort <id>
-                                   [--requeue|--cascade], rework <id> "<text>", followup <id> "<fix>", shell: <cmd>), log it to questions.log;
+                                   [--requeue|--cascade], approve <id> --migrated, rework <id> "<text>", followup <id> "<fix>", shell: <cmd>), log it to questions.log;
                                    --title (a STOP_TITLES key) is stored as stopTitle; --recommend stores {"key","why"},
                                    the option the agent advises; both are cleared with the question. With [--kind K]
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
@@ -277,7 +277,7 @@ STOP_TITLES = {
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
-ASK_COMMAND_RE = re.compile(r'(?:(?:approve|resume|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
+ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
                             r'|shell: \S.*)'
                             .format(id=ID_RE.pattern[1:-1]))
 LINE_RE = re.compile(r"^(?:VERDICT|STATUS|CHECK|DECISION)?\s*:?\s*([A-Z-]+)\b", re.I)

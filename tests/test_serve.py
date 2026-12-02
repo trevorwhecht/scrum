@@ -1923,6 +1923,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([c.args[2:] for c in m["spawn"].call_args_list],
                          [(job_id, "approve", f"/trevskills-scrum approve {job_id}")])
 
+    def test_answer_dispatch_approve_migrated(self):
+        job_id = self.asked("approve 77 --migrated", "abort 77")
+        code, out, m = self.answer(job_id, {"key": "a"},
+                                   {"key": "a", "label": "Merge, nothing to migrate", "command": "approve 77 --migrated"})
+        self.assertEqual((code, out), (202, {"id": job_id, "action": "answer", "command": "approve"}))
+        self.assertEqual([c.args[2:] for c in m["spawn"].call_args_list],
+                         [(job_id, "approve", f"/trevskills-scrum approve {job_id} — Trevor confirms "
+                                              "/trevskills-migrate has already been run for this job.")])
+
+    def test_option_command_approve_migrated(self):
+        self.assertEqual(self.serve.option_command("approve 012"), ("approve", None))
+        self.assertEqual(self.serve.option_command("approve 012 --migrated"), ("approve", "migrated"))
+        for bad in ("approve 012 --requeue", "approve 012 --migrated x", "resume 012 --migrated", "approve 012 migrated"):
+            with self.subTest(bad):
+                self.assertIsNone(self.serve.option_command(bad))
+
     def test_answer_dispatch_rework(self):
         job_id = self.asked('rework 77 "use the  existing\nhelper"')
         code, out, m = self.answer(job_id, {"key": "a"},

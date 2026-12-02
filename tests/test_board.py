@@ -416,6 +416,16 @@ class BoardTest(unittest.TestCase):
                          ("needs-human", "Ship it?", "Ship it?", want))
         self.assertRegex(job["updatedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
 
+    def test_ask_accepts_approve_migrated_only(self):
+        job_id = board.cmd_new(self.root, "x")
+        out = board.cmd_ask(self.root, job_id, "Nothing to migrate?",
+                            [f"Merge, nothing to migrate=approve {job_id} --migrated", f"Remove=abort {job_id} --cascade"], title="DATABASE_CHANGE")
+        self.assertEqual(out[0], {"key": "a", "label": "Merge, nothing to migrate", "command": f"approve {job_id} --migrated"})
+        for bad in (f"approve {job_id} --requeue", f"approve {job_id} --migrated x", f"resume {job_id} --migrated",
+                    f"approve {job_id} migrated"):
+            with self.subTest(bad):
+                self.assertIsNone(board.ASK_COMMAND_RE.fullmatch(bad))
+
     # --- ask: behind main with a prisma diff ---
     def behind_repo(self, prisma=True, behind=True):
         repo = Path(self.tmp.name) / "wt"
