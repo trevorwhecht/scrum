@@ -5430,6 +5430,8 @@ def tag_runs_on(root, job_id: str) -> str:
     if stored and head in (None, stored):
         return stored
     tag = head
+    if not tag and runs_on_main(root):
+        tag = "main"  # project.md `- Runs on: main`: the shop Mac lacks this project's tools (pnpm, Node 26)
     if not tag and edit_kind((folder / "feature.md").read_text(errors="replace") if (folder / "feature.md").is_file() else ""):
         tag = "main"  # an edit job drives apps on this Mac (Edits, Blender, QuickTime): never sent to a shop worker
     if not tag:
@@ -5451,6 +5453,7 @@ def shop_room_path() -> Path:
 
 
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
+RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
 EDIT_KIND_RE = re.compile(r"^Kind: (edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery)\s*$", re.M)
 OPS_KIND_RE = re.compile(r"^Kind: (ops-data|ops-content)\s*$", re.M)
 
@@ -5548,15 +5551,23 @@ def cmd_ops_kind(root, job_id: str) -> str:
     return tag_kind(root, check_id(job_id)) or "none"
 
 
+def runs_on_main(root) -> bool:
+    """True when root/project.md has the line `- Runs on: main`: every job of the project stays on this Mac."""
+    try:
+        return bool(RUNS_ON_MAIN_RE.search((Path(root) / "project.md").read_text(errors="replace")))
+    except OSError:
+        return False
+
+
 def shop_project_excluded(root) -> bool:
-    """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), or marks a
-    no-git project (no_git: `- Git: none`)."""
+    """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), marks a
+    no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
     return bool(re.search(r"^- Base branch:", profile, re.M) or "docker" in profile.lower()  # docker: as docker_projects reads it
-                or NO_GIT_RE.search(profile))
+                or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
 
 
 def shop_room(root) -> bool:

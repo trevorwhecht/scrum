@@ -92,6 +92,14 @@ class RunsOnTest(unittest.TestCase):
         self.jev(False)
         self.assertEqual(board.tag_runs_on(self.root, "012-c"), "any")
 
+    def test_project_runs_on_main_line_tags_main(self):
+        self.jobs({"id": "015-g", "stage": "spec"}, {"id": "016-h", "stage": "spec", "feature": "Fix it\nRuns on: any\n"})
+        (self.root / "project.md").write_text("# Project\n- Runs on: main\n")
+        self.jev(AssertionError("no Jev call for a Runs on: main project"))
+        self.assertEqual(board.tag_runs_on(self.root, "015-g"), "main")
+        self.assertEqual(self.job("015-g")["runs_on"], "main")
+        self.assertEqual(board.tag_runs_on(self.root, "016-h"), "any", "the header still wins")
+
     def test_edit_kind_runs_on_main(self):
         self.jobs({"id": "013-e", "stage": "spec", "feature": "Cut the reel\nKind: edit-reel\n"},
                   {"id": "014-f", "stage": "spec", "feature": "Cut the reel\nKind: edit-reel\nRuns on: any\n"})
@@ -226,7 +234,7 @@ class RunsOnTest(unittest.TestCase):
 
     def test_shop_room_false_for_docker_and_base_branch(self):
         self.room()
-        for profile in ("# Project\n- Base branch: dev\n", "# Project\n- E2E: DOCKER compose up\n",
+        for profile in ("# Project\n- Base branch: dev\n", "# Project\n- Runs on: main\n", "# Project\n- E2E: DOCKER compose up\n",
                         "# Project\n- Notes: runs in a docker container\n"):
             with self.subTest(profile):
                 (self.root / "project.md").write_text(profile)
