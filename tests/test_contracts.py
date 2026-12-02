@@ -1106,7 +1106,7 @@ class ContractTest(unittest.TestCase):
             bash = next(l for l in text.splitlines() if "Bash is read-only, with one exception" in l)
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
-            self.assertLessEqual(len(path.read_text()), 22800, path.name)
+            self.assertLessEqual(len(path.read_text()), 23200, path.name)  # +Same UI elsewhere spec-writer, job 1775
         self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 30000, "newjob.md")  # +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_check_gate_dev_migrate(self):
@@ -1350,6 +1350,13 @@ class ContractTest(unittest.TestCase):
         self.assertIn("any ` {p:N}` priority marker", writer)
         self.assertIn("any ` {by:…}` source marker", writer)
         self.assertIn("Keep a leading `Critical: ` from the follow-up bullet", writer)
+
+    def test_spec_writer_finds_same_ui_elsewhere(self):
+        writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        bullet = next(l for l in writer.splitlines() if l.startswith("- **Same UI elsewhere.**"))
+        for phrase in ("visible heading text", "every other component that renders it", "one shared component",
+                       "never a second copy", "an Out line naming its file"):
+            self.assertIn(phrase, bullet, phrase)
 
     def test_skill_documents_resume_and_watchdog(self):
         text = skill_text()
