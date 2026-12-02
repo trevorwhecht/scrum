@@ -13943,10 +13943,13 @@ class WeeklyTest(unittest.TestCase):
         job = self.board.read_board(self.scrum)["jobs"][0]
         self.assertEqual((job["title"], job["stage"], job["stopTitle"]), ("Weekly digest 001 p1: CLAUDE.md", "needs-human", "DIGEST"))
         self.assertEqual(job["reason"], "Weekly digest 001 p1 proposes an edit to CLAUDE in reg. The reason and the exact edit are in "
-                                        "the stop.md tab. Build it runs it as a normal job, Skip it drops it.")
+                                        "the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.")
         self.assertFalse(self.board.unreadable_question(job["reason"]))
-        self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
-                         [("Build it", "resume 001-weekly-digest-001-p1-claude-md"), ("Skip it", "abort 001-weekly-digest-001-p1-claude-md")])
+        cmds = [(o["label"], o["command"]) for o in job["options"]]
+        self.assertEqual(cmds, [("Build it", "resume 001-weekly-digest-001-p1-claude-md"),
+                                ("Add to backlog", 'followup 001-weekly-digest-001-p1-claude-md "Weekly digest 001 p1: CLAUDE.md: Seen in \'reg\' and `other` (p1)."'),
+                                ("Skip it", "abort 001-weekly-digest-001-p1-claude-md")])
+        self.assertFalse(self.board.resume_abort_only([c for _, c in cmds]))
         jd = self.scrum / "jobs" / "001-weekly-digest-001-p1-claude-md"
         stop = (jd / "stop.md").read_text()
         self.assertIn("- Why: Seen in \"reg\" and `other` (p1).", stop)
