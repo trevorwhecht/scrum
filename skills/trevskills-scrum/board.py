@@ -965,6 +965,7 @@ def cmd_next(root, index=None, shop=None):
         capped = index is None and shop is None and heavy_cap_reason(root)  # job 1314: heavy lines wait for the shop Mac
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
+                         and auto_claim_ok(root, i["text"])
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
@@ -5463,6 +5464,16 @@ def no_git(root) -> bool:
         return False
 
 
+KNOWLEDGE_ITEM_RE = re.compile(r"Kind: knowledge(?:[.\s]|$)")
+
+
+def auto_claim_ok(root, text: str) -> bool:
+    """True when an automatic claim (cmd_next with no index, cmd_runall_start, serve.claimable_count) may take the backlog
+    item `text` (job 1750): always in a project with git; in a `- Git: none` project only an item whose text starts with
+    `Kind: knowledge` (then `.`, a space or the end), since edit work there starts only when Trevor says go."""
+    return not no_git(root) or bool(KNOWLEDGE_ITEM_RE.match((text or "").lstrip()))
+
+
 def edit_kind(text: str) -> str | None:
     """The kind on the first `Kind: edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery` line of a feature.md text, else
     None (job 1362). A job with a kind runs lane=edit (lanes/edit.md)."""
@@ -6902,7 +6913,7 @@ def cmd_runall_start(root, match=None):
         lines, items = read_backlog(root)
         waits = {i["index"]: waiting_on(i, items, board) for i in items if not i["done"]}  # once: after refs read other boards
         held = {i["index"] for i in items if not i["done"]  # indexes of open items left open
-                and (i["setup"] or origin_open(i, board) or any(w not in i["needs"] for w in waits[i["index"]])
+                and (i["setup"] or not auto_claim_ok(root, i["text"]) or origin_open(i, board) or any(w not in i["needs"] for w in waits[i["index"]])
                      or match is not None and not match_words(i["text"], match))}
         while True:
             more = {i["index"] for i in items if not i["done"] and i["index"] not in held
