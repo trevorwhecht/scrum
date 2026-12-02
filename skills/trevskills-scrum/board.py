@@ -10912,8 +10912,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
     whose job_lane is not lilguy runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
-    reason, or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it
-    and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
+    reason, or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
+    note_queue_gate names it (heavy_cap or hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
     if not SPAWN_ID_RE.fullmatch(job_id):
         raise SystemExit(f"bad spawn id {job_id!r}")
@@ -10934,8 +10934,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
             and (why := hand_hold(root) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
-        raise HeldStart(f"job {job_id} queued, not started on this Mac: {why}; the shop Mac takes it when a worker has "
-                        "room, else it starts here once this Mac's guard clears")
+        why = (f"job {job_id} queued, not started on this Mac: {why}; the shop Mac takes it when a worker has "
+               "room, else it starts here once this Mac's guard clears")
+        note_queue_gate(root, job_id, "heavy_cap" if "heavy_cap(" in why else "hot_mac", reason=why)  # job 1780
+        raise HeldStart(why)
     if account is None:
         recorded = job.get("account")
         if recorded and str(job.get("reset") or "").isdigit() and time.time() >= int(job["reset"]):

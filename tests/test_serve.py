@@ -19152,6 +19152,7 @@ class MachineHoldTest(unittest.TestCase):
     def test_hand_queue_tick_records_machine_hold(self):
         # board.hand_queued takes only a `start` launch, so the hand pass's job is a hand-queued start
         self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        (self.root / "jobs" / "001-hand").mkdir()
         with mock.patch.object(self.serve, "spawn", return_value="log") as spawn, \
                 mock.patch.object(self.serve.board, "machine_ok", return_value=self.CPU):
             self.serve.RESUME_ROOM = 3
@@ -19162,6 +19163,10 @@ class MachineHoldTest(unittest.TestCase):
         self.assertEqual(job["machine_hold"], "CPU load 340% of 8 cores (> 300%)")
         self.assertEqual(job["play_queued"], "2026-11-24T22:50:00+00:00")
         self.assertEqual(job["queued_launch"]["action"], "start")
+        folder = self.root / "jobs" / "001-hand"
+        self.assertEqual((folder / "queue-gates.txt").read_text(), "cpu_load\n", "job 1780: the Queue gate is named")
+        self.assertEqual(json.loads((folder / "current-gates.json").read_text())["cpu_load"]["text"],
+                         "CPU load 340% of 8 cores (> 300%)")
 
     def test_hand_queue_tick_free_disk_skip_writes_none(self):
         self.put(self.queued("001-hand", "start", "spec", started_by="hand"))

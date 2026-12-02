@@ -413,7 +413,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     `nice` (the UI sweep's UI_SWEEP_NICE) goes to board.spawn only when given; every other session keeps SESSION_NICE.
     A board job whose session is still alive (board.spawn's LiveSession, job 1275) starts nothing: one stderr line, its
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
-    queued (marked manual for a click), notes the hot_mac gate, prints one `spawn held` line and returns None.
+    queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
+    hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675)."""
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
@@ -459,8 +460,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     refused_live = e
                 except (board.HeldStart, board.HardStop) as e:  # job 1312: a hot Mac queued this start for the shop Mac
                     proc, held = None, e  # a HardStop stays queued the same way, so it starts once the stop lifts
-                    board.note_queue_gate(root, job_id, "hard_stop" if isinstance(e, board.HardStop)
-                                    else "heavy_cap" if "heavy_cap(" in str(e) else "hot_mac", reason=str(e))
+                    if isinstance(e, board.HardStop):  # job 1780: board.spawn notes a HeldStart's gate itself
+                        board.note_queue_gate(root, job_id, "hard_stop", reason=str(e))
         if refused_live:  # not started and not queued: play_queue_tick would retry it every tick
             print(f"spawn refused: {project}/{job_id} {action}: {refused_live}", file=sys.stderr, flush=True)
             unqueue(root, job)
@@ -910,7 +911,7 @@ def hand_queue_tick() -> set[str]:
     registered project's hand-queued starts (board.hand_queued), oldest play_queued first across projects (ties: project,
     then id), each through launch_queued on the tick's resume budget. Before each, board.machine_ok(root): a refusal
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
-    (note_machine_hold, job 1540) and ends the pass, a free-disk refusal skips that job; a "stop" from
+    (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
     ("started"), waits on spawn's gate ("waits") or was left queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
@@ -934,6 +935,7 @@ def hand_queue_tick() -> set[str]:
             if RESUME_ROOM is not None:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
             note_machine_hold(root, job_id, refused)
+            board.note_queue_gate(root, job_id, held_gate(refused), reason=refused)  # job 1780: timing.md's Queue gate
             break
         result = launch_queued(project, root, job, jobs)
         if result in ("started", "waits", "stop"):
