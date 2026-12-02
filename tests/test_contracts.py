@@ -5192,6 +5192,19 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ('data-do="setup-done"', 'op: "setup-done"', "waiting on you:", 'class="setup-list"', "Setup done?"):
             self.assertIn(phrase, text, phrase)
 
+    # --- job 1777: Merge's Migrate note covers a prod that is already migrated ---
+    def test_merge_migrate_baseline_line(self):
+        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "merge.md").read_text()
+        migrate = self.section(text, "## Migrate (Merge's schema guard)", "## Dev migrate (Check gate)")
+        lines = [l for l in migrate.splitlines() if "baseline" in l.lower()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(migrate.lower().count("baseline"), 1)
+        line = lines[0]
+        for phrase in ("prod migrated before Merge", "never stop",
+                       "never run `prisma migrate deploy` or `db push` again",
+                       "still writes `migrated.md`"):
+            self.assertIn(phrase, line)
+
     # --- job 832: Dev migrate never writes the prod marker ---
     def test_dev_migrate_never_writes_migrated_md(self):
         text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "merge.md").read_text()
