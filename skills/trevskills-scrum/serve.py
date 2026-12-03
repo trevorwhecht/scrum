@@ -3024,8 +3024,8 @@ SHOP_SETUP_AT = {}
 SHOP_SLOW_TICK = 5  # seconds: a dispatching shop_tick pass longer than this prints its `steps` line
 # worker alias -> the first check shop_worker failed it on (job 1611); shop_tick's shop_unready gate reason text
 SHOP_WHY = {}
-# job 1794: held around each shop_worker reading (it refills SHOP_WHY) and write_shop_room's file write, which the
-# watchdog thread and shop_tick_bg's thread both make
+# job 1794: held only around write_shop_room's file write, which the watchdog thread and shop_tick_bg's thread both make;
+# never around a shop_worker reading, whose ssh probes can wait (job 1801)
 SHOP_WORKER_LOCK = threading.Lock()
 SHOP_ENDED = "requeue: shop session ended without a PR"
 SHOP_UNREADY_S = 3600  # shop_unready_tick: a worker not ready this long texts once (job 1618)
@@ -3102,7 +3102,7 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
     return alert_dispatch(path, now, f"shop {alias} {part}", text, alias, send, background)
 
 
-def shop_worker():
+def shop_worker(why=None):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
     SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer than its max
@@ -3111,12 +3111,13 @@ def shop_worker():
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all. While soft cool down is at its cap
     (board.soft_cap_reason) it yields nothing: the shop Macs take no new work, their started jobs finish.
-    SHOP_WHY[alias] records each worker's first failed check as text (job 1611); a worker that passes has none. Its
-    callers (shop_tick, write_shop_room) hold SHOP_WORKER_LOCK while they read it (job 1794)."""
+    `why` (default SHOP_WHY, shop_tick's own) records each worker's first failed check as text (job 1611); a worker that
+    passes has none. write_shop_room passes its own dict, so its reading shares nothing with shop_tick's (job 1801)."""
     now = time.time()
-    SHOP_WHY.clear()
+    why = SHOP_WHY if why is None else why
+    why.clear()
     if cap := board.soft_cap_reason():
-        SHOP_WHY.update({w.alias: cap for w in shop.workers()})
+        why.update({w.alias: cap for w in shop.workers()})
         return
     with SHOP_STATS_LOCK:
         low = {e["name"] for e in SHOP_STATS["value"]
@@ -3124,11 +3125,11 @@ def shop_worker():
     workers = []
     for w in shop.workers():
         if now < SHOP_RETRY_AT.get(w.alias, 0):
-            SHOP_WHY[w.alias] = f"backoff {int(SHOP_RETRY_AT[w.alias] - now)}s after a failed step"
+            why[w.alias] = f"backoff {int(SHOP_RETRY_AT[w.alias] - now)}s after a failed step"
         elif board.cooling_down(w.alias):
-            SHOP_WHY[w.alias] = "cooled down"
+            why[w.alias] = "cooled down"
         elif w.alias in low:
-            SHOP_WHY[w.alias] = f"low disk (under {board.MIN_FREE_DISK_GB} GB free)"
+            why[w.alias] = f"low disk (under {board.MIN_FREE_DISK_GB} GB free)"
         else:
             workers.append(w)
     if not workers:
@@ -3136,10 +3137,10 @@ def shop_worker():
     on = board.shop_jobs_by_worker()  # each worker's shop jobs, every board
     for w in workers:
         if on[w.alias] >= w.max:
-            SHOP_WHY[w.alias] = f"at max {w.max} shop jobs"
+            why[w.alias] = f"at max {w.max} shop jobs"
             continue
         if not (ready := shop.ready(alias=w.alias))["ready"]:
-            SHOP_WHY[w.alias] = part = shop_unready_part(ready)
+            why[w.alias] = part = shop_unready_part(ready)
             try:
                 shop_unready_tick(w.alias, part, now)
             except (Exception, SystemExit) as e:
@@ -3152,10 +3153,10 @@ def shop_worker():
                         if (name := board.pick_account(time.time(), n_live, prefer=pref)[0]) in w.accounts
                         and ready["accounts"].get(name)), None)
         if account:
-            SHOP_WHY.pop(w.alias, None)
+            why.pop(w.alias, None)
             yield w, account
         else:
-            SHOP_WHY[w.alias] = "no ready account"
+            why[w.alias] = "no ready account"
 
 
 def shop_full():
@@ -3170,15 +3171,15 @@ def write_shop_room():
     worker, so cmd_ready knows without ssh whether a worker has room (shop.ready's cache answers; board.shop_room reads
     it). A bad board.json hides its shop jobs, so it writes no workers (cmd_ready claims here) and prints nothing: the
     watchdog's per-project loop reports that board. Temp file, then os.replace. The watchdog thread and shop_tick_bg's
-    thread both call it, so the reading and the write run under SHOP_WORKER_LOCK (job 1794): one writer at a time, and
-    the last reading taken is the one left in the file. Under unittest it writes only with SCRUM_REGISTRY set."""
+    thread both call it, so the write runs under SHOP_WORKER_LOCK (job 1794): one writer at a time. The reading takes no
+    lock, so the watchdog thread never waits on a shop_worker ssh probe the shop thread is making (job 1801). Under unittest it writes only with SCRUM_REGISTRY set."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
         return
+    try:
+        workers = [w.alias for w, _ in shop_worker({})]
+    except SystemExit:  # board.read_board on a bad board.json
+        workers = []
     with SHOP_WORKER_LOCK:
-        try:
-            workers = [w.alias for w, _ in shop_worker()]
-        except SystemExit:  # board.read_board on a bad board.json
-            workers = []
         path = board.shop_room_path()
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps({"at": time.time(), "workers": workers}))
@@ -3334,9 +3335,8 @@ def shop_tick(project, repo, root) -> bool:
         pool = kept
         if not pool:
             return False
-    with SHOP_WORKER_LOCK:  # job 1794: write_shop_room's reading on the watchdog thread refills SHOP_WHY too
-        w, account = next(shop_worker(), (None, None))  # the first with room, ready and an account
-        why = dict(SHOP_WHY)
+    w, account = next(shop_worker(), (None, None))  # the first with room, ready and an account
+    why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         maxed = shop_full() if pool else []
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
