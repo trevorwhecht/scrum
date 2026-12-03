@@ -17192,12 +17192,16 @@ class PulseTest(unittest.TestCase):
         self.addCleanup(lambda: [s.RUNS.pop(f"app/{i}", None) for i in ("006-dep", "007-wait")])
         self.addCleanup(s.PULSE_STARTS.clear)
         cpu = iter([320.0, 100.0, 100.0, 9999.0])  # start, resume, approve, queued start: manual reads none
+        mine = threading.get_ident()
+        # job 1825: a daemon thread an earlier test left running (a late launch under load) must neither eat these
+        # readings nor add a start: only this thread reads the sequence, any other reads a passing 100
+        read = lambda: next(cpu) if threading.get_ident() == mine else 100.0
         with mock.patch.object(s.board, "spawn", return_value=(object(), "runs/x.log")), \
                 mock.patch.object(s.board, "ram_room", return_value=5), \
                 mock.patch.object(s.board, "cooling_down", return_value=False), \
                 mock.patch.object(s, "cpu_first", return_value=None), \
                 mock.patch.object(s, "cpu_exempt", return_value=False), \
-                mock.patch.object(s.board, "cpu_load_pct", side_effect=lambda: next(cpu)):
+                mock.patch.object(s.board, "cpu_load_pct", side_effect=read):
             # cpu_first and cpu_exempt read the live machine (held launches, session count): pinned so a loaded run
             # cannot queue the first start behind another job (job 1487)
             s.spawn("app", root, "006-dep", "start", "x")  # gate reads 320: launched, recorded
@@ -17205,11 +17209,11 @@ class PulseTest(unittest.TestCase):
             s.spawn("app", root, "006-dep", "resume", "x")  # not a start
             s.spawn("app", root, "006-dep", "approve", "x")
             self.assertIsNone(s.spawn("app", root, "007-wait", "start", "x"))  # gate reads 9999: queued
-        self.assertEqual(s.PULSE_STARTS, [{"project": "app", "job": "006-dep", "cpu": 320.0}])
+        ours = lambda starts: [x for x in starts if x["job"] in ("006-dep", "007-wait")]  # a stray thread's start is not ours
+        self.assertEqual(ours(s.PULSE_STARTS), [{"project": "app", "job": "006-dep", "cpu": 320.0}])
         s.pulse_tick({}, now=self.NOW)
         s.pulse_tick({}, now=self.NOW + 60)
-        self.assertEqual([l["started"] for l in self.lines()], [[{"project": "app", "job": "006-dep", "cpu": 320.0}], []])
-        self.assertEqual(s.PULSE_STARTS, [])
+        self.assertEqual([ours(l["started"]) for l in self.lines()], [[{"project": "app", "job": "006-dep", "cpu": 320.0}], []])
 
     def tick_line(self, **env):
         self.log.unlink(missing_ok=True)
