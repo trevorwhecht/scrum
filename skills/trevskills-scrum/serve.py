@@ -1227,6 +1227,17 @@ def datafix_text(root, job_id):
     return " ".join(m.group(1).split()) if m else None
 
 
+def note_terminal_open(root, job_id):
+    """Append `<epoch>` to jobs/<id>/terminal-opens.txt for a Terminal window just opened for the job (answer_job's
+    lilguy pick: terminal_batch_tick and Trevor's click); board._timing_row counts each open to the job's next run log
+    as Human wait, not Queue (job 1823)."""
+    try:
+        with (Path(root) / "jobs" / job_id / "terminal-opens.txt").open("a", encoding="utf-8") as f:
+            f.write(f"{int(time.time())}\n")
+    except OSError:
+        pass  # timing.md only: an open never fails on its note
+
+
 def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
@@ -1264,8 +1275,11 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 409, {"error": f"unknown option command: {picked.get('command')}"}
     verb, arg = parsed
     if verb == "lilguy":  # Trevor approves each .claude/ edit in the window; a failed launch leaves the question open
-        return run_terminal([(osa_job_window(root.parent, job_id, "env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, CLAUDE,
-                                             f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window), "Opened in a Terminal window.")])
+        out = run_terminal([(osa_job_window(root.parent, job_id, "env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, CLAUDE,
+                                            f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window), "Opened in a Terminal window.")])
+        if out and out[0] == 200:
+            note_terminal_open(root, job_id)
+        return out
     if verb == "abort":
         return abort_job(project, root, job_id, arg == "requeue", cascade=arg == "cascade")
     if verb == "followup":  # files the fix on the backlog and marks the job done; no session

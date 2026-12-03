@@ -2040,6 +2040,23 @@ class ServeTest(unittest.TestCase):
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
 
+    def test_answer_lilguy_appends_terminal_open(self):
+        # Job 1823: each window opened appends its epoch, which board._timing_row counts as Human wait, not Queue.
+        job_id = self.asked("lilguy 77", "abort 77 --cascade")
+        opens = self.root / "jobs" / job_id / "terminal-opens.txt"
+        with mock.patch.object(self.serve, "run_terminal", return_value=(500, {"error": "couldn't open the terminal"})):
+            self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+        self.assertFalse(opens.exists(), "a failed open stamps nothing")
+        before = int(time.time())
+        with mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "Opened in a Terminal window."})):
+            for _ in range(2):
+                self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+        lines = opens.read_text().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        for line in lines:
+            self.assertRegex(line, r"^\d+$")
+            self.assertTrue(before <= int(line) <= int(time.time()), line)
+
     def test_option_command_datafix(self):
         self.assertEqual(self.serve.option_command("datafix 012"), ("datafix", None))
         self.assertIsNone(self.serve.option_command("datafix 012 x"))
@@ -2128,6 +2145,17 @@ class ServeTest(unittest.TestCase):
             self.batch_tick(job_id)
         self.assertEqual(len(seen), 1, "a second tick opens no second window")
         self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
+
+    def test_terminal_batch_tick_appends_terminal_open(self):
+        job_id = self.batch_job()
+        opens = self.root / "jobs" / job_id / "terminal-opens.txt"
+        before = int(time.time())
+        with mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "Opened"})):
+            self.batch_tick(job_id)
+            self.batch_tick(job_id)  # already opened: no second window, no second line
+        lines = opens.read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(before <= int(lines[0]) <= int(time.time()), lines)
 
     def test_terminal_batch_tick_retries_after_failed_open(self):
         job_id = self.batch_job()
