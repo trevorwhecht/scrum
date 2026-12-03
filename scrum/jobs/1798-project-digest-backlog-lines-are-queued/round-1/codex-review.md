@@ -1,0 +1,1 @@
+The routing change avoids treating project dashboard paths as pipeline references, and the JSON helper refactors preserve existing behavior. No actionable regressions were identified. Tests were inspected but not run, as instructed.

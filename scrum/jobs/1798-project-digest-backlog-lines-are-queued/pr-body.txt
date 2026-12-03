@@ -1,0 +1,8 @@
+- `PIPELINE_LINE_RE` matches only `board.py`, `serve.py`, `dashboard.html` or `skills/trevskills-scrum/`, so project digest lines naming a `dashboard` path stay on the project board.
+- `e2e_full_record`/`ui_sweep_record` and `write_e2e_full`/`write_ui_sweep` reuse `load_json` and `board._write_json`.
+- New test for a `src/app/admin/dashboard/...` line; routing test line now names `skills/trevskills-scrum/dashboard.html`.
+
+Scrum lane: fast
+Fast lane: check gate + code review. Spec and review: scrum/jobs/1798-project-digest-backlog-lines-are-queued/
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
