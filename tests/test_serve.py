@@ -7793,10 +7793,20 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.board.backlog_items(self.scrum), [])
         self.assertEqual(self.statuses(), ["applied"])
         self.assertEqual([e["id"] for e in out["applied"]], ["b1"])
-        self.digest([self.bl("b2", backlog="Dashboard row clips")])
+        self.digest([self.bl("b2", backlog="Dashboard row clips in skills/trevskills-scrum/dashboard.html")])
         with mock.patch.object(self.serve, "research_home", return_value=("reg", self.scrum)):
             self.serve.digest_auto(self.scrum, "001")
-        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], ["Dashboard row clips"])
+        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], ["Dashboard row clips in skills/trevskills-scrum/dashboard.html"])
+
+    def test_digest_auto_project_dashboard_path_line_stays_on_project_board(self):
+        home = self.scrum.parent / "home-scrum"
+        home.mkdir()
+        line = "Fix src/app/admin/dashboard/views/orders/OrdersView-helpers.ts row clips"
+        self.digest([self.bl("b1", backlog=line)])
+        with mock.patch.object(self.serve, "research_home", return_value=("home", home)):
+            self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], [line])
+        self.assertEqual(self.board.backlog_items(home), [])
 
     def test_digest_auto_pipeline_backlog_proposal_stays_when_no_research_home(self):
         self.digest([self.bl("b1", backlog="Fix board.py lock")])
