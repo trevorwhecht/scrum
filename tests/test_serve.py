@@ -11355,6 +11355,15 @@ class WatchdogIdleParentTest(unittest.TestCase):
                          "no longer needed. Fix: click Pause to hold it again.")
         self.assertEqual((self.job("011-new")["paused"], self.job("011-new")["reason"]), (True, self.PAUSED))
 
+    def test_auto_play_sorts_bad_updated_at_last(self):
+        self.queue_board({"id": "010-bad", "stage": "build", "paused": True, "reason": self.PAUSED,
+                          "updatedAt": "not a date"},
+                         {"id": "011-new", "stage": "build", "paused": True, "reason": self.PAUSED,
+                          "updatedAt": "2026-10-25T10:00:00+00:00"})
+        with self.ps_file(""):
+            spawn, _, _ = self.tick()
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], ["011-new"])
+
     def test_auto_play_stamps_auto_played(self):
         self.two_paused()
         with self.ps_file(""):
