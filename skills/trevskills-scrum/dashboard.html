@@ -2424,6 +2424,7 @@ $("closedChats")?.addEventListener("click", async e => {
     await post(`api/closed-chats/${b.dataset.act}`, {session: card.dataset.session});
     closedErr = "";
   } catch (err) { closedErr = err.status === 404 ? "That chat is already gone." : err.message; }
+  finally { b.disabled = false; }
   renderClosedChats(await getJson("api/closed-chats", []));
 });
 async function loadRouting() {
