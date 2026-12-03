@@ -55,6 +55,8 @@ main{display:grid;gap:12px;padding:0 16px 16px;overflow-x:auto}
 .col.human h2{color:var(--human)}
 .card{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
+#closedChats{padding:0 16px 12px}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0 0 8px}
+#closedChats .card{cursor:default;overflow-wrap:anywhere}#closedChats .card p{margin:4px 0}#closedChats .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#closedChats .acts .btn{min-height:44px;min-width:44px}
 .card:hover,.card:focus-visible{border-color:var(--accent);outline:none}
 .card.human{border:2px solid var(--human);box-shadow:0 0 0 3px color-mix(in srgb,var(--human) 15%,transparent)}
 .card.human.approve{--muted:color-mix(in srgb,var(--ink) 75%,var(--card));--line:color-mix(in srgb,var(--pass) 40%,var(--card));border-color:var(--pass);background:color-mix(in srgb,var(--pass) 18%,var(--card));box-shadow:0 0 0 4px color-mix(in srgb,var(--pass) 35%,transparent)}
@@ -290,6 +292,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div></header>
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
+<section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. Resume opens the chat again in a new Terminal window (claude --resume) and removes it; Dismiss removes it and lists it in continue-done.txt so /trevskills-open-chats skips it."></section>
 <main id="board"><p class="empty">Loading…</p></main>
 <dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="actions"></div><article id="doc"></article></dialog>
 <dialog id="backlog" aria-label="Backlog">
@@ -1010,6 +1013,7 @@ function renderClaimHold(boards, names = []) {
 async function poll() {
   // One api/machine request in flight per tab (kept on poll itself so the function stays self-contained): a slow server never gets a new one stacked every 2 s.
   (poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); renderCooldown(m); });  // not awaited: memory_pressure never delays the board
+  getJson("api/closed-chats", []).then(renderClosedChats);  // not awaited, like api/machine
   missed = 0;
   try {
     const res = await timed("api/projects", {cache: "no-store"});
@@ -2391,6 +2395,37 @@ function renderAiUsage(m) {
   el.hidden = !html;
   if (html !== aiHtml) { aiHtml = html; el.innerHTML = html; }
 }
+// Closed chats (serve.py /api/closed-chats): the header block spans every project. Re-rendered only when its markup
+// changed, so a focused button keeps focus; the buttons act through one delegated click, and a failed click shows its error.
+let closedHtml = "", closedErr = "";
+function closedChatsHtml(list) {
+  if (!list.length) return "";
+  const cards = list.map(c => `<div class="card human" data-session="${esc(c.session)}"><p><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())}</p>
+<p>${esc(c.first)}</p><p class="meta">${esc(c.end)}</p>
+<div class="acts"><button class="btn primary" type="button" data-act="resume">Resume</button><button class="btn" type="button" data-act="dismiss">Dismiss</button></div></div>`).join("");
+  return `<h2 id="closedChatsTitle">Closed chats · ${list.length}</h2>${closedErr ? `<p class="error" role="alert">${esc(closedErr)}</p>` : ""}${cards}`;
+}
+function renderClosedChats(list) {
+  const el = $("closedChats");
+  if (!el) return;
+  const html = closedChatsHtml(Array.isArray(list) ? list : []);
+  el.hidden = !html;
+  if (html === closedHtml) return;
+  const a = document.activeElement, key = a?.closest?.("[data-session]")?.dataset.session, act = a?.dataset?.act;
+  closedHtml = html;
+  el.innerHTML = html;
+  if (key && act) [...el.querySelectorAll("[data-session]")].find(c => c.dataset.session === key)?.querySelector(`[data-act="${act}"]`)?.focus({preventScroll: true});
+}
+$("closedChats")?.addEventListener("click", async e => {
+  const b = e.target.closest?.("[data-act]"), card = b?.closest("[data-session]");
+  if (!b || !card || b.disabled) return;
+  b.disabled = true;
+  try {
+    await post(`api/closed-chats/${b.dataset.act}`, {session: card.dataset.session});
+    closedErr = "";
+  } catch (err) { closedErr = err.status === 404 ? "That chat is already gone." : err.message; }
+  renderClosedChats(await getJson("api/closed-chats", []));
+});
 async function loadRouting() {
   const s = await getJson("api/routing-status", null);
   usage = s || null;
