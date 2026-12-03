@@ -19,6 +19,7 @@ MERGED = [  # (why, job id, PR number, PR title, PR head ref)
 class MergedShopPrSpellingTest(unittest.TestCase):
     setUp, week, project, job, cloud = (base.ShopTickTest.setUp, base.ShopTickTest.week, base.ShopTickTest.project,
                                         base.ShopTickTest.job, base.ShopTickTest.cloud)
+    join_shop_ticks = base.ShopTickTest.join_shop_ticks  # setUp calls it (job 1794)
 
     def test_merged_pr_beats_shop_ended_whatever_its_spelling(self):
         for why, job_id, number, title, head in MERGED:
