@@ -11892,6 +11892,10 @@ class RouteCheckTest(unittest.TestCase):
         self.commit({"prisma/migrations/1/migration.sql": "select 1;\n"})
         self.assertEqual(self.route()["promote"], "schema path prisma/migrations/1/migration.sql")
 
+    def test_route_check_sql_outside_prisma_stays_fast(self):
+        self.assertIsNone(self.promote({"scripts/spikes/catalog/schema.sql": "GRANT SELECT ON t TO app;\n"}))
+        self.assertIsNone(board.SCHEMA_RE.search("scripts/spikes/catalog/schema.sql"))
+
     def test_route_check_promotes_on_env_file(self):
         self.assertEqual(self.promote({".env.example": "A=1\n"}), "env file .env.example")
 
