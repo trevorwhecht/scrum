@@ -7793,10 +7793,20 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.board.backlog_items(self.scrum), [])
         self.assertEqual(self.statuses(), ["applied"])
         self.assertEqual([e["id"] for e in out["applied"]], ["b1"])
-        self.digest([self.bl("b2", backlog="Dashboard row clips")])
+        self.digest([self.bl("b2", backlog="Dashboard row clips in skills/trevskills-scrum/dashboard.html")])
         with mock.patch.object(self.serve, "research_home", return_value=("reg", self.scrum)):
             self.serve.digest_auto(self.scrum, "001")
-        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], ["Dashboard row clips"])
+        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], ["Dashboard row clips in skills/trevskills-scrum/dashboard.html"])
+
+    def test_digest_auto_project_dashboard_path_line_stays_on_project_board(self):
+        home = self.scrum.parent / "home-scrum"
+        home.mkdir()
+        line = "Fix src/app/admin/dashboard/views/orders/OrdersView-helpers.ts row clips"
+        self.digest([self.bl("b1", backlog=line)])
+        with mock.patch.object(self.serve, "research_home", return_value=("home", home)):
+            self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([i["text"] for i in self.board.backlog_items(self.scrum)], [line])
+        self.assertEqual(self.board.backlog_items(home), [])
 
     def test_digest_auto_pipeline_backlog_proposal_stays_when_no_research_home(self):
         self.digest([self.bl("b1", backlog="Fix board.py lock")])
@@ -14379,6 +14389,14 @@ class IdleCleanupTest(unittest.TestCase):
                          [("orphan", "a", ["445-ui"], [p]) for p in got])
         self.assertEqual(lines[0]["stage"], "done")
         self.assertIn("scrum-445-ui-prof", lines[0]["command"])
+
+    def test_stop_orphans_cwd_of_live_job_spares_command_match(self):
+        """Job 1796: a command naming a finished job's path is spared when its cwd is a live job's worktree."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": "1-old", "stage": "done"}, {"id": "2-live", "stage": "build"}]}
+        procs = [(41, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/x"), (42, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/y")]
+        got, _ = self.reap({"a": a}, jobs, procs, cwds={41: f"{a}/.claude/worktrees/scrum-2-live/sub"})
+        self.assertEqual(got, [42])
 
     def test_stop_orphans_busy_project_waits_for_grace(self):
         """Job 1793: a busy project's finished job is reaped only once LEFTOVER_GRACE_MIN has passed."""
