@@ -4427,24 +4427,57 @@ def stop_tree(pid: int, procs: list[tuple[int, int, float, str]]) -> tuple[list[
 
 
 def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
-                 procs: list[tuple[int, int, str]]) -> list[int]:
-    """SIGTERM each orphan (ppid 1, launchd adopted it) whose command line names <repo>/.claude/worktrees/scrum-<id>
-    of a done or aborted job of a project in idle, the path ending there or at a `/` or any character a job id never
-    holds (so scrum-12 never matches job 1). Never serve.py itself. One pulse.log line per kill. Returns the pids."""
-    paths = {}
-    for name, repo in idle.items():
+                 procs: list[tuple[int, int, str]], busy: dict[str, Path] | None = None) -> list[int]:
+    """SIGTERM each orphan (ppid 1, launchd adopted it) of a done or aborted job whose command line, else its cwd
+    (proc_cwds, one lsof call for the ppid 1 rest), names <repo>/.claude/worktrees/scrum-<id>, scrum/jobs/<id> or
+    /tmp/scrum-<id> (also under /private; a scratch dir /tmp/scrum-<id>-<name> matches). A worktree or job dir path ends
+    at a `/` or any character a job id never holds (so scrum-12 never matches job 1); a /tmp path may go on with `-<name>`.
+    Projects in idle reap every finished job; projects in busy (running other jobs) only jobs unchanged for
+    LEFTOVER_GRACE_MIN (board.stalled_since). A process that also names an unfinished job is spared. Never serve.py
+    itself. One pulse.log line and one board.log_waste "orphan" line per kill. Returns the pids."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=LEFTOVER_GRACE_MIN)
+    owners = [(n, r, False) for n, r in idle.items()] + [(n, r, True) for n, r in (busy or {}).items() if n not in idle]
+    strict, scratch, live = {}, {}, []  # key -> (project, job); strict ends at a non-id character, scratch may take -<name>
+    for name, repo, graced in owners:
         for job in jobs_by_project.get(name) or []:
-            if isinstance(job, dict) and job.get("stage") in ("done", "aborted") and job.get("id"):
-                for base in (str(repo), os.path.realpath(repo)):
-                    paths[f"{base}/.claude/worktrees/scrum-{job['id']}"] = job["id"]
-    if not paths:
+            if not isinstance(job, dict) or not job.get("id"):
+                continue
+            i = str(job["id"])
+            wts = [f"{base}/.claude/worktrees/scrum-{i}" for base in (str(repo), os.path.realpath(repo))]
+            if job.get("stage") not in ("done", "aborted"):
+                live += wts + [f"scrum/jobs/{i}", f"/tmp/scrum-{i}"]
+            elif not graced or board.stalled_since(job, cutoff):
+                strict.update({k: (name, job) for k in wts + [f"scrum/jobs/{i}"]})
+                scratch[f"/tmp/scrum-{i}"] = (name, job)
+    if not strict:
         return []
-    found = re.compile("(" + "|".join(map(re.escape, paths)) + r")(?![\w.-])")
+    def regex(keys, tail):
+        if not keys:
+            return None
+        return re.compile("(?:/private)?(" + "|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)) + ")" + tail)
+    rx_strict, rx_scratch = regex(strict, r"(?![\w.-])"), regex(scratch, r"(?![\w.])")
+    rx_live = regex([k for k in live if k.startswith("/tmp/")], r"(?![\w.])")
+    rx_live_strict = regex([k for k in live if not k.startswith("/tmp/")], r"(?![\w.-])")
+
+    def match(text):
+        for rx, table in ((rx_strict, strict), (rx_scratch, scratch)):
+            m = rx.search(text or "") if rx else None
+            if m:
+                return table[m[1]]
+        return None
+
+    def lived(text):
+        return any(rx and rx.search(text or "") for rx in (rx_live, rx_live_strict))
+    orphans = [(pid, cmd) for pid, ppid, cmd in procs if ppid == 1 and pid != os.getpid()]
+    hits = {pid: match(cmd) for pid, cmd in orphans}
+    rest = [pid for pid, _ in orphans if not hits[pid]]
+    cwds = proc_cwds(rest) if rest else {}
     killed = []
-    for pid, ppid, cmd in procs:
-        m = found.search(cmd) if ppid == 1 and pid != os.getpid() else None
-        if not m:
+    for pid, cmd in orphans:
+        hit = hits[pid] or match(cwds.get(pid))
+        if not hit or lived(cmd) or lived(cwds.get(pid)):
             continue
+        name, job = hit
         try:
             os.kill(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -4453,7 +4486,8 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
         path = board.pulse_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as f:
-            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": paths[m[1]]}) + "\n")
+            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": job["id"]}) + "\n")
+        board.log_waste("orphan", name, [job["id"]], [pid], 0.0, command=cmd[:120], stage=job["stage"])
     return killed
 
 
@@ -4633,14 +4667,14 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
     idle = {name: repo for name, repo in board.projects().items() if not busy.get(name, True) and not live_ids(name)}
     listening = listeners()
     killed, orphans = stop_dev_servers(idle, listening), []
-    if idle:
+    if idle or len(board.projects()) > len(idle):
         jobs = {}
-        for name, repo in idle.items():
+        for name, repo in board.projects().items():
             try:
                 jobs[name] = board.read_board(repo / "scrum").get("jobs") or []
             except (OSError, SystemExit, AttributeError):  # an unreadable board reaps nothing
                 jobs[name] = []
-        orphans = stop_orphans(idle, jobs, processes())
+        orphans = stop_orphans(idle, jobs, processes(), {n: r for n, r in board.projects().items() if n not in idle})
     docker = docker_tick(idle, [entry for entry in listening if entry[0] not in killed])
     boards = {}
     for name, repo in board.projects().items():
