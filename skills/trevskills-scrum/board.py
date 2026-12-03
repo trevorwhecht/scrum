@@ -1119,13 +1119,13 @@ def names_job(named, job_id):
 
 
 MAIN_MAC_RE = re.compile(r"\bmain\s+mac\b", re.I)  # a requeue reason that wants this Mac, not the shop (jobs 1507, 1513)
-REQUEUE_MARKS = ("priority", "by", "needs", "setup")  # the claimed line's markers a new requeue line keeps; never its id
+REQUEUE_MARKS = ("priority", "by", "needs", "setup")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
 
 
 def requeue_job(root, job, folder, feature):
     """Put an aborted job's item back on the backlog: its claimed line reopened in place when there is no feature.md,
     else a new line with feature.md's text (the title with neither) and the claimed line's REQUEUE_MARKS when there is
-    one (its id stays on the done line). Caller holds the lock. job["requeued"] records the
+    one (its id moves from the done line to the new one). Caller holds the lock. job["requeued"] records the
     item_key of the line put back, as the next read parses it, for requeue_loop. A `requeue: depends on jobs ...`
     reason adds an {after <repo>:<job>} marker for each named job on this board that is not done (requeue_after).
     A shop job (a `shop` field) whose reason names the main Mac (MAIN_MAC_RE, any case) gets a new line ending
@@ -1146,6 +1146,10 @@ def requeue_job(root, job, folder, feature):
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."  # after the cut, so ITEM_MAX never drops it
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
+        if claimed and claimed.get("id"):  # the id moves to the new line, so {needs #id} items keep waiting on the work
+            marks["id"] = claimed["id"]
+            claimed["id"] = None
+            lines[claimed["line"]] = format_item(claimed)
         lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None, "after": after,
                                   **marks}))
         at = len(lines) - 1
