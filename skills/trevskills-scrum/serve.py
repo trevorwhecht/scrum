@@ -6047,8 +6047,8 @@ def memory_holders_cached() -> list[dict]:
         return MEMORY_HOLDERS["value"]
 
 
-def memory_clause(why: str) -> str:
-    """stuck_alert's `Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB.` for a memory machine_ok reason
+def memory_list(why: str) -> str:
+    """memory_clause's holders as `Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB` for a memory machine_ok reason
     (PULSE_GATES ram, vm_pressure, swap), else "" (also when no holder is known). It reuses memory_holders_cached's
     list when that is under MEMORY_HOLDERS_TTL old, else reads memory_holders() once."""
     if next((t for pre, t in PULSE_GATES if pre in why), None) not in ("ram", "vm_pressure", "swap"):
@@ -6056,7 +6056,14 @@ def memory_clause(why: str) -> str:
     with MEMORY_HOLDERS_LOCK:
         at, value = MEMORY_HOLDERS["at"], MEMORY_HOLDERS["value"]
     holders = value if at is not None and time.monotonic() - at < MEMORY_HOLDERS_TTL else memory_holders()
-    return "Memory: " + ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in holders) + "." if holders else ""
+    return ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in holders)
+
+
+def memory_clause(why: str, held: str | None = None) -> str:
+    """stuck_alert's `Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB.` from memory_list(why) (or held,
+    a memory_list already read), else ""."""
+    held = memory_list(why) if held is None else held
+    return f"Memory: {held}." if held else ""
 
 
 def stuck_process(why: str) -> str:
@@ -6143,26 +6150,29 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
             stuck_write_to(path, {**cur, key: now}, cur)
 
 
-def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent") -> str | None:
-    """Run one imsg-send.sh send (STUCK_ALERT_SEND_S timeout; `send` replaces the run) and log it. Only an exit 0
+def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent",
+                  fields: dict | None = None) -> str | None:
+    """Run one imsg-send.sh send (STUCK_ALERT_SEND_S timeout; `send` replaces the run) and log it, with fields (job
+    1803: stuck_alert's memory holders) after reason. Only an exit 0
     writes `sent` to stuck-alert.json (when its episode is still live: fewer than STUCK_ALERT_CLEAR clear pulses), so a timed-out or failed text is tried again
     on the next held pulse (job 1458). Returns the text on success, else None; never raises."""
+    fields = fields or {}
     try:
         result = send(argv) if send else subprocess.run(argv, capture_output=True, text=True, errors="replace",
                                                         timeout=STUCK_ALERT_SEND_S, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"watchdog: stuck alert: {e}", file=sys.stderr, flush=True)
-        board.log_process("Stuck alert", "failed", reason=why, error=str(e))
+        board.log_process("Stuck alert", "failed", reason=why, **fields, error=str(e))
         return None
     if isinstance(result, subprocess.CompletedProcess) and result.returncode != 0:
         lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()] or \
             [ln.strip() for ln in (result.stdout or "").splitlines() if ln.strip()]
         last = lines[-1] if lines else f"exit {result.returncode}"
         print(f"watchdog: stuck alert: imsg-send.sh exit {result.returncode}: {last}", file=sys.stderr, flush=True)
-        board.log_process("Stuck alert", "failed", reason=why, error=last, exit=result.returncode)
+        board.log_process("Stuck alert", "failed", reason=why, **fields, error=last, exit=result.returncode)
         return None
     stuck_mark(path, now, key)
-    board.log_process("Stuck alert", "sent", reason=why)
+    board.log_process("Stuck alert", "sent", reason=why, **fields)
     return argv[-1]
 
 
@@ -6250,7 +6260,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     changed (so a long hold or a quiet day writes nothing). `sent` is written only after a send exits 0 (stuck_deliver),
     so a timed-out or failed text fires again on the next held pulse (job 1458). The one-line text starts `This Mac
     stopped starting scrum jobs` (no `<word>:` before it: messageManager reads `<project>: <text>` self-texts as
-    commands), names why, then memory_clause's top 3 memory holders (a memory reason only; job 1791), then stuck_process's
+    commands), names why, then memory_clause's top 3 memory holders (a memory reason only; job 1791; job 1803 also logs
+    them as the processes.log line's `memory` field), then stuck_process's
     clause (its one ps runs only on the pulse that fires), and goes to the
     first line of alert-to.txt (beside pulse.log) through ~/.claude/scripts/imsg-send.sh by argv, with a
     STUCK_ALERT_SEND_S timeout, check=False. The send runs on a background thread, one in flight at a time (a pulse
@@ -6291,13 +6302,15 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     if not (fire or idle_fire) or busy or send is None and "unittest" in sys.modules:
         return None
     key, why = ("sent", why) if fire else ("isent", "idle")
+    held = memory_list(why) if fire else ""  # job 1803: the processes.log line names the memory holders too
+    fields = {"memory": held} if held else {}
     if missing := alert_missing():
         stuck_mark(path, now, key)  # nothing to retry: one line per episode, not one per pulse
         print(f"watchdog: stuck alert: no {missing}, not texted: {why}", file=sys.stderr, flush=True)
-        board.log_process("Stuck alert", "unsent", reason=why, missing=missing)
+        board.log_process("Stuck alert", "unsent", reason=why, **fields, missing=missing)
         return None
     if fire:
-        clause = " ".join(c for c in (memory_clause(why), stuck_process(why)) if c)
+        clause = " ".join(c for c in (memory_clause(why, held), stuck_process(why)) if c)
         try:
             claim, _, _, autos = stuck_idle_facts(now)
         except (Exception, SystemExit):
@@ -6310,11 +6323,11 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     if background is None:
         background = send is None
     if not background:
-        return stuck_deliver(path, now, why, argv, send, key)
+        return stuck_deliver(path, now, why, argv, send, key, fields)
     with STUCK_LOCK:
         if STUCK_SEND is not None and STUCK_SEND.is_alive():
             return None
-        STUCK_SEND = threading.Thread(target=stuck_deliver, args=(path, now, why, argv, send, key), daemon=True)
+        STUCK_SEND = threading.Thread(target=stuck_deliver, args=(path, now, why, argv, send, key, fields), daemon=True)
         STUCK_SEND.start()
     return None
 

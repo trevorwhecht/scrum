@@ -14419,7 +14419,7 @@ class IdleCleanupTest(unittest.TestCase):
                  (54, 700, f"python3 {wt(a, '1779-x')}/skills/trevskills-scrum/serve.py --port 9876"),
                  (55, 700, f"zsh {wt(a, '1779-x')}/x {wt(a, '3-live')}/y"),
                  (56, 700, f"zsh {wt(a, '2-new')}/x"),
-                 (57, 700, f"zsh /tmp/scrum-032-y-prof/x"),
+                 (57, 700, "zsh /tmp/scrum-032-y-prof/x"),
                  (58, 700, "zsh /tmp/other")]
         ages = {p: 400.0 for p, _, _ in procs}
         ages[52] = self.serve.LEFTOVER_GRACE_MIN - 1
@@ -17458,6 +17458,28 @@ class StuckAlertTest(unittest.TestCase):
                                               "error": "imsg-send.sh: exec format error"}])
         self.assertEqual(self.alert(1500), self.LEFTOVER, "job 1458: a failed send is tried again on the next held pulse")
         self.assertIsNone(self.alert(1650), "a send that exited 0 ends the episode's text")
+
+    def test_log_line_names_the_memory_holders(self):
+        """Job 1803: a memory hold's Stuck alert processes.log line (sent, failed or unsent) carries memory_clause's
+        holders, so a 0-session alert names its cause; a reason with no holders adds no field."""
+        self.top_out = ("PID    MEM    COMMAND\n812    13.9G  Google Chrome\n900    4608M  claude\n"
+                        "960    2G     com.apple.Virtua\n970    1G     WindowServer\n")
+        with mock.patch.dict(self.serve.MEMORY_HOLDERS, {"at": None, "busy": False, "value": []}):
+            self.alert(0)
+            self.alert(150)
+            for i in range(6):
+                self.alert(300 + i * 150, sessions=1)
+            self.alert(1200)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.serve.stuck_alert(self.NOW + 1350, self.MEM, 0, send=lambda argv: subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="no"))
+                (self.base / "alert-to.txt").unlink()
+                self.alert(1500)
+        mem = "Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB"
+        self.assertEqual(self.logged(), [
+            {"process": "Stuck alert", "result": "sent", "reason": self.MEM, "memory": mem},
+            {"process": "Stuck alert", "result": "failed", "reason": self.MEM, "memory": mem, "error": "no", "exit": 1},
+            {"process": "Stuck alert", "result": "unsent", "reason": self.MEM, "memory": mem, "missing": "alert-to.txt"}])
 
     def test_sent_is_written_only_after_a_send_exits_zero(self):
         """Job 1458: a timeout or nonzero exit leaves `sent` unset, so the next held pulse sends again."""
