@@ -79,6 +79,8 @@ class ShopTickTest(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
             p.start()
             self.addCleanup(p.stop)
+        self.join_shop_ticks()  # job 1794: no shop thread an earlier test started still holds SHOP_TICK_LOCK
+        self.addCleanup(self.join_shop_ticks)  # added last, so it runs first: this test's shop thread ends before its mocks stop
 
     # --- fixtures ---
     def week(self, acct, secs):
@@ -756,10 +758,9 @@ class ShopTickTest(unittest.TestCase):
             self.serve.watchdog_tick()
             self.join_shop_ticks()
         mm, nn = self.projects["mm"], self.projects["nn"]
-        self.assertEqual([o for o in order if o[0] != "shop"], [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn)])
-        self.assertEqual(sorted(o[1] for o in order if o[0] == "shop"), ["mm", "nn"])
-        self.assertIn(("shop", "mm", mm, mm / "scrum"), order)
-        self.assertIn(("shop", "nn", nn, nn / "scrum"), order)
+        self.assertEqual(order, [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn),
+                                 ("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
+                         "one shop thread runs every project's pass in turn, after the per-project loop")
         lines = err.getvalue().splitlines()
         self.assertEqual([l for l in lines if "ssh fell over" in l],
                          ["watchdog: mm: shop: ssh fell over", "watchdog: nn: shop: ssh fell over"])
@@ -770,9 +771,9 @@ class ShopTickTest(unittest.TestCase):
             t.join(30)
             self.assertFalse(t.is_alive(), "shop_tick thread finished")
 
-    def test_shop_tick_bg_runs_one_pass_per_project_at_a_time(self):
-        """Job 1794: a second call for a project whose pass is still blocked starts nothing; another project, and the same
-        one after the pass ends, run."""
+    def test_shop_tick_bg_runs_one_pass_at_a_time(self):
+        """Job 1794: while a pass is blocked, a second call for the same project or another one starts nothing; once it
+        ends the next call runs each project it names in turn."""
         release, started, runs = threading.Event(), threading.Event(), []
         self.addCleanup(release.set)
 
@@ -783,15 +784,44 @@ class ShopTickTest(unittest.TestCase):
             return False
 
         with mock.patch.object(self.serve, "shop_tick", side_effect=shop_tick):
-            self.assertTrue(self.serve.shop_tick_bg("mm", "r", "root"))
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root")]))
             self.assertTrue(started.wait(30))
-            self.assertFalse(self.serve.shop_tick_bg("mm", "r", "root"), "first pass still in flight")
+            self.assertFalse(self.serve.shop_tick_bg([("mm", "r", "root")]), "first pass still in flight")
+            self.assertFalse(self.serve.shop_tick_bg([("nn", "r", "root")]), "no other project's pass beside it")
             self.assertEqual(runs, ["mm"])
             release.set()
             self.join_shop_ticks()
-            self.assertTrue(self.serve.shop_tick_bg("mm", "r", "root"), "lock released after the pass")
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root"), ("nn", "r", "root")]), "lock released after the pass")
             self.join_shop_ticks()
-        self.assertEqual(runs, ["mm", "mm"])
+        self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def test_one_free_slot_takes_one_dispatch_across_projects(self):
+        """Job 1794: two projects each hold a waiting child and the one worker has one free slot. The shop passes run
+        one after another, so the second sees the slot taken: one dispatch, and the other child waits with shop_full."""
+        self.workers("shopmac 1 owa,main\n")
+        mm = self.project("mm", self.runall({"id": "043-a"}))
+        nn = self.project("nn", self.runall({"id": "044-b"}))
+        release, blocked = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def md_sync(alias):  # ssh that hangs until the test lets it go
+            blocked.append(alias)
+            release.wait(30)
+            return True
+
+        self.sh.md_sync.side_effect = md_sync
+        with mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            deadline = time.monotonic() + 30  # every shop pass still running has reached its blocked md_sync
+            while len(blocked) < sum(t.is_alive() for t in self.serve.SHOP_TICK_THREADS) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release.set()
+            self.join_shop_ticks()
+        self.assertEqual(self.sh.start.call_count, 1, "one free slot, one dispatch")
+        self.assertEqual((self.job(mm, "043-a")["stage"], self.job(nn, "044-b")["stage"]), ("cloud", "waiting"))
+        self.assertIn("shop_full:shopmac", (nn / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
 
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):

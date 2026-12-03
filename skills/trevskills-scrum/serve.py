@@ -3203,37 +3203,39 @@ def passed_over(root, pool, gates, why=None):
             board.note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
 
 
-SHOP_TICK_LOCKS = {}  # project -> Lock held while that project's shop_tick pass runs (job 1794)
-SHOP_TICK_GUARD = threading.Lock()  # guards SHOP_TICK_LOCKS itself
+SHOP_TICK_LOCK = threading.Lock()  # job 1794: held while shop_tick_bg's thread runs its passes; one at a time, every project
 SHOP_TICK_THREADS = []  # every shop_tick thread shop_tick_bg started; tests join them
 
 
-def shop_tick_bg(project, repo, root) -> bool:
-    """Job 1794: run shop_tick(project, repo, root) on a daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a
-    swapping or hung worker) never hold the watchdog thread and the steps after it. One pass per project at a time: when
-    the last pass is still running this returns False at once and starts nothing, so a job is never claimed or sent twice.
-    The thread calls write_shop_room when shop_tick took a slot and prints `watchdog: <project>: shop: <e>` on a failure.
-    Returns True when it started a pass."""
-    with SHOP_TICK_GUARD:
-        lock = SHOP_TICK_LOCKS.setdefault(project, threading.Lock())
-    if not lock.acquire(blocking=False):
+def shop_tick_bg(shops) -> bool:
+    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, in turn, on one daemon
+    thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
+    the steps after it. One thread at a time across every project (SHOP_TICK_LOCK, non-blocking): while the last one
+    runs this returns False at once and starts nothing, so no job is claimed or sent twice and two projects' passes never
+    both take one worker's last slot (shop_worker counts only jobs already marked stage cloud). After a pass that took a
+    slot the thread calls write_shop_room; a pass that fails prints `watchdog: <project>: shop: <e>` and the next project
+    still gets its pass. shop_tick and write_shop_room are the ones in place at the call. True when it started the thread."""
+    if not shops or not SHOP_TICK_LOCK.acquire(blocking=False):
         return False
+    tick, room = shop_tick, write_shop_room
 
     def run():
         try:
-            if shop_tick(project, repo, root):
-                write_shop_room()  # a slot was just taken
-        except (Exception, SystemExit) as e:
-            print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+            for project, repo, root in shops:
+                try:
+                    if tick(project, repo, root):
+                        room()  # a slot was just taken
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
         finally:
-            lock.release()
+            SHOP_TICK_LOCK.release()
     try:
-        t = threading.Thread(target=run, name=f"shop-tick-{project}", daemon=True)
-        SHOP_TICK_THREADS[:] = [x for x in SHOP_TICK_THREADS if x.is_alive()] + [t]
+        t = threading.Thread(target=run, name="shop-tick", daemon=True)
         t.start()
     except BaseException:
-        lock.release()
+        SHOP_TICK_LOCK.release()
         raise
+    SHOP_TICK_THREADS[:] = [x for x in SHOP_TICK_THREADS if x.is_alive()] + [t]
     return True
 
 
@@ -5626,6 +5628,7 @@ def watchdog_tick():
     claim = not pending and not played
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
     CLAIM_OFF_BY = None
+    shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -5649,10 +5652,7 @@ def watchdog_tick():
                 project_notes_tick(project, root, jobs)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
-            try:  # its own guard: a thread start failure must not skip prune_worktrees or the next project
-                shop_tick_bg(project, repo, root)  # job 1794: shop_tick(project, repo, root) runs off this thread
-            except (Exception, SystemExit) as e:
-                print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+            shops.append((project, repo, root))  # job 1794: shop_tick(project, repo, root) runs on shop_tick_bg's thread
             prune_worktrees(repo, jobs, project, alive)
             try:  # its own guard: a vercel failure must not skip actions_alert or the next project
                 prod_errors_tick(project, repo, root)
@@ -5670,6 +5670,10 @@ def watchdog_tick():
                 print(f"watchdog: {project}: actions alert: {e}", file=sys.stderr, flush=True)
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        shop_tick_bg(shops)  # job 1794: every project's shop_tick, in turn, on one thread; none while the last still runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: shop: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
