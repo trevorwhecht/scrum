@@ -869,7 +869,7 @@ def unqueue(root, job):
 def launch_queued(project, root, job, jobs) -> str:
     """Re-run a launch spawn's gate queued (queued_launch) through spawn as it was: "dropped" (unqueued: its job is
     running or left that stage), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
-    running shop pass may be sending, shop_may_send: it stays queued for shop_tick), "stop" (take_room refused: the resume budget is spent or solo_only holds it; mark_ram_hold ran),
+    running shop pass may be sending or a pass took this tick, shop_may_send: it stays queued for shop_tick), "stop" (take_room refused: the resume budget is spent or solo_only holds it; mark_ram_hold ran),
     "capped" ("waits" whose only current gate is heavy_cap, job 1668), "waits" (spawn held it again: the room goes back, and when the job is still queued (re-read; LiveSession unqueues
     it) the hold is noted queued_launch:<id> (note_hold) for pulse_tick) or "started". One held past RAM_HOLD_SECS
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
@@ -883,7 +883,7 @@ def launch_queued(project, root, job, jobs) -> str:
     if launch["action"] == "start" and board.stored_runs_on(root, job) == "shop":
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
     if shop_may_send(project, job):
-        return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it
+        return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
     if not take_room(root, job["id"]):
         mark_ram_hold(project, root, jobs)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
@@ -1057,11 +1057,12 @@ def idle_claim(project, root, jobs) -> bool:
     limit (cpu_hot, re-read just before the claim; a manual queued launch skips it) claims nothing
     and keeps the pick held. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314) a heavy start is not held work here either: it waits for
-    the shop. Nor is a queued start while this project's shop pass runs on its thread (shop_may_send, job 1794).
+    the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
+    (shop_may_send, job 1794).
     True when one started."""
     held = [j for j in held_work(project, jobs) if board.stored_runs_on(root, j) != "shop"]
     held = [j for j in held if not heavy_held(root, j)]  # job 1314: at this Mac's heavy cap a heavy start waits for the shop
-    held = [j for j in held if not shop_may_send(project, j)]  # job 1794: the shop pass running now may be sending it
+    held = [j for j in held if not shop_may_send(project, j)]  # job 1794: a shop pass may be sending it, or sent it
     if any(not j.get("queued_launch") for j in held) and board.finish_first(root):
         held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
     if not held or board.live_sessions() >= board.MAX_SESSIONS or board.machine_ok(root, claim=True):
@@ -3318,6 +3319,7 @@ def shop_tick(project, repo, root) -> bool:
     pool job not tagged main gets `shop_behind:<sent id>` (job 1568). True when it
     dispatched. A dispatching pass over SHOP_SLOW_TICK seconds also prints one stderr line
     `shop: <project>: <id>: steps md_sync=<s> setup=<s> clone=<s> env_copy=<s> profile_copy=<s> start=<s>` (steps reached).
+    Once it has a job to send it names it in SHOP_SENDING["job"], which shop_tick_bg's thread moves to SHOP_SENT (job 1794).
     """
     t0 = time.monotonic()  # the whole pass, for the `steps` line
     if board.shop_project_excluded(root):
@@ -3750,8 +3752,8 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None):
     """Start (or resume, once it has a spec and a worktree) each child of running parent p that sits in a WATCHED
     stage with no session for ORPHAN_MINUTES: a chaining session claimed it and ended before spawning it. Once per
     child per stage. A child whose own children (looked up in by_id, the board) hold its session is not orphaned
-    (family_live), nor one this project's running shop pass may be sending (shop_may_send, job 1794). alive() (the ps
-    scan) runs only for a child already past the cutoff. True when it spawned."""
+    (family_live), nor one this project's running shop pass may be sending or a pass took this tick (shop_may_send,
+    job 1794). alive() (the ps scan) runs only for a child already past the cutoff. True when it spawned."""
     spawned, by_id = False, by_id or {k["id"]: k for k in kids}
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
     for kid in kids:
@@ -5531,7 +5533,9 @@ def watchdog_tick():
        tick, and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
-    to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794).
+    to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
+    after this tick read its board, so the tick first clears SHOP_SENT, and the job each pass takes from then on is
+    left to the shop (shop_may_send).
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
     Then idle_cleanup stops leaked dev servers of idle projects and quits Docker Desktop once its projects idle 10 min.
     Then stop_leftovers stops claude sessions still running a test, server or build after their job family finished.
@@ -5552,6 +5556,8 @@ def watchdog_tick():
     pass returns early for it (main_ff_tick, e2e_full_tick, ui_sweep_tick, reclaim_disk, cloud_tick, actions_alert)."""
     global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, MACHINE_WHY, CLAIM_OFF_BY
     CLAIM_OFF_BY = []
+    with SHOP_SENT_LOCK:  # job 1794: before this tick's first board read, so it then holds each job a pass takes after it
+        SHOP_SENT.clear()
     try:
         board.record_cpu_sample()  # cpu_busy_pct's reading; first, so this tick's machine_ok sees it
     except (Exception, SystemExit) as e:

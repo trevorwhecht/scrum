@@ -908,6 +908,22 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [], "nothing starts on this Mac")
         self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["051-r", "043-a"], "one start each, on the shop")
 
+    def test_watchdog_tick_forgets_what_earlier_shop_passes_sent(self):
+        """Job 1794: SHOP_SENT holds only what a pass took since this watchdog tick began, as the tick's board reads all
+        come after that. A job an earlier tick's pass sent, queued again since (its shop session ended without a PR),
+        starts here as before."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.project("mm", [self.queued("051-r")])
+        self.serve.SHOP_SENT.add(("mm", "051-r"))  # an earlier tick's pass sent it
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "shop_tick", return_value=False), \
+                mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            self.join_shop_ticks()
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list][:1], [("051-r", "start")])
+
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):
         plain = "# Project\n- Test: x\n"
