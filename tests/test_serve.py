@@ -6038,6 +6038,19 @@ class DigestTest(unittest.TestCase):
             _, lines = processes_logged(lambda: self.serve.digest_retry_tick("reg", self.reg, self.scrum))
         self.assertEqual(lines, [])
 
+    def test_for_trevor_proposal_is_asked_never_applied(self):
+        """Job 1814: a proposal marked for_trevor becomes a needs-human Build it / Skip it job; its target is left alone."""
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        rule = self.rule()
+        self.digest([self.prop("p1", self.reg / "CLAUDE.md", **{"for_trevor": True}), self.prop("p2", rule, old="keep A", new="kept A")])
+        out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual(out["asked"], [{"id": "p1", "project": "reg", "job": "001-digest-001-p1-claude-md"}])
+        self.assertEqual([a["id"] for a in out["applied"]], ["p2"])
+        self.assertEqual((self.reg / "CLAUDE.md").read_text(), "keep\nold line\n")
+        job = self.board.read_board(self.scrum)["jobs"][-1]
+        self.assertEqual((job["title"], job["stage"]), ("Digest 001 p1: CLAUDE.md", "needs-human"))
+        self.assertIn("Build it runs it as a job", job["reason"])
+
     def test_digests_list_skips_malformed_proposals(self):
         self.assertEqual(self.get("/api/p/reg/digests")[:2], (200, {"running": False, "undigested": 0, "due": False, "digests": [], "weekly": []}))
         a = self.done_job()
