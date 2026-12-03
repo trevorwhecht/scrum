@@ -14380,6 +14380,14 @@ class IdleCleanupTest(unittest.TestCase):
         self.assertEqual(lines[0]["stage"], "done")
         self.assertIn("scrum-445-ui-prof", lines[0]["command"])
 
+    def test_stop_orphans_cwd_of_live_job_spares_command_match(self):
+        """Job 1796: a command naming a finished job's path is spared when its cwd is a live job's worktree."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": "1-old", "stage": "done"}, {"id": "2-live", "stage": "build"}]}
+        procs = [(41, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/x"), (42, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/y")]
+        got, _ = self.reap({"a": a}, jobs, procs, cwds={41: f"{a}/.claude/worktrees/scrum-2-live/sub"})
+        self.assertEqual(got, [42])
+
     def test_stop_orphans_busy_project_waits_for_grace(self):
         """Job 1793: a busy project's finished job is reaped only once LEFTOVER_GRACE_MIN has passed."""
         a = self.repo("a")
