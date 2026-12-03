@@ -9564,9 +9564,7 @@ def digest_set_statuses(root: Path, digest_id: str, updates: dict[str, tuple[str
                 entry["reason"] = reason
             if companions and v["id"] in companions:
                 entry["companion"] = companions[v["id"]]
-    tmp = d / "proposals.json.tmp"
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, d / "proposals.json")
+    board._write_json(d / "proposals.json", data)
     if (d / "jobs.txt").is_file() and not any(v["status"] == "pending" for p in raw if (v := valid_proposal(p))):
         board.cmd_digest_trim(root, digest_id)
 
@@ -9969,9 +9967,7 @@ def digest_note(root, digest_id, pids, **fields):
     for e in hit:
         e.update(fields)
     if hit:
-        tmp = path.with_name("proposals.json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, data)
 
 
 DIGEST_ENDED_LINE = "session ended without proposals.json"
@@ -10134,9 +10130,7 @@ def weekly_set_status_locked(path: Path, pid: str, status: str, reason: str, fro
     for entry in hit:
         entry.update(status=status, reason=reason)
     if hit:
-        tmp = path.with_name("proposals.json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, data)
 
 
 def home_short(target: str) -> str:
