@@ -8543,6 +8543,10 @@ class BoardTest(unittest.TestCase):
             {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
         self.assertNotIn("wake", job)
 
+    def test_iso_timespec(self):
+        self.assertEqual(board._iso(0), "1970-01-01T00:00:00+00:00")
+        self.assertEqual(board._iso(0, "minutes"), "1970-01-01T00:00+00:00")
+
 
 class CurrentGateTextTest(unittest.TestCase):
     def test_note_current_gate_stores_text(self):

@@ -5231,14 +5231,6 @@ AUTO_PLAYED = ("auto-played because no sessions were running; a pause left by an
                "Fix: click Pause to hold it again.")
 
 
-def updated_at(job) -> float:
-    """job's updatedAt as epoch seconds; a missing or bad one sorts last."""
-    try:
-        return datetime.fromisoformat(job["updatedAt"]).timestamp()
-    except (KeyError, TypeError, ValueError):
-        return float("inf")
-
-
 def mark_auto_played(root, job):
     """The board write both automatic Plays share: autoPlayed (a later Pause is deliberate: cmd_pause sets holdPause) and,
     for a leaf, the `stalled in <stage>` reason prefix that lets the resume session re-enter that stage."""
@@ -5272,7 +5264,7 @@ def auto_play(candidates: list[tuple[str, Path, dict, list[dict]]]) -> bool:
     """With no session running anywhere, Play the oldest paused job (updatedAt) that resume_refusal lets through: a
     pause Trevor left during an overload is no longer needed. A candidate refused for another reason (a sibling, a
     lilguy job) is skipped; a machine refusal stops here (cool-down holds no Play). True when it Played one."""
-    for project, root, job, jobs in sorted(candidates, key=lambda c: updated_at(c[2])):
+    for project, root, job, jobs in sorted(candidates, key=lambda c: board._epoch(c[2].get("updatedAt")) or float("inf")):
         refusal = resume_refusal(project, root, job)
         if refusal and refusal.startswith(board.MACHINE_WAIT):
             return False

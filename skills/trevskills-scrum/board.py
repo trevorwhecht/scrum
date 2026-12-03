@@ -2085,7 +2085,6 @@ def write_pulse(root, digest_id):
     if not lines:
         out.append("No pulse lines since the last digest.")
     else:
-        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
         known = set(projects())
         raw = lambda l: {k: v for k, v in (l.get("projects") if isinstance(l.get("projects"), dict) else {}).items()
                          if isinstance(v, dict)}
@@ -2181,18 +2180,18 @@ def write_pulse(root, digest_id):
             return max(nums, key=lambda l: l[key]) if nums else None
         s, c = peak("sessions"), peak("cpu_load")
         focus = next((l["focus"] for l in reversed(lines) if isinstance(l.get("focus"), str)), "none")
-        out += [f"Window: {iso(lines[0]['t'])} to {iso(lines[-1]['t'])} · ticks: {len(lines)}",
+        out += [f"Window: {_iso(lines[0]['t'], 'minutes')} to {_iso(lines[-1]['t'], 'minutes')} · ticks: {len(lines)}",
                 f"Idle with claimable work: {idle} min (longest stretch {longest} min)",
                 *([f"Idle stretches over {PULSE_STRETCH_MIN} min: " + "; ".join(
-                    f"{iso(a)} to {iso(b)} ({m} min)" for a, b, m in long_idle)] if long_idle else []),
+                    f"{_iso(a, 'minutes')} to {_iso(b, 'minutes')} ({m} min)" for a, b, m in long_idle)] if long_idle else []),
                 f"Gated with claimable work: {gated} min"
                 + (" (" + ", ".join(f"{g} {round(v / 60)}" for g, v in by_gate.items()) + ")" if gated else ""),
                 f"Held by machine guard: {guard} min",
                 f"Idle held by cool down: {cooled} min",
                 f"Idle paused: Auto continue off: {paused} min",
                 f"Idle held by the machine guard: {guarded} min",
-                f"Peak sessions: {s['sessions']} at {iso(s['t'])}" if s else "Peak sessions: unknown",
-                f"Peak CPU load: {c['cpu_load']:.0f}% at {iso(c['t'])}" if c else "Peak CPU load: unknown",
+                f"Peak sessions: {s['sessions']} at {_iso(s['t'], 'minutes')}" if s else "Peak sessions: unknown",
+                f"Peak CPU load: {c['cpu_load']:.0f}% at {_iso(c['t'], 'minutes')}" if c else "Peak CPU load: unknown",
                 f"Claims during cool down: {count(claimed)}",
                 f"Hand-started during cool down: {count(handed)}",
                 f"Claims while CPU load over 500%: {count(hot)}",
@@ -2218,7 +2217,6 @@ def write_processes(root, digest_id):
     matches relative to root, sorted, PROCESSES_NEWEST at most."""
     since = _pulse_since(root, digest_id)
     me = os.path.realpath(Path(root).parent)
-    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     changed = lambda p: since is None or p.stat().st_mtime >= since
     runs = [l for l in _json_lines(processes_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
@@ -2226,7 +2224,7 @@ def write_processes(root, digest_id):
             and ("repo" not in l or os.path.realpath(str(l["repo"])) == me)]
     runs = [l for _, l in sorted(enumerate(runs), key=lambda x: (x[1]["t"], x[0]))]  # time order, file order on ties
     out = [f"# Processes: digest {digest_id}", "",
-           f"Since: {iso(since)}" if since is not None else "Since: the start"]
+           f"Since: {_iso(since, 'minutes')}" if since is not None else "Since: the start"]
     for name, code, files in PROCESSES:
         mine = [l for l in runs if l["process"] == name]
         out += ["", f"## {name}", "Code: " + (", ".join(code) or "none")]
@@ -2246,7 +2244,7 @@ def write_processes(root, digest_id):
             out.append(line)
             for l in reversed(mine[-PROCESSES_NEWEST:]):
                 rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "process", "result"))
-                out.append(f"- {iso(l['t'])} {l['result']}" + (f" {rest}" if rest else ""))
+                out.append(f"- {_iso(l['t'], 'minutes')} {l['result']}" + (f" {rest}" if rest else ""))
         else:
             out.append("Runs: none logged since the last digest")
         out.append("Files:" if files else "Files: none")
@@ -2270,7 +2268,6 @@ def write_waste(root, digest_id):
     `## Catches` one line per catch, oldest first (file order on ties): `- <UTC time> <kind>` and every other key as
     key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`."""
     since = _pulse_since(root, digest_id)
-    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     catches = [l for l in _json_lines(waste_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
                and isinstance(l.get("kind"), str) and l["kind"] in WASTE_KINDS]
@@ -2279,13 +2276,13 @@ def write_waste(root, digest_id):
     if not catches:
         path.write_text("No catches since the last digest\n")
         return
-    out = [f"# Waste: digest {digest_id}", "", f"Since: {iso(since)}" if since is not None else "Since: the start",
+    out = [f"# Waste: digest {digest_id}", "", f"Since: {_iso(since, 'minutes')}" if since is not None else "Since: the start",
            "", "## Counts"]
     out += [f"- {k}: {sum(1 for l in catches if l['kind'] == k)}" for k in WASTE_KINDS]
     out += ["", "## Catches"]
     for l in catches:
         rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "kind"))
-        out.append(f"- {iso(l['t'])} {l['kind']}" + (f" {rest}" if rest else ""))
+        out.append(f"- {_iso(l['t'], 'minutes')} {l['kind']}" + (f" {rest}" if rest else ""))
     path.write_text("\n".join(out) + "\n")
 
 
@@ -2446,8 +2443,7 @@ def write_tokens(root, digest_id):
         tok, usd = g.get((r["agent"], r["round"], r["model"]), (0, 0))
         g[r["agent"], r["round"], r["model"]] = (tok + sum(r[k] for k in TOKEN_KEYS), usd + row_cost(r))
     lane = {j: board.get(j, {}).get("lane") or "standard" for j in costs}
-    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")  # write_pulse's format
-    out = [f"# Tokens: digest {digest_id}", "", f"Window: {iso(start)} to {iso(now)}", "", "## Jobs"]
+    out = [f"# Tokens: digest {digest_id}", "", f"Window: {_iso(start, 'minutes')} to {_iso(now, 'minutes')}", "", "## Jobs"]
     for j in sorted((j for j in listed if j in costs), key=lambda j: -costs[j][1]) + [j for j in listed if j not in costs]:
         if j not in costs:
             out.append(f"- {j} · no transcript rows")
@@ -2705,8 +2701,8 @@ def jev_rank_path() -> Path:
     return Path(os.environ.get("SCRUM_JEV_RANK") or Path.home() / ".claude" / "scripts" / "jev-rank.py")
 
 
-def _iso(epoch):
-    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds")
+def _iso(epoch, timespec="seconds"):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec=timespec)
 
 
 def _trevor_previous(root, digest_id):
