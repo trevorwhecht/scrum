@@ -25,8 +25,7 @@ line on the job's card.
 ## Status
 
 `python3 local/route.py status [--scrum DIR]` prints the Codex quota (`codex`: `5h`, `weekly`) and
-`claude_exhausted_until`, the latest future reset from a Claude session-limit line in `scrum/runs/`.
-The dashboard header shows it (`GET /api/routing-status`).
+its thresholds (`codex_limits`). The dashboard header shows it (`GET /api/routing-status`).
 
 ## routing.json
 
