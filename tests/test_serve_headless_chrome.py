@@ -137,6 +137,10 @@ class HeadlessChromeTest(unittest.TestCase):
         calls, orph, chrome, logged = self.idle({"p": False}, procs, [901], env="0")
         self.assertEqual((calls, orph, chrome, logged), (0, [], [], []))
 
+    def test_listed_under_idle_cleanup_process(self):
+        entry = next(e for e in serve.board.PROCESSES if e[0] == "Idle cleanup")
+        self.assertIn("stop_headless_chrome", entry[1])
+
 
 if __name__ == "__main__":
     unittest.main()
