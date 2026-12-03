@@ -3215,7 +3215,10 @@ def passed_over(root, pool, gates, why=None):
 
 SHOP_TICK_LOCK = threading.Lock()  # job 1794: held while shop_tick_bg's thread runs its passes; one at a time, every project
 SHOP_TICK_THREADS = []  # every shop_tick thread shop_tick_bg started; tests join them
-SHOP_SENDING = {"project": None}  # job 1794: the project whose shop_tick pass shop_tick_bg's thread runs now (shop_may_send)
+# job 1794: the project whose shop_tick pass shop_tick_bg's thread runs now, and the job that pass took (shop_tick sets it)
+SHOP_SENDING = {"project": None, "job": None}
+SHOP_SENT = set()  # job 1794: (project, job id) a pass took since this watchdog tick began; watchdog_tick clears it first
+SHOP_SENT_LOCK = threading.Lock()  # job 1794: SHOP_SENDING and SHOP_SENT change, and shop_may_send reads them, as one
 
 
 def shop_tick_bg(shops) -> bool:
@@ -3225,7 +3228,9 @@ def shop_tick_bg(shops) -> bool:
     runs this returns False at once and starts nothing, so no job is claimed or sent twice and two projects' passes never
     both take one worker's last slot (shop_worker counts only jobs already marked stage cloud). After a pass that took a
     slot the thread calls write_shop_room; a pass that fails prints `watchdog: <project>: shop: <e>` and the next project
-    still gets its pass. shop_tick and write_shop_room are the ones in place at the call. True when it started the thread."""
+    still gets its pass. Once a pass ends, after its last board mark, the job it took (SHOP_SENDING["job"]) goes into
+    SHOP_SENT, so a watchdog tick whose board snapshot was read before that mark never starts it here (shop_may_send).
+    shop_tick and write_shop_room are the ones in place at the call. True when it started the thread."""
     if not shops or not SHOP_TICK_LOCK.acquire(blocking=False):
         return False
     tick, room = shop_tick, write_shop_room
@@ -3233,14 +3238,18 @@ def shop_tick_bg(shops) -> bool:
     def run():
         try:
             for project, repo, root in shops:
-                SHOP_SENDING["project"] = project
+                with SHOP_SENT_LOCK:
+                    SHOP_SENDING.update(project=project, job=None)
                 try:
                     if tick(project, repo, root):
                         room()  # a slot was just taken
                 except (Exception, SystemExit) as e:
                     print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
                 finally:
-                    SHOP_SENDING["project"] = None
+                    with SHOP_SENT_LOCK:  # one step: shop_may_send sees the running pass or the job it took, never a gap
+                        if SHOP_SENDING["job"]:
+                            SHOP_SENT.add((project, SHOP_SENDING["job"]))
+                        SHOP_SENDING.update(project=None, job=None)
         finally:
             SHOP_TICK_LOCK.release()
     try:
@@ -3254,13 +3263,18 @@ def shop_tick_bg(shops) -> bool:
 
 
 def shop_may_send(project, job) -> bool:
-    """Job 1794: True while shop_tick_bg's thread runs `project`'s shop_tick pass (SHOP_SENDING) and `job` is one that
-    pass may be sending: a queued `start` launch (nothing claims it until the stage-cloud mark at the pass's end) or a
-    child at stage spec (cmd_ready shop= claimed it; its ssh steps can outlast ORPHAN_MINUTES). launch_queued,
-    idle_claim and respawn_orphans leave it to that pass, as when shop_tick ran inline on the watchdog thread; a waiting
-    child needs no check (cmd_ready claims under the board lock)."""
-    if SHOP_SENDING["project"] != project:
-        return False
+    """Job 1794: True when a shop pass of `project` took `job` since this watchdog tick began (SHOP_SENT: it may run on
+    the shop Mac now, though the tick's board snapshot, read before that pass's mark, still shows it held), or while
+    shop_tick_bg's thread runs `project`'s shop_tick pass (SHOP_SENDING) and `job` is one that pass may be sending: a
+    queued `start` launch (nothing claims it until the stage-cloud mark at the pass's end) or a child at stage spec
+    (cmd_ready shop= claimed it; its ssh steps can outlast ORPHAN_MINUTES). launch_queued, idle_claim and
+    respawn_orphans leave it to that pass, as when shop_tick ran inline on the watchdog thread; a waiting child needs no
+    check (cmd_ready claims under the board lock)."""
+    with SHOP_SENT_LOCK:
+        if (project, job["id"]) in SHOP_SENT:
+            return True
+        if SHOP_SENDING["project"] != project:
+            return False
     return (job.get("queued_launch") or {}).get("action") == "start" or job.get("stage") == "spec" and bool(job.get("parent"))
 
 
@@ -3385,6 +3399,7 @@ def shop_tick(project, repo, root) -> bool:
             hold_start(root, job["id"])
             return False
     job_id, claimed = job["id"], "spec" if child else job["stage"]
+    SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
     took = {}  # dispatch step -> seconds, in run order; a step not reached is left out
 
     def timed(step, fn, *args, **kwargs):

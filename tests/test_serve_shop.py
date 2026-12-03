@@ -80,6 +80,9 @@ class ShopTickTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.join_shop_ticks()  # job 1794: no shop thread an earlier test started still holds SHOP_TICK_LOCK
+        serve.SHOP_SENT.clear()  # job 1794: after that join, so no earlier pass's send skips this test's launches
+        self.addCleanup(serve.SHOP_SENT.clear)  # runs after the join below, so no later test meets this one's sends
+        self.addCleanup(serve.SHOP_SENDING.update, project=None, job=None)
         self.addCleanup(self.join_shop_ticks)  # added last, so it runs first: this test's shop thread ends before its mocks stop
 
     # --- fixtures ---
@@ -858,6 +861,52 @@ class ShopTickTest(unittest.TestCase):
                                   not sending)
                 self.assertEqual([c.args[2:4] for c in spawn.call_args_list + orphan.call_args_list],
                                  [] if sending else [("051-r", "start"), ("051-r", "start"), ("043-a", "start")])
+
+    def test_watchdog_leaves_what_a_shop_pass_sent_after_its_snapshot(self):
+        """Job 1794: the watchdog tick reads its board snapshot while the shop thread's pass runs, and the pass sends the
+        job and ends before the tick reaches launch_queued, idle_claim or respawn_orphans. The snapshot still shows the
+        job held (a queued `start` launch, a shop-claimed child at stage spec), yet none of them starts it on this Mac:
+        the shop Mac's start is the only one."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        release, blocked = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def md_sync(alias):  # ssh that hangs until the test lets it go
+            blocked.set()
+            release.wait(30)
+            return True
+
+        def snapshot_then_send(name):
+            """The board as a tick read it while `name`'s pass was blocked; on return that pass has sent and ended."""
+            blocked.clear()
+            release.clear()
+            root = self.projects[name] / "scrum"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(self.serve.shop_tick_bg([(name, self.projects[name], root)]))
+                self.assertTrue(blocked.wait(30), "the pass reached its blocked md_sync")
+                jobs = self.board.read_board(root)["jobs"]
+                release.set()
+                self.join_shop_ticks()
+            return jobs
+
+        self.sh.md_sync.side_effect = md_sync
+        mm = self.project("mm", [self.queued("051-r", lane="fast")])  # light, so the one worker takes both jobs
+        jobs = snapshot_then_send("mm")
+        launch = next(j for j in jobs if j["id"] == "051-r")
+        self.assertEqual((launch["stage"], self.job(mm, "051-r")["stage"]), ("spec", "cloud"))
+        nn = self.project("nn", self.runall({"id": "043-a", "lane": "fast"}))
+        kids = snapshot_then_send("nn")
+        par = next(j for j in kids if j["id"] == PAR)
+        kid = dict(next(j for j in kids if j["id"] == "043-a"), updatedAt="2026-01-01T00:00:00+00:00")  # its ssh outlasted ORPHAN_MINUTES
+        self.assertEqual((kid["stage"], self.job(nn, "043-a")["stage"]), ("spec", "cloud"))
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            self.assertEqual(self.serve.launch_queued("mm", mm, launch, jobs), "skip")
+            self.assertIs(self.serve.idle_claim("mm", mm, jobs), False)
+            self.assertIs(self.serve.respawn_orphans("nn", nn, par, [kid], lambda: (lambda job: False)), False)
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [], "nothing starts on this Mac")
+        self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["051-r", "043-a"], "one start each, on the shop")
 
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):
