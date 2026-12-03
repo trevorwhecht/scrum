@@ -10,7 +10,6 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 ROUTE_PY = Path(__file__).resolve().parents[1] / 'local/route.py'
 spec = importlib.util.spec_from_file_location('local_route', ROUTE_PY)
@@ -56,17 +55,6 @@ class RouteTests(unittest.TestCase):
         (folder / 'rollout-1.jsonl').write_text('\n'.join(json.dumps(x) for x in lines) + '\n')
         return folder / 'rollout-1.jsonl'
 
-    def claude_limit(self, mtime_ago, reset_offset):
-        """Write a session-limit log changed `mtime_ago` seconds ago whose printed
-        reset is the LA wall-clock time `reset_offset` seconds from now."""
-        zone = ZoneInfo('America/Los_Angeles')
-        at = datetime.now(zone) + timedelta(seconds=reset_offset)
-        clock = f"{at.hour % 12 or 12}:{at.minute:02d}{'pm' if at.hour >= 12 else 'am'}"
-        log = self.scrum / 'runs' / 'x.log'
-        log.write_text(f"working...\nYou've hit your session limit · resets {clock} (America/Los_Angeles)\n\n")
-        stamp = time.time() - mtime_ago
-        os.utime(log, (stamp, stamp))
-
     def runner(self, role, job=None, scrum=None):
         return route_mod.route(role, job, scrum)['runner']
 
@@ -109,7 +97,6 @@ class RouteTests(unittest.TestCase):
 
     def test_other_roles_cloud(self):
         fast = self.job('001-x', lane='fast')
-        self.claude_limit(60, 3600)
         self.rollout(primary=99.0, secondary=99.0)
         for role, job, scrum in (('estimator', None, None), ('scrum-builder', fast, None),
                                  ('scrum-spec-writer', fast, None), ('scrum-digest-reader', None, str(self.scrum)),
@@ -205,14 +192,6 @@ class RouteTests(unittest.TestCase):
         os.utime(old, (now - 100, now - 100))
         self.assertEqual(route_mod.status()['codex'], NO_QUOTA)
 
-    def test_claude_exhausted_expired_reset_ignored(self):
-        self.claude_limit(3 * 3600, -2 * 3600)
-        self.assertIsNone(route_mod.status(str(self.scrum))['claude_exhausted_until'])
-
-    def test_claude_exhausted_unparseable_reset_ignored(self):
-        (self.scrum / 'runs' / 'y.log').write_text("You've hit your session limit · resets soon\n")
-        self.assertIsNone(route_mod.claude_exhausted_until(str(self.scrum)))
-
     def test_record_appends_jsonl(self):
         job = self.job('014-x')
         self.assertEqual(route_mod.main(['record', job, 'codex-review', 'cloud', 'codex', '12.5', 'ok']), 0)
@@ -244,9 +223,7 @@ class RouteTests(unittest.TestCase):
                 patch.object(socket.socket, 'connect', side_effect=AssertionError('network used')):
             self.assertEqual(route_mod.status(), {
                 'codex': {'5h': 27.0, 'weekly': 8.0, '5h_resets_at': RESETS, 'weekly_resets_at': RESETS},
-                'codex_limits': {'5h': 85, 'weekly': 90}, 'claude_exhausted_until': None})
-            self.claude_limit(60, 3600)
-            self.assertIsNotNone(route_mod.status(str(self.scrum))['claude_exhausted_until'])
+                'codex_limits': {'5h': 85, 'weekly': 90}})
 
     def test_codex_quota_returns_resets_at(self):
         self.rollout(primary=42.0, secondary=17.0, future=4102448400)
