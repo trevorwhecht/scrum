@@ -14360,15 +14360,19 @@ class IdleCleanupTest(unittest.TestCase):
 
     def orphans(self, idle, jobs, procs):
         """stop_orphans with os.kill patched; returns (returned pids, kill call args)."""
-        with mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve, "proc_cwds", return_value={}):
+        with mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve, "proc_cwds", return_value={}), \
+                mock.patch.object(self.serve, "proc_ages", return_value={}):
             got = self.serve.stop_orphans(idle, jobs, procs)
         return got, [c.args for c in kill.call_args_list]
 
-    def reap(self, idle, jobs, procs, busy=None, cwds=None):
-        """stop_orphans with kill, proc_cwds and the waste log patched; returns (pids, waste lines)."""
+    def reap(self, idle, jobs, procs, busy=None, cwds=None, ages=None):
+        """stop_orphans with kill, proc_cwds, proc_ages (ages: {pid: minutes}) and the waste log patched; returns
+        (pids, waste lines)."""
         log = self.base / "waste.log"
         log.unlink(missing_ok=True)
         with mock.patch.object(self.serve.os, "kill"), mock.patch.object(self.serve, "proc_cwds", return_value=cwds or {}), \
+                mock.patch.object(self.serve, "proc_ages", side_effect=lambda pids: {p: a for p, a in (ages or {}).items()
+                                                                                     if p in pids}), \
                 mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log")):
             got = self.serve.stop_orphans(idle, jobs, procs, busy=busy)
         return got, [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
@@ -14397,6 +14401,34 @@ class IdleCleanupTest(unittest.TestCase):
         procs = [(41, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/x"), (42, 1, f"zsh {a}/.claude/worktrees/scrum-1-old/y")]
         got, _ = self.reap({"a": a}, jobs, procs, cwds={41: f"{a}/.claude/worktrees/scrum-2-live/sub"})
         self.assertEqual(got, [42])
+
+    def test_stop_orphans_stops_old_process_of_any_ppid_for_long_finished_job(self):
+        """Job 1803: a process of any ppid that has run over LEFTOVER_GRACE_MIN and names a job finished over
+        LEFTOVER_GRACE_MIN ago is stopped, in an idle or a busy project; never a claude process, serve.py, a process
+        naming an unfinished job, a young process or one naming a recently finished job."""
+        a, b = self.repo("a"), self.repo("b")
+        old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        new = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        wt = lambda r, i: f"{r}/.claude/worktrees/scrum-{i}"
+        jobs = {"a": [{"id": "1779-x", "stage": "done", "updatedAt": old}, {"id": "2-new", "stage": "done", "updatedAt": new},
+                      {"id": "3-live", "stage": "build", "updatedAt": old}],
+                "b": [{"id": "032-y", "stage": "aborted", "updatedAt": old}]}
+        procs = [(51, 700, f"/bin/zsh -c cd {wt(a, '1779-x')} && sleep 99"),
+                 (52, 700, f"/bin/zsh -c cd {wt(a, '1779-x')} && sleep 99"),
+                 (53, 700, f"claude -p /trevskills-scrum build 1779-x {wt(a, '1779-x')}"),
+                 (54, 700, f"python3 {wt(a, '1779-x')}/skills/trevskills-scrum/serve.py --port 9876"),
+                 (55, 700, f"zsh {wt(a, '1779-x')}/x {wt(a, '3-live')}/y"),
+                 (56, 700, f"zsh {wt(a, '2-new')}/x"),
+                 (57, 700, "zsh /tmp/scrum-032-y-prof/x"),
+                 (58, 700, "zsh /tmp/other")]
+        ages = {p: 400.0 for p, _, _ in procs}
+        ages[52] = self.serve.LEFTOVER_GRACE_MIN - 1
+        for idle, busy in (({"a": a, "b": b}, None), ({}, {"a": a, "b": b})):
+            with self.subTest(idle=bool(idle)):
+                got, lines = self.reap(idle, jobs, procs, busy=busy, ages=ages)
+                self.assertEqual(got, [51, 57])
+                self.assertEqual([(l["kind"], l["project"], l["jobs"], l["pids"]) for l in lines],
+                                 [("orphan", "a", ["1779-x"], [51]), ("orphan", "b", ["032-y"], [57])])
 
     def test_stop_orphans_busy_project_waits_for_grace(self):
         """Job 1793: a busy project's finished job is reaped only once LEFTOVER_GRACE_MIN has passed."""
@@ -17426,6 +17458,28 @@ class StuckAlertTest(unittest.TestCase):
                                               "error": "imsg-send.sh: exec format error"}])
         self.assertEqual(self.alert(1500), self.LEFTOVER, "job 1458: a failed send is tried again on the next held pulse")
         self.assertIsNone(self.alert(1650), "a send that exited 0 ends the episode's text")
+
+    def test_log_line_names_the_memory_holders(self):
+        """Job 1803: a memory hold's Stuck alert processes.log line (sent, failed or unsent) carries memory_clause's
+        holders, so a 0-session alert names its cause; a reason with no holders adds no field."""
+        self.top_out = ("PID    MEM    COMMAND\n812    13.9G  Google Chrome\n900    4608M  claude\n"
+                        "960    2G     com.apple.Virtua\n970    1G     WindowServer\n")
+        with mock.patch.dict(self.serve.MEMORY_HOLDERS, {"at": None, "busy": False, "value": []}):
+            self.alert(0)
+            self.alert(150)
+            for i in range(6):
+                self.alert(300 + i * 150, sessions=1)
+            self.alert(1200)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.serve.stuck_alert(self.NOW + 1350, self.MEM, 0, send=lambda argv: subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="no"))
+                (self.base / "alert-to.txt").unlink()
+                self.alert(1500)
+        mem = "Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB"
+        self.assertEqual(self.logged(), [
+            {"process": "Stuck alert", "result": "sent", "reason": self.MEM, "memory": mem},
+            {"process": "Stuck alert", "result": "failed", "reason": self.MEM, "memory": mem, "error": "no", "exit": 1},
+            {"process": "Stuck alert", "result": "unsent", "reason": self.MEM, "memory": mem, "missing": "alert-to.txt"}])
 
     def test_sent_is_written_only_after_a_send_exits_zero(self):
         """Job 1458: a timeout or nonzero exit leaves `sent` unset, so the next held pulse sends again."""
