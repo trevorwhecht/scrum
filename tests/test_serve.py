@@ -15862,7 +15862,8 @@ class HotStopTest(unittest.TestCase):
         self.assertIn("not the current UI sweep", str(cm.exception))
         self.assertFalse((self.root / "backlog.md").exists())
         loaded = json.loads((self.root / "ui-sweep.json").read_text())
-        self.assertTrue(self.serve.e2e_full_due(loaded, "h1", 0, loaded["at"] + self.serve.E2E_FULL_LOADED_WAIT))
+        self.assertTrue(self.serve.e2e_full_due(
+            loaded, "h1", 0, loaded["at"] + loaded["secs"] + self.serve.E2E_FULL_LOADED_WAIT))  # the wait runs from the stop
         self.assertNotIn("dir", loaded)
 
     def test_changed_record_is_left_alone(self):
