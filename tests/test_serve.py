@@ -15808,8 +15808,18 @@ class HotStopTest(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
         servers.assert_called_once_with(self.repo, before)
         self.assertEqual(json.loads((self.root / "ui-sweep.json").read_text()),
-                         {"at": 100.0, "head": "h1", "since": "s0", "result": "loaded", "reason": self.HOT})
+                         {"at": 100.0, "head": "h1", "since": "s0", "result": "loaded", "reason": self.HOT,
+                          "loads": 1, "secs": mock.ANY})
+        self.assertGreater(json.loads((self.root / "ui-sweep.json").read_text())["secs"], 0)
         self.assertEqual(lines, [{"process": "UI sweep", "result": "stopped", "repo": str(self.repo), "reason": self.HOT}])
+
+    def test_hot_stop_counts_loads_of_a_rerun_sweep(self):
+        """Job 1804: a stop adds 1 to the running record's `loads`, so e2e_full_due waits 10, 20, then 40 min."""
+        proc = self.group()
+        self.sweep(proc, loads=2)
+        self.tick(SCRUM_CPU_LOAD_PCT="400")
+        rec = json.loads((self.root / "ui-sweep.json").read_text())
+        self.assertEqual((rec["result"], rec["loads"]), ("loaded", 3))
 
     def test_hot_stop_term_is_enough(self):
         proc = self.group()
@@ -16665,6 +16675,24 @@ class UiSweepTickTest(unittest.TestCase):
         spawn, _ = self.tick()
         self.assertEqual(spawn.call_count, 1)
         self.assertEqual(self.read()["since"], "s0")
+
+    def test_running_record_carries_the_loads_count(self):
+        """Job 1804: the rerun's running record keeps the last record's `loads`; a record with none adds no key."""
+        self.due_with_targets(86400)
+        self.record(at=time.time() - 86400, head="older", result="loaded", since="s0", loads=2, secs=60)
+        self.tick()
+        self.assertEqual(self.read()["loads"], 2)
+        self.due_with_targets(86400)
+        self.record(at=time.time() - 86400, head="older", result="loaded", since="s0")
+        self.tick()
+        self.assertNotIn("loads", self.read())
+
+    def test_loaded_sweep_waits_longer_per_stop(self):
+        """Job 1804: stops at 10 min spacing: loads 1 waits 10 min from the stop, loads 2 waits 20."""
+        now = time.time()
+        for loads, ago, due in ((1, 11 * 60, True), (2, 11 * 60, False), (2, 21 * 60, True)):
+            rec = {"at": now - ago - 30, "secs": 30, "head": "h", "result": "loaded", "loads": loads}
+            self.assertEqual(self.serve.e2e_full_due(rec, "h", 0, now), due, (loads, ago))
 
     def test_spawn_snapshots_listeners_first(self):
         self.due_with_targets(86400)

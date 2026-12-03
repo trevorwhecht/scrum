@@ -1944,7 +1944,7 @@ def hot_stop_tick() -> list[str]:
     memory pressure warn (kernel level 2) alone stops neither run (jobs 1359, 1477), but critical, swap, CPU load and a
     live job do; the sweep stops the main-checkout listeners started since
     UI_SWEEP_BEFORE[project] (e2e_full_stop_new_servers) and, only while ui-sweep.json still holds the same running
-    record, rewrites it `loaded` with the reason and no `dir`, so it reruns and files nothing. One processes.log line
+    record, rewrites it `loaded` with the reason, no `dir`, `loads` + 1 and `secs`, so it reruns and files nothing. One processes.log line
     per stop. Job sessions are never signalled. Returns the `<project>/ui-sweep` and `<project>/e2e-full` names stopped."""
     why = board.heavy_hold() or board.vm_pressure_reason()
     if not why:
@@ -1967,7 +1967,8 @@ def hot_stop_tick() -> list[str]:
             e2e_full_stop_new_servers(repo, UI_SWEEP_BEFORE.get(project, []))
             if ui_sweep_record(root) == rec:  # the live record, re-read once the session is dead
                 write_ui_sweep(root, {"at": rec.get("at"), "head": rec.get("head"), "since": rec.get("since"),
-                                      "result": "loaded", "reason": why})
+                                      "result": "loaded", "reason": why, "loads": int(rec.get("loads") or 0) + 1,
+                                      "secs": max(int(time.time() - (rec.get("at") or time.time())), 0)})
             board.log_process("UI sweep", "stopped", repo=str(repo), reason=why)
             stopped.append(f"{project}/ui-sweep")
     pid, running = E2E_FULL.get("pid"), E2E_FULL.get("running")
@@ -2479,7 +2480,9 @@ def ui_sweep_tick(project, repo, root) -> None:
     d = root / "ui-sweep" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     d.mkdir(parents=True, exist_ok=True)
     (d / "targets.json").write_text(json.dumps(out, indent=1) + "\n")
-    write_ui_sweep(root, {"at": now, "head": head, "since": since, "result": "running", "dir": str(d)})
+    loads = (record or {}).get("loads")  # the stop count carries, so e2e_full_due backs off 10, 20, 40 min
+    write_ui_sweep(root, {"at": now, "head": head, "since": since, "result": "running", "dir": str(d),
+                          **({"loads": loads} if loads else {})})
     UI_SWEEP_BEFORE[project] = board.listeners()
     spawn(project, root, "ui-sweep", "ui-sweep",
           f"Read $HOME/.claude/skills/trevskills-scrum/lanes/uisweep.md and follow it.\n"
