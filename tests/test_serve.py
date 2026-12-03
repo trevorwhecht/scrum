@@ -14361,18 +14361,18 @@ class IdleCleanupTest(unittest.TestCase):
     def orphans(self, idle, jobs, procs):
         """stop_orphans with os.kill patched; returns (returned pids, kill call args)."""
         with mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve, "proc_cwds", return_value={}), \
-                mock.patch.object(self.serve, "proc_ages", return_value={}):
+                mock.patch.object(self.serve, "proc_times", return_value={}):
             got = self.serve.stop_orphans(idle, jobs, procs)
         return got, [c.args for c in kill.call_args_list]
 
-    def reap(self, idle, jobs, procs, busy=None, cwds=None, ages=None):
-        """stop_orphans with kill, proc_cwds, proc_ages (ages: {pid: minutes}) and the waste log patched; returns
-        (pids, waste lines)."""
+    def reap(self, idle, jobs, procs, busy=None, cwds=None, ages=None, cpus=None):
+        """stop_orphans with kill, proc_cwds, proc_times (ages: {pid: minutes}; cpus: {pid: CPU minutes}) and the
+        waste log patched; returns (pids, waste lines)."""
         log = self.base / "waste.log"
         log.unlink(missing_ok=True)
         with mock.patch.object(self.serve.os, "kill"), mock.patch.object(self.serve, "proc_cwds", return_value=cwds or {}), \
-                mock.patch.object(self.serve, "proc_ages", side_effect=lambda pids: {p: a for p, a in (ages or {}).items()
-                                                                                     if p in pids}), \
+                mock.patch.object(self.serve, "proc_times", side_effect=lambda pids: {p: (a, (cpus or {}).get(p, 0.0))
+                                                                                     for p, a in (ages or {}).items() if p in pids}), \
                 mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log")):
             got = self.serve.stop_orphans(idle, jobs, procs, busy=busy)
         return got, [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
@@ -14430,6 +14430,26 @@ class IdleCleanupTest(unittest.TestCase):
                 self.assertEqual([(l["kind"], l["project"], l["jobs"], l["pids"]) for l in lines],
                                  [("orphan", "a", ["1779-x"], [51]), ("orphan", "b", ["032-y"], [57])])
 
+    def test_stop_orphans_logs_real_cpu_and_age(self):
+        """Job 1806: the orphan waste line and the pulse line carry the orphan's CPU minutes and age (proc_times),
+        not a fixed 0.0; a pid ps no longer lists gets 0.0."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": "1779-x", "stage": "done"}]}
+        cmd = f"/bin/zsh -c cd {a}/.claude/worktrees/scrum-1779-x && sleep 99"
+        procs = [(61, 1, cmd), (62, 1, cmd)]
+        got, lines = self.reap({"a": a}, jobs, procs, ages={61: 125.5}, cpus={61: 42.25})
+        self.assertEqual(got, [61, 62])
+        self.assertEqual([(l["pids"], l["cpu_min"], l["age_min"]) for l in lines], [([61], 42.25, 125.5), ([62], 0.0, 0.0)])
+        pulse = [json.loads(l) for l in (self.base / "pulse.log").read_text().splitlines()]
+        self.assertEqual([(p["orphan_killed"], p["cpu_min"], p["age_min"]) for p in pulse], [(61, 42.25, 125.5), (62, 0.0, 0.0)])
+
+    def test_proc_times_reads_etime_and_time_from_one_ps_call(self):
+        out = "  7  1-02:03:04  1:02:03\n  8  05:30  0:01.50\nbad line\n"
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=out)) as run:
+            got = self.serve.proc_times([7, 8])
+        self.assertEqual(run.call_args.args[0], ["ps", "-o", "pid=,etime=,time=", "-p", "7,8"])
+        self.assertEqual(got, {7: (1563.07, 62.05), 8: (5.5, 0.03)})
+
     def test_stop_orphans_busy_project_waits_for_grace(self):
         """Job 1793: a busy project's finished job is reaped only once LEFTOVER_GRACE_MIN has passed."""
         a = self.repo("a")
@@ -14482,8 +14502,8 @@ class IdleCleanupTest(unittest.TestCase):
                                                                                  return_value=1_700_000_000.5):
             self.orphans({"a": a}, jobs, [(71, 1, cmd), (72, 1, cmd)])
         self.assertEqual([json.loads(l) for l in log.read_text().splitlines()],
-                         [{"t": 1_700_000_000, "orphan_killed": 71, "job": "8-z"},
-                          {"t": 1_700_000_000, "orphan_killed": 72, "job": "8-z"}])
+                         [{"t": 1_700_000_000, "orphan_killed": 71, "job": "8-z", "cpu_min": 0.0, "age_min": 0.0},
+                          {"t": 1_700_000_000, "orphan_killed": 72, "job": "8-z", "cpu_min": 0.0, "age_min": 0.0}])
 
     def test_processes_parses_ps(self):
         out = "    1     0 /sbin/launchd\n 4242     1 /bin/zsh -c while :; do :; done\n  77   1\nbad line\n"
