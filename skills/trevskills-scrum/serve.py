@@ -4251,6 +4251,16 @@ def prod_error_signature(row: dict) -> tuple[str, str, str]:
     return hashlib.sha1(f"{route}\n{message}".encode()).hexdigest()[:10], route, message
 
 
+def prod_error_full_line(raw) -> str:
+    """The first non-blank line of a prod error message for a backlog line: emails masked, backticks quoted,
+    whitespace collapsed, capped at 400 chars; "" for a missing or non-string message."""
+    if not isinstance(raw, str):
+        return ""
+    first = next((ln for ln in raw.splitlines() if ln.strip()), "")
+    first = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[email]", first).replace("`", "'")
+    return re.sub(r"\s+", " ", first).strip()[:400]
+
+
 def prod_errors_fetch(repo, project) -> list[dict] | None:
     """The last 24 h of production error rows from `vercel logs` in repo (non-object lines skipped); None after one
     `watchdog: <project>: prod errors: <reason>` stderr line when the CLI fails, times out or is missing."""
@@ -4328,6 +4338,8 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         route, msg = (str(g[k]).replace("`", "'") for k in ("route", "message"))
         text = (f"Prod error on `{route}`: `{msg}` — {g['count']}x in 24 h, first seen {iso(g['first'])}, "
                 f"last seen {iso(g['last'])}, deployment {g['deployment']} (sig {sig})")
+        full = prod_error_full_line(g["full"])
+        text += f" — `{full}`" if full else ""
         added += bool(board.cmd_backlog_add(root, [text], unless_open=f"(sig {sig})"))
     if over:
         board.cmd_backlog_add(root, [f"Prod error sweep: {over} more new production error signatures in the last 24 h "
