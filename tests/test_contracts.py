@@ -1701,8 +1701,9 @@ class ContractTest(unittest.TestCase):
         self.assertIn(eslint, text[move:text.index("   - A criterion that needs the running app")])
         bullet = next(l for l in text.splitlines() if "A criterion that needs the running app" in l)
         for phrase in ("`next dev`", "record the stopped port and PID in build.md"):
-            self.assertEqual(text.count(phrase), 1, phrase)
+            self.assertEqual(text.count(phrase), 2 if phrase == "`next dev`" else 1, phrase)  # +digest 004 p2 spawned-server bullet
             self.assertIn(phrase, bullet, phrase)
+        self.assertIn("process.kill(-child.pid, 'SIGTERM')", text)
         self.assertNotIn("Afterwards stop the server and run", text)
         step2 = self.section(text, "2. Implement the spec.", "3. For each acceptance criterion:")
         for phrase in ("never copies a hardcoded colour from a sibling element", "UB-38", "UB-30"):
