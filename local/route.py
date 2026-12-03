@@ -8,20 +8,18 @@ in routing.json, and cloud otherwise. Every other role answers cloud.
   route.py <role> [--job JOB_DIR] [--scrum DIR]   -> {"runner", "model", "why"}
   route.py record JOB_DIR <role> <runner> <model> <seconds> <outcome>   appends one JSON line to JOB_DIR/routing.log
   route.py status [--scrum DIR]   -> {"codex": {"5h", "weekly", "5h_resets_at", "weekly_resets_at"},
-                                       "codex_limits": {"5h", "weekly"}, "claude_exhausted_until"}
+                                       "codex_limits": {"5h", "weekly"}}
 """
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import heapq
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import sys
 import time
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 try:
     import tomllib
@@ -31,8 +29,6 @@ except ImportError:  # Python < 3.11: the local-server config check is skipped
 CONFIG = str(Path(__file__).resolve().parent / 'routing.json')
 RUNNERS = ('cloud', 'skip')
 CODEX_SCAN_FILES = 20
-CLAUDE_LIMIT = 'hit your session limit'
-RESET = re.compile(r'resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)', re.I)
 
 
 def _codex_installed():
@@ -108,38 +104,6 @@ def codex_limits():
         return {'5h': None, 'weekly': None}
 
 
-def claude_exhausted_until(scrum):
-    """The latest future reset printed by a Claude session-limit line in scrum/runs, or None."""
-    if not scrum:
-        return None
-    now, best = time.time(), None
-    for log in Path(scrum, 'runs').glob('*.log'):
-        stat = log.stat()
-        if now - stat.st_mtime > 86400:
-            continue
-        with open(log, 'rb') as f:
-            f.seek(max(0, stat.st_size - 1024))
-            lines = [x for x in f.read().decode(errors='replace').splitlines() if x.strip()]
-        if not lines or CLAUDE_LIMIT not in lines[-1]:
-            continue
-        found = RESET.search(lines[-1])
-        if not found or not 1 <= int(found[1]) <= 12 or int(found[2] or 0) > 59:
-            continue
-        try:
-            zone = ZoneInfo(found[4].strip())
-        except (KeyError, ValueError):  # ZoneInfoNotFoundError is a KeyError
-            continue
-        hour = int(found[1]) % 12 + (12 if found[3].lower() == 'pm' else 0)
-        start = datetime.fromtimestamp(stat.st_mtime, zone)
-        reset = start.replace(hour=hour, minute=int(found[2] or 0), second=0, microsecond=0)
-        if reset <= start:  # wall-clock next day in that zone
-            reset = (start + timedelta(days=1)).replace(hour=hour, minute=int(found[2] or 0), second=0,
-                                                        microsecond=0)
-        if reset.timestamp() > now and (best is None or reset > best):
-            best = reset
-    return best
-
-
 def _route_codex(thresholds):
     quota = codex_quota()
     over = [f'codex {name} at {quota[name]:g}% (limit {thresholds[key]})'
@@ -178,9 +142,8 @@ def record(job_dir, role, runner, model, seconds, outcome):
 
 
 def status(scrum_dir=None):
-    until = claude_exhausted_until(scrum_dir)
-    return {'codex': codex_quota(), 'codex_limits': codex_limits(),
-            'claude_exhausted_until': until.isoformat() if until else None}
+    """scrum_dir is accepted and ignored so `route.py status --scrum DIR` callers keep working."""
+    return {'codex': codex_quota(), 'codex_limits': codex_limits()}
 
 
 def main(argv=None):
