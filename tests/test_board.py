@@ -8332,6 +8332,46 @@ class BoardTest(unittest.TestCase):
         self.assertFalse((self.root / "questions.log").exists())
         self.assertEqual(self.jobs()[0]["stage"], "review")
 
+    def test_wait_until_parks_and_wake_waiting_retries_after_time(self):
+        self.wait_board({"id": "001-first", "stage": "build", "worktree": "/w"})
+        out = board.cmd_wait_until(self.root, "001-first", "2030-01-01T00:00:00Z")
+        at = 1893456000
+        self.assertEqual(out, {"id": "001-first", "wake_at": at})
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["wake"], job["wake_at"], job["worktree"]), ("waiting", "approve 001-first", at, "/w"))
+        with mock.patch.object(board.time, "time", return_value=at - 1):
+            self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[0]["stage"], "waiting")
+        with mock.patch.object(board.time, "time", return_value=at + 1):
+            self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["001-first"]})
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["options"][0]["command"]), ("needs-human", "approve 001-first"))
+        self.assertNotIn("wake_at", job)
+
+    def test_wait_until_reads_a_time_with_no_offset_as_utc(self):
+        self.wait_board({"id": "001-first", "stage": "build"})
+        self.assertEqual(board.cmd_wait_until(self.root, "001-first", "2030-01-01T00:00:00")["wake_at"], 1893456000)
+
+    def test_wait_until_job_is_not_parked_waiting_before_its_time(self):
+        self.wait_board({"id": "001-first", "stage": "build"})
+        board.cmd_wait_until(self.root, "001-first", "2030-01-01T00:00:00Z")
+        with mock.patch.object(board.time, "time", return_value=1893455999):
+            self.assertFalse(board.parked_waiting(self.jobs()[0]))
+        with mock.patch.object(board.time, "time", return_value=1893456000):
+            self.assertTrue(board.parked_waiting(self.jobs()[0]))
+
+    def test_wait_on_drops_an_old_wake_at(self):
+        self.wait_board({"id": "001-first", "stage": "build", "wake_at": 1893456000},
+                        {"id": "002-second", "stage": "build"})
+        board.cmd_wait_on(self.root, "001-first", "002-second")
+        self.assertNotIn("wake_at", self.jobs()[0])
+
+    def test_wait_until_refuses_bad_time(self):
+        self.wait_board({"id": "001-first", "stage": "build"})
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_until(self.root, "001-first", "soon")
+        self.assertEqual(self.jobs()[0]["stage"], "build")
+
     def test_wait_on_plays_no_sound(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "build"})
         with mock.patch.object(board, "play") as play:
