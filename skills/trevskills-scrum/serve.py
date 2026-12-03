@@ -597,6 +597,8 @@ def note_hold(root, reason, text=None):
 def note_held(root, reason, job_ids, text=None):
     """note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
     `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any."""
+    if text and (clause := memory_clause(text)):  # job 1810: name the memory holders beside a memory gate's reason
+        text = f"{text} {clause}"
     for job_id in job_ids:
         board.note_queue_gate(root, job_id, reason, reason=text)
     if job_ids:
@@ -937,7 +939,8 @@ def hand_queue_tick() -> set[str]:
             if RESUME_ROOM is not None:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
             note_machine_hold(root, job_id, refused)
-            board.note_queue_gate(root, job_id, held_gate(refused), reason=refused)  # job 1780: timing.md's Queue gate
+            board.note_queue_gate(root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
+                                  reason=f"{refused} {clause}" if (clause := memory_clause(refused)) else refused)
             break
         result = launch_queued(project, root, job, jobs)
         if result in ("started", "waits", "stop"):

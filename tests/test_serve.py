@@ -11160,7 +11160,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual(self.current_gates("002-second")["heavy_cap"]["text"],
                          "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)")
         why = "vm pressure: memory pressure is critical (swap used 9 GB)"
-        self.serve.note_held(self.root, "vm_pressure", ["003-third"], why)
+        with mock.patch.object(self.serve, "memory_holders", return_value=[]):  # job 1810: no holder known, no clause
+            self.serve.note_held(self.root, "vm_pressure", ["003-third"], why)
         self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
         self.assertEqual({k: v["text"] for k, v in self.current_gates("003-third").items()},
                          {"vm_pressure": why, "finish_first": "finish 009-x first"})
@@ -11168,6 +11169,36 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.serve.note_held(self.root, self.serve.cpu_token(), ["003-third"], self.serve.cpu_text())
         self.assertEqual(self.current_gates("003-third")["cpu_load"]["text"],
                          f"cpu_load(612%): CPU load is over the {self.board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit")
+
+    HOLDERS = [{"name": "Chrome", "gb": 13.9}, {"name": "claude chats", "gb": 4.5}, {"name": "Docker VM", "gb": 2.0}]
+    MEM_TAIL = "Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB."
+
+    def holders(self, value):
+        return mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=value),
+                                   MEMORY_HOLDERS={"at": None, "busy": False, "value": []})
+
+    def test_note_held_memory_clause(self):
+        """Job 1810: a memory machine_ok reason is stored with memory_clause's holders at its end."""
+        self.waiting_pair()
+        for gate, why in (("ram", "free RAM 4% (< 10%)"), ("vm_pressure", "memory pressure is critical"),
+                          ("swap", "swap used 9 GB (> 8 GB)")):
+            with self.subTest(gate=gate), self.holders(self.HOLDERS):
+                self.serve.note_held(self.root, gate, ["003-third"], why)
+                self.assertEqual(self.current_gates("003-third")[gate]["text"], f"{why} {self.MEM_TAIL}")
+
+    def test_note_held_no_memory_clause(self):
+        """Job 1810: other gates, a None text and a memory reason with no known holder get no Memory: text."""
+        self.waiting_pair()
+        with self.holders(self.HOLDERS):
+            self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
+            self.serve.note_held(self.root, "cpu_load", ["003-third"], "CPU load 340% of 8 cores (> 300%)")
+            self.serve.note_held(self.root, "usage_pace", ["003-third"], "usage pace 90%")
+            self.serve.note_held(self.root, "ram_room", ["003-third"], None)
+        with self.holders([]):
+            self.serve.note_held(self.root, "swap", ["003-third"], "swap used 9 GB (> 8 GB)")
+        texts = {k: v["text"] for k, v in self.current_gates("003-third").items()}
+        self.assertEqual(texts, {"finish_first": "finish 009-x first", "cpu_load": "CPU load 340% of 8 cores (> 300%)",
+                                 "usage_pace": "usage pace 90%", "ram_room": "ram_room", "swap": "swap used 9 GB (> 8 GB)"})
 
     def test_cpu_held_ignores_stale_gate_in_current_record(self):
         """Job 1408: cpu_load last hit 20 min ago is no CPU hold, even with ram_room fresh in the same record."""
@@ -19336,6 +19367,21 @@ class MachineHoldTest(unittest.TestCase):
         self.assertEqual((folder / "queue-gates.txt").read_text(), "cpu_load\n", "job 1780: the Queue gate is named")
         self.assertEqual(json.loads((folder / "current-gates.json").read_text())["cpu_load"]["text"],
                          "CPU load 340% of 8 cores (> 300%)")
+
+    def test_launch_gate_hold_names_memory_holders(self):
+        """Job 1810: the launch gate hold's current-gates.json text ends with the memory holders."""
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        (self.root / "jobs" / "001-hand").mkdir()
+        why = "free RAM 4% (< 10%)"
+        with mock.patch.object(self.serve, "spawn", return_value="log"), \
+                mock.patch.object(self.serve.board, "machine_ok", return_value=why), \
+                mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=[
+                    {"name": "Chrome", "gb": 13.9}, {"name": "claude chats", "gb": 4.5}, {"name": "Docker VM", "gb": 2.0}]),
+                    MEMORY_HOLDERS={"at": None, "busy": False, "value": []}):
+            self.serve.RESUME_ROOM = 3
+            self.serve.hand_queue_tick()
+        got = json.loads((self.root / "jobs" / "001-hand" / "current-gates.json").read_text())["ram"]["text"]
+        self.assertEqual(got, why + " Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB.")
 
     def test_hand_queue_tick_free_disk_skip_writes_none(self):
         self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
