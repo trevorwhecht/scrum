@@ -5049,8 +5049,14 @@ def proc_times(pids: list[int]) -> dict[int, tuple[float, float]]:
 
 
 def proc_ages(pids: list[int]) -> dict[int, float]:
-    """{pid: minutes since it started} (proc_times's first value); {} when ps fails."""
-    return {pid: age for pid, (age, _) in proc_times(pids).items()}
+    """{pid: minutes since it started} from one `ps -o pid=,etime= -p <pids>` call (timeout 5 s), each etime read with
+    cpu_minutes. ps missing, failing or timing out gives {}; a pid ps does not print (it ended) is left out."""
+    try:
+        out = subprocess.run(["ps", "-o", "pid=,etime=", "-p", ",".join(map(str, pids))], capture_output=True,
+                             text=True, timeout=5).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return {int(p[0]): cpu_minutes(p[1]) for p in map(str.split, out.splitlines()) if len(p) == 2 and p[0].isdigit()}
 
 
 def clean_head(cwd: str) -> str | None:
