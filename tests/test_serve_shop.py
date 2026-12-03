@@ -1950,6 +1950,51 @@ class ShopTickTest(unittest.TestCase):
                          "once before the project loop, again after the dispatch filled shopmac")
         self.assertEqual(self.job(root, "043-a")["worker"], "shopmac")
 
+    def test_shop_room_writes_from_two_threads_never_collide(self):
+        """Job 1794: write_shop_room runs on the watchdog thread and on shop_tick_bg's thread. One at a time, so no
+        writer loses its temp file to another's os.replace and the file is always whole."""
+        self.workers("shopmac 2 owa,main\n")
+        self.project("mm", [])
+        errors = []
+
+        def writes():
+            try:
+                for _ in range(50):
+                    self.serve.write_shop_room()
+            except Exception as e:  # noqa: BLE001 - any error a collision raises fails the test below
+                errors.append(e)
+
+        threads = [threading.Thread(target=writes) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.room_file()["workers"], ["shopmac"])
+        self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith("shop-room")), ["shop-room.json"])
+
+    def test_shop_worker_readings_hold_the_shop_worker_lock(self):
+        """Job 1794: shop_worker fills SHOP_WHY, which shop_tick reads next. write_shop_room's reading and its file write,
+        and shop_tick's reading, each run under SHOP_WORKER_LOCK, so the two threads never interleave them."""
+        self.workers("shopmac 1 owa,main\n")
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        held, real = [], os.replace
+        self.sh.ready.side_effect = lambda alias: (held.append(("ready", self.serve.SHOP_WORKER_LOCK.locked())), READY)[1]
+
+        def replace(src, dst):
+            if Path(dst).name == "shop-room.json":
+                held.append(("replace", self.serve.SHOP_WORKER_LOCK.locked()))
+            return real(src, dst)
+
+        with mock.patch.object(self.serve.os, "replace", side_effect=replace):
+            self.serve.write_shop_room()
+        self.assertEqual(held, [("ready", True), ("replace", True)])
+        held.clear()
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual(held, [("ready", True)], "shop_tick's own shop_worker reading")
+        self.assertEqual(self.job(root, "043-a")["stage"], "cloud")
+        self.assertFalse(self.serve.SHOP_WORKER_LOCK.locked())
+
     def test_runall_any_child_goes_to_shop(self):
         root = self.project("mm", self.runall({"id": "043-a", "parallel": True, "likely": ["src/a.py"]},
                                               {"id": "044-b", "parallel": True, "likely": ["src/b.py"],

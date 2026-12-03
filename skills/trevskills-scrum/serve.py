@@ -3031,6 +3031,9 @@ SHOP_SETUP_AT = {}
 SHOP_SLOW_TICK = 5  # seconds: a dispatching shop_tick pass longer than this prints its `steps` line
 # worker alias -> the first check shop_worker failed it on (job 1611); shop_tick's shop_unready gate reason text
 SHOP_WHY = {}
+# job 1794: held around each shop_worker reading (it refills SHOP_WHY) and write_shop_room's file write, which the
+# watchdog thread and shop_tick_bg's thread both make
+SHOP_WORKER_LOCK = threading.Lock()
 SHOP_ENDED = "requeue: shop session ended without a PR"
 SHOP_UNREADY_S = 3600  # shop_unready_tick: a worker not ready this long texts once (job 1618)
 SHOP_UNREADY_REPEAT_S = 24 * 3600  # shop_unready_tick: still down this long after the last text: text once more (job 1694)
@@ -3115,7 +3118,8 @@ def shop_worker():
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all. While soft cool down is at its cap
     (board.soft_cap_reason) it yields nothing: the shop Macs take no new work, their started jobs finish.
-    SHOP_WHY[alias] records each worker's first failed check as text (job 1611); a worker that passes has none."""
+    SHOP_WHY[alias] records each worker's first failed check as text (job 1611); a worker that passes has none. Its
+    callers (shop_tick, write_shop_room) hold SHOP_WORKER_LOCK while they read it (job 1794)."""
     now = time.time()
     SHOP_WHY.clear()
     if cap := board.soft_cap_reason():
@@ -3172,18 +3176,20 @@ def write_shop_room():
     """Write board.shop_room_path() (shop-room.json) as {"at": epoch, "workers": [alias, ...]}: every shop_worker()
     worker, so cmd_ready knows without ssh whether a worker has room (shop.ready's cache answers; board.shop_room reads
     it). A bad board.json hides its shop jobs, so it writes no workers (cmd_ready claims here) and prints nothing: the
-    watchdog's per-project loop reports that board. Temp file, then os.replace. Under unittest it writes only with
-    SCRUM_REGISTRY set."""
+    watchdog's per-project loop reports that board. Temp file, then os.replace. The watchdog thread and shop_tick_bg's
+    thread both call it, so the reading and the write run under SHOP_WORKER_LOCK (job 1794): one writer at a time, and
+    the last reading taken is the one left in the file. Under unittest it writes only with SCRUM_REGISTRY set."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
         return
-    try:
-        workers = [w.alias for w, _ in shop_worker()]
-    except SystemExit:  # board.read_board on a bad board.json
-        workers = []
-    path = board.shop_room_path()
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"at": time.time(), "workers": workers}))
-    os.replace(tmp, path)
+    with SHOP_WORKER_LOCK:
+        try:
+            workers = [w.alias for w, _ in shop_worker()]
+        except SystemExit:  # board.read_board on a bad board.json
+            workers = []
+        path = board.shop_room_path()
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "workers": workers}))
+        os.replace(tmp, path)
 
 
 def hold_start(root, job_id):
@@ -3305,12 +3311,14 @@ def shop_tick(project, repo, root) -> bool:
         pool = kept
         if not pool:
             return False
-    w, account = next(shop_worker(), (None, None))  # the first with room, ready and an account
+    with SHOP_WORKER_LOCK:  # job 1794: write_shop_room's reading on the watchdog thread refills SHOP_WHY too
+        w, account = next(shop_worker(), (None, None))  # the first with room, ready and an account
+        why = dict(SHOP_WHY)
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         maxed = shop_full() if pool else []
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
         passed_over(root, pool, [f"shop_full:{a}" for a in maxed] or unready,
-                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in SHOP_WHY.items()})  # job 1611
+                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
         return False
     alias, mains = w.alias, 0
     full = board.shop_heavy_by_worker()[alias] >= board.SHOP_HEAVY_PER_WORKER  # this worker already runs its heavy job
