@@ -4608,6 +4608,42 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     return killed
 
 
+CHROME_APP_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+HEADLESS_CHROME_MAX_MIN = 60  # minutes a launchd-adopted headless Chrome.app may run before stop_headless_chrome stops it
+HEADLESS_ARG_RE = re.compile(r"(?<!\S)--headless(?:=\S*)?(?!\S)")
+
+
+def stop_headless_chrome(procs: list[tuple[int, int, str]]) -> list[int]:
+    """Job 1831: SIGTERM each leaked headless Google Chrome.app, whatever its --user-data-dir or other paths: a process
+    whose command line starts with CHROME_APP_BIN and a space, holds a whole `--headless` or `--headless=<mode>`
+    argument, has ppid 1 (its driver script died) and has run over HEADLESS_CHROME_MAX_MIN minutes (proc_times, one ps
+    call, made only when a candidate exists; a pid it does not list is spared). Such an orphan registers as the Chrome
+    app on macOS, so clicking Chrome in the Dock opens nothing. Trevor's own Chrome (no --headless), helpers, other
+    binaries (chrome-headless-shell) and this process are never signalled; a vanished pid is skipped. One pulse.log
+    line per kill, an `orphan_killed` line as stop_orphans writes, with `"job": null` and `"headless_chrome": true`.
+    Returns the signalled pids."""
+    me = os.getpid()
+    cands = [pid for pid, ppid, cmd in procs if ppid == 1 and pid != me and (cmd or "").startswith(CHROME_APP_BIN + " ")
+             and HEADLESS_ARG_RE.search(cmd[len(CHROME_APP_BIN):])]
+    times = proc_times(cands) if cands else {}
+    killed = []
+    for pid in cands:
+        if pid not in times or times[pid][0] <= HEADLESS_CHROME_MAX_MIN:
+            continue
+        age, cpu = times[pid]
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            continue
+        killed.append(pid)
+        path = board.pulse_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": None, "headless_chrome": True,
+                                "cpu_min": cpu, "age_min": age}) + "\n")
+    return killed
+
+
 def docker_projects() -> dict[str, Path]:
     """Registered projects whose scrum/project.md mentions docker (any case)."""
     found = {}
@@ -4777,13 +4813,16 @@ def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int,
 def idle_cleanup(busy: dict[str, bool]) -> None:
     """Idle projects: in busy as False (a project missing from busy is never idle) with no live dashboard session.
     Stop their leaked dev servers (stop_dev_servers) and the orphans of their done or aborted jobs (stop_orphans), then
-    let docker_tick quit Docker Desktop.
+    let docker_tick quit Docker Desktop. Every pass also stops leaked headless Chrome.app processes
+    (stop_headless_chrome, job 1831), idle project or not; one processes() list feeds both sweeps, and a pid
+    stop_orphans already signalled is left out of the Chrome sweep.
     SCRUM_IDLE_CLEANUP=0 turns it off (the tests set it, so a test tick never signals a real process)."""
     if os.environ.get("SCRUM_IDLE_CLEANUP") == "0":
         return
     idle = {name: repo for name, repo in board.projects().items() if not busy.get(name, True) and not live_ids(name)}
     listening = listeners()
     killed, orphans = stop_dev_servers(idle, listening), []
+    procs = processes()
     if idle or len(board.projects()) > len(idle):
         jobs = {}
         for name, repo in board.projects().items():
@@ -4791,7 +4830,8 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
                 jobs[name] = board.read_board(repo / "scrum").get("jobs") or []
             except (OSError, SystemExit, AttributeError):  # an unreadable board reaps nothing
                 jobs[name] = []
-        orphans = stop_orphans(idle, jobs, processes(), {n: r for n, r in board.projects().items() if n not in idle})
+        orphans = stop_orphans(idle, jobs, procs, {n: r for n, r in board.projects().items() if n not in idle})
+    chrome = stop_headless_chrome([p for p in procs if p[0] not in orphans])
     docker = docker_tick(idle, [entry for entry in listening if entry[0] not in killed])
     boards = {}
     for name, repo in board.projects().items():
@@ -4806,6 +4846,8 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
         shop_done = {}
     shop_procs, shop_files = sum(a for a, _ in shop_done.values()), sum(b for _, b in shop_done.values())
     extra = {"shop_procs": shop_procs, "shop_files": shop_files} if shop_procs or shop_files else {}
+    if chrome:
+        extra["headless_chrome"] = len(chrome)
     if killed or orphans or docker or extra:
         board.log_process("Idle cleanup", "cleaned", dev_servers=len(killed), orphans=len(orphans), docker=bool(docker),
                           **extra)
