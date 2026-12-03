@@ -1,0 +1,160 @@
+"""Job 1791: serve.py memory_holders groups this Mac's memory by app (Chrome, claude chats, scrum sessions, Docker VM,
+other) from one `top -l 1 -stats pid,mem,command` read, /api/machine sends the top 3 as "memory_holders" (cached, read
+in the background at most every 30 s), and stuck_alert names them when it holds for RAM, swap or memory pressure."""
+import os, subprocess, unittest
+from unittest import mock
+
+import test_serve  # noqa: F401  its import-time env pins (SCRUM_IDLE_CLEANUP=0, SCRUM_PS, ...) apply first
+import serve
+
+TOP = ("Processes: 612 total, 3 running, 609 sleeping, 3011 threads\n"
+       "2026/12/02 21:03:00\n"
+       "PhysMem: 15G used (2400M wired, 5000M compressor), 300M unused.\n"
+       "\n"
+       "PID    MEM    COMMAND\n"
+       "812    4096M+ Google Chrome\n"
+       "813    6G     Google Chrome He\n"
+       "814    3829M- Google Chrome He\n"
+       "900    1536M  claude\n"
+       "901    3G     claude\n"
+       "950    800M   claude\n"
+       "951    512K   node\n"
+       "960    2048M  com.apple.Virtua\n"
+       "970    120M   WindowServer\n")
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+PROCS = [(812, 1, 1.0, CHROME),
+         (813, 812, 1.0, "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/"
+                         "Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer"),
+         (900, 800, 1.0, "claude"),
+         (901, 801, 1.0, "/Users/x/.local/bin/claude --resume abc"),
+         (950, 1, 1.0, "/Users/x/.local/bin/claude -p --model sonnet build the thing"),
+         (951, 1, 1.0, "node /opt/homebrew/bin/codex exec --json"),
+         (960, 1, 1.0, "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+                       "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"),
+         (970, 1, 1.0, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon")]
+
+
+def fake_run(out, code=0, calls=None):
+    def run(argv, *a, **kw):
+        if calls is not None:
+            calls.append(argv)
+        if isinstance(out, BaseException):
+            raise out
+        return subprocess.CompletedProcess(argv, code, stdout=out, stderr="")
+    return run
+
+
+class MemoryHoldersTest(unittest.TestCase):
+    def holders(self, out, procs=PROCS, code=0):
+        calls = []
+        with mock.patch.object(serve.subprocess, "run", fake_run(out, code, calls)), \
+                mock.patch.object(serve, "process_scan", return_value=procs):
+            got = serve.memory_holders()
+        return got, calls
+
+    def test_groups_by_app_top_three_descending(self):
+        got, calls = self.holders(TOP)
+        self.assertEqual(got, [{"name": "Chrome", "gb": 13.7}, {"name": "claude chats", "gb": 4.5},
+                               {"name": "Docker VM", "gb": 2.0}])
+        self.assertEqual(calls, [["top", "-l", "1", "-stats", "pid,mem,command"]], "one top read")
+
+    def test_headless_sessions_and_other(self):
+        out = ("PID    MEM    COMMAND\n"
+               "950    3G     claude\n"
+               "951    1024M  node\n"
+               "970    700M   WindowServer\n"
+               "971    1.5G   python3\n")
+        procs = PROCS + [(971, 1, 1.0, "python3 x.py")]
+        self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 4.0},
+                                                       {"name": "other", "gb": 2.2}])
+
+    def test_pid_missing_from_ps_uses_tops_command(self):
+        got, _ = self.holders("PID    MEM    COMMAND\n5000   2G     Google Chrome He\n6000   1G     claude\n", procs=[])
+        self.assertEqual(got, [{"name": "Chrome", "gb": 2.0}, {"name": "claude chats", "gb": 1.0}])
+
+    def test_any_failure_is_empty(self):
+        for out, code in ((OSError("no top"), 0), (subprocess.TimeoutExpired("top", 20), 0), (TOP, 1), ("", 0),
+                          ("PID    MEM    COMMAND\nnot a row\n", 0)):
+            with self.subTest(out=out, code=code):
+                self.assertEqual(self.holders(out, code=code)[0], [])
+
+
+class MemoryHoldersCacheTest(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.dict(serve.MEMORY_HOLDERS, {"at": None, "busy": False, "value": []})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_machine_status_sends_the_cached_list(self):
+        serve.MEMORY_HOLDERS.update(at=serve.time.monotonic(), value=[{"name": "Chrome", "gb": 13.9}])
+        with mock.patch.object(serve, "memory_holders", side_effect=AssertionError("top on the poll")), \
+                mock.patch.object(serve, "shop_stats", return_value=[]), \
+                mock.patch.object(serve, "machine_history", return_value={}):
+            self.assertEqual(serve.machine_status()["memory_holders"], [{"name": "Chrome", "gb": 13.9}])
+
+    def test_background_refresh_at_most_every_30_s(self):
+        reads, clock, started = [], [1000.0], []
+        thread = lambda target, daemon: mock.Mock(start=lambda: started.append(target))
+        with mock.patch.dict(os.environ, SCRUM_IDLE_CLEANUP="1"), \
+                mock.patch.object(serve.threading, "Thread", side_effect=thread), \
+                mock.patch.object(serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(serve, "memory_holders",
+                                  side_effect=lambda: reads.append(1) or [{"name": "other", "gb": float(len(reads))}]):
+            self.assertEqual(serve.memory_holders_cached(), [], "the first poll answers before top")
+            started.pop()()
+            self.assertEqual(serve.memory_holders_cached(), [{"name": "other", "gb": 1.0}])
+            clock[0] = 1029.0
+            self.assertEqual((serve.memory_holders_cached(), started), ([{"name": "other", "gb": 1.0}], []))
+            clock[0] = 1030.0
+            serve.memory_holders_cached()
+            started.pop()()
+            self.assertEqual(serve.memory_holders_cached(), [{"name": "other", "gb": 2.0}])
+        self.assertEqual(len(reads), 2)
+
+    def test_no_read_under_the_test_pin(self):
+        with mock.patch.object(serve, "memory_holders", side_effect=AssertionError("top")):
+            self.assertEqual(serve.memory_holders_cached(), [])
+
+
+class StuckAlertMemoryTest(unittest.TestCase):
+    """The stuck text adds `Memory: <top 3>.` for a memory reason only, on StuckAlertTest's fixture (its fake top answers);
+    not a subclass, so StuckAlertTest's own tests do not run twice."""
+    NOW, MEM, PS, HEAD = (test_serve.StuckAlertTest.NOW, test_serve.StuckAlertTest.MEM, test_serve.StuckAlertTest.PS,
+                          test_serve.StuckAlertTest.HEAD)
+    alert = test_serve.StuckAlertTest.alert
+    TOP3 = ("PID    MEM    COMMAND\n812    13.9G  Google Chrome\n900    4608M  claude\n"
+            "960    2G     com.apple.Virtua\n970    1G     WindowServer\n")
+
+    def setUp(self):
+        test_serve.StuckAlertTest.setUp(self)
+        p = mock.patch.dict(serve.MEMORY_HOLDERS, {"at": None, "busy": False, "value": []})
+        p.start()
+        self.addCleanup(p.stop)
+        self.top_out = self.TOP3
+
+    def test_memory_reasons_name_the_holders(self):
+        for why in (self.MEM, "free RAM 14% (< 20%)", "swap used 50.2% of RAM (> 25%)"):
+            with self.subTest(why=why):
+                (self.base / "stuck-alert.json").unlink(missing_ok=True)
+                self.alert(0, why=why)
+                text = self.alert(150, why=why)
+                self.assertTrue(text.startswith(self.HEAD + why + ". Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB. "
+                                                                  "Biggest by memory: "), text)
+
+    def test_other_reasons_unchanged(self):
+        why = "free disk 3.2 GB (< 10 GB)"
+        self.alert(0, why=why)
+        self.assertEqual(self.alert(150, why=why), self.HEAD + "free disk 3.2 GB (< 10 GB).")
+        (self.base / "stuck-alert.json").unlink(missing_ok=True)
+        why = "CPU load 450% of 8 cores (> 300%)"
+        self.alert(0, why=why)
+        self.assertNotIn("Memory:", self.alert(150, why=why))
+
+    def test_fresh_cache_is_used(self):
+        serve.MEMORY_HOLDERS.update(at=serve.time.monotonic(), value=[{"name": "other", "gb": 9.0}])
+        self.alert(0)
+        self.assertTrue(self.alert(150).startswith(self.HEAD + self.MEM + ". Memory: other 9.0 GB. Biggest by memory: "))
+
+
+if __name__ == "__main__":
+    unittest.main()

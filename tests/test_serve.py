@@ -2323,7 +2323,7 @@ class ServeTest(unittest.TestCase):
 
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "free_disk_gb", "free_ram_pct", "history",
-                "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "min_free_disk_gb", "min_free_ram_pct",
+                "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
                 "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
@@ -2340,7 +2340,7 @@ class ServeTest(unittest.TestCase):
                                "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "free RAM 14% (< 20%)",
                                "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
                                "cpu_busy_pct": 1.0, "max_cpu_busy_pct": 90,
-                               "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": []})
+                               "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
             self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions")},
@@ -2348,7 +2348,7 @@ class ServeTest(unittest.TestCase):
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
                               "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
                               "cpu_busy_pct": 42.6, "max_cpu_busy_pct": 90,
-                              "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": []})
+                              "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="95.04"):
             out = self.req("GET", "/api/machine")[1]
         self.assertEqual((out["cpu_busy_pct"], out["verdict"]), (95.0, "CPU busy 95% (> 90%)"))
@@ -2372,7 +2372,7 @@ class ServeTest(unittest.TestCase):
                                              "verdict": None, "usage": "unknown", "cooldown": False, "sessions": 0,
                                              "soft_cooldown": False, "soft_cap": 4,
                                              "cpu_busy_pct": None, "max_cpu_busy_pct": 90,
-                                             "cpu_load_pct": None, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": []}))
+                                             "cpu_load_pct": None, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []}))
         self.assertEqual(set(disk), {ROOT / "skills" / "trevskills-scrum"}, "disk is read on serve.py's own volume")
         self.assertEqual(self.req("GET", "/api/machine", headers={"Host": "evil.example"})[0], 403)
 
@@ -14350,9 +14350,47 @@ class IdleCleanupTest(unittest.TestCase):
 
     def orphans(self, idle, jobs, procs):
         """stop_orphans with os.kill patched; returns (returned pids, kill call args)."""
-        with mock.patch.object(self.serve.os, "kill") as kill:
+        with mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve, "proc_cwds", return_value={}):
             got = self.serve.stop_orphans(idle, jobs, procs)
         return got, [c.args for c in kill.call_args_list]
+
+    def reap(self, idle, jobs, procs, busy=None, cwds=None):
+        """stop_orphans with kill, proc_cwds and the waste log patched; returns (pids, waste lines)."""
+        log = self.base / "waste.log"
+        log.unlink(missing_ok=True)
+        with mock.patch.object(self.serve.os, "kill"), mock.patch.object(self.serve, "proc_cwds", return_value=cwds or {}), \
+                mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log")):
+            got = self.serve.stop_orphans(idle, jobs, procs, busy=busy)
+        return got, [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+
+    def test_stop_orphans_matches_cwd_jobdir_and_tmp(self):
+        """Job 1793: an orphan is also found by its cwd, scrum/jobs/<id>/ and /tmp/scrum-<id>-name."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": "445-ui", "stage": "done"}, {"id": "9-live", "stage": "build"}]}
+        procs = [(21, 1, "chrome --user-data-dir=/tmp/scrum-445-ui-prof/p --port=9333"),
+                 (22, 1, "zsh -c until grep -q x /dev/null; do sleep 5; done &  # scrum/jobs/445-ui/out"),
+                 (23, 1, "sleep 100"), (24, 1, "chrome /private/tmp/scrum-445-ui"),
+                 (25, 1, "chrome /tmp/scrum-4455-other/x"), (26, 1, "chrome /tmp/scrum-9-live-x/p"),
+                 (27, 7, "chrome /tmp/scrum-445-ui-x")]
+        wt = os.path.realpath(a) + "/.claude/worktrees/scrum-445-ui/sub"
+        got, lines = self.reap({"a": a}, jobs, procs, cwds={23: wt, 25: "/tmp/other"})
+        self.assertEqual(got, [21, 22, 23, 24])
+        self.assertEqual([(l["kind"], l["project"], l["jobs"], l["pids"]) for l in lines],
+                         [("orphan", "a", ["445-ui"], [p]) for p in got])
+        self.assertEqual(lines[0]["stage"], "done")
+        self.assertIn("scrum-445-ui-prof", lines[0]["command"])
+
+    def test_stop_orphans_busy_project_waits_for_grace(self):
+        """Job 1793: a busy project's finished job is reaped only once LEFTOVER_GRACE_MIN has passed."""
+        a = self.repo("a")
+        old = (datetime.now(timezone.utc) - timedelta(minutes=self.serve.LEFTOVER_GRACE_MIN + 5)).isoformat()
+        new = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        jobs = {"a": [{"id": "1-old", "stage": "done", "updatedAt": old}, {"id": "2-new", "stage": "aborted", "updatedAt": new},
+                      {"id": "3-none", "stage": "done"}, {"id": "4-live", "stage": "build", "updatedAt": old}]}
+        procs = [(31, 1, "zsh /tmp/scrum-1-old-x"), (32, 1, "zsh /tmp/scrum-2-new-x"), (33, 1, "zsh /tmp/scrum-3-none-x"),
+                 (34, 1, "zsh /tmp/scrum-4-live-x")]
+        got, lines = self.reap({}, jobs, procs, busy={"a": a})
+        self.assertEqual((got, [l["jobs"] for l in lines]), ([31], [["1-old"]]))
 
     def test_stop_orphans_kills_done_job_ppid1(self):
         a = self.repo("a")
@@ -14422,7 +14460,8 @@ class IdleCleanupTest(unittest.TestCase):
                     mock.patch.object(s, "stop_orphans") as orphans, mock.patch.object(s, "docker_tick"):
                 s.idle_cleanup({"a": False, "b": True})
             return [c.args for c in orphans.call_args_list]
-        self.assertEqual(clean("1"), [({"a": projects["a"]}, {"a": [{"id": "1", "stage": "done"}]}, procs)])
+        self.assertEqual(clean("1"), [({"a": projects["a"]}, {"a": [{"id": "1", "stage": "done"}], "b": [{"id": "2", "stage": "done"}]},
+                                       procs, {"b": projects["b"]})])
         self.assertEqual(clean("0"), [])
 
     def docker(self, idle, listening, now, info=None, desktop=None, projects=None):

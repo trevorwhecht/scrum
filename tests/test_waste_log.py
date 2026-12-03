@@ -30,7 +30,7 @@ class WasteLogTest(unittest.TestCase):
             self.assertEqual(board.waste_path().parent, board.processes_path().parent)
 
     def test_log_waste_appends_one_line(self):
-        self.assertEqual(board.WASTE_KINDS, ("two-sessions", "same-tests", "leftover", "cpu-hog"))
+        self.assertEqual(board.WASTE_KINDS, ("two-sessions", "same-tests", "leftover", "cpu-hog", "orphan"))
         with mock.patch.object(board.time, "time", return_value=1_700_000_000.7):
             board.log_waste("two-sessions", "app", ["1-a", "2-b"], [11, 12], 4.5, owner="1-a")
             board.log_waste("cpu-hog", project=None, jobs=[], pids=[], cpu_min=12, name="x", pid=5, pct=180)
@@ -161,6 +161,7 @@ class WasteDigestTest(unittest.TestCase):
             "- same-tests: 0\n"
             "- leftover: 1\n"
             "- cpu-hog: 1\n"
+            "- orphan: 0\n"
             "\n"
             "## Catches\n"
             '- 2023-11-14T22:13+00:00 two-sessions project=app jobs=["1-a", "2-b"] pids=[11, 12] cpu_min=4.5\n'

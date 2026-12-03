@@ -395,6 +395,31 @@ class MachineMeter(unittest.TestCase):
         self.assertIsNotNone(line)
         self.assertIn("display:block", line.group(0), "each hog on its own line under the groups")
 
+    def test_machine_meter_memory_holders(self):
+        """Job 1791: while RAM or swap is past its limit (or the verdict is a memory one) one line names the top 3 memory
+        holders (serve.py memory_holders), each holder kept whole, before the hog lines; otherwise no line."""
+        cases = [{"free_ram_pct": 14, "verdict": "free RAM 14% (< 20%)"},
+                 {"swap_pct": 50},
+                 {"verdict": "memory pressure warn (kernel level 2)"},
+                 {}]
+        held = [{"name": "Chrome", "gb": 13.9}, {"name": "claude chats", "gb": 4.5}, {"name": "<b>", "gb": None}]
+        out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(c => {{\n"
+                              "  const m = {...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, ...c,\n"
+                              f"    memory_holders: {json.dumps(held)}, hogs: [{{name: 'spin', pct: 150}}]}};\n"
+                              "  renderMachine(m); return el.innerHTML.slice(el.innerHTML.indexOf('</span></span>', el.innerHTML.indexOf('disk ')) + 14); })));")
+        line = ('<span class="hog memhold">Memory: <span>Chrome 13.9 GB,</span> <span>claude chats 4.5 GB,</span> '
+                '<span>&lt;b&gt; —</span></span>')
+        hog = '<span class="hog"><span class="hogname" title="spin">spin</span> 150% CPU</span>'
+        self.assertEqual(out, [line + hog, line + hog, line + hog, hog])
+        none = self.node_meter("console.log(JSON.stringify([[], null, 'x'].map(h => {\n"
+                               "  renderMachine({...s, free_ram_pct: 10, swap_pct: 1, free_disk_gb: 100, verdict: null, memory_holders: h});\n"
+                               "  return el.innerHTML.includes('memhold'); })));")
+        self.assertEqual(none, [False, False, False], "no holders: no line")
+        text = DASHBOARD.read_text()
+        self.assertIn("white-space:nowrap", re.search(r"#meters \.memhold>span\{[^}]*\}", text).group(0))
+        meter = re.search(r'<span id="machine"[^>]*>', text).group(0)
+        self.assertIn("the 3 biggest memory holders by app", meter)
+
     def test_machine_meter_shop_note(self):
         """Job 1415: a shop entry's note (serve.py SHOP_NOTES) is one line after the groups and before the hog lines:
         red for a failed dispatch, plain for a stash, escaped, cut with … by CSS with the full line in its title."""
