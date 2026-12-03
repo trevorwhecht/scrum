@@ -4503,10 +4503,14 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     at a `/` or any character a job id never holds (so scrum-12 never matches job 1); a /tmp path may go on with `-<name>`.
     Projects in idle reap every finished job; projects in busy (running other jobs) only jobs unchanged for
     LEFTOVER_GRACE_MIN (board.stalled_since). A process that also names an unfinished job is spared. Never serve.py
-    itself. One pulse.log line and one board.log_waste "orphan" line per kill. Returns the pids."""
+    itself. Job 1803: a process of any other ppid whose command line names a job (idle or busy project) finished over
+    LEFTOVER_GRACE_MIN ago is stopped too once it has run over LEFTOVER_GRACE_MIN (proc_ages, one ps call), never a
+    claude process (board._is_claude), a serve.py one or this process's parent. One pulse.log line and one
+    board.log_waste "orphan" line per kill. Returns the pids."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=LEFTOVER_GRACE_MIN)
     owners = [(n, r, False) for n, r in idle.items()] + [(n, r, True) for n, r in (busy or {}).items() if n not in idle]
     strict, scratch, live = {}, {}, []  # key -> (project, job); strict ends at a non-id character, scratch may take -<name>
+    late = set()  # ids of finished jobs unchanged since cutoff: only these reap a process whose ppid is not 1
     for name, repo, graced in owners:
         for job in jobs_by_project.get(name) or []:
             if not isinstance(job, dict) or not job.get("id"):
@@ -4516,6 +4520,8 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
             if job.get("stage") not in ("done", "aborted"):
                 live += wts + [f"scrum/jobs/{i}", f"/tmp/scrum-{i}"]
             elif not graced or board.stalled_since(job, cutoff):
+                if board.stalled_since(job, cutoff):
+                    late.add((name, i))
                 strict.update({k: (name, job) for k in wts + [f"scrum/jobs/{i}"]})
                 scratch[f"/tmp/scrum-{i}"] = (name, job)
     if not strict:
@@ -4540,8 +4546,16 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     orphans = [(pid, cmd) for pid, ppid, cmd in procs if ppid == 1 and pid != os.getpid()]
     hits = {pid: match(cmd) for pid, cmd in orphans}
     cwds = proc_cwds([pid for pid, _ in orphans]) if orphans else {}
+    held = []  # job 1803: a live parent's process naming a long-finished job, not claude or serve.py
+    for pid, ppid, cmd in procs:
+        hit = match(cmd) if ppid != 1 and pid not in (os.getpid(), os.getppid()) and pid > 1 else None
+        if hit and (hit[0], str(hit[1]["id"])) in late and not board._is_claude(cmd) \
+                and not re.search(r"(?<![\w.-])serve\.py\b", cmd):
+            held.append((pid, cmd))
+            hits[pid] = hit
+    ages = proc_ages([pid for pid, _ in held]) if held else {}
     killed = []
-    for pid, cmd in orphans:
+    for pid, cmd in orphans + [(pid, cmd) for pid, cmd in held if ages.get(pid, 0) > LEFTOVER_GRACE_MIN]:
         hit = hits[pid] or match(cwds.get(pid))
         if not hit or lived(cmd) or lived(cwds.get(pid)):
             continue
