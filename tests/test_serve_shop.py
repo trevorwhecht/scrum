@@ -1,6 +1,6 @@
 """Job 964: serve.py's shop_tick sends one held job to the shop Mac whenever a worker has room, and
 cloud_tick requeues a shop session that ended without a PR. Every shop.py function is a mock: no test reaches ssh."""
-import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -754,12 +754,44 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.board.subprocess, "Popen", side_effect=popen), \
                 contextlib.redirect_stderr(err):
             self.serve.watchdog_tick()
+            self.join_shop_ticks()
         mm, nn = self.projects["mm"], self.projects["nn"]
-        self.assertEqual(order, [("cloud", "mm"), ("shop", "mm", mm, mm / "scrum"), ("prune", mm),
-                                 ("cloud", "nn"), ("shop", "nn", nn, nn / "scrum"), ("prune", nn)])
+        self.assertEqual([o for o in order if o[0] != "shop"], [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn)])
+        self.assertEqual(sorted(o[1] for o in order if o[0] == "shop"), ["mm", "nn"])
+        self.assertIn(("shop", "mm", mm, mm / "scrum"), order)
+        self.assertIn(("shop", "nn", nn, nn / "scrum"), order)
         lines = err.getvalue().splitlines()
         self.assertEqual([l for l in lines if "ssh fell over" in l],
                          ["watchdog: mm: shop: ssh fell over", "watchdog: nn: shop: ssh fell over"])
+
+    def join_shop_ticks(self):
+        """Wait for every shop_tick thread watchdog_tick started (job 1794), up to 30 s each."""
+        for t in list(self.serve.SHOP_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "shop_tick thread finished")
+
+    def test_shop_tick_bg_runs_one_pass_per_project_at_a_time(self):
+        """Job 1794: a second call for a project whose pass is still blocked starts nothing; another project, and the same
+        one after the pass ends, run."""
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def shop_tick(project, repo, root):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+            return False
+
+        with mock.patch.object(self.serve, "shop_tick", side_effect=shop_tick):
+            self.assertTrue(self.serve.shop_tick_bg("mm", "r", "root"))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.shop_tick_bg("mm", "r", "root"), "first pass still in flight")
+            self.assertEqual(runs, ["mm"])
+            release.set()
+            self.join_shop_ticks()
+            self.assertTrue(self.serve.shop_tick_bg("mm", "r", "root"), "lock released after the pass")
+            self.join_shop_ticks()
+        self.assertEqual(runs, ["mm", "mm"])
 
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):
@@ -1883,6 +1915,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            self.join_shop_ticks()
         self.assertEqual(seen, [(["shopmac"], "waiting"), ([], "cloud")],
                          "once before the project loop, again after the dispatch filled shopmac")
         self.assertEqual(self.job(root, "043-a")["worker"], "shopmac")

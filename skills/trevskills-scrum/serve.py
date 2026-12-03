@@ -3203,6 +3203,40 @@ def passed_over(root, pool, gates, why=None):
             board.note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
 
 
+SHOP_TICK_LOCKS = {}  # project -> Lock held while that project's shop_tick pass runs (job 1794)
+SHOP_TICK_GUARD = threading.Lock()  # guards SHOP_TICK_LOCKS itself
+SHOP_TICK_THREADS = []  # every shop_tick thread shop_tick_bg started; tests join them
+
+
+def shop_tick_bg(project, repo, root) -> bool:
+    """Job 1794: run shop_tick(project, repo, root) on a daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a
+    swapping or hung worker) never hold the watchdog thread and the steps after it. One pass per project at a time: when
+    the last pass is still running this returns False at once and starts nothing, so a job is never claimed or sent twice.
+    The thread calls write_shop_room when shop_tick took a slot and prints `watchdog: <project>: shop: <e>` on a failure.
+    Returns True when it started a pass."""
+    with SHOP_TICK_GUARD:
+        lock = SHOP_TICK_LOCKS.setdefault(project, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return False
+
+    def run():
+        try:
+            if shop_tick(project, repo, root):
+                write_shop_room()  # a slot was just taken
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+        finally:
+            lock.release()
+    try:
+        t = threading.Thread(target=run, name=f"shop-tick-{project}", daemon=True)
+        SHOP_TICK_THREADS[:] = [x for x in SHOP_TICK_THREADS if x.is_alive()] + [t]
+        t.start()
+    except BaseException:
+        lock.release()
+        raise
+    return True
+
+
 def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
@@ -5411,7 +5445,7 @@ def watchdog_tick():
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every
-       tick, with shop_tick (one held job to the shop Mac) between the last two in its own guard, and actions_alert
+       tick, with shop_tick_bg (starts shop_tick, one held job to the shop Mac, on a thread) between the last two in its own guard, and actions_alert
        refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
@@ -5426,7 +5460,7 @@ def watchdog_tick():
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
     Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
-    then write_shop_room (shop-room.json, which cmd_ready reads), written again after a shop_tick that dispatched,
+    then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread, one pass per project),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
@@ -5577,9 +5611,8 @@ def watchdog_tick():
                 project_notes_tick(project, root, jobs)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
-            try:  # its own guard: a shop failure must not skip prune_worktrees or the next project
-                if shop_tick(project, repo, root):
-                    write_shop_room()  # a slot was just taken
+            try:  # its own guard: a thread start failure must not skip prune_worktrees or the next project
+                shop_tick_bg(project, repo, root)  # job 1794: shop_tick(project, repo, root) runs off this thread
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
             prune_worktrees(repo, jobs, project, alive)
