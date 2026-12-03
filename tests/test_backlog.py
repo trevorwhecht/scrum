@@ -845,6 +845,15 @@ class BacklogTest(unittest.TestCase):
         board.cmd_abort(self.root, job_id, requeue=True)
         self.assertTrue(self.text().endswith("- [ ] " + "r" * 1000 + "\n"))
 
+    def test_requeue_with_feature_keeps_the_id_so_dependents_still_wait(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Gate {#g8t8}\n- [ ] Dependent {needs #g8t8}\n")
+        out = board.cmd_next(self.root)
+        (self.root / "jobs" / out["id"] / "feature.md").write_text(board.feature_text(out["feature"]))
+        board.cmd_abort(self.root, out["id"], requeue=True)
+        items = {i["text"]: i for i in board.backlog_items(self.root)}
+        self.assertEqual(items["Dependent"]["waits"], ["g8t8"])
+        self.assertEqual(self.text().count("{#g8t8}"), 1)  # the id moved to the new line, never copied
+
     def aborted_files(self, job_id):
         with board.locked_board(self.root) as b:
             return board.find(b, job_id)["files"]
