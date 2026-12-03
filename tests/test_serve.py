@@ -11178,8 +11178,9 @@ class WatchdogIdleParentTest(unittest.TestCase):
     MEM_TAIL = "Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB."
 
     def holders(self, value):
-        return mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=value),
-                                   MEMORY_HOLDERS={"at": None, "busy": False, "value": []})
+        """The last background read's list, fresh; memory_holders itself fails the test if the hold calls it inline."""
+        return mock.patch.multiple(self.serve, memory_holders=mock.Mock(side_effect=AssertionError("top inline")),
+                                   MEMORY_HOLDERS={"at": time.monotonic(), "busy": False, "value": value})
 
     def test_note_held_memory_clause(self):
         """Job 1810: a memory machine_ok reason is stored with memory_clause's holders at its end."""
@@ -11203,6 +11204,35 @@ class WatchdogIdleParentTest(unittest.TestCase):
         texts = {k: v["text"] for k, v in self.current_gates("003-third").items()}
         self.assertEqual(texts, {"finish_first": "finish 009-x first", "cpu_load": "CPU load 340% of 8 cores (> 300%)",
                                  "usage_pace": "usage pace 90%", "ram_room": "ram_room", "swap": "swap used 9 GB (> 8 GB)"})
+
+    def test_note_held_slow_memory_holders_does_not_delay_hold(self):
+        """Job 1810: with no cached list, note_held starts the background read and returns without waiting on it."""
+        self.waiting_pair()
+        release, called = threading.Event(), threading.Event()
+
+        def slow():
+            called.set()
+            release.wait(60)
+            return self.HOLDERS
+        why = "swap used 9 GB (> 8 GB)"
+        env = {k: v for k, v in os.environ.items() if k != "SCRUM_IDLE_CLEANUP"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.multiple(self.serve, memory_holders=mock.Mock(side_effect=slow),
+                                    MEMORY_HOLDERS={"at": None, "busy": False, "value": []}):
+            try:
+                start = time.monotonic()
+                self.serve.note_held(self.root, "swap", ["003-third"], why)
+                self.assertLess(time.monotonic() - start, 30)  # an inline read would wait the 60 s release
+                self.assertEqual(self.current_gates("003-third")["swap"]["text"], why)  # held now, no clause yet
+                self.assertTrue(called.wait(30))  # the read runs on its own thread
+            finally:
+                release.set()
+            deadline = time.monotonic() + 30
+            while self.serve.MEMORY_HOLDERS["busy"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(self.serve.MEMORY_HOLDERS["busy"])
+            self.serve.note_held(self.root, "swap", ["003-third"], why)  # the next tick names the holders
+        self.assertEqual(self.current_gates("003-third")["swap"]["text"], f"{why} {self.MEM_TAIL}")
 
     def test_cpu_held_ignores_stale_gate_in_current_record(self):
         """Job 1408: cpu_load last hit 20 min ago is no CPU hold, even with ram_room fresh in the same record."""
@@ -19379,9 +19409,10 @@ class MachineHoldTest(unittest.TestCase):
         why = "free RAM 4% (< 10%)"
         with mock.patch.object(self.serve, "spawn", return_value="log"), \
                 mock.patch.object(self.serve.board, "machine_ok", return_value=why), \
-                mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=[
-                    {"name": "Chrome", "gb": 13.9}, {"name": "claude chats", "gb": 4.5}, {"name": "Docker VM", "gb": 2.0}]),
-                    MEMORY_HOLDERS={"at": None, "busy": False, "value": []}):
+                mock.patch.multiple(self.serve, memory_holders=mock.Mock(side_effect=AssertionError("top inline")),
+                                    MEMORY_HOLDERS={"at": time.monotonic(), "busy": False, "value": [
+                                        {"name": "Chrome", "gb": 13.9}, {"name": "claude chats", "gb": 4.5},
+                                        {"name": "Docker VM", "gb": 2.0}]}):
             self.serve.RESUME_ROOM = 3
             self.serve.hand_queue_tick()
         got = json.loads((self.root / "jobs" / "001-hand" / "current-gates.json").read_text())["ram"]["text"]

@@ -597,7 +597,7 @@ def note_hold(root, reason, text=None):
 def note_held(root, reason, job_ids, text=None):
     """note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
     `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any."""
-    if text and (clause := memory_clause(text)):  # job 1810: name the memory holders beside a memory gate's reason
+    if job_ids and text and (clause := held_memory_clause(text)):  # job 1810: name the memory holders, never top inline
         text = f"{text} {clause}"
     for job_id in job_ids:
         board.note_queue_gate(root, job_id, reason, reason=text)
@@ -940,7 +940,7 @@ def hand_queue_tick() -> set[str]:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
             note_machine_hold(root, job_id, refused)
             board.note_queue_gate(root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
-                                  reason=f"{refused} {clause}" if (clause := memory_clause(refused)) else refused)
+                                  reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             break
         result = launch_queued(project, root, job, jobs)
         if result in ("started", "waits", "stop"):
@@ -6069,12 +6069,15 @@ def memory_holders_cached() -> list[dict]:
         return MEMORY_HOLDERS["value"]
 
 
-def memory_list(why: str) -> str:
+def memory_list(why: str, cached: bool = False) -> str:
     """memory_clause's holders as `Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB` for a memory machine_ok reason
     (PULSE_GATES ram, vm_pressure, swap), else "" (also when no holder is known). It reuses memory_holders_cached's
-    list when that is under MEMORY_HOLDERS_TTL old, else reads memory_holders() once."""
+    list when that is under MEMORY_HOLDERS_TTL old, else reads memory_holders() once. cached=True takes
+    memory_holders_cached()'s last list (a background refresh), so the caller never waits on top."""
     if next((t for pre, t in PULSE_GATES if pre in why), None) not in ("ram", "vm_pressure", "swap"):
         return ""
+    if cached:
+        return ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in memory_holders_cached())
     with MEMORY_HOLDERS_LOCK:
         at, value = MEMORY_HOLDERS["at"], MEMORY_HOLDERS["value"]
     holders = value if at is not None and time.monotonic() - at < MEMORY_HOLDERS_TTL else memory_holders()
@@ -6086,6 +6089,12 @@ def memory_clause(why: str, held: str | None = None) -> str:
     a memory_list already read), else ""."""
     held = memory_list(why) if held is None else held
     return f"Memory: {held}." if held else ""
+
+
+def held_memory_clause(why: str) -> str:
+    """note_held's and the launch gate hold's memory_clause from memory_holders_cached's last list (job 1810): the
+    watchdog tick never runs top or ps for it; "" before the first background read ends."""
+    return memory_clause(why, memory_list(why, cached=True))
 
 
 def stuck_process(why: str) -> str:
