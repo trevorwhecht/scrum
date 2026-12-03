@@ -9883,6 +9883,8 @@ def digest_auto(root, digest_id):
     pending = [v for x in read_proposals(root / "digests" / digest_id / "proposals.json")[1]
                if (v := valid_proposal(x)) and v["status"] == "pending" and not v.get("for_trevor")]
     if not pending:
+        if asked["asked"] and (root / "digests" / digest_id / "jobs.txt").is_file():  # only for_trevor proposals were pending: weekly_ask queued them, so trim here
+            board.cmd_digest_trim(root, digest_id)
         return out
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
     absent = [x for x in pending if x["kind"] == "skill" and not os.path.lexists(x["target"])]

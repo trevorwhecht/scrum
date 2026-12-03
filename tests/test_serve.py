@@ -6051,6 +6051,14 @@ class DigestTest(unittest.TestCase):
         self.assertEqual((job["title"], job["stage"]), ("Digest 001 p1: CLAUDE.md", "needs-human"))
         self.assertIn("Build it runs it as a job", job["reason"])
 
+    def test_only_for_trevor_proposal_still_trims_digest(self):
+        """Job 1814: a digest whose only pending proposal is for_trevor is trimmed once it is asked."""
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        self.digest([self.prop("p1", self.reg / "CLAUDE.md", **{"for_trevor": True})])
+        out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([a["id"] for a in out["asked"]], ["p1"])
+        self.assertTrue((self.scrum / "digests" / "001" / "trimmed").exists())
+
     def test_digests_list_skips_malformed_proposals(self):
         self.assertEqual(self.get("/api/p/reg/digests")[:2], (200, {"running": False, "undigested": 0, "due": False, "digests": [], "weekly": []}))
         a = self.done_job()
