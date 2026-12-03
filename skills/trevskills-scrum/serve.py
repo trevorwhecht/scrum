@@ -1492,17 +1492,11 @@ def e2e_full_timed_out(output, test_dir) -> set[tuple[str, int]]:
 
 
 def e2e_full_record(root):
-    try:
-        rec = json.loads((root / "e2e-full.json").read_text())
-        return rec if isinstance(rec, dict) else None
-    except (OSError, ValueError):
-        return None
+  return rec if isinstance(rec := load_json(root / "e2e-full.json"), dict) else None
 
 
 def write_e2e_full(root, rec):
-    tmp = root / "e2e-full.json.tmp"
-    tmp.write_text(json.dumps(rec, indent=1) + "\n")
-    os.replace(tmp, root / "e2e-full.json")
+  board._write_json(root / "e2e-full.json", rec)
 
 
 def e2e_command(root, label="E2E") -> str:
@@ -2429,17 +2423,11 @@ UI_SWEEP_NICE = 19  # ui_sweep_tick's session runs below every job session (boar
 # --- ui_sweep_tick: a later visual re-check of the screens merged on main (lanes/uisweep.md), on e2e_full_due's
 # schedule. One sweep in flight across projects: a `running` scrum/ui-sweep.json younger than E2E_FULL_STALE.
 def ui_sweep_record(root):
-    try:
-        rec = json.loads((root / "ui-sweep.json").read_text())
-        return rec if isinstance(rec, dict) else None
-    except (OSError, ValueError):
-        return None
+  return rec if isinstance(rec := load_json(root / "ui-sweep.json"), dict) else None
 
 
 def write_ui_sweep(root, rec):
-    tmp = root / "ui-sweep.json.tmp"
-    tmp.write_text(json.dumps(rec, indent=1) + "\n")
-    os.replace(tmp, root / "ui-sweep.json")
+  board._write_json(root / "ui-sweep.json", rec)
 
 
 def ui_sweep_tick(project, repo, root) -> None:
@@ -9722,7 +9710,7 @@ def digest_revert(root: Path, digest_id: str, pid: str) -> tuple[int, dict]:
     return 200, entry | {"status": "reverted"}
 
 
-PIPELINE_LINE_RE = re.compile(r"board\.py|serve\.py|dashboard", re.I)  # a backlog line about the pipeline itself
+PIPELINE_LINE_RE = re.compile(r"board\.py|serve\.py|dashboard\.html|skills/trevskills-scrum/", re.I)  # a backlog line about the pipeline itself
 
 
 def digest_auto(root, digest_id):
