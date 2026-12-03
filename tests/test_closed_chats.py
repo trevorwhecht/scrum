@@ -111,6 +111,26 @@ class Dashboard(unittest.TestCase):
         for want in ('data-act="resume">Resume<', 'data-act="dismiss">Dismiss<', "which?", "question", "idle since"):
             self.assertIn(want, one)
 
+    def test_failed_click_reenables_button(self):
+        """A failed Resume or Dismiss whose error leaves the markup unchanged re-enables its button (job 1833)."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not on PATH")
+        text = (SKILL / "dashboard.html").read_text()
+        start = text.index('$("closedChats")?.addEventListener("click"')
+        src = text[start:text.index("async function loadRouting(", start)]
+        script = ("let handler; const $ = () => ({addEventListener: (t, f) => { handler = f; }});"
+                  "let closedErr = '', renders = 0;"
+                  "const post = async () => { const e = new Error('boom'); e.status = 500; throw e; };"
+                  "const getJson = async () => [{session: 's1'}];"
+                  "const renderClosedChats = () => { renders++; };" + src +
+                  "const card = {dataset: {session: 's1'}};"
+                  "const b = {dataset: {act: 'resume'}, disabled: false, closest: () => card};"
+                  "(async () => { await handler({target: {closest: () => b}});"
+                  "console.log(JSON.stringify({disabled: b.disabled, err: closedErr, renders})); })();")
+        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"disabled": False, "err": "boom", "renders": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
