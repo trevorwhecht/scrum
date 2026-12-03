@@ -2074,9 +2074,9 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.room_file()["workers"], ["shopmac"])
         self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith("shop-room")), ["shop-room.json"])
 
-    def test_shop_worker_readings_hold_the_shop_worker_lock(self):
-        """Job 1794: shop_worker fills SHOP_WHY, which shop_tick reads next. write_shop_room's reading and its file write,
-        and shop_tick's reading, each run under SHOP_WORKER_LOCK, so the two threads never interleave them."""
+    def test_only_the_room_file_write_holds_the_shop_worker_lock(self):
+        """Job 1801: write_shop_room's file write runs under SHOP_WORKER_LOCK; no shop_worker reading does, so a shop
+        thread probing ssh never makes the watchdog thread wait, and write_shop_room leaves SHOP_WHY alone."""
         self.workers("shopmac 1 owa,main\n")
         root = self.project("mm", self.runall({"id": "043-a"}))
         held, real = [], os.replace
@@ -2087,12 +2087,14 @@ class ShopTickTest(unittest.TestCase):
                 held.append(("replace", self.serve.SHOP_WORKER_LOCK.locked()))
             return real(src, dst)
 
+        self.serve.SHOP_WHY.clear()
         with mock.patch.object(self.serve.os, "replace", side_effect=replace):
             self.serve.write_shop_room()
-        self.assertEqual(held, [("ready", True), ("replace", True)])
+        self.assertEqual(held, [("ready", False), ("replace", True)])
+        self.assertEqual(self.serve.SHOP_WHY, {})
         held.clear()
         self.assertEqual(self.tick()[0], True)
-        self.assertEqual(held, [("ready", True)], "shop_tick's own shop_worker reading")
+        self.assertEqual(held, [("ready", False)], "shop_tick's own shop_worker reading")
         self.assertEqual(self.job(root, "043-a")["stage"], "cloud")
         self.assertFalse(self.serve.SHOP_WORKER_LOCK.locked())
 
