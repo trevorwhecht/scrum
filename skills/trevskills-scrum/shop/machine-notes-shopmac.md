@@ -20,7 +20,7 @@ Only the main Mac has these, so the main Mac's scrum never sends a job that need
 
 - PhotoCraft, claude-in-chrome, computer use, MCP
 - Chrome profile, logged-in Chrome
-- .env.prod, prod data, /trevskills-migrate, /trevskills-datafix
+- .env.prod, prod data, /trevskills-migrate, /trevskills-datafix, Datafix:, on the main Mac
 - printer, film printing
 - iMessage, Messages, Contacts
 - instagram.com, youtu.be, youtube.com, tiktok.com
