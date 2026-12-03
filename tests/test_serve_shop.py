@@ -823,6 +823,42 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((self.job(mm, "043-a")["stage"], self.job(nn, "044-b")["stage"]), ("cloud", "waiting"))
         self.assertIn("shop_full:shopmac", (nn / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
 
+    def test_shop_pass_names_its_project_while_it_runs(self):
+        """Job 1794: shop_tick_bg's thread names the project whose pass runs (SHOP_SENDING) and clears it after each."""
+        seen = []
+        with mock.patch.object(self.serve, "shop_tick",
+                               side_effect=lambda project, *a: seen.append((project, self.serve.SHOP_SENDING["project"]))):
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root"), ("nn", "r", "root")]))
+            self.join_shop_ticks()
+        self.assertEqual(seen, [("mm", "mm"), ("nn", "nn")])
+        self.assertIsNone(self.serve.SHOP_SENDING["project"])
+
+    def test_watchdog_leaves_what_the_running_shop_pass_may_send(self):
+        """Job 1794: while shop_tick_bg's thread runs mm's pass, the watchdog thread leaves it what that pass may be
+        sending: play_queue_tick and idle_claim start no queued `start` launch of mm, and respawn_orphans does not start
+        mm's child at stage spec (a shop claim whose ssh steps outlast ORPHAN_MINUTES). Another project's go as before."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.serve.SHOP_SENDING["project"] = "mm"
+        self.addCleanup(self.serve.SHOP_SENDING.update, project=None)
+        self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        par = {"id": PAR, "stage": "running", "lane": "runall", "children": ["043-a"]}
+        kid = {"id": "043-a", "stage": "spec", "parent": PAR, "updatedAt": "2026-01-01T00:00:00+00:00"}
+        for name, sending in (("mm", True), ("nn", False)):
+            with self.subTest(name):
+                self.serve.IDLE_SINCE.clear()
+                root = self.project(name, [self.queued("051-r")])
+                with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn:
+                    self.assertIs(self.serve.play_queue_tick(name, root, self.board.read_board(root)["jobs"]), not sending)
+                    self.assertIs(self.serve.idle_claim(name, root, self.board.read_board(root)["jobs"]), not sending)
+                self.assertIn("queued_launch", self.job(root, "051-r"))
+                root = self.project(name, [par, kid])
+                with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as orphan, \
+                        mock.patch.object(self.serve, "resume_refusal", return_value=None):
+                    self.assertIs(self.serve.respawn_orphans(name, root, par, [kid], lambda: (lambda job: False)),
+                                  not sending)
+                self.assertEqual([c.args[2:4] for c in spawn.call_args_list + orphan.call_args_list],
+                                 [] if sending else [("051-r", "start"), ("051-r", "start"), ("043-a", "start")])
+
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):
         plain = "# Project\n- Test: x\n"
