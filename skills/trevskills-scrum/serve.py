@@ -4507,9 +4507,10 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     Projects in idle reap every finished job; projects in busy (running other jobs) only jobs unchanged for
     LEFTOVER_GRACE_MIN (board.stalled_since). A process that also names an unfinished job is spared. Never serve.py
     itself. Job 1803: a process of any other ppid whose command line names a job (idle or busy project) finished over
-    LEFTOVER_GRACE_MIN ago is stopped too once it has run over LEFTOVER_GRACE_MIN (proc_ages, one ps call), never a
+    LEFTOVER_GRACE_MIN ago is stopped too once it has run over LEFTOVER_GRACE_MIN (proc_times, one ps call), never a
     claude process (board._is_claude), a serve.py one or this process's parent. One pulse.log line and one
-    board.log_waste "orphan" line per kill. Returns the pids."""
+    board.log_waste "orphan" line per kill, both with the orphan's real cpu_min and age_min (proc_times, read before the
+    kill; 0.0 when ps no longer lists it). Returns the pids."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=LEFTOVER_GRACE_MIN)
     owners = [(n, r, False) for n, r in idle.items()] + [(n, r, True) for n, r in (busy or {}).items() if n not in idle]
     strict, scratch, live = {}, {}, []  # key -> (project, job); strict ends at a non-id character, scratch may take -<name>
@@ -4556,13 +4557,14 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
                 and not re.search(r"(?<![\w.-])serve\.py\b", cmd):
             held.append((pid, cmd))
             hits[pid] = hit
-    ages = proc_ages([pid for pid, _ in held]) if held else {}
+    times = proc_times([pid for pid, _ in orphans + held]) if orphans or held else {}  # one ps call: age and CPU
     killed = []
-    for pid, cmd in orphans + [(pid, cmd) for pid, cmd in held if ages.get(pid, 0) > LEFTOVER_GRACE_MIN]:
+    for pid, cmd in orphans + [(pid, cmd) for pid, cmd in held if times.get(pid, (0, 0))[0] > LEFTOVER_GRACE_MIN]:
         hit = hits[pid] or match(cwds.get(pid))
         if not hit or lived(cmd) or lived(cwds.get(pid)):
             continue
         name, job = hit
+        age, cpu = times.get(pid, (0.0, 0.0))
         try:
             os.kill(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -4571,8 +4573,9 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
         path = board.pulse_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as f:
-            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": job["id"]}) + "\n")
-        board.log_waste("orphan", name, [job["id"]], [pid], 0.0, command=cmd[:120], stage=job["stage"])
+            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": job["id"],
+                                "cpu_min": cpu, "age_min": age}) + "\n")
+        board.log_waste("orphan", name, [job["id"]], [pid], cpu, command=cmd[:120], stage=job["stage"], age_min=age)
     return killed
 
 
@@ -5032,15 +5035,22 @@ def multi_command_shell(line: str, cmd: str) -> bool:
     return any(ch in script.replace(want, "", 1) for ch in ";&|\n")
 
 
-def proc_ages(pids: list[int]) -> dict[int, float]:
-    """{pid: minutes since it started} from one `ps -o pid=,etime= -p <pids>` call (timeout 5 s), each etime read with
-    cpu_minutes. ps missing, failing or timing out gives {}; a pid ps does not print (it ended) is left out."""
+def proc_times(pids: list[int]) -> dict[int, tuple[float, float]]:
+    """{pid: (minutes since it started, CPU minutes)} from one `ps -o pid=,etime=,time= -p <pids>` call (timeout 5 s),
+    both read with cpu_minutes. ps missing, failing or timing out gives {}; a pid ps does not print (it ended) is left
+    out."""
     try:
-        out = subprocess.run(["ps", "-o", "pid=,etime=", "-p", ",".join(map(str, pids))], capture_output=True,
+        out = subprocess.run(["ps", "-o", "pid=,etime=,time=", "-p", ",".join(map(str, pids))], capture_output=True,
                              text=True, timeout=5).stdout or ""
     except (OSError, subprocess.SubprocessError):
         return {}
-    return {int(p[0]): cpu_minutes(p[1]) for p in map(str.split, out.splitlines()) if len(p) == 2 and p[0].isdigit()}
+    return {int(p[0]): (cpu_minutes(p[1]), cpu_minutes(p[2])) for p in map(str.split, out.splitlines())
+            if len(p) == 3 and p[0].isdigit()}
+
+
+def proc_ages(pids: list[int]) -> dict[int, float]:
+    """{pid: minutes since it started} (proc_times's first value); {} when ps fails."""
+    return {pid: age for pid, (age, _) in proc_times(pids).items()}
 
 
 def clean_head(cwd: str) -> str | None:
