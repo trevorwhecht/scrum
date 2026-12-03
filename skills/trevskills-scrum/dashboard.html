@@ -55,7 +55,7 @@ main{display:grid;gap:12px;padding:0 16px 16px;overflow-x:auto}
 .col.human h2{color:var(--human)}
 .card{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
-#closedChats{padding:0 16px 12px}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0 0 8px}
+#closedChats{flex:1 1 100%;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0 0 8px}
 #closedChats .card{cursor:default;overflow-wrap:anywhere}#closedChats .card p{margin:4px 0}#closedChats .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#closedChats .acts .btn{min-height:44px;min-width:44px}
 .card:hover,.card:focus-visible{border-color:var(--accent);outline:none}
 .card.human{border:2px solid var(--human);box-shadow:0 0 0 3px color-mix(in srgb,var(--human) 15%,transparent)}
@@ -289,10 +289,10 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <button class="btn" id="backlogBtn" type="button">Backlog</button>
   <button class="btn" id="digestBtn" type="button">Digest</button>
   <button class="btn" id="agentsBtn" type="button">Pipelines</button>
-  <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div></header>
+  <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. Resume opens the chat again in a new Terminal window (claude --resume) and removes it; Dismiss removes it and lists it in continue-done.txt so /trevskills-open-chats skips it."></section>
+</header>
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
-<section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. Resume opens the chat again in a new Terminal window (claude --resume) and removes it; Dismiss removes it and lists it in continue-done.txt so /trevskills-open-chats skips it."></section>
 <main id="board"><p class="empty">Loading…</p></main>
 <dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="actions"></div><article id="doc"></article></dialog>
 <dialog id="backlog" aria-label="Backlog">
