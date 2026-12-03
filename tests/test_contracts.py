@@ -1181,10 +1181,14 @@ class ContractTest(unittest.TestCase):
     def test_builder_no_screenshot_harness(self):
         text = (ROOT / "agents" / "scrum-builder.md").read_text()
         line = next(l for l in text.splitlines() if "A criterion that needs the running app" in l)
-        for phrase in ("a throwaway script in `/tmp` that clicks and reads the page, with one screenshot per width",
+        for phrase in ("a throwaway script that clicks and reads the page, with one screenshot per width; the script, its "
+                       "`--user-data-dir` and its screenshots live under `/tmp/scrum-<job id>-<name>`",
+                       "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell",
+                       "else `$SCRUM_CHROME` when set, else `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`",
                        "Never write a screenshot-capture or pixel-diff harness (no BASE-vs-HEAD capture script, no image "
                        "diff): the Check gate's Visual diff does that."):
             self.assertIn(phrase, line, phrase)
+        self.assertNotIn("a throwaway script in `/tmp`", line)  # job 1831: never a bare /tmp/<name>
         self.assertEqual(text.count("pixel-diff harness"), 1)
 
     def test_render_only_rework_skips_builder(self):
@@ -1214,7 +1218,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(text.count(phrase), 1, name)
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
             self.assertIn(phrase, para, name)
-            self.assertLessEqual(len(text), 21900 if name == "review-ui" else 22100, name)  # +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056
+            self.assertLessEqual(len(text), 22200 if name == "review-ui" else 22350, name)  # +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056
 
     def test_ui_reviewer_reuses_harness_dir(self):
         """Job 1247: the UI reviewer keeps its harness in HARNESS_DIR and reuses it from round 2."""
@@ -3021,9 +3025,15 @@ class ContractTest(unittest.TestCase):
             text = (ROOT / "agents" / name).read_text()
             step2 = next(l for l in text.splitlines() if l.startswith("2. Open the page in headless Chrome"))
             for phrase in ("PLAYWRIGHT_BROWSERS_PATH", "/opt/pw-browsers", "chromium-*/chrome-linux/chrome",
-                           '"${SCRUM_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" --headless',
-                           lookup):  # SCRUM_CHROME: a shop's Chrome for Testing, job 1227
+                           "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell", "sort -V | tail -1",
+                           "else `$SCRUM_CHROME` when set, else `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`",
+                           "/tmp/scrum-<job id>-<name>", "never a bare `/tmp/<name>`",
+                           lookup):  # SCRUM_CHROME: a shop's Chrome for Testing, job 1227; headless shell first, job 1831
                 self.assertIn(phrase, step2, f"{name}: {phrase}")
+            self.assertNotIn("${SCRUM_CHROME:-", step2, name)  # job 1831: a leaked Chrome.app took over the Dock icon
+            self.assertLess(step2.index("chrome-headless-shell"), step2.index("$SCRUM_CHROME"), name)
+            self.assertLess(step2.index("$SCRUM_CHROME"), step2.index("/Applications/Google Chrome.app"), name)
+            self.assertLess(step2.index("/Applications/Google Chrome.app"), step2.index(lookup), name)
             para = next(l for l in text.splitlines() if l.startswith("You must see the new element"))
             self.assertIn(never, para, name)
             self.assertEqual(text.count(never), 1, name)
