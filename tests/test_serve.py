@@ -10345,6 +10345,10 @@ class SweepParentsHeldTest(unittest.TestCase):
             patcher = mock.patch.object(self.board, name, side_effect=ret)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=[]),  # job 1810: never read this Mac
+                                      MEMORY_HOLDERS={"at": None, "busy": False, "value": []})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def gates(self, job_id):
         path = self.root / "jobs" / job_id / "current-gates.json"
