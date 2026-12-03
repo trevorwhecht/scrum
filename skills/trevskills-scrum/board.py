@@ -3593,7 +3593,9 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop run (board `worker`/`shop`) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
     (round 1: the build start, see _build_start) to its own last file, less the queue/machine waits in `waits` (epoch secs) and the needs-human `human` (start, end) spans, shown in Human wait.
     Each dep-waits.txt line (cmd_wait_on: `<epoch> <blocker>`) runs to the job's next run log (_run_starts), else
-    spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. `stalls` maps a job id to its stall
+    spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. Each terminal-opens.txt epoch (serve.py
+    note_terminal_open: a Terminal batch window opened) runs to the next run log, else done; clipped to the Queue pieces,
+    overlaps once, it moves from Queue to the first Human wait (job 1823). `stalls` maps a job id to its stall
     epochs (None: no date); the Stalls cell gives each one's minutes to the next run log, `open` when none, `?` for None,
     then `limit <min>` (`limit open`) for each limit-holds.txt line (serve.py hold_limited: `<epoch> <account>`, job 1561)
     to the next run log, lines before the same run log counted once from the earliest, its span subtracted from the
@@ -3702,10 +3704,18 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
                 dep_pieces.append((a, b))
         total = min(total, spec)
         spec, queue = spec - total, queue + total
+    try:  # serve.py note_terminal_open: a Terminal window waits on Trevor until the next run log (job 1823)
+        opens = [float(l) for l in (folder / "terminal-opens.txt").read_text(encoding="utf-8").split()
+                 if re.fullmatch(r"\d+(\.\d+)?", l)]
+    except OSError:
+        opens = []
+    term_spans = _merge_spans([(max(w, x), min(after(w) or done or w, y)) for w in opens for x, y in pieces])
+    term = min(_union_secs(term_spans), queue or 0)  # moved from Queue to Human wait, never named as a gate
+    queue = queue - term if term else queue
     spec_sleep = 0  # pulse.log gaps (the Mac asleep) inside the Spec window, less the dependency waits counted as Queue
     if spec and spec_at:
         spec_sleep = min(_asleep_secs(asleep, [(spec_from, spec_at)]) - _asleep_secs(asleep, [s for s in dep_pieces if s[0] >= spec_from]), spec)
-    queue_sleep = _asleep_secs(asleep, pieces) if queue else 0
+    queue_sleep = _asleep_secs(asleep, pieces) - _asleep_secs(asleep, term_spans) if queue else 0  # sleep in a Terminal wait is Human wait
     try:  # note_queue_gate: the launch gates that queued it
         gates = list(dict.fromkeys((folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()))
     except OSError:
@@ -3747,12 +3757,12 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     resume = max(_union_secs(stall_spans) - _asleep_secs(asleep, stall_spans), 0)  # overlapping stalls count once, the Mac asleep not at all
     stall_cell += [f"limit {_mins(nxt - w) if nxt else 'open'}" for nxt, w in sorted(limits.items(), key=lambda x: x[1])]
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
-    if not rounds and human and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, overlaps once, are its Human wait (job 1691)
-        spent = _union_secs([(max(a, created), min(b, done)) for a, b in human])
+    if not rounds and (human or term) and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
+        spent = _union_secs([(max(a, created), min(b, done)) for a, b in human] + (term_spans if term else []))
         if spent:
-            hwaits, pre_human = [spent], 0
-    if pre_human:  # the stop-to-rework span lies before round 1: it is the first round's Human wait
-        hwaits = [(hwaits[0] if hwaits else 0) + pre_human, *hwaits[1:]]
+            hwaits, pre_human, term = [spent], 0, 0
+    if pre_human or term:  # the stop-to-rework span and the Terminal waits lie before round 1: they are the first round's Human wait
+        hwaits = [(hwaits[0] if hwaits else 0) + pre_human + term, *hwaits[1:]]
     if queue and wall is not None:  # Queue is part of Wall, never more
         queue = min(queue, wall)
     if isinstance(job.get("depends_on"), list):  # waited on an earlier job by plan, beside any other gate (job 1587)

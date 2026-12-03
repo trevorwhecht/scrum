@@ -6398,6 +6398,35 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells[7], "8h17m")  # 3600..32400 = 8h00m, plus 35000..36000 = 16m40s
         self.assertEqual(board._timing_row(self.root, "j", job, {})[0][7], "-")
 
+    def test_timing_terminal_open_is_human_wait_not_unnamed(self):
+        # Job 1823: a Terminal batch's window (serve.py note_terminal_open) waits on Trevor until its next run log.
+        t0 = 1_700_000_000
+        p = self.write("j/feature.md", "x\n")
+        os.utime(p, (t0, t0))
+        runs = self.root / "runs"
+        runs.mkdir()
+        (runs / (datetime.fromtimestamp(t0 + 36600, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 39600, timezone.utc).isoformat()}
+        ask = [(t0, t0 + 420)]  # the parked question, picked by terminal_batch_tick 7m later
+        cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
+        self.assertEqual((cells[3], cells[4], cells[7]), ("10h10m", "unnamed 10h10m", "7m"))  # no file: today's cells
+        (self.root / "jobs/j/terminal-opens.txt").write_text(f"{t0 + 600}\n{t0 + 1200}\n")  # a second open before the same run log counts once
+        cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
+        self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 10m", "10h07m"))
+
+    def test_timing_terminal_open_before_round_one_is_its_human_wait(self):
+        t0 = 1_700_000_000
+        for at, rel in ((0, "feature.md"), (0, "spec.md"), (7200, "round-1/head.txt")):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0 + at, t0 + at))
+        runs = self.root / "runs"
+        runs.mkdir()
+        (runs / (datetime.fromtimestamp(t0 + 3600, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        (self.root / "jobs/j/terminal-opens.txt").write_text(f"{t0 + 600}\n{t0 + 5000}\nnot a time\n")  # an open after round 1 starts is no Queue
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}
+        cells = board._timing_row(self.root, "j", job, {})[0]
+        self.assertEqual((cells[3], cells[4], cells[6], cells[7]), ("10m", "unnamed 10m", "1h00m", "50m"))
+
     def test_timing_queue_never_exceeds_wall(self):
         t0 = 1_700_000_000
         for rel in ("feature.md", "spec.md"):
