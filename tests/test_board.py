@@ -6414,6 +6414,21 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
         self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 10m", "10h07m"))
 
+    def test_timing_terminal_wait_is_not_after_depends_on_queue(self):
+        # Queue 0-60m, blocker done at 30m, Terminal window open 20m-60m: the 20m left of Queue all lies before the blocker.
+        t0 = 1_700_000_000
+        p = self.write("j/feature.md", "x\n")
+        os.utime(p, (t0, t0))
+        runs = self.root / "runs"
+        runs.mkdir()
+        (runs / (datetime.fromtimestamp(t0 + 3600, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        (self.root / "jobs/j/terminal-opens.txt").write_text(f"{t0 + 1200}\n")
+        iso = lambda s: datetime.fromtimestamp(t0 + s, timezone.utc).isoformat()
+        job = {"updatedAt": iso(3600), "depends_on": ["b"]}
+        by_id = {"b": {"stage": "done", "updatedAt": iso(1800)}}
+        cells = board._timing_row(self.root, "j", job, {}, by_id=by_id)[0]
+        self.assertEqual(cells[3], "20m (0m after depends_on)")
+
     def test_timing_terminal_open_before_round_one_is_its_human_wait(self):
         t0 = 1_700_000_000
         for at, rel in ((0, "feature.md"), (0, "spec.md"), (7200, "round-1/head.txt")):

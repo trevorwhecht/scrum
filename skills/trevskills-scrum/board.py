@@ -3712,10 +3712,12 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     term_spans = _merge_spans([(max(w, x), min(after(w) or done or w, y)) for w in opens for x, y in pieces])
     term = min(_union_secs(term_spans), queue or 0)  # moved from Queue to Human wait, never named as a gate
     queue = queue - term if term else queue
+    for a, b in term_spans:  # cut each Terminal wait out of the Queue pieces, so `after depends_on` and the gates never count it
+        pieces = [(x, y) for p, q in pieces for x, y in ((p, min(q, a)), (max(p, b), q)) if y > x]
     spec_sleep = 0  # pulse.log gaps (the Mac asleep) inside the Spec window, less the dependency waits counted as Queue
     if spec and spec_at:
         spec_sleep = min(_asleep_secs(asleep, [(spec_from, spec_at)]) - _asleep_secs(asleep, [s for s in dep_pieces if s[0] >= spec_from]), spec)
-    queue_sleep = _asleep_secs(asleep, pieces) - _asleep_secs(asleep, term_spans) if queue else 0  # sleep in a Terminal wait is Human wait
+    queue_sleep = _asleep_secs(asleep, pieces) if queue else 0  # pieces already leave out the Terminal waits, whose sleep is Human wait
     try:  # note_queue_gate: the launch gates that queued it
         gates = list(dict.fromkeys((folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()))
     except OSError:
