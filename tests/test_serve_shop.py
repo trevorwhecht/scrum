@@ -1,6 +1,6 @@
 """Job 964: serve.py's shop_tick sends one held job to the shop Mac whenever a worker has room, and
 cloud_tick requeues a shop session that ended without a PR. Every shop.py function is a mock: no test reaches ssh."""
-import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -79,6 +79,11 @@ class ShopTickTest(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
             p.start()
             self.addCleanup(p.stop)
+        self.join_shop_ticks()  # job 1794: no shop thread an earlier test started still holds SHOP_TICK_LOCK
+        serve.SHOP_SENT.clear()  # job 1794: after that join, so no earlier pass's send skips this test's launches
+        self.addCleanup(serve.SHOP_SENT.clear)  # runs after the join below, so no later test meets this one's sends
+        self.addCleanup(serve.SHOP_SENDING.update, project=None, job=None)
+        self.addCleanup(self.join_shop_ticks)  # added last, so it runs first: this test's shop thread ends before its mocks stop
 
     # --- fixtures ---
     def week(self, acct, secs):
@@ -754,12 +759,170 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.board.subprocess, "Popen", side_effect=popen), \
                 contextlib.redirect_stderr(err):
             self.serve.watchdog_tick()
+            self.join_shop_ticks()
         mm, nn = self.projects["mm"], self.projects["nn"]
-        self.assertEqual(order, [("cloud", "mm"), ("shop", "mm", mm, mm / "scrum"), ("prune", mm),
-                                 ("cloud", "nn"), ("shop", "nn", nn, nn / "scrum"), ("prune", nn)])
+        self.assertEqual(order, [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn),
+                                 ("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
+                         "one shop thread runs every project's pass in turn, after the per-project loop")
         lines = err.getvalue().splitlines()
         self.assertEqual([l for l in lines if "ssh fell over" in l],
                          ["watchdog: mm: shop: ssh fell over", "watchdog: nn: shop: ssh fell over"])
+
+    def join_shop_ticks(self):
+        """Wait for every shop_tick thread watchdog_tick started (job 1794), up to 30 s each."""
+        for t in list(self.serve.SHOP_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "shop_tick thread finished")
+
+    def test_shop_tick_bg_runs_one_pass_at_a_time(self):
+        """Job 1794: while a pass is blocked, a second call for the same project or another one starts nothing; once it
+        ends the next call runs each project it names in turn."""
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def shop_tick(project, repo, root):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+            return False
+
+        with mock.patch.object(self.serve, "shop_tick", side_effect=shop_tick):
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root")]))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.shop_tick_bg([("mm", "r", "root")]), "first pass still in flight")
+            self.assertFalse(self.serve.shop_tick_bg([("nn", "r", "root")]), "no other project's pass beside it")
+            self.assertEqual(runs, ["mm"])
+            release.set()
+            self.join_shop_ticks()
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root"), ("nn", "r", "root")]), "lock released after the pass")
+            self.join_shop_ticks()
+        self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def test_one_free_slot_takes_one_dispatch_across_projects(self):
+        """Job 1794: two projects each hold a waiting child and the one worker has one free slot. The shop passes run
+        one after another, so the second sees the slot taken: one dispatch, and the other child waits with shop_full."""
+        self.workers("shopmac 1 owa,main\n")
+        mm = self.project("mm", self.runall({"id": "043-a"}))
+        nn = self.project("nn", self.runall({"id": "044-b"}))
+        release, blocked = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def md_sync(alias):  # ssh that hangs until the test lets it go
+            blocked.append(alias)
+            release.wait(30)
+            return True
+
+        self.sh.md_sync.side_effect = md_sync
+        with mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            deadline = time.monotonic() + 30  # every shop pass still running has reached its blocked md_sync
+            while len(blocked) < sum(t.is_alive() for t in self.serve.SHOP_TICK_THREADS) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release.set()
+            self.join_shop_ticks()
+        self.assertEqual(self.sh.start.call_count, 1, "one free slot, one dispatch")
+        self.assertEqual((self.job(mm, "043-a")["stage"], self.job(nn, "044-b")["stage"]), ("cloud", "waiting"))
+        self.assertIn("shop_full:shopmac", (nn / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
+
+    def test_shop_pass_names_its_project_while_it_runs(self):
+        """Job 1794: shop_tick_bg's thread names the project whose pass runs (SHOP_SENDING) and clears it after each."""
+        seen = []
+        with mock.patch.object(self.serve, "shop_tick",
+                               side_effect=lambda project, *a: seen.append((project, self.serve.SHOP_SENDING["project"]))):
+            self.assertTrue(self.serve.shop_tick_bg([("mm", "r", "root"), ("nn", "r", "root")]))
+            self.join_shop_ticks()
+        self.assertEqual(seen, [("mm", "mm"), ("nn", "nn")])
+        self.assertIsNone(self.serve.SHOP_SENDING["project"])
+
+    def test_watchdog_leaves_what_the_running_shop_pass_may_send(self):
+        """Job 1794: while shop_tick_bg's thread runs mm's pass, the watchdog thread leaves it what that pass may be
+        sending: play_queue_tick and idle_claim start no queued `start` launch of mm, and respawn_orphans does not start
+        mm's child at stage spec (a shop claim whose ssh steps outlast ORPHAN_MINUTES). Another project's go as before."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.serve.SHOP_SENDING["project"] = "mm"
+        self.addCleanup(self.serve.SHOP_SENDING.update, project=None)
+        self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        par = {"id": PAR, "stage": "running", "lane": "runall", "children": ["043-a"]}
+        kid = {"id": "043-a", "stage": "spec", "parent": PAR, "updatedAt": "2026-01-01T00:00:00+00:00"}
+        for name, sending in (("mm", True), ("nn", False)):
+            with self.subTest(name):
+                self.serve.IDLE_SINCE.clear()
+                root = self.project(name, [self.queued("051-r")])
+                with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn:
+                    self.assertIs(self.serve.play_queue_tick(name, root, self.board.read_board(root)["jobs"]), not sending)
+                    self.assertIs(self.serve.idle_claim(name, root, self.board.read_board(root)["jobs"]), not sending)
+                self.assertIn("queued_launch", self.job(root, "051-r"))
+                root = self.project(name, [par, kid])
+                with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as orphan, \
+                        mock.patch.object(self.serve, "resume_refusal", return_value=None):
+                    self.assertIs(self.serve.respawn_orphans(name, root, par, [kid], lambda: (lambda job: False)),
+                                  not sending)
+                self.assertEqual([c.args[2:4] for c in spawn.call_args_list + orphan.call_args_list],
+                                 [] if sending else [("051-r", "start"), ("051-r", "start"), ("043-a", "start")])
+
+    def test_watchdog_leaves_what_a_shop_pass_sent_after_its_snapshot(self):
+        """Job 1794: the watchdog tick reads its board snapshot while the shop thread's pass runs, and the pass sends the
+        job and ends before the tick reaches launch_queued, idle_claim or respawn_orphans. The snapshot still shows the
+        job held (a queued `start` launch, a shop-claimed child at stage spec), yet none of them starts it on this Mac:
+        the shop Mac's start is the only one."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        release, blocked = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def md_sync(alias):  # ssh that hangs until the test lets it go
+            blocked.set()
+            release.wait(30)
+            return True
+
+        def snapshot_then_send(name):
+            """The board as a tick read it while `name`'s pass was blocked; on return that pass has sent and ended."""
+            blocked.clear()
+            release.clear()
+            root = self.projects[name] / "scrum"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(self.serve.shop_tick_bg([(name, self.projects[name], root)]))
+                self.assertTrue(blocked.wait(30), "the pass reached its blocked md_sync")
+                jobs = self.board.read_board(root)["jobs"]
+                release.set()
+                self.join_shop_ticks()
+            return jobs
+
+        self.sh.md_sync.side_effect = md_sync
+        mm = self.project("mm", [self.queued("051-r", lane="fast")])  # light, so the one worker takes both jobs
+        jobs = snapshot_then_send("mm")
+        launch = next(j for j in jobs if j["id"] == "051-r")
+        self.assertEqual((launch["stage"], self.job(mm, "051-r")["stage"]), ("spec", "cloud"))
+        nn = self.project("nn", self.runall({"id": "043-a", "lane": "fast"}))
+        kids = snapshot_then_send("nn")
+        par = next(j for j in kids if j["id"] == PAR)
+        kid = dict(next(j for j in kids if j["id"] == "043-a"), updatedAt="2026-01-01T00:00:00+00:00")  # its ssh outlasted ORPHAN_MINUTES
+        self.assertEqual((kid["stage"], self.job(nn, "043-a")["stage"]), ("spec", "cloud"))
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            self.assertEqual(self.serve.launch_queued("mm", mm, launch, jobs), "skip")
+            self.assertIs(self.serve.idle_claim("mm", mm, jobs), False)
+            self.assertIs(self.serve.respawn_orphans("nn", nn, par, [kid], lambda: (lambda job: False)), False)
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [], "nothing starts on this Mac")
+        self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["051-r", "043-a"], "one start each, on the shop")
+
+    def test_watchdog_tick_forgets_what_earlier_shop_passes_sent(self):
+        """Job 1794: SHOP_SENT holds only what a pass took since this watchdog tick began, as the tick's board reads all
+        come after that. A job an earlier tick's pass sent, queued again since (its shop session ended without a PR),
+        starts here as before."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        self.project("mm", [self.queued("051-r")])
+        self.serve.SHOP_SENT.add(("mm", "051-r"))  # an earlier tick's pass sent it
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "shop_tick", return_value=False), \
+                mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            self.join_shop_ticks()
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list][:1], [("051-r", "start")])
 
     # --- criterion 2: the pool ---
     def test_never_dispatches_excluded_jobs(self):
@@ -1883,9 +2046,55 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            self.join_shop_ticks()
         self.assertEqual(seen, [(["shopmac"], "waiting"), ([], "cloud")],
                          "once before the project loop, again after the dispatch filled shopmac")
         self.assertEqual(self.job(root, "043-a")["worker"], "shopmac")
+
+    def test_shop_room_writes_from_two_threads_never_collide(self):
+        """Job 1794: write_shop_room runs on the watchdog thread and on shop_tick_bg's thread. One at a time, so no
+        writer loses its temp file to another's os.replace and the file is always whole."""
+        self.workers("shopmac 2 owa,main\n")
+        self.project("mm", [])
+        errors = []
+
+        def writes():
+            try:
+                for _ in range(50):
+                    self.serve.write_shop_room()
+            except Exception as e:  # noqa: BLE001 - any error a collision raises fails the test below
+                errors.append(e)
+
+        threads = [threading.Thread(target=writes) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.room_file()["workers"], ["shopmac"])
+        self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith("shop-room")), ["shop-room.json"])
+
+    def test_shop_worker_readings_hold_the_shop_worker_lock(self):
+        """Job 1794: shop_worker fills SHOP_WHY, which shop_tick reads next. write_shop_room's reading and its file write,
+        and shop_tick's reading, each run under SHOP_WORKER_LOCK, so the two threads never interleave them."""
+        self.workers("shopmac 1 owa,main\n")
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        held, real = [], os.replace
+        self.sh.ready.side_effect = lambda alias: (held.append(("ready", self.serve.SHOP_WORKER_LOCK.locked())), READY)[1]
+
+        def replace(src, dst):
+            if Path(dst).name == "shop-room.json":
+                held.append(("replace", self.serve.SHOP_WORKER_LOCK.locked()))
+            return real(src, dst)
+
+        with mock.patch.object(self.serve.os, "replace", side_effect=replace):
+            self.serve.write_shop_room()
+        self.assertEqual(held, [("ready", True), ("replace", True)])
+        held.clear()
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual(held, [("ready", True)], "shop_tick's own shop_worker reading")
+        self.assertEqual(self.job(root, "043-a")["stage"], "cloud")
+        self.assertFalse(self.serve.SHOP_WORKER_LOCK.locked())
 
     def test_runall_any_child_goes_to_shop(self):
         root = self.project("mm", self.runall({"id": "043-a", "parallel": True, "likely": ["src/a.py"]},
