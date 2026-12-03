@@ -2233,6 +2233,18 @@ class ContractTest(unittest.TestCase):
         self.assertLess(cleanup.index("stage=done reason="), cleanup.index("B digest-due"))
         self.assertIn("**Digest**", cleanup[cleanup.index("B digest-due"):])
 
+    def test_digest_for_trevor_proposal(self):
+        """Job 1814: a fix that would loosen a hard stop is filed for Trevor, never half-fixed or applied."""
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        stops = digester[digester.index("**Stops.**"):digester.index("**Time sinks.**")]
+        for phrase in ('"for_trevor": true', "would loosen a hard stop, permission, git or migrate rule",
+                       "Never file a half fix"):
+            self.assertIn(phrase, stops, phrase)
+        self.assertIn('except a `"for_trevor": true` proposal', digester)
+        digest = self.lane("digest")
+        self.assertIn("A proposal marked `\"for_trevor\": true` is never applied", digest)
+        self.assertIn("**Build it** / **Skip it**, the way `--weekly-ask` does", digest)
+
     def test_weekly_digest_lane(self):
         weekly = self.h2(self.lane("digest"), "## Weekly")
         for phrase in ('Agent override `model: "fable"`', "   WEEKLY_DIR=$W\n   Write proposals.json for this weekly digest.\n",

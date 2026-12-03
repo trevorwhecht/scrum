@@ -9354,7 +9354,7 @@ def valid_proposal(p):
     reason, companion = p.get("reason"), p.get("companion")
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
             | ({"backlog": p["backlog"]} if kind == "backlog" else {}) | ({"reason": reason} if isinstance(reason, str) else {})
-            | ({"companion": companion} if isinstance(companion, str) else {}))
+            | ({"companion": companion} if isinstance(companion, str) else {}) | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
 
 
 def read_proposals(path):
@@ -9876,9 +9876,15 @@ def digest_auto(root, digest_id):
         out["queued"].append({"id": p["id"], "target": p["target"], "why": p["why"], "reason": why})
         updates[p["id"]] = ("queued", why)
 
+    asked = weekly_ask(digest_id, root)  # job 1814: a proposal marked for_trevor goes to him as Build it / Skip it, never applied here
+    if asked["asked"]:
+        out["asked"] = asked["asked"]
+    out["skipped"] += [{"id": x["id"], "target": "", "reason": x["reason"]} for x in asked["skipped"]]
     pending = [v for x in read_proposals(root / "digests" / digest_id / "proposals.json")[1]
-               if (v := valid_proposal(x)) and v["status"] == "pending"]
+               if (v := valid_proposal(x)) and v["status"] == "pending" and not v.get("for_trevor")]
     if not pending:
+        if asked["asked"] and (root / "digests" / digest_id / "jobs.txt").is_file():  # only for_trevor proposals were pending: weekly_ask queued them, so trim here
+            board.cmd_digest_trim(root, digest_id)
         return out
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
     absent = [x for x in pending if x["kind"] == "skill" and not os.path.lexists(x["target"])]
@@ -10161,23 +10167,26 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     return 200, {"id": job_id, "action": "answer", "command": "apply"}
 
 
-def weekly_ask(digest_id: str) -> dict:
+def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
     """Turn each pending proposal of weekly digest NNN (board.weekly_dir()) into one needs-human job; no target file is
     written. An edit to a registered repo's file goes on that repo's board with a pre-written spec and Build it / Skip it;
     an edit to an editable global file (editable_path) goes on the research home's board with Apply it (weekly_apply) /
     Skip it. Either needs its old text to occur once and no settings or hooks target; every other proposal is skipped
-    with its reason. A re-run passes over non-pending proposals, and an open job with the same title skips it."""
+    with its reason. A re-run passes over non-pending proposals, and an open job with the same title skips it.
+    With root (a project's scrum folder), it asks only the pending proposals of digests/<id> marked "for_trevor": true
+    (job 1814: a fix that would loosen a hard stop is never applied by digest_auto), titled "Digest <id> <pid>"."""
     out = {"asked": [], "skipped": []}
     if not board.DIGEST_RE.fullmatch(digest_id):
         return out
-    path = board.weekly_dir() / digest_id / "proposals.json"
+    path = (root / "digests" if root else board.weekly_dir()) / digest_id / "proposals.json"
+    word = "Digest" if root else "Weekly digest"
     names = {str(r): n for n, r in board.projects().items()}
 
     def skip(p, why):
         out["skipped"].append({"id": p["id"], "reason": why})
         weekly_set_status(path, p["id"], "skipped", why)
 
-    for p in [v for x in read_proposals(path)[1] if (v := valid_proposal(x)) and v["status"] == "pending"]:
+    for p in [v for x in read_proposals(path)[1] if (v := valid_proposal(x)) and v["status"] == "pending" and (not root or v.get("for_trevor"))]:
         where = os.path.isabs(p["target"]) and repo_of(p["target"])
         if p["kind"] != "edit":
             skip(p, "weekly takes edits only")
@@ -10203,27 +10212,27 @@ def weekly_ask(digest_id: str) -> dict:
             project, scrum = names.get(str(repo), repo.name), repo / "scrum"
         else:
             (project, scrum), rel = home, home_short(p["target"])
-        title = f"Weekly digest {digest_id} {p['id']}: {rel}"[:60]
+        title = f"{word} {digest_id} {p['id']}: {rel}"[:60]
         if not (job_id := board.cmd_new(scrum, title, unique=True)):
             skip(p, "already asked")
             continue
         stem = Path(rel).stem  # the questions name the target by its stem: a path makes them unreadable (stops.md)
         d = scrum / "jobs" / job_id
-        (d / "feature.md").write_text(f"# {title}\n\n{p['why'].strip()}\n\nFrom weekly digest {digest_id}.\n", encoding="utf-8")
-        (d / "stop.md").write_text(f"# Weekly digest {digest_id} {p['id']}\n\n- Target: {rel}\n- Why: {p['why'].strip()}\n"
+        (d / "feature.md").write_text(f"# {title}\n\n{p['why'].strip()}\n\nFrom {word.lower()} {digest_id}.\n", encoding="utf-8")
+        (d / "stop.md").write_text(f"# {word} {digest_id} {p['id']}\n\n- Target: {rel}\n- Why: {p['why'].strip()}\n"
                                    f"- Old text:\n\n```\n{p['old']}\n```\n\n- New text:\n\n```\n{p['new']}\n```\n", encoding="utf-8")
         if where:
-            (d / "spec.md").write_text(digest_item_spec(f"weekly-{digest_id}", p, rel, repo=repo), encoding="utf-8")
+            (d / "spec.md").write_text(digest_item_spec(f"{word.split()[0].lower()}-{digest_id}", p, rel, repo=repo), encoding="utf-8")
             tail = f" (from {job_id})"  # the backlog item must fit board.ITEM_MAX with this; double quotes would break the command shape
             fix = board.clean(f"{title}: {p['why']}".replace('"', "'"), board.ITEM_MAX - len(tail))
-            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
+            board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
                           "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
                           title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
             (d / "weekly.json").write_text(json.dumps({"digest": digest_id, "pid": p["id"], "target": p["target"]}) + "\n")
-            board.cmd_ask(scrum, job_id, f"Weekly digest {digest_id} {p['id']} proposes an edit to the global file {stem}. "
+            board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "
                           "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
                           title="DIGEST")
         out["asked"].append({"id": p["id"], "project": project, "job": job_id})
