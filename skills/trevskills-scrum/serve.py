@@ -5129,6 +5129,11 @@ def hog_name(cmd: str) -> str:
     return os.path.basename(command_head(cmd)[0])
 
 
+def is_codex(cmd: str) -> bool:
+    """True when cmd runs codex: the @openai/codex package, or codex / codex.js as its first or second word."""
+    return "@openai/codex" in cmd or any(os.path.basename(w) in ("codex", "codex.js") for w in cmd.split()[:2])
+
+
 def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: float | None = None) -> list[dict]:
     """Waste kind cpu-hog: report, never signal, each process that held more than one core for the whole last
     HOG_SPAN_S. Per (pid, command) key (HOG_READINGS) each interval's rate, CPU minutes grown * 60 / wall seconds * 100,
@@ -5165,12 +5170,11 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
         if st["run"] is not None and now - st["run"] >= HOG_SPAN_S:
             due.append((pid, cmd))
     parent, cmds, me = {p: pp for p, pp, _, _ in procs}, {p: c for p, _, _, c in procs}, os.getpid()
-    codex = lambda c: "@openai/codex" in c or any(os.path.basename(w) in ("codex", "codex.js") for w in c.split()[:2])
 
     def scrum(pid):  # this process, a claude or codex line, or anything below one
         seen = set()
         while pid in cmds and pid not in seen:  # a ppid cycle in a bad scan ends the walk
-            if pid == me or board._is_claude(cmds[pid]) or codex(cmds[pid]):
+            if pid == me or board._is_claude(cmds[pid]) or is_codex(cmds[pid]):
                 return True
             seen.add(pid)
             pid = parent[pid]
@@ -5874,7 +5878,16 @@ STUCK_IDLE_REPEAT_S = 24 * 3600  # stuck_alert: the idle text repeats at most on
 PULSE_SNAPSHOT: tuple | None = None  # (now, projects) of the pulse_tick that is calling stuck_alert
 DEV_SERVER_RE = re.compile(r"\bnext(-server\b| dev\b)|\bvite\b|\b(npm|pnpm|yarn|bun) (run )?dev\b|webpack-dev-server")
 SYSTEM_PATHS = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/")  # stuck_process: never kill
-TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?\s*$")
+TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?\s*$")  # pid, MEM, unit, command?
+MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
+MEMORY_HOLDERS_LOCK = threading.Lock()
+MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
+DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
+
+
+def top_gb(m: re.Match) -> float:
+    """GB of a TOP_MEM_RE match's MEM column (1024-based B, K, M, G or T)."""
+    return float(m.group(2)) * 1024 ** ("BKMGT".index(m.group(3)) - 3)
 
 
 def top_memory() -> tuple[int, float] | None:
@@ -5890,10 +5903,72 @@ def top_memory() -> tuple[int, float] | None:
     for line in out.stdout.splitlines() if out.returncode == 0 else []:
         m = TOP_MEM_RE.match(line)
         if m:
-            gb = float(m.group(2)) * 1024 ** ("BKMGT".index(m.group(3)) - 3)
+            gb = top_gb(m)
             if best is None or gb > best[1]:
                 best = (int(m.group(1)), gb)
     return best
+
+
+def memory_holders() -> list[dict]:
+    """The top 3 {"name", "gb"} memory groups, largest first, from one `top -l 1 -stats pid,mem,command` (MEM counts
+    compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
+    characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
+    interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex),
+    Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. top missing, failing, timing out or printing no row
+    gives []."""
+    try:
+        out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = [m for line in (out.stdout.splitlines() if out.returncode == 0 else []) if (m := TOP_MEM_RE.match(line))]
+    if not rows:
+        return []
+    cmds = {pid: cmd for pid, _, _, cmd in process_scan()}
+    groups: dict[str, float] = {}
+    for m in rows:
+        cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
+        words = cmd.split()
+        name = ("Chrome" if "Google Chrome" in cmd
+                else ("scrum sessions" if "-p" in words or "--print" in words else "claude chats") if board._is_claude(cmd)
+                else "scrum sessions" if is_codex(cmd)
+                else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS) else "other")
+        groups[name] = groups.get(name, 0.0) + top_gb(m)
+    top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
+    return [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
+
+
+def refresh_memory_holders():
+    """memory_holders_cached's background read: stores memory_holders() and when it ended."""
+    value = []
+    try:
+        value = memory_holders()
+    finally:
+        with MEMORY_HOLDERS_LOCK:
+            MEMORY_HOLDERS.update(at=time.monotonic(), busy=False, value=value)
+
+
+def memory_holders_cached() -> list[dict]:
+    """GET /api/machine "memory_holders": the last refresh_memory_holders list ([] before the first read). Starts one
+    background read when none runs and the last ended MEMORY_HOLDERS_TTL ago or more, so a poll never runs top.
+    SCRUM_IDLE_CLEANUP=0 (the test pin) starts none, as report_hogs scans nothing."""
+    with MEMORY_HOLDERS_LOCK:
+        due = MEMORY_HOLDERS["at"] is None or time.monotonic() - MEMORY_HOLDERS["at"] >= MEMORY_HOLDERS_TTL
+        if due and not MEMORY_HOLDERS["busy"] and os.environ.get("SCRUM_IDLE_CLEANUP") != "0":
+            MEMORY_HOLDERS["busy"] = True
+            threading.Thread(target=refresh_memory_holders, daemon=True).start()
+        return MEMORY_HOLDERS["value"]
+
+
+def memory_clause(why: str) -> str:
+    """stuck_alert's `Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB.` for a memory machine_ok reason
+    (PULSE_GATES ram, vm_pressure, swap), else "" (also when no holder is known). It reuses memory_holders_cached's
+    list when that is under MEMORY_HOLDERS_TTL old, else reads memory_holders() once."""
+    if next((t for pre, t in PULSE_GATES if pre in why), None) not in ("ram", "vm_pressure", "swap"):
+        return ""
+    with MEMORY_HOLDERS_LOCK:
+        at, value = MEMORY_HOLDERS["at"], MEMORY_HOLDERS["value"]
+    holders = value if at is not None and time.monotonic() - at < MEMORY_HOLDERS_TTL else memory_holders()
+    return "Memory: " + ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in holders) + "." if holders else ""
 
 
 def stuck_process(why: str) -> str:
@@ -6087,7 +6162,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     changed (so a long hold or a quiet day writes nothing). `sent` is written only after a send exits 0 (stuck_deliver),
     so a timed-out or failed text fires again on the next held pulse (job 1458). The one-line text starts `This Mac
     stopped starting scrum jobs` (no `<word>:` before it: messageManager reads `<project>: <text>` self-texts as
-    commands), names why, then stuck_process's clause (its one ps runs only on the pulse that fires), and goes to the
+    commands), names why, then memory_clause's top 3 memory holders (a memory reason only; job 1791), then stuck_process's
+    clause (its one ps runs only on the pulse that fires), and goes to the
     first line of alert-to.txt (beside pulse.log) through ~/.claude/scripts/imsg-send.sh by argv, with a
     STUCK_ALERT_SEND_S timeout, check=False. The send runs on a background thread, one in flight at a time (a pulse
     that fires while one runs does nothing), so its wait never blocks a pulse and returns None; with `send` (tests) it
@@ -6133,7 +6209,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         board.log_process("Stuck alert", "unsent", reason=why, missing=missing)
         return None
     if fire:
-        clause = stuck_process(why)
+        clause = " ".join(c for c in (memory_clause(why), stuck_process(why)) if c)
         try:
             claim, _, _, autos = stuck_idle_facts(now)
         except (Exception, SystemExit):
@@ -7007,7 +7083,8 @@ def machine_status():
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
     entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one.
-    "hogs" is the list the watchdog's last report_hogs stored (no scan here)."""
+    "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
+    list (top runs in the background, never on this poll)."""
     r = lambda v: None if v is None else round(v, 1)
     now, ram, cpu = time.time(), r(board.free_ram_pct()), r(board.cpu_load_pct())
     return {"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
@@ -7022,7 +7099,7 @@ def machine_status():
             "shop": [{**s, "cooldown": board.cooling_down(s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
-                     for s in shop_stats()], "hogs": HOGS}
+                     for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached()}
 
 
 def machine_usage(now):
