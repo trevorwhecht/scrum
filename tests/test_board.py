@@ -6738,6 +6738,16 @@ class BoardTest(unittest.TestCase):
         current.write_text("not json")
         self.assertEqual(cell(), "cpu_load(95%) 0m, swap 0m, ram_room(free=10%) 0m, vm_pressure 0m, runs_on_shop 0m")
 
+    def test_timing_queue_gate_memory_clause(self):
+        """Job 1810: a head whose text holds Memory: prints the clause after its held time, `|` swapped for `/`."""
+        cell = lambda: board._timing_row(self.root, "j", {}, {})[0][4]
+        self.write("j/spec.md", "s\n")
+        self.write("j/queue-gates.txt", "vm_pressure\ncpu_load\n")
+        self.write("j/current-gates.json", json.dumps({
+            "vm_pressure": {"at": 1.0, "text": "memory pressure is critical Memory: Chrome 13.9 GB, a|b 4.5 GB.", "held": 9000},
+            "cpu_load": {"at": 1.0, "text": "CPU load 340%", "held": 60}}))
+        self.assertEqual(cell(), "vm_pressure 2h30m (Memory: Chrome 13.9 GB, a/b 4.5 GB.), cpu_load 1m")
+
     def test_timing_row_unnamed_subtracts_union_of_spans(self):
         """Job 1593: heads held at different times add up, overlaps count once, an old-shape head keeps the longest."""
         self.claim_clock_job(1_700_000_000)  # Queue 3h05m

@@ -3776,7 +3776,11 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
                        else min(sum(max(min(b, end) - a, 0) for a, b in pieces), queue or 0))
     if queue:  # job 1568: a head never holds more than the job's own Queue; the rest the longest leaves is unnamed
         held = {g: min(h, queue) for g, h in held.items()}
-    cells_g = [f"{g} {_mins(held[g])}" for g in sorted(gates, key=lambda g: -held[g])]
+    def _mem(g):  # job 1810: serve.py note_held stores `<reason> Memory: ...`; the cell shows it after the held time
+        v = seen.get(g.split("(", 1)[0])
+        t = v.get("text") if isinstance(v, dict) else None
+        return f" ({t[t.index('Memory: '):].replace('|', '/').strip()})" if isinstance(t, str) and "Memory: " in t else ""
+    cells_g = [f"{g} {_mins(held[g])}{_mem(g)}" for g in sorted(gates, key=lambda g: -held[g])]
     dep_wait = max((h for g, h in held.items() if g.startswith("depends_on:")), default=0)  # blockers overlap: never summed
     head_spans = [sp for g in gates if not g.startswith("depends_on:") for sp in [*_head_spans(seen.get(g.split("(", 1)[0])), *bridged.get(g, ())]]
     other = _union_secs(head_spans)  # job 1593: heads held at different times add up; overlaps count once
