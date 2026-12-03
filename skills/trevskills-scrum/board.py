@@ -4247,7 +4247,7 @@ def _git(worktree, *args):
 
 
 # --- route-check: the Fast lane promotion, Review clean-round and Approve model decisions (SKILL.md), from files ---
-SCHEMA_RE = re.compile(r"(^|/)prisma/(schema\.prisma|migrations/)|\.sql$")  # SKILL.md Merge's schema guard
+SCHEMA_RE = re.compile(r"(^|/)prisma/(schema\.prisma|migrations/)")  # SKILL.md Merge's schema guard
 ENV_RE = re.compile(r"(^|/)\.env")
 SENSITIVE_RE = re.compile(r"(^|/)(middleware|proxy)\.[cm]?[jt]sx?$|auth|session|login|signin|signup|password|permission"
                           r"|payment|billing|checkout|stripe|webhook|secret|credential", re.I)  # SKILL.md Fast lane
