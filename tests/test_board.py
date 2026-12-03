@@ -10649,7 +10649,7 @@ class ReviewPlanTest(unittest.TestCase):
 
     def test_review_plan_security_runs_on_sensitive_paths(self):
         paths = ["src/Auth/login.py", "app/api/x.py", ".env.local", "pyproject.toml", "middleware.ts",
-                 "lib/SESSION.py", "prisma/schema.prisma", "db/001.SQL", "package-lock.json", "requirements-dev.txt",
+                 "lib/SESSION.py", "prisma/schema.prisma", "prisma/migrations/1/migration.sql", "package-lock.json", "requirements-dev.txt",
                  "app/users/route.ts", "src/stripe_hooks.py"]
         for rel in paths:
             with self.subTest(rel):
