@@ -6950,6 +6950,89 @@ def set_soft_cooldown(on):
     return 200, {"soft": on}
 
 
+CLOSED_CHATS_LOCK = threading.Lock()
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def closed_chats_path():
+    return Path.home() / ".claude" / "trevskills-scrum" / "closed-chats.json"
+
+
+def read_closed_chats():
+    """The stored closed-chats list ([] when the file is missing or malformed), newest idleSince first."""
+    try:
+        data = json.loads(closed_chats_path().read_text())
+    except (OSError, ValueError):
+        return []
+    rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("session"), str)] if isinstance(data, list) else []
+    return sorted(rows, key=lambda r: r.get("idleSince") if isinstance(r.get("idleSince"), (int, float)) else 0, reverse=True)
+
+
+def write_closed_chats(rows):
+    path = closed_chats_path()
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(rows))
+    os.replace(tmp, path)
+
+
+def add_closed_chat(body) -> tuple[int, dict]:
+    """POST /api/closed-chats: the idle-chat closer reports an unresolved chat before it kills it. One entry per
+    session (a repeat replaces it). A bad session, configDir or cwd stores nothing."""
+    session, config, cwd = body.get("session"), body.get("configDir"), body.get("cwd")
+    if not isinstance(session, str) or not UUID_RE.fullmatch(session):
+        return 400, {"error": "session must be a UUID"}
+    if config not in (str(Path.home() / ".claude"), str(Path.home() / ".claude-owa")):
+        return 400, {"error": "configDir must be ~/.claude or ~/.claude-owa"}
+    if not isinstance(cwd, str) or not cwd or not Path(cwd).is_dir():
+        return 400, {"error": "cwd must be an existing directory"}
+    idle = body.get("idleSince")
+    entry = {"session": session, "configDir": config, "cwd": cwd,
+             "status": str(body.get("status") or ""), "first": str(body.get("first") or ""), "end": str(body.get("end") or ""),
+             "idleSince": idle if isinstance(idle, (int, float)) and not isinstance(idle, bool) else time.time()}
+    with CLOSED_CHATS_LOCK:
+        write_closed_chats([r for r in read_closed_chats() if r["session"] != session] + [entry])
+    board.play(board.sound("needs-human"))
+    return 200, {"ok": True}
+
+
+def take_closed_chat(session):
+    """Remove and return the stored entry for session (None when unknown), re-read under the lock."""
+    with CLOSED_CHATS_LOCK:
+        rows = read_closed_chats()
+        hit = next((r for r in rows if r["session"] == session), None)
+        if hit:
+            write_closed_chats([r for r in rows if r is not hit])
+        return hit
+
+
+def resume_closed_chat(session) -> tuple[int, dict]:
+    """POST /api/closed-chats/resume: reopen the chat in a new Terminal window (claude --resume), then drop the entry.
+    CLAUDE_CONFIG_DIR is passed only for a chat that ran on a second account."""
+    hit = next((r for r in read_closed_chats() if r["session"] == session), None) if isinstance(session, str) else None
+    if not hit:
+        return 404, {"error": "no such closed chat"}
+    env = ("env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV)
+    if hit["configDir"] != str(Path.home() / ".claude"):
+        env += (f"CLAUDE_CONFIG_DIR={hit['configDir']}",)
+    code, obj = run_terminal([(osa_new_window(hit["cwd"], *env, CLAUDE, "--resume", session), "Chat reopened in a new Terminal window.")])
+    if code == 200:
+        take_closed_chat(session)
+    return code, obj
+
+
+def dismiss_closed_chat(session) -> tuple[int, dict]:
+    """POST /api/closed-chats/dismiss: drop the entry and list the session in continue-done.txt, so /trevskills-open-chats skips it."""
+    if not isinstance(session, str) or not take_closed_chat(session):
+        return 404, {"error": "no such closed chat"}
+    done = Path.home() / ".claude" / "trevskills-scrum" / "continue-done.txt"
+    with CLOSED_CHATS_LOCK:
+        done.parent.mkdir(parents=True, exist_ok=True)
+        with done.open("a") as f:
+            f.write(session + "\n")
+    return 200, {"ok": True}
+
+
 def set_volume(level, muted) -> tuple[int, dict]:
     """POST /api/volume {"level": 0-100, "muted": bool}: write board.volume_path(), which board.play reads per sound.
     One writer and an atomic replace, so no lock; a bad value touches nothing."""
@@ -10398,6 +10481,8 @@ class Handler(BaseHTTPRequestHandler):
             s = route.status()  # only the keys the dashboard shows: route.py may still report its local model server
             return self.send_json(200, {"codex": s.get("codex"), "codex_limits": s.get("codex_limits"),
                                         "claude": claude_usage(t), "jev": jev_usage(board.projects().values(), t)})
+        if path == "/api/closed-chats":
+            return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
             return self.send_json(200, cached_machine_status())
         if path == "/api/runs":
@@ -10544,6 +10629,12 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = set_soft_cooldown(body.get("soft"))
             elif path == "/api/cooldown":
                 code, obj = set_cooldown(body.get("on"), body.get("worker"))
+            elif path == "/api/closed-chats":
+                code, obj = add_closed_chat(body)
+            elif path == "/api/closed-chats/resume":
+                code, obj = resume_closed_chat(body.get("session"))
+            elif path == "/api/closed-chats/dismiss":
+                code, obj = dismiss_closed_chat(body.get("session"))
             elif path == "/api/volume":
                 code, obj = set_volume(body.get("level"), body.get("muted"))
             elif path == "/api/projects/rank":

@@ -37,7 +37,7 @@ def poll_script(tail):
     poll = text[text.index("async function poll()"):text.index('$("filter").addEventListener')]
     helpers = "\n".join(line(text, s) for s in ("const STALE = ", "const SLOW = ", "const setStatus = "))
     return (STUBS + helpers + "\nlet missed = 0, answer = null;\n"
-            "const getJson = async () => null, renderMachine = () => {}, renderAiUsage = () => {}, renderCooldown = () => {};\n"
+            "const getJson = async () => null, renderMachine = () => {}, renderAiUsage = () => {}, renderCooldown = () => {}, renderClosedChats = () => {};\n"
             "const timed = async () => { if (answer instanceof Error) throw answer; return answer; };\n"
             + poll + "\n(async () => {" + tail + "})();")
 
