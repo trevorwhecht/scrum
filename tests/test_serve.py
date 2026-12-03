@@ -6059,6 +6059,56 @@ class DigestTest(unittest.TestCase):
         self.assertEqual([a["id"] for a in out["asked"]], ["p1"])
         self.assertTrue((self.scrum / "digests" / "001" / "trimmed").exists())
 
+    def ask_global_for_trevor(self):
+        """A project digest with one for_trevor edit to an editable global rule, asked: (rule, parked job)."""
+        rule = self.rule()
+        self.digest([self.prop("p1", rule, **{"for_trevor": True})])
+        with mock.patch.object(self.serve, "research_home", return_value=("reg", self.scrum)):
+            out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([x["id"] for x in out["asked"]], ["p1"])
+        return rule, self.board.read_board(self.scrum)["jobs"][-1]
+
+    def test_for_trevor_global_edit_apply_it_writes_file(self):
+        """Job 1818: Apply it on a project digest's for_trevor global edit finds the project digest proposal."""
+        rule, job = self.ask_global_for_trevor()
+        meta = json.loads((self.scrum / "jobs" / job["id"] / "weekly.json").read_text())
+        self.assertEqual(meta, {"digest": "001", "pid": "p1", "target": str(rule), "root": str(self.scrum)})
+        self.assertEqual([o["label"] for o in job["options"]], ["Apply it", "Skip it"])
+        code, out = self.post(f"/api/p/reg/jobs/{job['id']}/answer", {"key": "a"})[:2]
+        self.assertEqual((code, out), (200, {"id": job["id"], "action": "answer", "command": "apply"}))
+        self.assertEqual(rule.read_text(), "keep A\nnew line\nkeep B\n")
+        self.assertEqual(self.statuses(), ["applied"])
+        self.assertEqual(self.board.read_board(self.scrum)["jobs"][-1]["stage"], "done")
+
+    def test_weekly_apply_rejects_unregistered_root(self):
+        rule, job = self.ask_global_for_trevor()
+        mj = self.scrum / "jobs" / job["id"] / "weekly.json"
+        meta = json.loads(mj.read_text())
+        for bad in (str(Path(self.tmp.name) / "elsewhere" / "scrum"), 5):
+            mj.write_text(json.dumps({**meta, "root": bad}))
+            res = self.post(f"/api/p/reg/jobs/{job['id']}/answer", {"key": "a"})
+            self.assertEqual(res[0], 409)
+            self.assertEqual(rule.read_text(), "keep A\nold line\nkeep B\n")
+            self.assertEqual(self.statuses(), ["queued"])
+
+    def test_for_trevor_all_skipped_still_trims_digest(self):
+        job_id = self.done_job()
+        (self.scrum / "jobs" / job_id / "extra.log").write_text("x")
+        (self.scrum / "jobs" / job_id / "build.md").write_text("kept")
+        self.digest([self.prop("p1", Path(self.tmp.name) / "nope.md", **{"for_trevor": True})], jobs=[job_id])
+        out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual(out["asked"] if "asked" in out else [], [])
+        self.assertEqual([x["id"] for x in out["skipped"]], ["p1"])
+        self.assertFalse((self.scrum / "jobs" / job_id / "extra.log").exists())
+        self.assertTrue((self.scrum / "jobs" / job_id / "build.md").exists())
+
+    def test_digest_auto_nothing_pending_no_jobs_txt(self):
+        self.digest([])
+        (self.scrum / "digests" / "001" / "jobs.txt").unlink()
+        out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual((out["applied"], out["queued"], out["skipped"]), ([], [], []))
+        self.assertFalse((self.scrum / "digests" / "001" / "trimmed").exists())
+
     def test_digests_list_skips_malformed_proposals(self):
         self.assertEqual(self.get("/api/p/reg/digests")[:2], (200, {"running": False, "undigested": 0, "due": False, "digests": [], "weekly": []}))
         a = self.done_job()

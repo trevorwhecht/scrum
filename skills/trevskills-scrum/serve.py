@@ -9883,7 +9883,7 @@ def digest_auto(root, digest_id):
     pending = [v for x in read_proposals(root / "digests" / digest_id / "proposals.json")[1]
                if (v := valid_proposal(x)) and v["status"] == "pending" and not v.get("for_trevor")]
     if not pending:
-        if asked["asked"] and (root / "digests" / digest_id / "jobs.txt").is_file():  # only for_trevor proposals were pending: weekly_ask queued them, so trim here
+        if (asked["asked"] or asked["skipped"]) and (root / "digests" / digest_id / "jobs.txt").is_file():  # only for_trevor proposals were pending: weekly_ask queued them, so trim here
             board.cmd_digest_trim(root, digest_id)
         return out
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
@@ -10154,7 +10154,12 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     if not (isinstance(digest_id, str) and board.DIGEST_RE.fullmatch(digest_id)
             and isinstance(pid, str) and PROPOSAL_ID_RE.fullmatch(pid)):
         return 409, {"error": "not a weekly global job"}
-    path = board.weekly_dir() / digest_id / "proposals.json"
+    if (src := meta.get("root")) is not None:  # job 1818: a project digest's ask names that project's scrum folder
+        if not (isinstance(src, str) and any(str(r / "scrum") == src for r in board.projects().values())):
+            return 409, {"error": "not a weekly global job"}
+        path = Path(src) / "digests" / digest_id / "proposals.json"
+    else:
+        path = board.weekly_dir() / digest_id / "proposals.json"
     with DIGEST_LOCK:
         entry = next((v for x in read_proposals(path)[1] if (v := valid_proposal(x)) and v["id"] == pid), None)
         if not entry or entry["status"] != "queued" or entry.get("reason") != f"asked: {project} {job_id}":
@@ -10231,7 +10236,8 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
                           title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
-            (d / "weekly.json").write_text(json.dumps({"digest": digest_id, "pid": p["id"], "target": p["target"]}) + "\n")
+            meta = {"digest": digest_id, "pid": p["id"], "target": p["target"], **({"root": str(root)} if root else {})}
+            (d / "weekly.json").write_text(json.dumps(meta) + "\n")
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "
                           "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
                           title="DIGEST")
