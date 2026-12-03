@@ -4764,8 +4764,8 @@ class BoardTest(unittest.TestCase):
         _, lines = self.requeued("Sort checks Runs on: shop.\nLane: fast.\n", self.MAIN_MAC, 36943)  # the last clause wins
         self.assertEqual(lines[-1], "- [ ] Sort checks Runs on: shop. Lane: fast. Runs on: main.")
 
-    def test_requeue_keeps_each_claimed_marker_never_the_id(self):
-        """Job 1986 (onewitharts) came back with neither {p:4} nor {by:t} from its claimed line."""
+    def test_requeue_keeps_each_claimed_marker_and_moves_the_id(self):
+        """Job 1986 (onewitharts) came back with neither {p:4} nor {by:t} from its claimed line; the id moves to the new line (#1215)."""
         cases = {"priority": ("{p:4}", "{p:4}"), "by t": ("{by:t}", "{by:t}"), "by back": ("{by:back}", "{by:back}"),
                  "needs": ("{needs #ab12 #cd34}", "{needs #ab12 #cd34}"),
                  "setup": ("{setup: make a key; paste it}", "{setup: make a key; paste it}"),
@@ -4774,7 +4774,8 @@ class BoardTest(unittest.TestCase):
             with self.subTest(name):
                 claimed = f"- [x] [5] Add rora basics {{#rora}} {marks} → JOB <!-- one page -->"
                 job_id, lines = self.requeued("Add rora basics\n", claimed=claimed)
-                self.assertEqual(lines, ["# Backlog", claimed.replace("JOB", job_id), f"- [ ] Add rora basics {kept}"])
+                self.assertEqual(lines, ["# Backlog", claimed.replace("JOB", job_id).replace(" {#rora}", ""),
+                                         f"- [ ] Add rora basics {{#rora}} {kept}"])
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
 
