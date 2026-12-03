@@ -10649,7 +10649,7 @@ class ReviewPlanTest(unittest.TestCase):
 
     def test_review_plan_security_runs_on_sensitive_paths(self):
         paths = ["src/Auth/login.py", "app/api/x.py", ".env.local", "pyproject.toml", "middleware.ts",
-                 "lib/SESSION.py", "prisma/schema.prisma", "db/001.SQL", "package-lock.json", "requirements-dev.txt",
+                 "lib/SESSION.py", "prisma/schema.prisma", "prisma/migrations/1/migration.sql", "package-lock.json", "requirements-dev.txt",
                  "app/users/route.ts", "src/stripe_hooks.py"]
         for rel in paths:
             with self.subTest(rel):
@@ -11847,8 +11847,8 @@ class RouteCheckTest(unittest.TestCase):
 
     def test_route_check_promotes_on_schema_path(self):
         self.assertEqual(self.promote({"prisma/schema.prisma": "model A {}\n"}), "schema path prisma/schema.prisma")
-        self.commit({"db/init.sql": "select 1;\n"})
-        self.assertEqual(self.route()["promote"], "schema path db/init.sql")
+        self.commit({"prisma/migrations/1/migration.sql": "select 1;\n"})
+        self.assertEqual(self.route()["promote"], "schema path prisma/migrations/1/migration.sql")
 
     def test_route_check_promotes_on_env_file(self):
         self.assertEqual(self.promote({".env.example": "A=1\n"}), "env file .env.example")
@@ -11885,12 +11885,12 @@ class RouteCheckTest(unittest.TestCase):
         self.commit({**{f"f{i}.py": "x\n" for i in range(5)}, "big.py": "x\n" * 200})
         self.assertEqual(self.route()["promote"], "diff over 100 lines (205)")
         self.git("reset", "-q", "--hard", "main")
-        self.commit({"x/auth.py": "x\n", "x.html": "x\n", ".env": "A=1\n", "m.sql": "s\n",
+        self.commit({"x/auth.py": "x\n", "x.html": "x\n", ".env": "A=1\n", "prisma/migrations/m/migration.sql": "s\n",
                      **{f"g{i}.py": "x\n" for i in range(7)}})
         self.assertEqual(self.route()["promote"], "more than 10 files (11)")
         self.git("reset", "-q", "--hard", "main")
-        self.commit({"x/auth.py": "x\n", "x.html": "x\n", "m.sql": "s\n"})
-        self.assertEqual(self.route()["promote"], "schema path m.sql")
+        self.commit({"x/auth.py": "x\n", "x.html": "x\n", "prisma/migrations/m/migration.sql": "s\n"})
+        self.assertEqual(self.route()["promote"], "schema path prisma/migrations/m/migration.sql")
         self.git("reset", "-q", "--hard", "main")
         self.commit({"x/auth.py": "x\n", "x.html": "x\n", ".env": "A=1\n"})
         self.assertEqual(self.route()["promote"], "env file .env")
@@ -12065,7 +12065,7 @@ class RouteCheckTest(unittest.TestCase):
         self.assertFalse(out["clean_round"])
 
     def test_route_check_approver_sonnet_false_on_schema_path(self):
-        self.commit({"src/schema.sql": "x\n"})
+        self.commit({"prisma/schema.prisma": "x\n"})
         self.round(1)
         self.assertFalse(self.route(clean_start=True)["approver_sonnet"])
 
