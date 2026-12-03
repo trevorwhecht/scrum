@@ -17932,7 +17932,7 @@ class ProdErrorsTest(unittest.TestCase):
                 self.row("/api/orders/2", "Error: upstream 502", 1762736400000, "dpl_new")]
         self.sweep(rows)
         want = (f"Prod error on `/api/orders/:id`: `Error: upstream N` — 2x in 24 h, first seen 2025-11-10T00:00:00Z, "
-                f"last seen 2025-11-10T01:00:00Z, deployment dpl_new (sig {sig})")
+                f"last seen 2025-11-10T01:00:00Z, deployment dpl_new (sig {sig}) — `Error: upstream 502`")
         self.assertEqual([(i["text"], i["done"]) for i in self.backlog()], [(want, False)])
         self.assertEqual(self.state()["seen"][sig], {"route": "/api/orders/:id", "message": "Error: upstream N",
                                                      "first": 1762732800.0, "last": 1762736400.0,
@@ -17948,11 +17948,35 @@ class ProdErrorsTest(unittest.TestCase):
         items = self.backlog()
         self.assertEqual(len(items), 2)
         self.assertEqual(items[1]["text"], f"Prod error on `/api/orders/:id`: `Error: upstream N` — 1x in 24 h, first seen "
-                                           f"2025-11-10T00:00:00Z, last seen 2025-11-12T01:00:00Z, deployment dpl_3 (sig {sig})")
+                                           f"2025-11-10T00:00:00Z, last seen 2025-11-12T01:00:00Z, deployment dpl_3 (sig {sig}) — `Error: upstream 500`")
         self.assertFalse(items[1]["done"])
         (self.root / "backlog.md").write_text("# Backlog\n")
         self.sweep([self.row("/api/orders/9", "Error: upstream 500", 1762995600000)], now=day + 2 * 86400)
         self.assertEqual(len(self.backlog()), 1, "a deleted item is added again")
+
+    def test_full_line_appended_with_unstripped_message(self):
+        self.sweep([self.row("/api/orders/1", "Error: order 12345 failed for a@b.com", 1762736400000)])
+        sig = self.serve.prod_error_signature({"requestPath": "/api/orders/1", "message": "Error: order 12345 failed for a@b.com"})[0]
+        self.assertTrue(self.backlog()[0]["text"].endswith(f"(sig {sig}) — `Error: order 12345 failed for [email]`"),
+                        self.backlog()[0]["text"])
+
+    def test_full_line_latest_row_first_line_backticks_and_cap(self):
+        old = self.row("/a/1", "Error: old 1", 1762732800000)
+        new = self.row("/a/2", "\n  Error: `new`   2\n    at f (x.js:1:2)", 1762736400000)
+        self.sweep([new, old])
+        self.assertTrue(self.backlog()[0]["text"].endswith(" — `Error: 'new' 2`"), self.backlog()[0]["text"])
+        full = self.serve.prod_error_full_line
+        self.assertEqual(full("x" * 500), "x" * 400)
+        self.assertEqual(full("a@b.com " + "y" * 500), "[email] " + "y" * 392)
+
+    def test_full_line_missing_message_adds_no_suffix(self):
+        full = self.serve.prod_error_full_line
+        self.assertEqual((full(None), full(5), full(["x"]), full(""), full(" \n ")), ("", "", "", "", ""))
+        row = self.row("/a", "x", 1762736400000)
+        del row["message"]
+        self.sweep([row])
+        self.assertNotIn(" — `", self.backlog()[0]["text"].split("(sig ")[1])
+        self.assertTrue(self.backlog()[0]["text"].endswith(")"))
 
     def test_stores_full_message_and_error_code(self):
         full = "\n  Error: boom 7\n    at f (x.js:1:2)\n" + "z" * 300
