@@ -19,6 +19,9 @@
                                    number like 001); serve.py starts it once that job is done, print {"id","waiting_on"}.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
+  board.py wait-until <id> <UTC ISO time>
+                                   park a job at stage waiting with wake_at (epoch) and wake="approve <id>"; wake_waiting
+                                   sends it to needs-human with Try again once that time passes, print {"id","wake_at"}
   board.py unblock-log <id>        read jobs/<id>/unblock-<unblocks>.md, log its verdict line to questions.log, print
                                    {"verdict","blocker","kind","n"} (verdict INVALID when missing or unreadable)
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
@@ -8474,6 +8477,7 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
                 todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
         job.update(stage="waiting", depends_on=[dep["id"]], reason=f"waiting on {dep['id']}", updatedAt=now(),
                    **({"wake": then} if then else {"worktree": None}))
+        job.pop("wake_at", None)  # an old cmd_wait_until time must not hold this wait
     try:  # timing.md: _timing_row moves this wait from Spec to Queue
         with (Path(root) / "jobs" / job_id / "dep-waits.txt").open("a", encoding="utf-8") as f:
             f.write(f"{int(time.time())} {dep['id']}\n")
@@ -8483,11 +8487,29 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
     return {"id": job_id, "waiting_on": dep["id"]}
 
 
+def cmd_wait_until(root, job_id, when) -> dict:
+    """Park a job at stage waiting until an outside limit resets at `when` (UTC ISO time): wake_at is its epoch and
+    `wake` is "approve <job_id>", so the worktree stays and wake_waiting retries it once that time passes."""
+    try:  # a time with no offset is UTC, never this Mac's local time
+        t = datetime.fromisoformat(when)
+        at = (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+    except (TypeError, ValueError):
+        at = None
+    if at is None:
+        raise SystemExit(f"bad time {when!r}; expected a UTC ISO time like 2026-12-02T18:00:00Z")
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        job.update(stage="waiting", depends_on=[], wake=f"approve {job_id}", wake_at=at,
+                   reason=f"waiting until {_iso(at)}", updatedAt=now())
+    return {"id": job_id, "wake_at": at}
+
+
 def parked_waiting(job) -> bool:
-    """A job wake_waiting may claim or park: waiting on depends_on, with no parent (cmd_ready's) unless it has `wake`,
-    and no Human setup or pause."""
+    """A job wake_waiting may claim or park: waiting on depends_on or on a wake_at (cmd_wait_until) that has passed, with
+    no parent (cmd_ready's) unless it has `wake`, and no Human setup or pause."""
+    at = job.get("wake_at")
     return bool(job["stage"] == "waiting" and (job.get("wake") or not job.get("parent")) and job.get("setup") != "pending"
-                and not job.get("paused") and job.get("depends_on"))
+                and not job.get("paused") and (job.get("depends_on") or at) and not (at and time.time() < at))
 
 
 def wake_waiting(root, room=None, hold=None) -> dict:
@@ -8503,7 +8525,7 @@ def wake_waiting(root, room=None, hold=None) -> dict:
         stage = {j["id"]: j["stage"] for j in board["jobs"]}
         by_id = {j["id"]: j for j in board["jobs"]}
         for j in filter(parked_waiting, board["jobs"]):
-            deps = j["depends_on"]
+            deps = j.get("depends_on") or []
             gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))]
             if gone:
                 lost[j["id"]] = (gone[0], j.pop("wake", None))
@@ -8511,11 +8533,12 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
                 if j.get("wake"):  # no sound: serve.py spawns the retry right away, the card only covers a dead session
-                    q = f"retry: {deps[0]} is done, so this job tries again."
+                    q = f"retry: {deps[0] if deps else 'the limit'} is {'done' if deps else 'reset'}, so this job tries again."
                     j.update(stage="needs-human", question=q, reason=q, stopTitle="DEPENDENCY", updatedAt=now(), options=[
                         {"key": "a", "label": "Try again", "command": f"approve {j['id']}"},
                         {"key": "b", "label": "Remove this job", "command": f"abort {j['id']} --cascade"}])
                     j.pop("wake")
+                    j.pop("wake_at", None)
                     j.pop("recommend", None)
                     retry.append(j["id"])
                 else:
@@ -10184,6 +10207,9 @@ def main(argv=None):
     ak.add_argument("--kind")
     ak.add_argument("--title")
     ak.add_argument("--recommend", nargs=2, metavar=("KEY", "WHY"))
+    wu = sub.add_parser("wait-until")
+    wu.add_argument("id")
+    wu.add_argument("when")
     wo = sub.add_parser("wait-on")
     wo.add_argument("id")
     wo.add_argument("blocker")
@@ -10356,6 +10382,8 @@ def main(argv=None):
                       a.recommend, title=a.title)
         if a.kind is not None:
             print(json.dumps(out if isinstance(out, dict) else {"unblock": False}))
+    elif a.cmd == "wait-until":
+        print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
         print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker, a.then)))
     elif a.cmd == "unblock-log":
