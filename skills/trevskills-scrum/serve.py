@@ -4470,8 +4470,7 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
         return any(rx and rx.search(text or "") for rx in (rx_live, rx_live_strict))
     orphans = [(pid, cmd) for pid, ppid, cmd in procs if ppid == 1 and pid != os.getpid()]
     hits = {pid: match(cmd) for pid, cmd in orphans}
-    rest = [pid for pid, _ in orphans if not hits[pid]]
-    cwds = proc_cwds(rest) if rest else {}
+    cwds = proc_cwds([pid for pid, _ in orphans]) if orphans else {}
     killed = []
     for pid, cmd in orphans:
         hit = hits[pid] or match(cwds.get(pid))
