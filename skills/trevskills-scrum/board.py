@@ -287,6 +287,8 @@ STOP_TITLES = {
     "DATA_RUN": "an ops data job needs Trevor's OK before it runs on production data",
     "CLOUD_SETUP": "the overload offload needs cloud-runner.env (an API key, GitHub access, the agent and environment ids, "
                    "and the one-cent proof) before it can send work to the API credit",
+    "REGISTRATION_REJECTED": "an outside review (a Twilio campaign, toll-free or brand registration) rejected us; "
+                             "the card gives the reason and the proposed fix",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
