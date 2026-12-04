@@ -83,6 +83,18 @@ class PortSweepTest(unittest.TestCase):
         self.assertEqual(board.cmd_port_sweep(), [])
         self.assertEqual(self.backlog.read_text(), before)
 
+    def test_concurrent_sweep_filing_first_leaves_one_line(self):
+        real = board.cmd_backlog_add
+        def racing(root, items, *a, **kw):  # another sweep files the same item after this one's coverage read
+            real(root, items)
+            return real(root, items, *a, **kw)
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=racing):
+            self.assertEqual(board.cmd_port_sweep(), [])
+        items = self.open_items()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[1]["text"], f"Port owa job 2603 (Fix the users thing, PR #13): cherry-pick squash commit "
+                                           f"{self.shas[2]}" + TAIL)
+
     def test_target_commit_naming_short_sha_covers_and_no_job_uses_pr(self):
         sha4 = commit(self.src, "Hand merge with no job (#14)")
         git(self.tgt, "commit", "-q", "--allow-empty", "-m", f"Port 'Fix the users thing'\n\nCherry-picks {self.shas[2][:9]}.")

@@ -1623,7 +1623,8 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     if dry_run:
         return head, [item for _, item in todo]
     needs = f" {{needs #{PORT_NEEDS[target.name]}}}" if target.name in PORT_NEEDS else ""
-    filed = [item for _, item in todo if cmd_backlog_add(target / "scrum", [item + needs])]
+    # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
+    filed = [item for _, item in todo if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)]
     if estimate:
         spawn_estimates(target / "scrum", filed)
     return head, filed
