@@ -8882,27 +8882,46 @@ def cmd_followup(root, job_id, fix):
     cmd_set(root, job_id, ["stage=done", f"reason={FOLLOWUP_REASON}"])
 
 
-def cmd_project_note(root, line) -> dict:
-    """`project-note '<line>'` (job 1369): append a spec's `Project note:` line to the first `- Notes:` line of
-    <root>/project.md, or add `- Notes: <line>` as a new last line when there is none. Under an fcntl lock on
-    .project.md.lock: a line whose stripped text is already in the file writes nothing ({"added": false}); otherwise
-    the old bytes go to project.md.bak, then the new text is written through a tmp file and os.replace. Every other
-    byte, line endings included, stays. Never creates project.md."""
-    note = (line or "").strip()
-    if not note or "\n" in note or "\r" in note:
-        raise SystemExit("project-note: the line is empty or has a newline")
+def _rewrite_project_md(root, cmd, edit) -> bool:
+    """The one project.md writer (job 1865): under an fcntl lock on <root>/.project.md.lock, call edit(text) with
+    project.md decoded as UTF-8; a None result writes nothing and returns False. Otherwise the old bytes go to
+    project.md.bak, the new text is written through a tmp file (removed when the write fails) and os.replace, and it
+    returns True. Raises SystemExit `<cmd>: scrum/project.md is missing` when there is no file; never creates one."""
     path = Path(root) / "project.md"
     if not path.is_file():
-        raise SystemExit("project-note: scrum/project.md is missing")
+        raise SystemExit(f"{cmd}: scrum/project.md is missing")
     with open(path.with_name(".project.md.lock"), "w") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         try:
             before = path.read_bytes()
         except FileNotFoundError:
-            raise SystemExit("project-note: scrum/project.md is missing") from None
-        text = before.decode()
+            raise SystemExit(f"{cmd}: scrum/project.md is missing") from None
+        out = edit(before.decode())
+        if out is None:
+            return False
+        path.with_name("project.md.bak").write_bytes(before)
+        tmp = path.with_name(f"project.md.{os.getpid()}.tmp")  # the flock makes one writer at a time
+        try:
+            tmp.write_bytes(out.encode())
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+    return True
+
+
+def cmd_project_note(root, line) -> dict:
+    """`project-note '<line>'` (job 1369): append a spec's `Project note:` line to the first `- Notes:` line of
+    <root>/project.md, or add `- Notes: <line>` as a new last line when there is none. A line whose stripped text is
+    already in the file writes nothing ({"added": false}); the write goes through _rewrite_project_md (lock,
+    project.md.bak, tmp file, os.replace). Every other byte, line endings included, stays. Never creates project.md."""
+    note = (line or "").strip()
+    if not note or "\n" in note or "\r" in note:
+        raise SystemExit("project-note: the line is empty or has a newline")
+
+    def edit(text):
         if note in text:
-            return {"added": False}
+            return None
         lines = re.findall(r"[^\n]*\n|[^\n]+", text)  # each keeps its own line ending
         hit = next((i for i, l in enumerate(lines) if l.startswith("- Notes:")), None)
         if hit is None:
@@ -8910,40 +8929,27 @@ def cmd_project_note(root, line) -> dict:
         else:
             body = lines[hit].rstrip("\r\n")
             lines[hit] = f"{body.rstrip()} {note}" + lines[hit][len(body):]
-        path.with_name("project.md.bak").write_bytes(before)
-        tmp = path.with_name(f"project.md.{os.getpid()}.tmp")
-        tmp.write_bytes("".join(lines).encode())
-        os.replace(tmp, path)
-    return {"added": True}
+        return "".join(lines)
+
+    return {"added": _rewrite_project_md(root, "project-note", edit)}
 
 
 def cmd_project_line(root, line) -> dict:
     """`project-line '<Label>: <value>'` (job 1854): add `- <Label>: <value>` (an optional leading `- ` is accepted) as
-    the last line of <root>/project.md, for a spec's `Project line:` form. Same lock, project.md.bak, tmp file and
-    os.replace as cmd_project_note. Writes nothing ({"added": false}) when project.md already has a line starting
-    `- <Label>:`. Every other byte stays. Never creates project.md."""
+    the last line of <root>/project.md, for a spec's `Project line:` form, through _rewrite_project_md. Writes nothing
+    ({"added": false}) when project.md already has a line starting `- <Label>:`. Every other byte stays. Never
+    creates project.md."""
     text_in = (line or "").strip().removeprefix("- ").strip()
     label = text_in.partition(":")[0].strip()
     if not text_in or not label or ":" not in text_in or "\n" in text_in or "\r" in text_in:
         raise SystemExit("project-line: the line needs `<Label>: <value>` on one line")
-    path = Path(root) / "project.md"
-    if not path.is_file():
-        raise SystemExit("project-line: scrum/project.md is missing")
-    with open(path.with_name(".project.md.lock"), "w") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        try:
-            before = path.read_bytes()
-        except FileNotFoundError:
-            raise SystemExit("project-line: scrum/project.md is missing") from None
-        text = before.decode()
+
+    def edit(text):
         if re.search(r"^- " + re.escape(label) + r":", text, re.M):
-            return {"added": False}
-        out = text + ("\n" if text and not text.endswith("\n") else "") + f"- {label}: {text_in.partition(':')[2].strip()}\n"
-        path.with_name("project.md.bak").write_bytes(before)
-        tmp = path.with_name(f"project.md.{os.getpid()}.tmp")
-        tmp.write_bytes(out.encode())
-        os.replace(tmp, path)
-    return {"added": True}
+            return None
+        return text + ("\n" if text and not text.endswith("\n") else "") + f"- {label}: {text_in.partition(':')[2].strip()}\n"
+
+    return {"added": _rewrite_project_md(root, "project-line", edit)}
 
 
 def log_note(root, job_id, action, text):

@@ -3875,7 +3875,8 @@ def auto_continue(root: Path) -> int | None:
 
 COLOUR_RE = re.compile(r"^- Colour: *(\S+)[ \t]*$", re.M)
 COLOUR_ERROR = "colour must be a hue 0-359, #rrggbb or null"
-PROJECT_MD_LOCK = threading.Lock()  # ponytail: one lock for every project.md; only set_colour writes it
+PROJECT_MD_LOCK = threading.Lock()  # ponytail: one in-process lock for every project.md write serve.py makes (set_colour,
+# project_notes_tick); board._rewrite_project_md's .project.md.lock flock guards against other processes
 
 
 def parse_colour(value) -> int | str | None:
@@ -3900,38 +3901,33 @@ def project_colour(root: Path) -> int | str | None:
 def set_colour(root: Path, value) -> tuple[int, dict]:
     """POST /api/p/<project>/colour: set (a hue or #rrggbb) or remove (None) the one `- Colour:` line of scrum/project.md.
     The first `- Colour:` line is replaced in place and any others dropped, else one is appended; every other byte stays.
-    Read, edit and write run under PROJECT_MD_LOCK, and the write is a tmp file then os.replace. Never creates the file."""
+    The write goes through board._rewrite_project_md under PROJECT_MD_LOCK (its flock, project.md.bak, tmp file,
+    os.replace): a missing file is 409 and an unreadable, non-UTF-8 or failed write is 500. Never creates the file."""
     colour = parse_colour(value)
     if colour is None and value is not None:
         return 400, {"error": COLOUR_ERROR}
-    path = root / "project.md"
-    with PROJECT_MD_LOCK:
-        try:
-            text = path.read_bytes().decode()
-        except FileNotFoundError:
-            return 409, {"error": "scrum/project.md is missing. Run /trevskills-scrum in that repo first."}
-        except (OSError, ValueError) as e:  # unreadable, or not UTF-8
-            print(f"set_colour: {path}: {e!r}", file=sys.stderr)
-            return 500, {"error": "could not update scrum/project.md"}
+
+    def edit(text):
         lines = re.findall(r"[^\n]*\n|[^\n]+", text)  # each keeps its own line ending
         hits = [i for i, line in enumerate(lines) if line.startswith("- Colour:")]
         if colour is None and not hits:
-            return 200, {"colour": None}
+            return None
         new = f"- Colour: {colour}"
         if colour is not None and hits:
             lines[hits[0]] = new + lines[hits[0]][len(lines[hits[0]].rstrip("\r\n")):]
             hits = hits[1:]
         elif colour is not None:
             lines.append(("\n" if text and not text.endswith("\n") else "") + new + "\n")
-        out = "".join(line for i, line in enumerate(lines) if i not in hits)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            tmp.write_bytes(out.encode())
-            os.replace(tmp, path)
-        except OSError as e:
-            tmp.unlink(missing_ok=True)
-            print(f"set_colour: {path}: {e!r}", file=sys.stderr)
-            return 500, {"error": "could not update scrum/project.md"}
+        return "".join(line for i, line in enumerate(lines) if i not in hits)
+
+    try:
+        with PROJECT_MD_LOCK:
+            board._rewrite_project_md(root, "colour", edit)
+    except SystemExit:
+        return 409, {"error": "scrum/project.md is missing. Run /trevskills-scrum in that repo first."}
+    except (OSError, ValueError) as e:  # unreadable, not UTF-8, or the write failed
+        print(f"set_colour: {root / 'project.md'}: {e!r}", file=sys.stderr)
+        return 500, {"error": "could not update scrum/project.md"}
     return 200, {"colour": colour}
 
 

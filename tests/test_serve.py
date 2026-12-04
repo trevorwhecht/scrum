@@ -185,6 +185,7 @@ class ServeTest(unittest.TestCase):
         if data is not None:
             path.write_bytes(data)
         self.addCleanup(path.unlink, missing_ok=True)
+        self.addCleanup(path.with_name("project.md.bak").unlink, missing_ok=True)  # job 1865: a colour write backs up
         return path
 
     def test_projects_report_colour(self):
@@ -242,6 +243,29 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.post_raw_bytes("/api/p/repo/colour", b'{"colour": 30}'),
                          (409, {"error": "scrum/project.md is missing. Run /trevskills-scrum in that repo first."}))
         self.assertFalse(path.exists(), "the endpoint never creates project.md")
+
+    def test_colour_post_takes_the_flock_and_leaves_a_backup(self):
+        """Job 1865: set_colour writes through board._rewrite_project_md: the .project.md.lock flock, then project.md.bak."""
+        before = b"# Project\n- Colour: 30\n"
+        path = self.project_md(before)
+        bak = self.root / "project.md.bak"
+        bak.unlink(missing_ok=True)
+        real_flock, locked = fcntl.flock, []
+
+        def spy_flock(f, op):
+            locked.append((Path(f.name), op))
+            return real_flock(f, op)
+
+        with mock.patch.object(self.serve.board.fcntl, "flock", side_effect=spy_flock):
+            self.assertEqual(self.post_raw_bytes("/api/p/repo/colour", b'{"colour": 90}'), (200, {"colour": 90}))
+        self.assertIn((self.root / ".project.md.lock", fcntl.LOCK_EX), locked)
+        self.assertEqual(path.read_bytes(), b"# Project\n- Colour: 90\n")
+        self.assertEqual(bak.read_bytes(), before)
+        with mock.patch.object(self.serve.os, "replace", side_effect=OSError("disk full /secret")):
+            self.assertEqual(self.post_raw_bytes("/api/p/repo/colour", b'{"colour": 120}'),
+                             (500, {"error": "could not update scrum/project.md"}))
+        self.assertEqual(path.read_bytes(), b"# Project\n- Colour: 90\n")
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [], "no tmp file left")
 
     # --- Content-Security-Policy on GET /dashboard.html ---
     def headers_of(self, path):
