@@ -6092,8 +6092,9 @@ def memory_holders() -> list[dict]:
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
     characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex),
-    Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. top missing, failing, timing out or printing no row
-    gives []."""
+    Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
+    (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837). top missing, failing,
+    timing out or printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -6103,6 +6104,7 @@ def memory_holders() -> list[dict]:
         return []
     cmds = {pid: cmd for pid, _, _, cmd in process_scan()}
     groups: dict[str, float] = {}
+    others: dict[str, float] = {}
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
         words = cmd.split()
@@ -6111,8 +6113,17 @@ def memory_holders() -> list[dict]:
                 else "scrum sessions" if is_codex(cmd)
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
+        if name == "other":
+            prog = hog_name(cmd) or "?"
+            others[prog] = others.get(prog, 0.0) + top_gb(m)
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
-    return [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
+    out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
+    if others:
+        prog, gb = max(others.items(), key=lambda g: g[1])
+        for h in out:
+            if h["name"] == "other":
+                h["top"] = f"{prog} {gb:.1f} GB"
+    return out
 
 
 def refresh_memory_holders():
@@ -6137,6 +6148,11 @@ def memory_holders_cached() -> list[dict]:
         return MEMORY_HOLDERS["value"]
 
 
+def holder_text(h: dict) -> str:
+    """One memory_holders entry as `other 15.6 GB (node 9.2 GB)`; the parenthesis only when it has a "top"."""
+    return f"{h['name']} {h['gb']:.1f} GB" + (f" ({h['top']})" if h.get("top") else "")
+
+
 def memory_list(why: str, cached: bool = False) -> str:
     """memory_clause's holders as `Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB` for a memory machine_ok reason
     (PULSE_GATES ram, vm_pressure, swap), else "" (also when no holder is known). It reuses memory_holders_cached's
@@ -6145,11 +6161,11 @@ def memory_list(why: str, cached: bool = False) -> str:
     if next((t for pre, t in PULSE_GATES if pre in why), None) not in ("ram", "vm_pressure", "swap"):
         return ""
     if cached:
-        return ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in memory_holders_cached())
+        return ", ".join(holder_text(h) for h in memory_holders_cached())
     with MEMORY_HOLDERS_LOCK:
         at, value = MEMORY_HOLDERS["at"], MEMORY_HOLDERS["value"]
     holders = value if at is not None and time.monotonic() - at < MEMORY_HOLDERS_TTL else memory_holders()
-    return ", ".join(f"{h['name']} {h['gb']:.1f} GB" for h in holders)
+    return ", ".join(holder_text(h) for h in holders)
 
 
 def memory_clause(why: str, held: str | None = None) -> str:
