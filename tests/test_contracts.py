@@ -5172,6 +5172,42 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for name, model in AGENTS.items():
             self.assertEqual(frontmatter(ROOT / "agents" / f"{name}.md").get("model"), model, name)
 
+    def test_cloud_api_job_bullet(self):
+        """Job 1917: a Managed Agents session has no Agent tool and no gh, so it runs each role as a subagent thread
+        and leaves api-result.json for this Mac, which opens the PR; the Mac claims for it as a worker."""
+        cloud = self.lane("cloud")
+        job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
+        bullet = job[job.index("   - **API job:**"):]
+        for phrase in ("`agents/<role>.md` text plus its inputs", "frontmatter says `model: sonnet`",
+                       "a copy of the coordinator (`self`)", "never does a role's work", "`send_to_agent`",
+                       "opens no PR, merges nothing and posts no label or comment", "pushes `scrum/<id>`",
+                       '`jobs/<id>/api-result.json`', '{"outcome": "ready"|"needs-human"|"abort", "lane": '
+                       '"fast|standard|debug", "title": "<PR title without the [scrum <id>] tag>", "reason": ',
+                       "`jobs/<id>/pr-body.md`", "before **Merge**", "obsolete or requeue abort"):
+            self.assertIn(phrase, bullet, phrase)
+        self.assertLess(bullet.index("api-result.json"), bullet.index("**Artifacts**"))  # the block pushes it
+        sync = cloud[cloud.index("3. **Sync**"):cloud.index("**Cloud-home tail** (")]
+        for phrase in ("`runner: \"api\"`", "`api-result.json` on `scrum-artifacts/$ID`",
+                       "`requeue: API session ended without a result`"):
+            self.assertIn(phrase, sync, phrase)
+        offload = cloud[cloud.index("4. **Offload**"):]
+        for phrase in ("as a worker", "`python3 skills/trevskills-scrum/cloud_runner.py setup`",
+                       "`authorization_token`", "`usage.list_cost`", "`cloud_runner.api_prompt`"):
+            self.assertIn(phrase, offload, phrase)
+        self.assertNotIn("prompt clones the scrum repo", offload)
+
+    def test_cloud_home_api_merge(self):
+        """Job 1917: a ready API job's PR is merged on this Mac by a detached approve, with every local guard."""
+        cloud = self.lane("cloud")
+        tail = cloud[cloud.index("**Cloud-home tail** ("):cloud.index("4. **Offload**")]
+        rule = next(l for l in tail.splitlines() if l.lstrip().startswith("- **API merge.**"))
+        for phrase in ("needs-human reason is exactly `API job ready to merge`", "the worktree add succeeded",
+                       "`B spawn $ID approve --model sonnet`", "as **Schema auto-migrate** does",
+                       "No other reason starts it"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(tail.index("- **Follow-ups.**"), tail.index("- **API merge.**"))
+        self.assertIn('API_READY = "API job ready to merge"', BOARD_PY.read_text())  # the reason board.py comments
+
     def test_cloud_setup_reuses_install(self):
         setup = (ROOT / "cloud" / "setup.sh").read_text()
         self.assertIn("https://github.com/trevorwhecht/scrum", setup)
