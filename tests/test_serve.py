@@ -16870,6 +16870,16 @@ class UiSweepTickTest(unittest.TestCase):
         (self.other / "scrum" / "ui-sweep.json").write_text(json.dumps({"at": time.time() - 600, "result": "running"}))
         self.assert_skipped()
 
+    def test_skip_held_work_on_any_board(self):
+        """Job 1876: held work (a queued launch) on another project's board stops the sweep; none lets it go on."""
+        job = {"id": "j1", "stage": "build", "queued_launch": {"stage": "build"}}
+        with mock.patch.object(self.serve.board, "read_board", return_value={"jobs": [job]}), \
+                mock.patch.object(self.serve, "running", return_value=False):
+            self.assert_skipped()
+        with mock.patch.object(self.serve.board, "read_board", return_value={"jobs": [dict(job, queued_launch=None)]}):
+            spawn, targets = self.tick()
+        self.assertEqual(targets.call_count, 1)
+
     def test_skip_machine(self):
         self.assert_skipped(machine="free RAM 5% (< 20%)")
         with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="2"):
