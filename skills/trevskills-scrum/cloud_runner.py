@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Overload offload (job 1889; lanes/cloud.md step 4): while this Mac's machine guard holds new work, serve.py
+offload_tick sends one backlog item to the cloud. The owa Console API credit goes first, through a Managed Agents
+session (start_api), then main's claude.ai cloud credit through a headless `claude --cloud` (start_cloud). Both come
+home through the cloud lane's own Sync (serve.py cloud_tick, board.py cloud-sync, cloud-home).
+
+`python3 cloud_runner.py prove` starts one short Managed Agents session and prints its cost estimate: the Human setup's
+one-cent proof that the call path bills the API credit. No value from cloud-runner.env is ever printed or logged."""
+import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import board  # noqa: E402
+
+MAX_IN_FLIGHT = 4  # stage-cloud jobs with no shop key across every board: the cloud lane's default N
+SETTLE_EVERY = 300  # seconds between offload_tick's session cost checks per project
+RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
+RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
+API_FLOOR_USD = 10  # the API route runs only while more than this is left ...
+API_HOLD_USD = 5  # ... after holding this much for each API job in flight and not yet costed
+CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
+CLOUD_PER_JOB_USD = 5
+CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
+CLOUD_START_TIMEOUT = 300  # seconds `claude --cloud` may take to print its session URL
+PROVE_WAIT = 600  # seconds prove waits for its session to end
+PROVE_POLL = 5
+PROVE_PROMPT = "Reply with one word: ok"
+ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
+SCRUM_REPO = "https://github.com/trevorwhecht/scrum"
+SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
+API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
+SLUG_RE = re.compile(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
+CLOUD_ENV_RE = re.compile(r"^- Cloud environment: *([A-Za-z0-9_-]+)[ \t]*$", re.M)  # the Dispatch bash's CE check
+# The cloud lane's Dispatch launch text (lanes/cloud.md step 1), word for word with $ID and $FEAT filled in: an edit to
+# one updates the other (tests/test_cloud_runner.py pins them equal).
+LAUNCH = ("First run: bash ~/scrum/cloud/setup.sh (the environment caches an old copy of the skill). Then check that the "
+          "refresh took: git -C ~/scrum rev-parse HEAD must print the same hash as git -C ~/scrum ls-remote origin "
+          "refs/heads/main, and grep -q scrum-artifacts/ ~/.claude/skills/trevskills-scrum/lanes/cloud.md must succeed. "
+          "Then read ~/.claude/skills/trevskills-scrum/SKILL.md with the Read tool and follow that file, not any skill "
+          "text loaded at session start. When either check fails, stop before New job with needs-human reason: this "
+          "cloud session is running an old copy of the scrum instructions; rerunning cloud setup refreshes it. Report it "
+          "to GitHub as that file's Cloud job Needs-human step does (a [scrum $ID] PR labelled scrum:needs-human, with "
+          "the reason as the first comment line). Otherwise run: /trevskills-scrum cloud-job $ID $FEAT")
+SPEND_WARNED = set()  # credit file paths settle already warned about, so a bad file logs once
+
+
+def env_path() -> Path:
+    """cloud-runner.env: SCRUM_CLOUD_RUNNER_ENV, else ~/.claude/trevskills-scrum/cloud-runner.env (outside every repo)."""
+    return Path(os.environ.get("SCRUM_CLOUD_RUNNER_ENV") or Path.home() / ".claude" / "trevskills-scrum" / "cloud-runner.env")
+
+
+def read_env(path=None) -> tuple[dict, list[str]]:
+    """(values, missing): KEY=value lines of path (default env_path(); `#` comments, blank lines and an `export `
+    prefix skipped, one pair of matching quotes stripped), and the ENV_KEYS with no value plus PROVEN unless it is 1.
+    A missing or unreadable file is ({}, every name)."""
+    try:
+        text = Path(path or env_path()).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return {}, [*ENV_KEYS, "PROVEN"]
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if sep and key.strip():
+            values[key.strip()] = value
+    missing = [k for k in ENV_KEYS if not values.get(k)]
+    return values, missing + ([] if values.get("PROVEN") == "1" else ["PROVEN"])
+
+
+def redact(text: str, env: dict) -> str:
+    """text with every non-empty cloud-runner.env value but PROVEN's flag replaced by ***, longest first."""
+    for value in sorted((v for k, v in env.items() if k != "PROVEN" and v), key=len, reverse=True):
+        text = text.replace(value, "***")
+    return text
+
+
+def _when(v):
+    """An aware datetime for an ISO 8601 string (a trailing Z allowed, a naive one read as UTC), else None."""
+    if not isinstance(v, str):
+        return None
+    try:
+        d = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _num(v) -> bool:
+    return board.is_num(v) and v == v and abs(v) != float("inf")
+
+
+def pick_route(credits: dict, now: datetime, in_flight_api: int) -> tuple[str | None, str]:
+    """Which credit the next offload spends, from serve.credit_status()'s {"api", "cloud"} (pure): ("api", why) while
+    the api credit parses, has not expired and left - API_HOLD_USD * in_flight_api > API_FLOOR_USD; else ("cloud", why)
+    while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
+    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else (None, why): wait, claim nothing. A missing or
+    malformed credit counts as out."""
+    credits = credits if isinstance(credits, dict) else {}
+    a, c = credits.get("api"), credits.get("cloud")
+    if not (isinstance(a, dict) and _num(a.get("left")) and type(a.get("expired")) is bool):
+        api_why = "api credit unknown"
+    elif a["expired"]:
+        api_why = "api credit expired"
+    elif a["left"] - API_HOLD_USD * in_flight_api > API_FLOOR_USD:
+        return "api", f"api credit ${a['left']:.2f} left, {in_flight_api} in flight"
+    else:
+        api_why = f"api credit at the ${API_FLOOR_USD} floor"
+    when = _when(c.get("checked_at")) if isinstance(c, dict) else None
+    if not (when and _num(c.get("usd")) and type(c.get("dispatched")) is int):
+        cloud_why = "cloud credit unknown: type it on the dashboard"
+    elif now - when >= CLOUD_CHECK_MAX_AGE:
+        cloud_why = "cloud credit typed 7 or more days ago: type it on the dashboard"
+    elif c["usd"] > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * c["dispatched"]:
+        return "cloud", f"{api_why}; cloud credit ${c['usd']:.2f} with {c['dispatched']} dispatched"
+    else:
+        cloud_why = f"cloud credit at its ${CLOUD_FLOOR_USD} + ${CLOUD_PER_JOB_USD} a job floor"
+    return None, f"{api_why}; {cloud_why}"
+
+
+def launch_prompt(job_id: str, feature: str) -> str:
+    """The cloud lane's Dispatch launch text for job_id, ending `/trevskills-scrum cloud-job <id> <feature>`."""
+    return LAUNCH.replace("$ID", job_id).replace("$FEAT", feature)
+
+
+def api_prompt(job_id: str, feature: str, repo_slug: str) -> str:
+    """A Managed Agents session's first message: clone the scrum repo to ~/scrum when missing and the project repo
+    with $GH_TOKEN (named, never its value), then launch_prompt."""
+    name = repo_slug.split("/")[-1]  # under ~/work, so a project named scrum never clones into the tooling's ~/scrum
+    return (f"You run in a fresh container. When ~/scrum is missing, run: git clone {SCRUM_REPO} ~/scrum. "
+            f"Then run: git clone https://x-access-token:$GH_TOKEN@github.com/{repo_slug}.git ~/work/{name}, cd ~/work/{name}, "
+            "and keep GH_TOKEN exported so gh and git push use it. Then, in that checkout: "
+            + launch_prompt(job_id, feature))
+
+
+def repo_slug(url: str) -> str | None:
+    """owner/name of a GitHub origin URL (https or git@), else None."""
+    m = SLUG_RE.fullmatch((url or "").strip())
+    return m[1] if m else None
+
+
+def cloud_environment(root) -> str | None:
+    """The project's `- Cloud environment:` id when it is a plain [A-Za-z0-9_-] word, else None."""
+    try:
+        m = CLOUD_ENV_RE.search((Path(root) / "project.md").read_text(errors="replace"))
+    except OSError:
+        return None
+    return m[1] if m else None
+
+
+def write_feature(root, job_id: str, feature: str) -> str:
+    """Write jobs/<id>/feature.md as the cloud lane's Dispatch does: board.feature_text(feature), then the job's
+    pre-written spec.md under `## Pre-written spec` when there is one. Returns the text written."""
+    d = Path(root) / "jobs" / job_id
+    text = board.feature_text(feature)
+    spec = d / "spec.md"
+    if spec.is_file():
+        text += "\n## Pre-written spec\n\n" + spec.read_text(encoding="utf-8", errors="replace")
+    (d / "feature.md").write_text(text)
+    return text
+
+
+class HttpClient:
+    """The Managed Agents API over urllib (unverified shapes: the Human setup proof and `## Waiting on setup` fix them
+    against the real API). Never constructed under unittest: tests pass a fake with start(prompt) -> {"id", "url"} and
+    session(id) -> {"ended", "model", "usage", "runtime_s"}. GH_TOKEN is not sent: the Console environment holds it."""
+    BASE = "https://api.anthropic.com"
+    BETA = "managed-agents-2026-04-01"
+    CONSOLE = "https://platform.claude.com/sessions/"
+
+    def __init__(self, env: dict):
+        if "unittest" in sys.modules:
+            raise RuntimeError("cloud_runner.HttpClient never runs under unittest; pass a fake client")
+        self.key, self.agent, self.environment = env["ANTHROPIC_API_KEY"], env["MANAGED_AGENT_ID"], env["MANAGED_ENVIRONMENT_ID"]
+
+    def _call(self, method, path, body=None):
+        req = urllib.request.Request(self.BASE + path, method=method,
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"x-api-key": self.key, "anthropic-version": "2023-06-01",
+                                              "anthropic-beta": self.BETA, "content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: {type(e).__name__}") from None
+
+    def start(self, prompt):
+        s = self._call("POST", "/v1/sessions", {"agent": self.agent, "environment_id": self.environment})
+        sid = s.get("id") if isinstance(s, dict) else None
+        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+            raise RuntimeError("Managed Agents returned no session id")
+        self._call("POST", f"/v1/sessions/{sid}/events",
+                   {"events": [{"type": "user.message", "content": [{"type": "text", "text": prompt}]}]})
+        return {"id": sid, "url": self.CONSOLE + sid}
+
+    def session(self, session_id):
+        s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
+        s = s if isinstance(s, dict) else {}
+        stats = s.get("stats") if isinstance(s.get("stats"), dict) else {}
+        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"),
+                "usage": s.get("usage") if isinstance(s.get("usage"), dict) else {},
+                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0}
+
+
+def mark_cloud(root, job_id: str, url: str, **extra) -> None:
+    """Under the board lock: the claimed job (still in stage spec) moves to stage cloud with cloud=url and `extra`
+    keys, as the Dispatch step's `B set $ID stage=cloud cloud=$URL` does. Raises SystemExit when it left spec."""
+    with board.locked_board(root) as b:
+        job = board.find(b, job_id)
+        if job.get("stage") != "spec":
+            raise SystemExit(f"job {job_id} is {job.get('stage')}, not spec; left alone")
+        job.update(stage="cloud", cloud=url, updatedAt=board.now(), **extra)
+        job.pop("outcome", None)
+
+
+def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
+    """Start the claimed job in one Managed Agents session (client.start(api_prompt) once) and mark it stage cloud with
+    cloud=<session url>, runner "api" and apiSession=<id>. Returns the url; raises RuntimeError (the job untouched
+    but its feature.md) when the client fails or replies with no session id or https URL. Never runs a subprocess:
+    no token on this route may bill to Claude Code."""
+    text = write_feature(root, job_id, feature)
+    info = client.start(api_prompt(job_id, text, repo_slug))
+    sid, url = (info.get("id"), info.get("url")) if isinstance(info, dict) else (None, None)
+    if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
+        raise RuntimeError("the Managed Agents reply had no session id or https URL")
+    mark_cloud(root, job_id, url, runner="api", apiSession=sid)
+    return url
+
+
+def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
+    """The cloud lane's Dispatch for one claimed job, headless: write feature.md, run `script -q /dev/null claude
+    --settings {"remote":{"defaultEnvironmentId":"<env>"}} --cloud <launch_prompt>` (stdin /dev/null, a timeout,
+    CLAUDE_CONFIG_DIR removed so it runs on main's account), mark the job stage cloud with the first session URL, then
+    add 1 to `dispatched` in credit_path under lock (a missing or unwritable file prints one stderr line, never raises). None (nothing run) when the project has no valid `- Cloud
+    environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line)."""
+    env_id = cloud_environment(root)
+    if env_id is None:
+        return None
+    text = write_feature(root, job_id, feature)
+    argv = ["script", "-q", "/dev/null", board.CLAUDE, "--settings",
+            json.dumps({"remote": {"defaultEnvironmentId": env_id}}, separators=(",", ":")), "--cloud",
+            launch_prompt(job_id, text)]
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    try:
+        r = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=CLOUD_START_TIMEOUT, env=env, cwd=str(repo))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"claude --cloud printed no session URL in {CLOUD_START_TIMEOUT} s") from None
+    except OSError as e:
+        raise RuntimeError(f"claude --cloud did not run: {type(e).__name__}") from None
+    out = r.stdout or ""
+    m = SESSION_URL_RE.search(out)
+    if not m:
+        last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "no output")
+        raise RuntimeError(f"claude --cloud printed no session URL: {board.clean(last, 200)}")
+    mark_cloud(root, job_id, m[0])
+    if not add_dispatched(credit_path, lock):  # the session runs: never undo the dispatch for a credit file
+        print(f"offload: {Path(credit_path).name} missing or malformed; dispatched not counted for {job_id}",
+              file=sys.stderr, flush=True)
+    return m[0]
+
+
+def session_cost(info: dict) -> float:
+    """USD for one ended session: board.row_cost of its usage (opus prices when the model names no listed family, so
+    spend is never under-counted) plus runtime_s / 3600 * RUNTIME_USD_PER_HOUR."""
+    info = info if isinstance(info, dict) else {}
+    model = info.get("model")
+    if not (isinstance(model, str) and any(f in model for f in board.PRICES_USD_PER_MTOK)):
+        model = "opus"
+    usage = info.get("usage") if isinstance(info.get("usage"), dict) else {}
+    runtime = info.get("runtime_s") if _num(info.get("runtime_s")) else 0
+    return board.row_cost({**usage, "model": model}) + max(runtime, 0) / 3600 * RUNTIME_USD_PER_HOUR
+
+
+def _bump(path: Path, lock, key: str, ok, add) -> bool:
+    """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through a temp file
+    and os.replace, other keys kept. False (nothing written) for a missing, unreadable or malformed file, or a write
+    that failed (an OSError: the temp file is removed)."""
+    path = Path(path)
+    with lock:
+        try:
+            obj = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(obj, dict) or not ok(obj.get(key)):
+            return False
+        obj[key] = add(obj[key])
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(obj) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return False
+    return True
+
+
+def add_spend(path: Path, usd: float, lock) -> bool:
+    """Add usd to api-credit.json's spent_usd (a finite number) under lock; False and no write when it is not."""
+    return _bump(path, lock, "spent_usd", _num, lambda v: round(v + usd, 6))
+
+
+def add_dispatched(path: Path, lock) -> bool:
+    """Add 1 to cloud-credit.json's dispatched (an int) under lock; False and no write when it is not."""
+    return _bump(path, lock, "dispatched", lambda v: type(v) is int, lambda v: v + 1)
+
+
+def settle(client, root, credit_path: Path, lock) -> list[tuple[str, float]]:
+    """For each job on root's board with apiSession and no apiCost, ask client.session(id); once it ended, add its
+    session_cost to credit_path's spent_usd and set apiCost, both under the board lock (the job re-read there, so a
+    second call never adds it again), and log a `spent` line. A credit file add_spend refuses writes nothing, keeps the
+    job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written."""
+    out = []
+    for job in board.read_board(root)["jobs"]:
+        if not job.get("apiSession") or "apiCost" in job:
+            continue
+        info = client.session(job["apiSession"])
+        if not (isinstance(info, dict) and info.get("ended") is True):
+            continue
+        cost = round(session_cost(info), 6)
+        with board.locked_board(root) as b:
+            live = board.find(b, job["id"])
+            if "apiCost" in live or live.get("apiSession") != job["apiSession"]:
+                continue
+            if not add_spend(credit_path, cost, lock):
+                if str(credit_path) not in SPEND_WARNED:
+                    SPEND_WARNED.add(str(credit_path))
+                    print(f"offload: {Path(credit_path).name} missing or malformed; session costs wait for it",
+                          file=sys.stderr, flush=True)
+                continue
+            live["apiCost"] = cost
+        board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", cost=cost)
+        out.append((job["id"], cost))
+    return out
+
+
+def main(argv=None, client=None) -> int:
+    """`prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one session with PROVE_PROMPT,
+    wait up to PROVE_WAIT s for it to end, and print the session id and its session_cost estimate, never a key."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv != ["prove"]:
+        print("usage: cloud_runner.py prove", file=sys.stderr)
+        return 2
+    env, missing = read_env()
+    missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1
+    if missing:
+        print(f"{env_path()} lacks: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    try:
+        client = client or HttpClient(env)
+        sid = client.start(PROVE_PROMPT)["id"]
+        deadline = time.monotonic() + PROVE_WAIT
+        while not (info := client.session(sid)).get("ended"):
+            if time.monotonic() > deadline:
+                print(f"session {sid} did not end in {PROVE_WAIT} s", file=sys.stderr)
+                return 1
+            time.sleep(PROVE_POLL)
+    except (RuntimeError, KeyError, TypeError) as e:
+        print(f"prove failed: {redact(str(e), env)}", file=sys.stderr)
+        return 1
+    print(f"session {sid} ended; estimated cost ${session_cost(info):.4f}. Check the Console billing page's API credit "
+          "(Ultra) balance dropped by about that, then add PROVEN=1 to the env file.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

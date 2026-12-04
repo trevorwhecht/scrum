@@ -285,6 +285,8 @@ STOP_TITLES = {
     "CONTENT_QUESTIONS": "an ops content job needs Trevor's answers before it can write the draft",
     "CONTENT_DRAFT": "an ops content job has a draft ready for Trevor to approve or send notes on",
     "DATA_RUN": "an ops data job needs Trevor's OK before it runs on production data",
+    "CLOUD_SETUP": "the overload offload needs cloud-runner.env (an API key, GitHub access, the agent and environment ids, "
+                   "and the one-cent proof) before it can send work to the API credit",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
@@ -1007,10 +1009,11 @@ def cmd_next(root, index=None, shop=None):
         return {"id": job_id, "feature": item["text"], "points": item["points"]}
 
 
-def cmd_cloud_claim(root, n) -> dict:
+def cmd_cloud_claim(root, n, skip=None) -> dict:
     """Claim up to n open backlog items for cloud sessions, in priority order (priority_key), under one lock and one backlog write.
     An item is skipped (left open) when it waits (waiting_on: a needs or after marker, or the requeue loop guard) or on Human
-    setup, has no pre-written spec with readable Likely files,
+    setup, when skip(item) is true (serve.py offload_tick: a digest item, `Runs on: main`, a main-only term; no I/O
+    beyond reading its spec, it runs under the lock), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item."""
@@ -1032,6 +1035,8 @@ def cmd_cloud_claim(root, n) -> dict:
             if blocked_all or len(claimed) >= n:
                 break
             if item["done"] or item["setup"] or waiting_on(item, items, board) or origin_open(item, board):
+                continue
+            if skip is not None and skip(item):
                 continue
             spec = spec_path(root, item["text"])
             files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
@@ -2152,7 +2157,7 @@ PROCESSES = (
     ("Digest retry", ("digest_retry_tick",), ()),
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
-    ("Cloud jobs", ("cloud_tick", "cmd_cloud_sync", "cmd_cloud_claim", "shop_tick", "shop_tick_bg", "write_shop_room",
+    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime"), ()),
