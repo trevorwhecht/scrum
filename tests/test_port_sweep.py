@@ -58,7 +58,7 @@ class PortSweepTest(unittest.TestCase):
             {"id": "2603-uncovered", "stage": "done", "pr": pr + "13"}]}))
         self.backlog = self.tgt / "scrum" / "backlog.md"
         self.backlog.write_text("# Backlog\n"
-                                "- [ ] Port onewitharts jobs 2599 (one), 2597, 2600 by hand {#ab12}\n"
+                                "- [ ] Port owa jobs 2599 (one), 2597, 2600 by hand {#ab12}\n"
                                 "- [x] Port owa PR #12 (by hand) → 007-port\n")
         self.shas = [commit(self.src, "Bundled fix (#11)"), commit(self.src, "Fix by PR (#12)"),
                      commit(self.src, "Fix the user's thing (#13)")]
@@ -104,6 +104,17 @@ class PortSweepTest(unittest.TestCase):
                                                                    f"cherry-pick squash commit {sha4}" + TAIL])
         self.assertEqual(len(self.open_items()), 1)  # a dry run writes nothing
         self.assertIn(f"Port owa PR #14 (Hand merge with no job, PR #14): cherry-pick squash commit {sha4}", out.getvalue())
+
+    def test_commit_with_no_pr_number_is_keyed_by_sha_and_covered_by_backlog_or_target(self):
+        a, b = commit(self.src, "Push straight to main"), commit(self.src, "Another direct push")
+        with self.backlog.open("a") as f:
+            f.write(f"- [ ] Port owa commit {b[:9]} by hand\n- [ ] Port other PR #13 and {a[:9]}x job 2603\n")
+        out = board.cmd_port_sweep(dry_run=True)
+        self.assertEqual(len(out), 2)  # PR #13 stays open: the other project's line does not cover it
+        self.assertEqual(out[1], f"Port owa commit {a[:9]} (Push straight to main): cherry-pick commit {a} from owa main "
+                                 "onto main; keep this repo's side where it deleted or moved a file and name the commit in the PR body.")
+        git(self.tgt, "commit", "-q", "--allow-empty", "-m", f"Port\n\nCherry-picks {a[:9]}.")
+        self.assertEqual(len(board.cmd_port_sweep(dry_run=True)), 1)
 
     def test_project_without_port_since_gets_no_sweep(self):
         (self.src / "scrum" / "project.md").write_text(f"# Project\n- Port to: {self.tgt}\n")
