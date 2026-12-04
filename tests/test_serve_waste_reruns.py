@@ -50,15 +50,15 @@ class SuiteRunTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(serve.suite_run(line, cmd))
 
-    def test_proc_ages_parses_etime(self):
-        out = mock.Mock(returncode=0, stdout="  100 03:10\n  200 1-02:00:00\n")
+    def test_proc_times_parses_etime_for_stop_same_tests(self):
+        out = mock.Mock(returncode=0, stdout="  100 03:10 00:01\n  200 1-02:00:00 00:02\n")
         with mock.patch.object(serve.subprocess, "run", return_value=out) as run:
-            self.assertEqual(serve.proc_ages([100, 200, 300]), {100: 3.17, 200: 1560.0})
-        self.assertEqual(run.call_args.args[0], ["ps", "-o", "pid=,etime=", "-p", "100,200,300"])
+            self.assertEqual(serve.proc_times([100, 200, 300]), {100: (3.17, 0.02), 200: (1560.0, 0.03)})
+        self.assertEqual(run.call_args.args[0], ["ps", "-o", "pid=,etime=,time=", "-p", "100,200,300"])
         self.assertEqual(run.call_args.kwargs.get("timeout"), 5)
         for err in (OSError("no ps"), subprocess.TimeoutExpired("ps", 5)):
             with self.subTest(err=err), mock.patch.object(serve.subprocess, "run", side_effect=err):
-                self.assertEqual(serve.proc_ages([100]), {})
+                self.assertEqual(serve.proc_times([100]), {})
 
     def test_clean_head_reads_git(self):
         tmp = tempfile.TemporaryDirectory()
@@ -109,8 +109,8 @@ class SameTestsTest(unittest.TestCase):
     def run_pass(self, procs):
         with mock.patch.object(serve, "proc_cwds", side_effect=lambda pids: {p: str(c) for p, c in self.cwds.items()
                                                                              if p in pids}) as cwds, \
-                mock.patch.object(serve, "proc_ages", side_effect=lambda pids: {p: a for p, a in self.ages.items()
-                                                                                if p in pids}) as ages, \
+                mock.patch.object(serve, "proc_times", side_effect=lambda pids: {p: (a, 0.0) for p, a in self.ages.items()
+                                                                                 if p in pids}) as ages, \
                 mock.patch.object(serve, "clean_head", side_effect=lambda cwd: self.heads.get(cwd, HEAD)), \
                 mock.patch.object(serve, "checkout_rel", side_effect=lambda cwd: self.rels.get(cwd, "")), \
                 mock.patch.object(serve.os, "kill") as kill:
