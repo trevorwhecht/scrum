@@ -10642,6 +10642,52 @@ class ReviewPlanTest(unittest.TestCase):
                 self.assertIn("ui", out["spawn"])
                 self.assertIn("ux", out["spawn"])
 
+    # --- job 1907: baseline.json and renames ---
+    def test_review_plan_baseline_json_skips_ui_ux(self):
+        self.project("src/app/")
+        self.commit("src/app/shopDbGuard.baseline.json", '{\n  "src/app/x.ts": 2\n}\n')
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertNotIn("ui", out["spawn"])
+        self.assertNotIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ui"), self.NOMARKUP_SKIP)
+        self.assertEqual(self.read(1, "ux"), self.NOMARKUP_SKIP)
+
+    MOVED = ("import { y } from './y';\nimport { z } from './z';\n\nexport function Card({ a }) {\n"
+             "  return <div className=\"card\">Save your changes {a}</div>;\n}\n\nexport const n = 1;\n")
+
+    def move(self, old, new, text):
+        """Put `old` on base (main), then git mv it to `new` on the job branch with `text` as its new content."""
+        self.commit(old, self.MOVED)
+        self.git(self.repo, "merge", "-q", "--ff-only", f"scrum/{self.job}")
+        p = self.wt / new
+        p.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.wt, "mv", old, new)
+        p.write_text(text)
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", f"move {old}")
+
+    def test_review_plan_renamed_import_only_skips_ui_ux(self):
+        self.project("*.tsx")
+        self.move("src/Card.tsx", "src/components/Card.tsx", self.MOVED.replace("'./", "'../"))
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertNotIn("ui", out["spawn"])
+        self.assertNotIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ui"), self.NOMARKUP_SKIP)
+
+    def test_review_plan_renamed_markup_edit_keeps_ui_ux(self):
+        self.project("*.tsx")
+        self.move("src/Card.tsx", "src/components/Card.tsx", self.MOVED.replace('"card"', '"card wide"'))
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ui", out["spawn"])
+        self.assertIn("ux", out["spawn"])
+
+    def test_review_plan_renamed_route_file_keeps_ui_ux(self):
+        self.project("*.tsx")
+        self.move("src/app/old/page.tsx", "src/app/new/page.tsx", self.MOVED.replace("'./", "'../"))
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ui", out["spawn"])
+        self.assertIn("ux", out["spawn"])
+
     # --- job 681: Check gate visual diff ---
     VISUAL_SKIP = ("VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical and the "
                    "spec says no visual change.\n")
