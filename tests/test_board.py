@@ -16409,6 +16409,17 @@ class StopWorktreeServersTest(unittest.TestCase):
         (self.wt / "web").mkdir(parents=True)
         (self.repo / ".claude" / "worktrees" / "scrum-10").mkdir(parents=True)
 
+    def test_term_kill_sigkills_only_when_wait_positive(self):
+        import signal
+        for wait, want in ((0.0, [(111, signal.SIGTERM)]), (0.25, [(111, signal.SIGTERM), (111, signal.SIGKILL)])):
+            sent = []
+            with mock.patch.object(board.os, "kill", lambda p, s: sent.append((p, s))), \
+                 mock.patch.object(board.time, "sleep"):
+                got = board.term_kill([111], wait)
+            alive_calls = [c for c in sent if c[1] != 0]
+            self.assertEqual(got, [111])
+            self.assertEqual(alive_calls, want)
+
     def test_stop_worktree_servers_kills_only_that_worktree(self):
         w = str(self.wt)
         listening = [(101, 3000, w), (102, 3002, w + "/web"), (101, 3005, w), (103, 3000, w + "0"),

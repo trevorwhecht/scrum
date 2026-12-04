@@ -10148,6 +10148,42 @@ def db_up(env_file, wait=120, start=None, probe=None, sleep=None) -> dict:
     return {"up": up, "started": True, **({"error": error} if error and not up else {})}
 
 
+def pid_gone(pid) -> bool:
+    """True when no process has pid (os.kill signal 0 finds none); a pid that is not ours (PermissionError) is alive."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+
+
+def term_kill(pids, wait) -> list[int]:
+    """SIGTERM each pid, then, with wait > 0, SIGKILL each one still alive after polling every 0.25 s for wait
+    seconds; a pid gone or not ours (ProcessLookupError, PermissionError) is skipped. Returns the pids sent SIGTERM.
+    The stop loop stop_worktree_servers and serve.py's e2e stops share."""
+    killed = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    alive = list(killed)
+    for _ in range(int(wait / 0.25)):
+        if not alive:
+            break
+        time.sleep(0.25)
+        alive = [pid for pid in alive if not pid_gone(pid)]
+    for pid in alive if wait > 0 else []:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
+
+
 def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: float = 0.0,
                           job_id: str | None = None) -> list[int]:
     """SIGTERM every listener whose cwd is the job worktree wt, its wt + "-base" sibling (the Check gate's base copy)
@@ -10168,35 +10204,12 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
         roots.append(os.path.join(os.path.realpath("/tmp"), f"scrum-base-{job_id}"))
     listening = listeners() if listening is None else listening
     keep = {pid for pid, port, _ in listening if port in KEEP_PORTS} | {os.getpid()}
-    killed = []
+    pids = []
     for pid, _, cwd in listening:
-        if pid in keep or pid in killed or not any(cwd == r or cwd.startswith(r + os.sep) for r in roots):
+        if pid in keep or pid in pids or not any(cwd == r or cwd.startswith(r + os.sep) for r in roots):
             continue
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
-        except (ProcessLookupError, PermissionError):
-            pass
-    def gone(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            pass
-        return False
-    alive = list(killed)
-    for _ in range(int(wait / 0.25)):
-        if not alive:
-            break
-        time.sleep(0.25)
-        alive = [pid for pid in alive if not gone(pid)]
-    for pid in alive if wait > 0 else []:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return killed
+        pids.append(pid)
+    return term_kill(pids, wait)
 
 
 def require_scrum_dir(d: Path) -> Path:

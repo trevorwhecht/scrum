@@ -30,7 +30,7 @@ def gone(pid, wait=30.0):
     """True once pid is gone or a zombie, polled up to wait seconds."""
     deadline = time.time() + wait
     while True:
-        if serve.e2e_full_pid_gone(pid):
+        if serve.board.pid_gone(pid):
             return True
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
         if not state or state.startswith("Z"):

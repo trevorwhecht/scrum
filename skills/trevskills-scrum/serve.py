@@ -383,7 +383,7 @@ LIVE_IDLE_STOP_S = 10  # stop_live_idle: a live-idle session still there this lo
 def stop_live_idle(project, job) -> bool:
     """Job 1275: end the session cmd_watchdog flagged live-idle (the job's reason holds board.LIVE_IDLE) before spawn
     resumes the job, so the two never run at once. Only when the recorded pid is a live claude process in process_scan
-    (board._is_claude; a reused pid is never signalled): one stderr line, then e2e_full_term_kill sends SIGTERM and,
+    (board._is_claude; a reused pid is never signalled): one stderr line, then board.term_kill sends SIGTERM and,
     LIVE_IDLE_STOP_S later, SIGKILL if it is still there. Returns True when the pid was signalled."""
     pid = job.get("pid")
     if not isinstance(pid, int) or board.LIVE_IDLE not in str(job.get("reason") or ""):
@@ -391,7 +391,7 @@ def stop_live_idle(project, job) -> bool:
     if not any(p == pid and board._is_claude(cmd) for p, _, _, cmd in process_scan()):
         return False
     print(f"live-idle: stopping {project}/{job['id']} pid {pid} before its resume", file=sys.stderr, flush=True)
-    return bool(e2e_full_term_kill([pid], LIVE_IDLE_STOP_S))
+    return bool(board.term_kill([pid], LIVE_IDLE_STOP_S))
 
 
 def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "acceptEdits"), manual=False, idle=False,
@@ -1469,7 +1469,7 @@ def e2e_full_due(record, head, merges, now, settled=False) -> bool:
         return True
     if record.get("result") == "busy":
         pid = record.get("pid")
-        return not isinstance(pid, int) or e2e_full_pid_gone(pid) or now - (record.get("at") or 0) >= E2E_FULL_BUSY_WAIT
+        return not isinstance(pid, int) or board.pid_gone(pid) or now - (record.get("at") or 0) >= E2E_FULL_BUSY_WAIT
     if record.get("result") == "loaded":
         loads = record.get("loads")  # a merge keeps the count (job 1512: it restarted the run every 10 to 12 min)
         wait = min(E2E_FULL_EVERY, E2E_FULL_LOADED_WAIT * 2 ** (max(int(loads or 1), 1) - 1))
@@ -1652,7 +1652,7 @@ def e2e_full_stop_orphan(repo, root, rec) -> dict | None:
     process, its live command line (processes()) holds `buildlock.py` and the project's e2e_command(root), its live
     cwd (proc_cwds) is the holder's cwd, and that cwd is <repo>/.claude/worktrees/e2e-full or repo itself, all checked
     before any signal, so a reused pid is never signalled. On a match: stop_group(pid) (its descendant tree too, so
-    Playwright's webServer in its own group goes), then SIGTERM then SIGKILL (e2e_full_term_kill) each board.listeners()
+    Playwright's webServer in its own group goes), then SIGTERM then SIGKILL (board.term_kill) each board.listeners()
     pid whose cwd is the e2e-full worktree or under it, off board.KEEP_PORTS, never this process; the record becomes
     `loaded` with the reason and loads + 1, one processes.log line. Returns that record, else None; never raises."""
     try:
@@ -1666,7 +1666,7 @@ def e2e_full_stop_orphan(repo, root, rec) -> dict | None:
             if not (h := read_holder(slot)):
                 continue
             pid, cwd = h[0], os.path.realpath(h[1])
-            if pid <= 1 or pid == os.getpid() or e2e_full_pid_gone(pid) or cwd not in allowed:
+            if pid <= 1 or pid == os.getpid() or board.pid_gone(pid) or cwd not in allowed:
                 continue
             if cmds is None:
                 cmds = {p: c for p, _, c in processes()}
@@ -1676,7 +1676,7 @@ def e2e_full_stop_orphan(repo, root, rec) -> dict | None:
             stop_group(pid)
             listening = board.listeners()
             keep = {p for p, port, _ in listening if port in board.KEEP_PORTS} | {os.getpid()}
-            e2e_full_term_kill(list(dict.fromkeys(p for p, _, c in listening if p not in keep
+            board.term_kill(list(dict.fromkeys(p for p, _, c in listening if p not in keep
                                                   and (c == wt or c.startswith(wt + os.sep)))), 5.0)
             why = "serve.py restarted while the full run was in flight"
             new = {**rec, "result": "loaded", "reason": why, "loads": int(rec.get("loads") or 0) + 1,
@@ -1714,50 +1714,13 @@ def e2e_full_from_log(repo, root, rec) -> dict | None:
     return new
 
 
-def e2e_full_pid_gone(pid) -> bool:
-    """True when no process has pid (os.kill signal 0 finds none); a pid that is not ours (PermissionError) is alive."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        pass
-    return False
-
-
-def e2e_full_term_kill(pids, wait) -> list[int]:
-    """SIGTERM each pid, then SIGKILL each one still alive after polling every 0.25 s for wait seconds, as
-    board.stop_worktree_servers does; a pid gone or not ours (ProcessLookupError, PermissionError) is skipped. Returns
-    the pids sent SIGTERM. The stop loop e2e_full_stop_new_servers and e2e_full_stop_pid share."""
-    killed = []
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-    alive = list(killed)
-    for _ in range(int(wait / 0.25)):
-        if not alive:
-            break
-        time.sleep(0.25)
-        alive = [pid for pid in alive if not e2e_full_pid_gone(pid)]
-    for pid in alive:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    return killed
-
-
 def e2e_full_stop_new_servers(repo, before, wait=5.0) -> list[int]:
     """Stop the listeners a full run left on the main checkout (job 1252): its Playwright webServer `next dev` can
     outlive the run and hold the Next dev lock, so the next run's dev server exits early. Signals each board.listeners()
     pid whose cwd is repo or under it, outside <repo>/.claude/worktrees/ (job worktrees), and absent from before (the
     pre-run listeners() snapshot, by pid, so Trevor's own server survives); never a pid also on a board.KEEP_PORTS
     port, never this process. SIGTERM, then SIGKILL for each pid still alive after polling every 0.25 s for wait
-    seconds (e2e_full_term_kill; board.stop_worktree_servers refuses the main checkout). Returns the pids sent SIGTERM;
+    seconds (board.term_kill; board.stop_worktree_servers refuses the main checkout). Returns the pids sent SIGTERM;
     never raises, so a failure here never changes the run's result."""
     try:
         repo = os.path.realpath(repo)
@@ -1771,7 +1734,7 @@ def e2e_full_stop_new_servers(repo, before, wait=5.0) -> list[int]:
                     or cwd == wts or cwd.startswith(wts + os.sep)):
                 continue
             stop.append(pid)
-        return e2e_full_term_kill(stop, wait)
+        return board.term_kill(stop, wait)
     except (OSError, ValueError, TypeError) as e:
         print(f"e2e_full_stop_new_servers: {e}", file=sys.stderr)
         return []
@@ -1779,11 +1742,11 @@ def e2e_full_stop_new_servers(repo, before, wait=5.0) -> list[int]:
 
 def e2e_full_stop_pid(pid, wait=5.0) -> None:
     """Stop the stale E2E `next dev` holding the checkout's Next dev lock (e2e_full_run, job 1269): SIGTERM, then
-    SIGKILL when it is still alive after wait seconds (e2e_full_term_kill). Never pid 0 or 1 (a signal to 0 reaches
+    SIGKILL when it is still alive after wait seconds (board.term_kill). Never pid 0 or 1 (a signal to 0 reaches
     the whole process group), never this process; never raises."""
     try:
         if pid > 1 and pid != os.getpid():
-            e2e_full_term_kill([pid], wait)
+            board.term_kill([pid], wait)
     except (OSError, ValueError, TypeError, OverflowError) as e:
         print(f"e2e_full_stop_pid: {e}", file=sys.stderr)
 
@@ -2327,7 +2290,7 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         hot = E2E_FULL.get("hot_stop")  # hot_stop_tick's reason: stopped under load, whatever the CPU readings
         failed = e2e_full_failures(output, test_dir) if code and not hot else []
         loaded = bool(hot) or (code != 0 and any((load or 0) > board.MAX_CPU_LOAD_PCT for load in loads))
-        held = lock[0] if lock and lock[0] and not e2e_full_pid_gone(lock[0]) else None  # the live pid holding the lock
+        held = lock[0] if lock and lock[0] and not board.pid_gone(lock[0]) else None  # the live pid holding the lock
         busy = not hot and (held if retried else lock or E2E_FULL_EARLY in ANSI_RE.sub("", output))
         result = "pass" if code == 0 and not hot else "loaded" if loaded else "fail" if failed else "busy" if busy else "error"
         prior = (e2e_full_record(root) or {}).get("loads") or 0  # the tick's running record carries this head's count
@@ -8221,7 +8184,7 @@ def e2e_dev_orphan_stop(now) -> list[int]:
     stopped = []
     try:
         for slot in buildlock.slot_paths(Path.home() / ".claude" / "trevskills-scrum" / "e2e.lock"):
-            if (h := read_holder(slot)) and h[0] > 1 and not e2e_full_pid_gone(h[0]):
+            if (h := read_holder(slot)) and h[0] > 1 and not board.pid_gone(h[0]):
                 return []  # a running job or full E2E may own the server
         procs = processes()
         roots = [(pid, int(m[1])) for pid, ppid, cmd in procs
@@ -10157,7 +10120,7 @@ def digest_pid_alive(folder) -> bool:
         pid = int((Path(folder) / "pid").read_text().strip())
     except (OSError, ValueError):
         return False
-    return pid > 1 and not e2e_full_pid_gone(pid)
+    return pid > 1 and not board.pid_gone(pid)
 
 
 def digest_ended(project, root, now: float | None = None) -> None:
