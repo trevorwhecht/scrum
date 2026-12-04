@@ -1892,6 +1892,40 @@ class WorkerBacklogTest(unittest.TestCase):
         self.assertEqual(out, {"added": ["Only an add"], "updated": [], "skipped": []})
 
     # --- criterion 5: nothing filed on a worker ---
+    # --- project.md `- Features to:` ---
+    def features(self, line="- Features to: otherrepo {needs #d14d}\n", kinds=("feature",)):
+        (self.root / "project.md").write_text("- Stack: x\n" + line)
+        self.write_followup("a.md", "Backlog: new\nItem: Leads finder\n\n# Spec\nBuild it.\n")
+        ranked = mock.patch.object(board, "jev_rank_kind", side_effect=list(kinds))
+        ranked.start()
+        self.addCleanup(ranked.stop)
+        return board.cmd_backlog_spec(self.root, self.JOB)
+
+    def write_followup(self, name, text):
+        self.followups().mkdir(parents=True, exist_ok=True)
+        (self.followups() / name).write_text(text)
+
+    def test_features_to_files_feature_with_needs_and_spec(self):
+        out = self.features()
+        self.assertEqual(out["added"], ["Leads finder (from 042-x)"])
+        self.assertEqual(out["moved"], [{"project": "otherrepo", "text": "Leads finder (from 042-x)"}])
+        line = self.open_lines(self.other)[-1]
+        self.assertTrue(line.startswith("- [ ] Leads finder (from 042-x)"), line)
+        self.assertIn("{needs #d14d}", line)
+        spec = board.spec_path(self.other / "scrum", "Leads finder (from 042-x)")
+        self.assertEqual(spec.read_text(), "# Spec\nBuild it.\n")
+        self.assertEqual(len(self.open_lines(self.home)), 2)  # the item stays on this board
+
+    def test_features_to_skips_other_kinds_and_no_line(self):
+        self.assertNotIn("moved", self.features(kinds=("bug",)))
+        self.assertEqual(self.open_lines(self.other), ["- [ ] Existing item"])
+        self.assertNotIn("moved", self.features(line=""))
+
+    def test_features_to_rerun_files_no_copy(self):
+        self.features()
+        board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(len(self.open_lines(self.other)), 2)
+
     def test_backlog_spec_ignores_adds_on_worker(self):
         self.write_add("add-1.md", "Backlog: add\nItem: Moved later\nProject: otherrepo\n")
         self.write_add("add-2.md", "Backlog: add\nItem: Home later\n")
