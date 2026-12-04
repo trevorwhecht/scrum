@@ -53,14 +53,14 @@ When every UI-glob file in the diff changes no rendered output, meaning only com
 **Database.** A database problem is never a reason to write `Rendered: blocked`. Use the DB port and start command that PROJECT's Notes name (for example Docker Postgres `boisepartyco-pg` on 5433, started with `docker start boisepartyco-pg`); do not probe 5432. When `docker info` fails (Docker Desktop is quit), run `docker desktop start --detach` (else `open -ga Docker`), poll `docker info` every 5 s for up to 2 minutes, then `docker start <container>`; Docker still not ready after 2 minutes counts as an unreachable DB, so use the `/tmp` harness. Query dev read-only for the diff's new columns first (Check's Dev migrate adds them); if missing, use the `/tmp` harness with mock data and say so in `Rendered:`. Only an unreachable session backend, after the harness also failed, is an environment block.
 
 **Look for:**
-- whether the flow actually delivers each acceptance criterion
-- loading, empty and error states, including a save or draft that fails or drops part of the input (photos, files) with no message to the user: `[blocking]`
+- the flow delivers each acceptance criterion
+- loading, empty and error states; a save or draft that fails or drops input (photos, files) with no message: `[blocking]`
 - disabled states that reflect reality
 - forms submit on Enter and show pending progress
 - copy: labels, not explanations
 - accessibility basics: labels, focus, keyboard, aria on icon buttons
 - mobile at 390px: touch targets, keyboard, full-width modals
-- one way to do a thing
+- one way to do a thing, the same action on every page (grep its label)
 
 **Output:** write exactly one file, `JOB_DIR/round-ROUND/review-ux.md`:
 
