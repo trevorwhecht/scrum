@@ -4532,6 +4532,9 @@ def stop_tree(pid: int, procs: list[tuple[int, int, float, str]]) -> tuple[list[
     return signalled, round(sum(cpu.get(p, 0.0) for p in signalled), 1)
 
 
+SNAPSHOT_WRAP_RE = re.compile(r"^\S*zsh -c source \S*/shell-snapshots/\S+\.sh(?: 2>/dev/null)?(?: \|\| true)? && (?:eval )?")
+
+
 def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
                  procs: list[tuple[int, int, str]], busy: dict[str, Path] | None = None) -> list[int]:
     """SIGTERM each orphan (ppid 1, launchd adopted it) of a done or aborted job whose command line, else its cwd
@@ -4609,7 +4612,7 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
         with open(path, "a") as f:
             f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": job["id"],
                                 "cpu_min": cpu, "age_min": age}) + "\n")
-        board.log_waste("orphan", name, [job["id"]], [pid], cpu, command=cmd[:120], stage=job["stage"], age_min=age)
+        board.log_waste("orphan", name, [job["id"]], [pid], cpu, command=SNAPSHOT_WRAP_RE.sub("", cmd)[:120], stage=job["stage"], age_min=age)
     return killed
 
 
