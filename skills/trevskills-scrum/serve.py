@@ -5961,7 +5961,9 @@ def ttd_status():
     parts = list(TTD_LEFT["value"].values())
     out["items"] = sum(p[0] for p in parts)
     out["points"] = round(sum(p[1] + p[2] * avg for p in parts), 1)
-    if per:
+    if out["items"] == 0:
+        out["hours"] = 0
+    elif per:
         out["hours"] = round(out["points"] / per, 1)
     return out
 

@@ -59,6 +59,8 @@ class TtdTest(unittest.TestCase):
         (self.tmp / "ttd.json").write_text(json.dumps({"pts_per_hour": 0, "done_items": 0, "done_points": 0, "days": 7, "at": NOW}))
         with mock.patch.dict(serve.TTD_LEFT, at=NOW, value={"a": (1, 5, 0)}):
             self.assertIsNone(serve.ttd_status()["hours"])
+        with mock.patch.dict(serve.TTD_LEFT, at=NOW, value={}):
+            self.assertEqual(serve.ttd_status()["hours"], 0)
         with mock.patch.dict(serve.TTD_LEFT, at=None, value={}):
             self.assertIsNone(serve.ttd_status()["items"])
 
