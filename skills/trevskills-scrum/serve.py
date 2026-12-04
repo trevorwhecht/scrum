@@ -2834,6 +2834,7 @@ def main_ff_tick(project, repo, root, jobs) -> bool:
 
 
 PORT_SWEPT: dict[str, str] = {}  # project -> default branch head port_sweep_tick last swept
+PORT_WARNED: set[str] = set()  # projects port_sweep_tick already warned of a `- Port to:` with no `- Port since:`
 
 
 def port_sweep_tick(project, repo, root) -> list[str]:
@@ -2846,6 +2847,9 @@ def port_sweep_tick(project, repo, root) -> list[str]:
     head, filed = board.port_sweep(repo, last_head=PORT_SWEPT.get(project), estimate=True)
     if head:
         PORT_SWEPT[project] = head
+    elif project not in PORT_WARNED and (warning := board.port_since_warning(project, repo)):
+        PORT_WARNED.add(project)
+        print(warning, file=sys.stderr)
     if filed:
         board.log_process("Port sweep", "filed", repo=str(repo), items=len(filed))
     return filed

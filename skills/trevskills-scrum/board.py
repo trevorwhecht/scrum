@@ -1639,6 +1639,16 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     return head, filed
 
 
+def port_since_warning(name, repo):
+    """The stderr line for a project whose scrum/project.md has a `- Port to:` line but no `- Port since: <sha>` line, else None."""
+    md = repo / "scrum" / "project.md"
+    if md.is_file():
+        text = md.read_text(errors="replace")
+        if PORT_TO_RE.search(text) and not PORT_SINCE_RE.search(text):
+            return f"port-sweep: {name}: has `- Port to:` but no `- Port since: <sha>` line; nothing swept"
+    return None
+
+
 def cmd_port_sweep(dry_run=False, estimate=False):
     """port_sweep for every project in projects(); prints one line per item filed (dry_run: would file) and returns
     the texts. A project whose sweep fails prints the reason to stderr and the others still run."""
@@ -1646,10 +1656,9 @@ def cmd_port_sweep(dry_run=False, estimate=False):
     for name, repo in projects().items():
         try:
             _head, texts = port_sweep(repo, dry_run=dry_run, estimate=estimate)
-            md = repo / "scrum" / "project.md"
-            if _head is None and md.is_file() and PORT_TO_RE.search(md.read_text(errors="replace")):
-                print(f"port-sweep: {name}: has `- Port to:` but no `- Port since: <sha>` line; nothing swept",
-                      file=sys.stderr)
+            warning = port_since_warning(name, repo) if _head is None else None
+            if warning:
+                print(warning, file=sys.stderr)
         except (OSError, ValueError, subprocess.SubprocessError, SystemExit) as e:
             print(f"port-sweep: {name}: {e}", file=sys.stderr)
             continue
