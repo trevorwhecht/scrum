@@ -17447,3 +17447,47 @@ class ItemStatusTest(unittest.TestCase):
         self.assertNotEqual(run_board("--dir", str(self.root), "item-status", "#zzzz").returncode, 0)
         out = run_board("--dir", str(self.root), "item-status", "#ab12")
         self.assertEqual(out.stdout.splitlines(), ["item #ab12: claimed", "job: 2600-thing", "stage: not on the board"])
+
+
+class WriteJsonTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.path = self.dir / "state.json"
+
+    def test_write_json_atomic(self):
+        seen = []
+        real = os.replace
+
+        def spy(src, dst):
+            seen.append(Path(src).name)
+            return real(src, dst)
+
+        with mock.patch.object(board.os, "replace", side_effect=spy):
+            board._write_json(self.path, {"a": [1, 2]}, indent=1)
+            board._write_json(self.path, {"a": [1, 2]}, indent=1)
+        self.assertEqual(self.path.read_text(), '{\n "a": [\n  1,\n  2\n ]\n}\n')
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1], "per-call tmp name")
+        for name in seen:
+            self.assertTrue(name.startswith("state.json.") and name.endswith(".tmp"), name)
+            self.assertNotEqual(name, "state.json.tmp")
+        board._write_json(self.path, {"b": 1})
+        self.assertEqual(self.path.read_text(), '{\n  "b": 1\n}\n')
+        board._write_json(self.path, {"b": 1}, indent=None)
+        self.assertEqual(self.path.read_text(), '{"b": 1}\n')
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+
+    def test_write_json_failed_write_keeps_old_file(self):
+        self.path.write_text("old\n")
+        with mock.patch.object(board.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                board._write_json(self.path, {"new": 1}, indent=1)
+        self.assertEqual(self.path.read_text(), "old\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+        with mock.patch.object(board.json, "dumps", side_effect=ValueError("bad")):
+            with self.assertRaises(ValueError):
+                board._write_json(self.path, {"new": 1})
+        self.assertEqual(self.path.read_text(), "old\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
