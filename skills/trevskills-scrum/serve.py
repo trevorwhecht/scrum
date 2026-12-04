@@ -1532,9 +1532,8 @@ def write_e2e_full(root, rec):
 
 def e2e_command(root, label="E2E") -> str:
     """The `- <label>:` value (default E2E) from root/project.md, stripped; "" when the file or the line is missing."""
-    m = re.search(rf"^\s*-\s*{re.escape(label)}:(.*)$", (root / "project.md").read_text(errors="replace"), re.M) \
-        if (root / "project.md").is_file() else None
-    return m[1].strip() if m else ""
+    f = root / "project.md"
+    return board.project_value(f.read_text(errors="replace"), label) if f.is_file() else ""
 
 
 def merges_since(repo, record) -> int:
