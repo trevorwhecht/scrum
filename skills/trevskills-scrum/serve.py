@@ -1236,6 +1236,92 @@ def datafix_text(root, job_id):
     return " ".join(m.group(1).split()) if m else None
 
 
+DATA_RUN_LINE_RE = re.compile(r"^[ \t]*Run:[ \t]*(npm run \S+(?: -- \S+(?: \S+)*)?)[ \t]*$", re.M)
+DATA_RUN_TAIL = 20  # output lines a run's record keeps (Prod runs record format)
+
+
+def data_run_bullets(line):
+    """The five bullets of an ops-data `Run: npm run <script>:prod [-- <args>]` line (lanes/ops-data.md step 1), in
+    order: dev dry run, dev apply, prod dry run, prod apply, closing prod dry run. Each is one argv list; SystemExit
+    ("data run: ...") for a line that is not a clean `:prod` npm run bullet (board.prod_bullet's token check)."""
+    text = line.strip()
+    text = text[4:].strip() if text.startswith("Run:") else text
+    script, args = board.prod_bullet(text)
+    if not script.endswith(":prod") or len(script) == len(":prod"):
+        raise SystemExit(f"data run: {script} is not a :prod script")
+    dev = script[:-len(":prod")]
+    base = [a for a in args if a not in ("--apply", "--prod")]
+    return [(dev, base), (dev, base + ["--apply"]), (script, base), (script, base + ["--apply"]), (script, base)]
+
+
+def data_run_text(script, args):
+    return "npm run " + script + (" -- " + " ".join(args) if args else "")
+
+
+def data_run(root, job_id, popen=subprocess.Popen, resume=None):
+    """Job 1871: run the job's `Run:` line (feature.md) unattended, the five bullets one at a time, each a detached
+    `npm run` (its own session, output appended to jobs/<id>/dev-output.md). Every prod bullet first passes
+    board.cmd_prod_ok (`B prod-ok`); each run is recorded in prod.md as `- run: <bullet> exit <code>` plus its last
+    DATA_RUN_TAIL output lines indented 4 spaces (an error word adds Merge's `    error found in output: ` marker and fails
+    the run), and one line in runs.md. The first failure stops the run. When it exits, whichever way, `resume` (default:
+    board.spawn of `/trevskills-scrum resume <id>`) restarts the lane, which reads runs.md (ops-data.md step 7).
+    Returns the exit code of the last bullet run (0 when all five passed), or 1 when nothing could start."""
+    root = Path(root)
+    jdir = root / "jobs" / job_id
+    board.check_id(job_id)
+    def note(name, text):
+        with (jdir / name).open("a", encoding="utf-8") as f:
+            f.write(text)
+    code = 1
+    try:
+        m = DATA_RUN_LINE_RE.search((jdir / "feature.md").read_text())
+        if not m:
+            raise SystemExit("data run: feature.md has no `Run: npm run <script>:prod` line")
+        bullets = data_run_bullets(m[1])
+        (jdir / "prod.md").write_text("## Runs\n")  # a restarted run re-runs the dev pair: prod-ok counts only this file
+        for script, args in bullets:
+            text = data_run_text(script, args)
+            if script.endswith(":prod"):
+                try:
+                    board.cmd_prod_ok(root, job_id, text)
+                except SystemExit as e:
+                    note("runs.md", f"- {text} not run: prod run refused: {e}\n")
+                    code = 1
+                    break
+            out = jdir / "dev-output.md"
+            with out.open("a+", encoding="utf-8") as f:
+                f.write(f"\n## {text}\n")
+                f.flush()
+                start = f.tell()
+                proc = popen(["npm", "run", script, *(["--", *args] if args else [])], cwd=root.parent, stdin=subprocess.DEVNULL,
+                             stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+                code = proc.wait()
+                f.seek(start)
+                tail = f.read().splitlines()[-DATA_RUN_TAIL:]
+            bad = [t for t in tail if re.search(r"(?i)\berror\b", t)]
+            note("prod.md", f"- run: {text} exit {code}\n" + "".join(f"    {t}\n" for t in tail)
+                 + ("    error found in output: " + bad[0] + "\n" if bad else ""))
+            note("runs.md", f"- {text} exit {code}" + (" (error word in output)" if bad else "") + "\n")
+            if code or bad:
+                code = code or 1
+                break
+    except (OSError, SystemExit) as e:
+        try:
+            note("runs.md", f"- data run stopped: {e}\n")
+        except OSError:
+            pass
+        code = 1
+    finally:
+        try:
+            if resume:
+                resume(job_id)
+            else:
+                board.spawn(root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+        except (OSError, SystemExit) as e:  # a live session already holds the job: it reads runs.md itself
+            print(f"data run: no resume of {job_id}: {e}", file=sys.stderr, flush=True)
+    return code
+
+
 def note_terminal_open(root, job_id):
     """Append `<epoch>` to jobs/<id>/terminal-opens.txt for a Terminal window just opened for the job (answer_job's
     lilguy pick: terminal_batch_tick and Trevor's click); board._timing_row counts each open to the job's next run log
@@ -10940,6 +11026,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--estimate", metavar="TEXT", help="estimate this backlog item (board.py backlog-add runs this) and exit")
+    p.add_argument("--data-run", metavar="ID", help="run this ops-data job's Run: line unattended, then resume its lane, and exit (lanes/ops-data.md)")
     p.add_argument("--digest-auto", metavar="NNN", help="apply, queue or skip every pending proposal of this digest, print JSON and exit")
     p.add_argument("--weekly-ask", metavar="NNN", help="park one needs-human job per pending proposal of this weekly digest, print JSON and exit")
     p.add_argument("--digest-skill-check", nargs=2, metavar=("NNN", "PID"),
@@ -10948,12 +11035,14 @@ def main():
     p.add_argument("--dir", type=Path, default=Path("scrum"),
                    help="the project's scrum/ folder, for --estimate, --digest-auto and --digest-skill-check")
     a = p.parse_args()
-    if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None:
+    if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None or a.data_run is not None:
         board.require_scrum_dir(a.dir)
     if a.digest_skill_check is not None:
         res = digest_skill_check(a.dir.resolve(), *a.digest_skill_check)
         print(json.dumps(res))
         sys.exit(0 if res["ok"] else 1)
+    if a.data_run is not None:
+        sys.exit(data_run(a.dir.resolve(), a.data_run))
     if a.digest_auto is not None:
         return print(json.dumps(digest_auto(a.dir.resolve(), a.digest_auto)))
     if a.weekly_ask is not None:

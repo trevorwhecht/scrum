@@ -19750,3 +19750,79 @@ class DedupedHelpersTest(unittest.TestCase):
         for text, want in (("- Prod errors: YES\n", True), ("- Prod errors: no\n", False), ("- Stack: x\n", False)):
             pm.write_text(text)
             self.assertIs(self.serve.prod_errors_enabled(self.root), want, text)
+
+
+class DataRunTest(unittest.TestCase):
+    """Job 1871: serve.py data_run runs an ops-data `Run:` line unattended, one detached bullet at a time."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
+        import serve
+        self.serve = serve
+        self.repo = Path(tempfile.mkdtemp())
+        self.root = self.repo / "scrum"
+        self.job = self.root / "jobs" / "007-x"
+        self.job.mkdir(parents=True)
+        (self.repo / "package.json").write_text(json.dumps({"scripts": {"frame:cc-tee": "x", "frame:cc-tee:prod": "x --env .env.prod"}}))
+        (self.job / "feature.md").write_text("Datafix: frame it\nRun: npm run frame:cc-tee:prod -- --limit 5\n")
+        self.calls, self.resumed = [], []
+        self.codes = []
+        self.out = ""
+
+    def popen(self, argv, **kw):
+        self.calls.append((argv, kw))
+        kw["stdout"].write(self.out)
+        kw["stdout"].flush()
+        code = self.codes.pop(0) if self.codes else 0
+        return mock.Mock(wait=lambda: code)
+
+    def run_it(self):
+        return self.serve.data_run(self.root, "007-x", popen=self.popen, resume=self.resumed.append)
+
+    def test_bullets_are_the_five_in_order(self):
+        got = self.serve.data_run_bullets("Run: npm run frame:cc-tee:prod -- --limit 5 --apply")
+        self.assertEqual(got, [("frame:cc-tee", ["--limit", "5"]), ("frame:cc-tee", ["--limit", "5", "--apply"]),
+                               ("frame:cc-tee:prod", ["--limit", "5"]), ("frame:cc-tee:prod", ["--limit", "5", "--apply"]),
+                               ("frame:cc-tee:prod", ["--limit", "5"])])
+        for bad in ("Run: npm run frame:cc-tee", "Run: npm run -x:prod", "Run: npm run a:prod -- $(x)", "Run: npm run :prod"):
+            with self.assertRaises(SystemExit, msg=bad):
+                self.serve.data_run_bullets(bad)
+
+    def test_runs_five_detached_in_order_then_resumes(self):
+        self.out = "done 3 rows\n"
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual([c[0] for c in self.calls], [
+            ["npm", "run", "frame:cc-tee", "--", "--limit", "5"], ["npm", "run", "frame:cc-tee", "--", "--limit", "5", "--apply"],
+            ["npm", "run", "frame:cc-tee:prod", "--", "--limit", "5"], ["npm", "run", "frame:cc-tee:prod", "--", "--limit", "5", "--apply"],
+            ["npm", "run", "frame:cc-tee:prod", "--", "--limit", "5"]])
+        self.assertTrue(all(c[1]["start_new_session"] and c[1]["cwd"] == self.repo for c in self.calls))
+        self.assertEqual(self.resumed, ["007-x"])
+        self.assertEqual((self.job / "dev-output.md").read_text().count("done 3 rows"), 5)
+        self.assertEqual((self.job / "prod.md").read_text().count("- run: npm run frame:cc-tee"), 5)
+        self.assertIn("- run: npm run frame:cc-tee:prod -- --limit 5 --apply exit 0\n    done 3 rows\n", (self.job / "prod.md").read_text())
+
+    def test_a_failed_dev_run_stops_and_prod_never_starts(self):
+        self.codes = [0, 2]
+        self.assertEqual(self.run_it(), 2)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.resumed, ["007-x"])
+        self.assertIn("- npm run frame:cc-tee -- --limit 5 --apply exit 2", (self.job / "runs.md").read_text())
+
+    def test_an_error_word_in_output_fails_the_run(self):
+        self.out = "Error: row 4\n"
+        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("    error found in output: Error: row 4", (self.job / "prod.md").read_text())
+
+    def test_prod_bullet_refused_by_prod_ok_runs_nothing_more(self):
+        with mock.patch.object(self.serve.board, "cmd_prod_ok", side_effect=SystemExit("prod-ok: nope")):
+            self.assertEqual(self.run_it(), 1)
+        self.assertEqual(len(self.calls), 2)  # the dev pair only
+        self.assertIn("prod run refused: prod-ok: nope", (self.job / "runs.md").read_text())
+        self.assertEqual(self.resumed, ["007-x"])
+
+    def test_no_run_line_resumes_without_running(self):
+        (self.job / "feature.md").write_text("Datafix: by hand\n")
+        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.resumed, ["007-x"])
