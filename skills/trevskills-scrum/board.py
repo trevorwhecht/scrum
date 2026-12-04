@@ -1857,18 +1857,8 @@ def undigested(root, board):
 def questions_lines(root):
     """Number of this project's lines in <scrum>/questions.log: JSON objects whose `project` is the project folder's name
     or is missing. Blank and unparseable lines do not count; 0 when the file is missing."""
-    path = Path(root) / "questions.log"
-    if not path.is_file():
-        return 0
     name = Path(root).resolve().parent.name
-    n = 0
-    for line in path.read_text(errors="replace").splitlines():
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        n += isinstance(d, dict) and d.get("project", name) == name
-    return n
+    return sum(d.get("project", name) == name for d in _json_lines(Path(root) / "questions.log"))
 
 
 def questions_marker(root):
