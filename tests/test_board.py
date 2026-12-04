@@ -5763,6 +5763,14 @@ class BoardTest(unittest.TestCase):
                                     {"ship.py": moved.replace("sum(", "max(")})
         self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in ship.py · passed by: code\n")
 
+    def test_digest_start_escapes_copy_from_untouched_file_blames_writer(self):
+        """Bug escapes: a refactor that copies lines out of a file it did not touch leaves them with their writer (blame -C -C)."""
+        copied = "def compute_shipping_total(order_lines):\n    return sum(line.price for line in order_lines)\n"
+        text = self.escape_refactor("import os\n\n" + copied,
+                                    {"ship.py": copied},
+                                    {"ship.py": copied.replace("sum(", "max(")})
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in ship.py · passed by: code\n")
+
     def test_digest_start_escapes_whitespace_refactor_blames_writer(self):
         """Bug escapes: a refactor that only reindents a line leaves it with the job that wrote it (blame -w)."""
         text = self.escape_refactor("a\nvalue = price * quantity\n", {"app.py": "a\nvalue  =  price * quantity\n"},

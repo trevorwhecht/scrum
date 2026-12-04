@@ -4192,7 +4192,7 @@ def _escape_lines(repo, bug, board, root=None):
     file's -a,b hunks blamed on <sha>^, and every other board job named in a blamed commit's body, with its last-round PASSes
     (a PASS whose jobs/<origin>/round-<last>/review-<name>.md under `root` is missing or a skip stub is left out; `ui` and `ux` are left out
     unless a blamed file matches ESCAPE_UI_RE, `security` unless the bug's feature.md title (first line) matches ESCAPE_SECURITY_RE).
-    Blame runs with -w -M -C, so moved or copied lines go to the commit that wrote them, and is re-run with --ignore-rev
+    Blame runs with -w -M -C -C, so moved or copied lines go to the commit that wrote them, and is re-run with --ignore-rev
     past every blamed commit naming a job whose feature.md matches ESCAPE_NEUTRAL_RE (no behaviour change, digest 216)."""
     shas = _git(repo, "log", "HEAD", "-F", f"--grep=scrum/jobs/{bug}/", "--format=%H").decode().split()
     if not shas:
@@ -4216,7 +4216,7 @@ def _escape_lines(repo, bug, board, root=None):
         while True:
             skip = [a for c in sorted(ignore) for a in ("--ignore-rev", c)]
             # the whole file, not -L ranges: -C finds no copy for a short -L range in a file the commit created
-            blame = _git(repo, "blame", "--porcelain", "-w", "-M", "-C", *skip, f"{sha}^", "--", f)
+            blame = _git(repo, "blame", "--porcelain", "-w", "-M", "-C", "-C", *skip, f"{sha}^", "--", f)
             found = [c for c, n in BLAME_SHA_RE.findall(blame.decode(errors="replace")) if int(n) in hunk]
             for c in found:
                 if c not in bodies:
