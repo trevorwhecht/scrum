@@ -4167,17 +4167,33 @@ def write_timing(root, digest_id, jobs):
 ESCAPE_SKIP_RE = re.compile(r"(^|/)(__tests__|e2e|tests?)/|(^|/)test_[^/]*\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
 ESCAPE_JOB_RE = re.compile(r"scrum/jobs/([^/\s]+)/")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? ", re.M)
-BLAME_SHA_RE = re.compile(r"^([0-9a-f]{40,64}) \d+ \d+", re.M)
+# a porcelain line header: (sha, final line number)
+BLAME_SHA_RE = re.compile(r"^([0-9a-f]{40,64}) \d+ (\d+)", re.M)
 ESCAPE_UI_RE = re.compile(r"\.(tsx|jsx|css|scss|html)$", re.I)
-ESCAPE_SECURITY_RE = re.compile(r"auth|injection|secret|token|password|session|permission|xss|data exposure", re.I)
+# searched over the bug's feature.md title only (bug 2625: `guest/auth path unchanged` lower down named security)
+ESCAPE_SECURITY_RE = re.compile(r"\b(auth[nz]?|authenticat\w*|authori[sz]\w*|injections?|secrets?|tokens?|passwords?"
+                                r"|sessions?|permissions?|xss|data exposure)\b", re.I)
+# a job whose feature.md says this is a refactor: _escape_lines re-blames its lines past it with --ignore-rev
+ESCAPE_NEUTRAL_RE = re.compile(r"\b(no|zero) behaviou?r changes?\b", re.I)
 ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: lilguy — bug, cause pinned: ...`
+
+
+def _escape_neutral(root, job) -> bool:
+    """True when jobs/<job>/feature.md under `root` says no or zero behaviour change (ESCAPE_NEUTRAL_RE); an unreadable
+    file counts as a behaviour change."""
+    try:
+        return bool(ESCAPE_NEUTRAL_RE.search((Path(root) / "jobs" / job / "feature.md").read_text(errors="replace")))
+    except OSError:
+        return False
 
 
 def _escape_lines(repo, bug, board, root=None):
     """The escapes.md lines for bug job `bug` (_bug_job): its newest HEAD commit naming scrum/jobs/<bug>/, each non-test
     file's -a,b hunks blamed on <sha>^, and every other board job named in a blamed commit's body, with its last-round PASSes
     (a PASS whose jobs/<origin>/round-<last>/review-<name>.md under `root` is missing or a skip stub is left out; `ui` and `ux` are left out
-    unless a blamed file matches ESCAPE_UI_RE, `security` unless the bug's feature.md matches ESCAPE_SECURITY_RE)."""
+    unless a blamed file matches ESCAPE_UI_RE, `security` unless the bug's feature.md title (first line) matches ESCAPE_SECURITY_RE).
+    Blame runs with -w -M -C -C, so moved or copied lines go to the commit that wrote them, and is re-run with --ignore-rev
+    past every blamed commit naming a job whose feature.md matches ESCAPE_NEUTRAL_RE (no behaviour change, digest 216)."""
     shas = _git(repo, "log", "HEAD", "-F", f"--grep=scrum/jobs/{bug}/", "--format=%H").decode().split()
     if not shas:
         return [f"- {bug} ← origin unknown: no merge commit"]
@@ -4187,27 +4203,40 @@ def _escape_lines(repo, bug, board, root=None):
         return [f"- {bug} ← origin unknown: only test files changed"]
     # an added file has no lines in <sha>^ to blame
     old = _git(repo, "show", "--format=", "--name-only", "--no-renames", "--diff-filter=a", sha).decode().splitlines()
-    origins, bodies = {}, {}
+    origins, bodies, neutral = {}, {}, {}
     for f in (f for f in old if f and not ESCAPE_SKIP_RE.search(f)):
         diff = _git(repo, "show", "--format=", "--unified=0", "--no-renames", sha, "--", f).decode(errors="replace")
-        ranges = []
+        hunk = set()
         for a, b in HUNK_RE.findall(diff):
             a, b = int(a), 1 if b == "" else int(b)
-            ranges += ["-L", f"{a},{a + b - 1}" if b else f"{max(a, 1)},{max(a, 1)}"]
-        if not ranges:
+            hunk |= set(range(a, a + b)) if b else {max(a, 1)}
+        if not hunk:
             continue
-        blame = _git(repo, "blame", "--porcelain", *ranges, f"{sha}^", "--", f).decode(errors="replace")
-        for c in BLAME_SHA_RE.findall(blame):
-            if c not in bodies:
-                body = _git(repo, "show", "-s", "--format=%B", c).decode(errors="replace")
-                bodies[c] = next((j for j in ESCAPE_JOB_RE.findall(body) if j != bug and j in board), None)
+        ignore = set()
+        while True:
+            skip = [a for c in sorted(ignore) for a in ("--ignore-rev", c)]
+            # the whole file, not -L ranges: -C finds no copy for a short -L range in a file the commit created
+            blame = _git(repo, "blame", "--porcelain", "-w", "-M", "-C", "-C", *skip, f"{sha}^", "--", f)
+            found = [c for c, n in BLAME_SHA_RE.findall(blame.decode(errors="replace")) if int(n) in hunk]
+            for c in found:
+                if c not in bodies:
+                    body = _git(repo, "show", "-s", "--format=%B", c).decode(errors="replace")
+                    named = [j for j in ESCAPE_JOB_RE.findall(body) if j != bug]
+                    bodies[c] = next((j for j in named if j in board), None)
+                    neutral[c] = bool(root) and any(_escape_neutral(root, j) for j in named)
+            new = {c for c in found if neutral[c]} - ignore
+            if not new:
+                break
+            ignore |= new
+        for c in found:
             if bodies[c]:
                 files = origins.setdefault(bodies[c], {})
                 files[f] = files.get(f, 0) + 1
     if not origins:
         return [f"- {bug} ← origin unknown: no scrum job in blame"]
     try:
-        secure = bool(ESCAPE_SECURITY_RE.search((Path(root) / "jobs" / bug / "feature.md").read_text(errors="replace")))
+        title = (Path(root) / "jobs" / bug / "feature.md").read_text(errors="replace").split("\n", 1)[0]
+        secure = bool(ESCAPE_SECURITY_RE.search(title))
     except (OSError, TypeError):
         secure = False
     out = []

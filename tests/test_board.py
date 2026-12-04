@@ -5729,6 +5729,75 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.escape_pair(files, ["code", "security"], "Password reset skips the check\n"),
                          "- 200-bug ← 100-origin · 1 lines in a.py · passed by: code, security\n")
 
+    def test_digest_start_escapes_security_title_only(self):
+        """Bug 2625: a security word below the feature.md title (guest/auth path unchanged) leaves security out."""
+        files = {"a.py": ("a\nb\n", "a\nB\n")}
+        self.assertEqual(self.escape_pair(files, ["code", "security"], "Approve Order button missing\n"
+                                                                       "The guest/auth path unchanged.\n"),
+                         "- 200-bug ← 100-origin · 1 lines in a.py · passed by: code\n")
+
+    def test_digest_start_escapes_security_word_boundary(self):
+        """Bug 2625: a security word only inside a longer word of the title (Author) leaves security out."""
+        files = {"a.py": ("a\nb\n", "a\nB\n")}
+        self.assertEqual(self.escape_pair(files, ["code", "security"], "Author names sort wrong\n"),
+                         "- 200-bug ← 100-origin · 1 lines in a.py · passed by: code\n")
+
+    def escape_refactor(self, origin_text, refactor_files, fix_files, refactor_feature=None):
+        """escapes.md text for bug 200-bug after 100-origin wrote app.py (`origin_text`), 150-refactor (a board job,
+        feature.md `refactor_feature` when given) wrote `refactor_files`, and the bug wrote `fix_files`."""
+        self.round_file("100-origin", 1, "review-code.md", "VERDICT: PASS\nreal\n")
+        if refactor_feature is not None:
+            self.write("150-refactor/feature.md", refactor_feature)
+        commits = [({"app.py": origin_text}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
+                   (refactor_files, "Refactor\n\nJob files: scrum/jobs/150-refactor/"),
+                   (fix_files, "Fix\n\nJob files: scrum/jobs/200-bug/")]
+        jobs = [{"id": "100-origin", "rounds": [{"check": "PASS", "code": "PASS"}]},
+                {"id": "150-refactor", "rounds": [{"check": "PASS"}]}, {"id": "200-bug", "lane": "debug"}]
+        return self.escape_digest(jobs, commits)[0]
+
+    def test_digest_start_escapes_moved_lines_blame_their_writer(self):
+        """Bug escapes: lines a refactor moved into another file go to the job that wrote them (blame -M -C)."""
+        moved = "def compute_shipping_total(order_lines):\n    return sum(line.price for line in order_lines)\n"
+        text = self.escape_refactor("import os\n\n" + moved,
+                                    {"app.py": "import os\n", "ship.py": moved},
+                                    {"ship.py": moved.replace("sum(", "max(")})
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in ship.py · passed by: code\n")
+
+    def test_digest_start_escapes_copy_from_untouched_file_blames_writer(self):
+        """Bug escapes: a refactor that copies lines out of a file it did not touch leaves them with their writer (blame -C -C)."""
+        copied = "def compute_shipping_total(order_lines):\n    return sum(line.price for line in order_lines)\n"
+        text = self.escape_refactor("import os\n\n" + copied,
+                                    {"ship.py": copied},
+                                    {"ship.py": copied.replace("sum(", "max(")})
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in ship.py · passed by: code\n")
+
+    def test_digest_start_escapes_whitespace_refactor_blames_writer(self):
+        """Bug escapes: a refactor that only reindents a line leaves it with the job that wrote it (blame -w)."""
+        text = self.escape_refactor("a\nvalue = price * quantity\n", {"app.py": "a\nvalue  =  price * quantity\n"},
+                                    {"app.py": "a\nvalue = price * qty\n"})
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
+    def test_digest_start_escapes_no_behaviour_change_refactor_ignored(self):
+        """Bug escapes: a line rewritten by a job whose feature.md says Zero behaviour change is re-blamed past it."""
+        text = self.escape_refactor("a\nvalue = price * quantity\nc\n", {"app.py": "a\ntotal = price * quantity\nc\n"},
+                                    {"app.py": "a\ntotal = price * qty\nc\n"},
+                                    "Rename value to total\nLane: fast\n\nZero behaviour change.\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
+    def test_digest_start_escapes_no_behavior_change_refactor_ignored(self):
+        """Bug escapes: `no behavior change` (either spelling, any case) also re-blames past the job."""
+        text = self.escape_refactor("a\nvalue = price * quantity\nc\n", {"app.py": "a\ntotal = price * quantity\nc\n"},
+                                    {"app.py": "a\ntotal = price * qty\nc\n"},
+                                    "Split the lint baseline\nLane: fast\n\nA pure move, so No Behavior Change here.\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
+    def test_digest_start_escapes_behaviour_changing_refactor_kept(self):
+        """Bug escapes: a job whose feature.md never says no behaviour change keeps the lines it rewrote."""
+        text = self.escape_refactor("a\nvalue = price * quantity\nc\n", {"app.py": "a\ntotal = price * quantity\nc\n"},
+                                    {"app.py": "a\ntotal = price * qty\nc\n"},
+                                    "Rename value to total\nLane: fast\n\nThe behaviour changes for refunds.\n")
+        self.assertEqual(text, "- 200-bug ← 150-refactor · 1 lines in app.py · passed by: none\n")
+
     def test_digest_start_escapes_skips_stub_reviewers(self):
         commits = [({"app.py": "a\nb\nc\n"}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
                    ({"app.py": "a\nB\nc\n"}, "Fix b\n\nJob files: scrum/jobs/200-bug/")]
