@@ -68,6 +68,28 @@ class MemoryHoldersTest(unittest.TestCase):
         self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 4.0},
                                                        {"name": "other", "gb": 2.2, "top": "python3 1.5 GB"}])
 
+    def test_children_of_a_scrum_session_count_as_scrum_sessions(self):
+        out = ("PID    MEM    COMMAND\n"
+               "950    1G     claude\n"
+               "31     5G     node\n"
+               "32     4G     node\n"
+               "33     1G     next-server (v1\n"
+               "40     3G     node\n"
+               "41     2G     python3\n")
+        procs = [(950, 1, 1.0, "claude -p --model sonnet build"), (30, 950, 1.0, "bash -c npx jest"),
+                 (31, 30, 1.0, "node jest"), (32, 31, 1.0, "node jest-worker"), (33, 32, 1.0, "next-server (v15)"),
+                 (40, 1, 1.0, "node other.js"), (41, 900, 1.0, "python3 z.py"),
+                 (900, 901, 1.0, "claude --resume x"), (901, 900, 1.0, "loop")]
+        self.assertEqual(self.holders(out, procs)[0],
+                         [{"name": "scrum sessions", "gb": 11.0}, {"name": "other", "gb": 5.0, "top": "node 3.0 GB"}])
+
+    def test_children_of_a_codex_session_count_and_ppid_cycles_end(self):
+        out = "PID    MEM    COMMAND\n61     2G     node\n62     1G     node\n"
+        procs = [(60, 1, 1.0, "node /opt/homebrew/bin/codex exec --json"), (61, 60, 1.0, "node t.js"),
+                 (62, 63, 1.0, "node a"), (63, 62, 1.0, "node b")]
+        self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 2.0},
+                                                       {"name": "other", "gb": 1.0, "top": "node 1.0 GB"}])
+
     def test_other_sums_by_program_and_names_the_largest(self):
         out = ("PID    MEM    COMMAND\n"
                "10     5G     node\n"
