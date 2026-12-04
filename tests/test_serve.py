@@ -1319,6 +1319,35 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(out.count("\n"), 1)
         self.assertIn("never ends its turn while an agent or subprocess", out)
 
+    def test_cloud_home_gets_the_slim_prompt(self):
+        """Job 1900: cloud-home starts on a slim prompt whose three Bash calls print the Cloud-home tail and SKILL.md paragraphs."""
+        job_id, prompt = self.slim_prompt_run("Slim cloud home", "# x\nLane: fast\n\nChange README.md\n", action="cloud-home")
+        self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
+        self.assertIn(f"/trevskills-scrum cloud-home {job_id}", prompt)
+        self.assertIn("never read SKILL.md", prompt)
+        self.assertIn(f"ID={job_id}; ", prompt)
+        self.assertIn("three Bash calls", prompt)
+        cmds = [prompt[prompt.index(f"({n}) `") + 5:].split("`")[0] for n in (1, 2, 3)]
+        tail = subprocess.run(["sh", "-c", cmds[0]], capture_output=True, text=True).stdout
+        self.assertTrue(tail.lstrip().startswith("**Cloud-home tail**"), tail[:200])
+        self.assertIn("**Artifacts home.**", tail)
+        self.assertNotIn("4. **Offload**", tail)
+        pre = subprocess.run(["sh", "-c", cmds[1]], capture_output=True, text=True).stdout
+        self.assertTrue(pre.startswith("**Prerequisites"), pre[:100])
+        self.assertIn("gh auth status", pre)
+        self.assertNotIn("Roadmap resume", pre)
+        head = subprocess.run(["sh", "-c", cmds[2]], capture_output=True, text=True).stdout
+        self.assertTrue(head.startswith("**Headless sessions block.**"), head[:100])
+        self.assertEqual(head.count("\n"), 1)
+
+    def test_cloud_home_keeps_the_plain_prompt_on_error(self):
+        """A missing cloud.md, or a prompt that is not the plain cloud-home command, stays as given."""
+        serve = self.serve
+        with mock.patch.object(serve.board, "LANE_DIR", Path(self.root) / "nolanes"):
+            self.assertEqual(serve.slim_prompt(self.root, {"id": "7-x"}, "cloud-home", "/trevskills-scrum cloud-home 7-x"),
+                             "/trevskills-scrum cloud-home 7-x")
+        self.assertEqual(serve.slim_prompt(self.root, {"id": "7-x"}, "cloud-home", "other"), "other")
+
     def test_start_keeps_the_full_prompt_when_not_slim(self):
         """Not fit, a non-start action, or a BigBoy child keeps the /trevskills-scrum prompt."""
         cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", "start", None),
