@@ -17339,6 +17339,59 @@ class ProjectLineTest(unittest.TestCase):
         self.assertEqual(self.md.read_text(), "- Stack: x\n")
 
 
+class RewriteProjectMdTest(unittest.TestCase):
+    """Job 1865: _rewrite_project_md is the one project.md writer: flock, missing-file error, None edit, .bak, tmp, replace."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir()
+        self.md = self.root / "project.md"
+
+    def test_missing_file_raises_with_the_command_name(self):
+        with self.assertRaises(SystemExit) as e:
+            board._rewrite_project_md(self.root, "colour", lambda text: text + "x\n")
+        self.assertEqual(str(e.exception), "colour: scrum/project.md is missing")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [])
+
+    def test_none_edit_writes_nothing(self):
+        self.md.write_bytes(b"- Stack: x\n")
+        seen = []
+        self.assertIs(board._rewrite_project_md(self.root, "x", lambda text: seen.append(text)), False)
+        self.assertEqual(seen, ["- Stack: x\n"])
+        self.assertEqual(self.md.read_bytes(), b"- Stack: x\n")
+        self.assertFalse((self.root / "project.md.bak").exists())
+
+    def test_writes_under_flock_after_backup(self):
+        before = b"# Project\r\n- Stack: x\r\n"
+        self.md.write_bytes(before)
+        real_replace, replaced, locked = os.replace, [], []
+        real_flock = board.fcntl.flock
+
+        def spy_flock(f, op):
+            locked.append((Path(f.name), op))
+            return real_flock(f, op)
+
+        def spy_replace(src, dst):
+            replaced.append((Path(src).parent, Path(dst)))
+            return real_replace(src, dst)
+
+        with mock.patch.object(board.os, "replace", side_effect=spy_replace), \
+                mock.patch.object(board.fcntl, "flock", side_effect=spy_flock):
+            self.assertIs(board._rewrite_project_md(self.root, "x", lambda text: text + "- Colour: 10\n"), True)
+        self.assertEqual(self.md.read_bytes(), b"# Project\r\n- Stack: x\r\n- Colour: 10\n")
+        self.assertEqual((self.root / "project.md.bak").read_bytes(), before)
+        self.assertEqual(replaced, [(self.root, self.md)])
+        self.assertEqual(locked[0], (self.root / ".project.md.lock", board.fcntl.LOCK_EX))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".project.md.lock", "project.md", "project.md.bak"])
+
+    def test_failed_write_leaves_no_tmp_file(self):
+        self.md.write_bytes(b"- Stack: x\n")
+        with mock.patch.object(board.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            board._rewrite_project_md(self.root, "x", lambda text: text + "- Colour: 10\n")
+        self.assertEqual(self.md.read_bytes(), b"- Stack: x\n")
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
+
+
 class ShopLilguyRouteGuardTest(unittest.TestCase):
     """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B lilguy-fit has run."""
 
