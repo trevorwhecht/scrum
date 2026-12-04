@@ -215,7 +215,7 @@ class LaunchCpuGate(ServeBase):
         self.assertIsNotNone(out)
         self.assertEqual([c.args[1] for c in spawn.call_args_list], [hand])
         gates = self.root / "jobs" / hand / "queue-gates.txt"
-        self.assertNotIn("cpu_queue", gates.read_text().split() if gates.exists() else [])
+        self.assertFalse([g for g in (gates.read_text().split() if gates.exists() else []) if g.startswith("cpu_queue")])
 
     def test_cpu_first_waiting_child_leads_without_hand_start(self):
         """Job 1499: with nothing holding finish_first, the same light memory-held waiting child still leads (job 1077)."""
@@ -281,7 +281,7 @@ class LaunchCpuGate(ServeBase):
         self.assertIsNone(out)
         spawn.assert_not_called()
         self.assertTrue(self.stage_of(other).get("play_queued"))
-        self.assertIn("cpu_queue", (self.root / "jobs" / other / "queue-gates.txt").read_text().split())
+        self.assertIn(f"cpu_queue(repo/{held})", (self.root / "jobs" / other / "queue-gates.txt").read_text().split())
         out, spawn = self.launch(400, held, lambda: self.start(held))
         self.assertIsNotNone(out)
         self.assertEqual([c.args[1] for c in spawn.call_args_list], [held])
