@@ -1579,7 +1579,9 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     through cmd_backlog_add unless covered: an open or done backlog line holding `Port` and the job's number (the
     board.json job whose pr ends /pull/n) as a whole word or `#n` as a whole token, or a commit on <dir>'s default
     branch naming the 9 character short sha (a target with no git: backlog lines only). A merge with no job is keyed
-    `PR #n`; a subject with no `(#n)` is no merge and is skipped. dry_run writes nothing; estimate spawns backlog-add's
+    `PR #n`; a subject with no `(#n)` is a push straight to main, keyed `commit <9 character sha>` and covered when a
+    backlog line holds that sha as a whole word or the target commit check above names it. Only backlog lines holding
+    `Port <repo name>` count, so two source projects can share one target backlog. dry_run writes nothing; estimate spawns backlog-add's
     estimate for each item filed. Local git and files only, no gh. Returns the item texts filed (dry_run: those it
     would file), without PORT_NEEDS' {needs} marker."""
     repo = Path(repo)
@@ -1602,18 +1604,23 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
                  if (m := re.search(r"/pull/(\d+)/?$", str(j.get("pr") or "")))}
     except (OSError, ValueError, KeyError, AttributeError, SystemExit):
         by_pr = {}
-    lines = [i["text"] for i in read_backlog(target / "scrum")[1] if "Port" in i["text"]]
+    lines = [i["text"] for i in read_backlog(target / "scrum")[1] if f"Port {repo.name}" in i["text"]]
     todo = []
     for row in reversed(log.splitlines()):  # oldest first
         sha, _, subject = row.partition("\x00")
-        if not (m := PR_SUBJECT_RE.search(subject)):
-            continue
-        n, job = m[1], by_pr.get(m[1])
-        if any((job and re.search(rf"\b{re.escape(job)}\b", t)) or re.search(rf"(?<![\w#])#{n}(?!\w)", t) for t in lines):
-            continue
-        title = subject[:m.start()].strip().replace("'", "")
-        key = f"job {job}" if job else f"PR #{n}"
-        item = (f"Port {repo.name} {key} ({title}, PR #{n}): cherry-pick squash commit {sha} from {repo.name} main onto "
+        if m := PR_SUBJECT_RE.search(subject):
+            n, job = m[1], by_pr.get(m[1])
+            if any((job and re.search(rf"\b{re.escape(job)}\b", t)) or re.search(rf"(?<![\w#])#{n}(?!\w)", t) for t in lines):
+                continue
+            title = subject[:m.start()].strip().replace("'", "")
+            key = f"job {job}" if job else f"PR #{n}"
+            what = f"({title}, PR #{n}): cherry-pick squash commit"
+        else:  # a push straight to main: no PR number, so the short sha is its key
+            if any(re.search(rf"\b{sha[:9]}\b", t) for t in lines):
+                continue
+            key = f"commit {sha[:9]}"
+            what = f"({subject.strip().replace(chr(39), '')}): cherry-pick commit"
+        item = (f"Port {repo.name} {key} {what} {sha} from {repo.name} main onto "
                 f"main; keep this repo's side where it deleted or moved a file and name the commit in the PR body.")
         todo.append((sha, item))
     if todo:
