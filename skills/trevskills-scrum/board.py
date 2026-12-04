@@ -1568,10 +1568,11 @@ def cmd_backlog_spec(root, job_id):
     alone and counted nowhere. "moved" is in the result only when something was filed in another project.
     project.md's `- Features to: <folder> {needs #id}` line also files each new item (a "Backlog: new" file, not an update)
     that jev-gate rank calls a `feature` in that registered project's backlog with the {needs} marker and its spec,
-    outside the lock and not on a worker, listed under "moved"; the item stays here too."""
+    outside the lock and not on a worker, listed under "moved"; the item stays here too. A rerun ranks again each
+    item it skips as already held here that the target holds in no state, so a failed first rank is retried (job 1847)."""
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
-    worker, adds, dupes, feats = on_worker(), [], 0, []
+    worker, adds, dupes, feats, retry = on_worker(), [], 0, [], []
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -1592,6 +1593,8 @@ def cmd_backlog_spec(root, job_id):
                 text = clean(text + f" (from {job_id})", ITEM_MAX)
                 if held_from_prefix(items, text):
                     dupes += 1  # a resumed job's replay: the item is already open or claimed (job 1726)
+                    if kind == "new":
+                        retry.append((text, body))  # its first rank may have failed: rank it again (job 1847)
                     continue
                 items.append({"done": False, "job": None, "text": text})
                 lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None}))
@@ -1620,9 +1623,11 @@ def cmd_backlog_spec(root, job_id):
             out["added"] += filed
         elif filed:
             out.setdefault("moved", []).extend({"project": opts["project"], "text": t} for t in filed)
-    dest = features_to(root) if feats and not worker else None
+    dest = features_to(root) if (feats or retry) and not worker else None
     target = add_target(root, dest[0]) if dest else None
     if target is not None and target != Path(root):
+        held = [i["text"] for i in read_backlog(target)[1]]
+        feats += [(t, b) for t, b in retry if not any(t in h for h in held)]  # a replayed item the target never got
         for text, body in feats:
             if jev_rank_kind(root, text) != "feature":
                 continue
