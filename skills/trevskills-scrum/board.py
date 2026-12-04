@@ -63,6 +63,8 @@
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
   board.py manual-add "<item>"...  append "- [ ] <item>" lines to manual-checks.md (human-only checks; open duplicates
                                    and empty items are skipped), print the added texts as JSON
+  board.py item-status <#id>       print a backlog item's state (open or claimed), its → job with that job's stage, PR and
+                                   merged (stage done) state; an open item also gets pulse.log's latest `guard` line (read-only)
   board.py backlog-spec <id>       ingest jobs/<id>/followups/*.md: add or match backlog items, store each spec in
                                    backlog-specs/ (moved to the job's spec.md when claimed), print {"added","updated","skipped"};
                                    a "Backlog: add" file is filed in its Project's backlog (listed under "moved"), else here
@@ -1670,6 +1672,29 @@ def jev_rank_kind(root, text):
         return None
     m = re.fullmatch(r"p[1-5] (\S+)", decision)
     return m[1] if m else None
+
+
+def cmd_item_status(root, item_id) -> list[str]:
+    """Read-only status lines for the backlog item whose {#id} is item_id (with or without the #): "item #id: open" or
+    "claimed"; a claimed item adds its job, that job's stage, PR and merged (stage done) state; an open item adds
+    pulse.log's latest non-empty `guard` line (job 1863). Exits with a message when no item carries that id."""
+    want = str(item_id).lstrip("#")
+    item = next((i for i in read_backlog(root)[1] if i["id"] == want), None)
+    if not item:
+        raise SystemExit(f"no backlog item #{want}")
+    out = [f"item #{want}: {'claimed' if item['done'] or item['job'] else 'open'}"]
+    if item["job"]:
+        job = next((j for j in read_board(root).get("jobs") or [] if j.get("id") == item["job"]), None)
+        out.append(f"job: {item['job']}")
+        if job is None:
+            out.append("stage: not on the board")
+        else:
+            out += [f"stage: {job.get('stage')}", f"pr: {job.get('pr') or 'none'}",
+                    f"merged: {'yes' if job.get('stage') == 'done' else 'no'}"]
+    if not item["done"] and not item["job"]:
+        last = next((d for d in reversed(_json_lines(pulse_path())) if isinstance(d.get("guard"), str) and d["guard"]), None)
+        out.append(f"guard: {last['guard']} (t={last.get('t')})" if last else "guard: none")
+    return out
 
 
 def cmd_backlog_spec(root, job_id):
@@ -10543,6 +10568,7 @@ def main(argv=None):
     rs.add_argument("id")
     rs.add_argument("reason", nargs="+")
     sub.add_parser("backlog-spec").add_argument("id")
+    sub.add_parser("item-status").add_argument("id")
     sub.add_parser("register").add_argument("repo", type=Path)
     ab = sub.add_parser("abort")
     ab.add_argument("id")
@@ -10756,6 +10782,8 @@ def main(argv=None):
         print(json.dumps(cmd_triage_apply(a.dir, a.triage)))
     elif a.cmd == "rank-backlog":
         print(json.dumps(cmd_rank_backlog(a.dir, a.all_items)))
+    elif a.cmd == "item-status":
+        print("\n".join(cmd_item_status(a.dir, a.id)))
     elif a.cmd == "manual-add":
         print(json.dumps(cmd_manual_add(a.dir, a.items)))
     elif a.cmd == "plan-apply":
