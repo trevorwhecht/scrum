@@ -2352,7 +2352,7 @@ class ServeTest(unittest.TestCase):
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
-                "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "usage",
+                "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "ttd", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
         cores.start()
@@ -2364,6 +2364,7 @@ class ServeTest(unittest.TestCase):
         out.pop("shop")  # a background read; test_shop_stats_poll_never_runs_ssh pins it
         out.pop("history")  # earlier tests' samples; test_api_machine_sends_history_for_this_mac_and_each_shop pins it
         out.pop("soft_sessions")  # live sessions plus the registry's shop jobs; BoardTest.test_shop_jobs_by_worker pins the count
+        out.pop("ttd")  # the live rate and backlog; tests/test_ttd.py pins it
         self.assertEqual(out, {"free_ram_pct": 14.0, "swap_pct": 3.0, "free_disk_gb": 50.0, "min_free_ram_pct": 20,
                                "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "free RAM 14% (< 20%)",
                                "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
@@ -2371,7 +2372,7 @@ class ServeTest(unittest.TestCase):
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
-            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions")},
+            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions", "ttd")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
                               "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
@@ -2395,6 +2396,7 @@ class ServeTest(unittest.TestCase):
         out.pop("shop")
         out.pop("history")
         out.pop("soft_sessions")
+        out.pop("ttd")
         self.assertEqual((code, out), (200, {"free_ram_pct": None, "swap_pct": None, "free_disk_gb": None,
                                              "min_free_ram_pct": 20, "max_swap_pct": 25, "min_free_disk_gb": 10,
                                              "verdict": None, "usage": "unknown", "cooldown": False, "sessions": 0,

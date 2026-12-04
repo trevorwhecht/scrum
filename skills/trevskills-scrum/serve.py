@@ -5920,6 +5920,37 @@ PULSE_STARTS: list[dict] = []  # spawn's non-manual board starts since the last 
 PULSE_STARTS_LOCK = threading.Lock()
 
 
+TTD_LEFT = {"at": None, "value": {}}  # pulse_tick's board.ttd_left per project: (items, points, unpointed); in memory only
+
+
+def ttd_status():
+    """GET /api/machine "ttd": {"hours", "items", "points", "pts_per_hour", "at"}. The rate is ttd.json's (written by
+    board.ttd_rate at every digest, and here once when it is missing); the work left is pulse_tick's last TTD_LEFT sum,
+    where an unpointed item counts as the window's average (done_points / done_items). hours is null with no rate (none
+    in ttd.json, or 0 points an hour) or before the first pulse tick; items and points are then null before that tick."""
+    try:
+        rate = json.loads(board.ttd_path().read_text())
+    except (OSError, ValueError):
+        try:
+            rate = board.ttd_rate()
+        except (OSError, SystemExit, ValueError):
+            rate = None
+    if not isinstance(rate, dict):
+        rate = {}
+    per = rate.get("pts_per_hour") if board.is_num(rate.get("pts_per_hour")) else None
+    done_items, done_points = rate.get("done_items"), rate.get("done_points")
+    avg = done_points / done_items if board.is_num(done_items) and done_items > 0 and board.is_num(done_points) else 0
+    out = {"hours": None, "items": None, "points": None, "pts_per_hour": per, "at": rate.get("at") if board.is_num(rate.get("at")) else None}
+    if TTD_LEFT["at"] is None:
+        return out
+    parts = list(TTD_LEFT["value"].values())
+    out["items"] = sum(p[0] for p in parts)
+    out["points"] = round(sum(p[1] + p[2] * avg for p in parts), 1)
+    if per:
+        out["hours"] = round(out["points"] / per, 1)
+    return out
+
+
 def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     """Append one JSON line to board.pulse_path(): sessions, CPU load, free RAM, swap, cool-down, 5h/7d usage, the focus
     project (rank 0) and per project its claimable backlog lines, parked waiting jobs, busy (watchdog_tick's), top
@@ -5940,12 +5971,13 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
         return  # a test tick would add fixture projects to the live log the weekly digest reads
     now = time.time() if now is None else now
-    names, usage, projects = board.projects(), claude_usage(now), {}
+    names, usage, projects, left = board.projects(), claude_usage(now), {}, {}
     for project, repo in names.items():
         root = repo / "scrum"
         try:
             jobs = board.read_board(root)["jobs"]
             done = {j.get("id") for j in jobs if j.get("stage") == "done"}
+            left[project] = board.ttd_left(root, jobs)
             projects[project] = {
                 "claimable": claimable_count(root),
                 "waiting": sum(board.parked_waiting(j) and all(d in done for d in j["depends_on"]) for j in jobs),
@@ -5969,6 +6001,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
         except (Exception, SystemExit) as e:
             print(f"watchdog: pulse: {project}: gates: {e}", file=sys.stderr, flush=True)
             projects[project]["gates"] = None
+    TTD_LEFT.update(at=now, value=left)
     try:
         gates = ["ram_room"] if board.ram_room(floor=0) < 1 else []
         why = board.machine_ok(next(iter(names.values())) / "scrum", claim=True) if names else None
@@ -7374,7 +7407,8 @@ def machine_status():
             "shop": [{**s, "cooldown": board.cooling_down(s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
-                     for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached()}
+                     for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),
+            "ttd": ttd_status()}
 
 
 def machine_usage(now):
