@@ -131,9 +131,9 @@ def launch_prompt(job_id: str, feature: str) -> str:
 def api_prompt(job_id: str, feature: str, repo_slug: str) -> str:
     """A Managed Agents session's first message: clone the scrum repo to ~/scrum when missing and the project repo
     with $GH_TOKEN (named, never its value), then launch_prompt."""
-    name = repo_slug.split("/")[-1]
+    name = repo_slug.split("/")[-1]  # under ~/work, so a project named scrum never clones into the tooling's ~/scrum
     return (f"You run in a fresh container. When ~/scrum is missing, run: git clone {SCRUM_REPO} ~/scrum. "
-            f"Then run: git clone https://x-access-token:$GH_TOKEN@github.com/{repo_slug}.git ~/{name}, cd ~/{name}, "
+            f"Then run: git clone https://x-access-token:$GH_TOKEN@github.com/{repo_slug}.git ~/work/{name}, cd ~/work/{name}, "
             "and keep GH_TOKEN exported so gh and git push use it. Then, in that checkout: "
             + launch_prompt(job_id, feature))
 
@@ -238,7 +238,7 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
     """The cloud lane's Dispatch for one claimed job, headless: write feature.md, run `script -q /dev/null claude
     --settings {"remote":{"defaultEnvironmentId":"<env>"}} --cloud <launch_prompt>` (stdin /dev/null, a timeout,
     CLAUDE_CONFIG_DIR removed so it runs on main's account), mark the job stage cloud with the first session URL, then
-    add 1 to `dispatched` in credit_path under lock. None (nothing run) when the project has no valid `- Cloud
+    add 1 to `dispatched` in credit_path under lock (a missing or unwritable file prints one stderr line, never raises). None (nothing run) when the project has no valid `- Cloud
     environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line)."""
     env_id = cloud_environment(root)
     if env_id is None:
@@ -261,7 +261,9 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
         last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "no output")
         raise RuntimeError(f"claude --cloud printed no session URL: {board.clean(last, 200)}")
     mark_cloud(root, job_id, m[0])
-    add_dispatched(credit_path, lock)
+    if not add_dispatched(credit_path, lock):  # the session runs: never undo the dispatch for a credit file
+        print(f"offload: {Path(credit_path).name} missing or malformed; dispatched not counted for {job_id}",
+              file=sys.stderr, flush=True)
     return m[0]
 
 
@@ -279,7 +281,8 @@ def session_cost(info: dict) -> float:
 
 def _bump(path: Path, lock, key: str, ok, add) -> bool:
     """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through a temp file
-    and os.replace, other keys kept. False (nothing written) for a missing, unreadable or malformed file."""
+    and os.replace, other keys kept. False (nothing written) for a missing, unreadable or malformed file, or a write
+    that failed (an OSError: the temp file is removed)."""
     path = Path(path)
     with lock:
         try:
@@ -290,8 +293,12 @@ def _bump(path: Path, lock, key: str, ok, add) -> bool:
             return False
         obj[key] = add(obj[key])
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(obj) + "\n")
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(json.dumps(obj) + "\n")
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return False
     return True
 
 

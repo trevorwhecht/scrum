@@ -162,7 +162,7 @@ class ApiRouteTest(Base):
     def test_prompt_carries_cloud_job_command(self):
         prompt = cloud_runner.api_prompt("007-fix-it", "Fix it\nmore", "trevorwhecht/mm")
         scrum = prompt.index("git clone https://github.com/trevorwhecht/scrum ~/scrum")
-        project = prompt.index("github.com/trevorwhecht/mm.git")
+        project = prompt.index("github.com/trevorwhecht/mm.git ~/work/mm, cd ~/work/mm")
         first = prompt.index("First run: bash ~/scrum/cloud/setup.sh")
         self.assertLess(scrum, project)
         self.assertLess(project, first)
@@ -174,6 +174,12 @@ class ApiRouteTest(Base):
         self.assertEqual(cloud_runner.launch_prompt("007-fix-it", "Fix it"),
                          text.replace("$ID", "007-fix-it").replace("$FEAT", "Fix it"))
         self.assertEqual(prompt[first:], cloud_runner.launch_prompt("007-fix-it", "Fix it\nmore"))
+
+    def test_project_named_scrum_clones_beside_the_tooling(self):
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "trevorwhecht/scrum")
+        self.assertIn("git clone https://github.com/trevorwhecht/scrum ~/scrum.", prompt)
+        self.assertIn("github.com/trevorwhecht/scrum.git ~/work/scrum, cd ~/work/scrum,", prompt)
+        self.assertNotIn(".git ~/scrum", prompt)
 
     def test_no_claude_cli_on_api_route(self):
         job_id = self.claimed()
@@ -326,6 +332,28 @@ class CloudRouteTest(Base):
         self.assertIsNone(cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run,
                                                    credit_path=self.base / "c.json", lock=HeldLock()))
         self.assertEqual(calls, [])
+
+    def test_unwritable_credit_file_keeps_the_dispatch(self):
+        job_id = self.claimed()
+        path = self.base / "cloud-credit.json"
+        path.write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 2}))
+        run, _ = self.run_ok()
+        real = Path.write_text
+
+        def write(p, *a, **k):
+            if p.name.startswith(".cloud-credit.json"):
+                raise OSError("disk full")
+            return real(p, *a, **k)
+
+        err = io.StringIO()
+        with mock.patch.object(Path, "write_text", write), contextlib.redirect_stderr(err):
+            url = cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run, credit_path=path,
+                                           lock=HeldLock())
+        self.assertEqual(url, "https://claude.ai/code/session_ABC123")
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
+        self.assertEqual(json.loads(path.read_text())["dispatched"], 2)
+        self.assertIn("dispatched not counted", err.getvalue())
+        self.assertEqual(list(self.base.glob(".cloud-credit.json*")), [])
 
     def test_dispatched_incremented_under_lock(self):
         job_id = self.claimed()

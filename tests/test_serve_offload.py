@@ -1,7 +1,7 @@
 """Job 1889: serve.py offload_tick sends one claimable backlog item to the cloud while this Mac's machine guard holds new
 work: the owa API credit (a Managed Agents session, a fake client here) first, then main's cloud credit (`claude
 --cloud`, an injected run here). No test reaches the network, `claude`, a real credit file or a Terminal window."""
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -343,6 +343,21 @@ class OffloadFailTest(OffloadBase):
         self.assertNotIn(KEY, (self.base / "pulse.log").with_name("processes.log").read_text()
                          if self.board.processes_path().exists() else "")
 
+    def test_error_after_stage_cloud_never_requeues(self):
+        real = self.cr.start_api
+
+        def start_then_fail(*a, **k):
+            real(*a, **k)  # the session started and the job is in stage cloud
+            raise OSError("disk full")
+
+        self.project()
+        with mock.patch.object(self.cr, "start_api", side_effect=start_then_fail):
+            err = self.tick()
+        job = self.assert_offloaded()
+        self.assertNotIn("requeue", str(job.get("reason")))
+        self.assertIn("- [x] Fix the widget", self.backlog())
+        self.assertIn("left in cloud", err)
+
     def test_offload_logged(self):
         self.project()
         self.tick()
@@ -371,6 +386,71 @@ class OffloadFailTest(OffloadBase):
         self.assertEqual(asked, [job["apiSession"]])
         self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["spent_usd"], 51)
         self.assertEqual([(l["result"], l.get("cost")) for l in self.logs()], [("offload", None), ("spent", 1.0)])
+
+
+class OffloadThreadTest(OffloadBase):
+    def join(self):
+        for t in list(self.serve.OFFLOAD_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "offload thread finished")
+
+    def test_offload_tick_bg_one_pass_at_a_time(self):
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        self.addCleanup(self.join)
+
+        def tick(project, repo, root, jobs):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(self.serve, "offload_tick", side_effect=tick):
+            self.assertTrue(self.serve.offload_tick_bg([("mm", "r", "root", [])]))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.offload_tick_bg([("nn", "r", "root", [])]), "first pass still in flight")
+            release.set()
+            self.join()
+            self.assertTrue(self.serve.offload_tick_bg([("mm", "r", "root", []), ("nn", "r", "root", [])]))
+            self.join()
+        self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def test_no_thread_under_unittest_without_env(self):
+        with mock.patch.dict(os.environ), mock.patch.object(self.serve, "offload_tick",
+                                                            side_effect=AssertionError("no pass")):
+            os.environ.pop("SCRUM_CLOUD_RUNNER_ENV")
+            self.assertFalse(self.serve.offload_tick_bg([("mm", "r", "root", [])]))
+
+    def test_watchdog_returns_while_offload_start_hangs(self):
+        """A Managed Agents start that hangs holds only the offload thread: watchdog_tick returns while it still waits."""
+        release, started = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(self.join)
+        real = self.client.start
+
+        def slow_start(prompt):
+            started.set()
+            release.wait(60)
+            return real(prompt)
+
+        self.client.start = slow_start
+        self.project()
+        popen = subprocess.Popen
+
+        def no_session(argv, **kw):  # git runs; a claude session never starts
+            if "-p" in argv:
+                raise AssertionError(f"no claude session: {argv}")
+            return popen(argv, **kw)
+        with mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "shop_tick_bg"), mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                mock.patch.object(self.board.subprocess, "Popen", side_effect=no_session), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            self.assertTrue(started.wait(30), "the offload pass reached its start")
+            self.assertFalse(release.is_set())  # watchdog_tick returned with the start still hanging
+            self.assertTrue(any(t.is_alive() for t in self.serve.OFFLOAD_TICK_THREADS))
+            release.set()
+            self.join()
+        self.assert_offloaded()
 
 
 if __name__ == "__main__":
