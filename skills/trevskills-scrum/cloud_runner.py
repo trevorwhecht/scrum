@@ -45,7 +45,8 @@ WORKER_DESCRIPTION = ("Runs one scrum role whose agents/<role>.md frontmatter sa
 AGENT_DESCRIPTION = ("Runs one scrum job's pipeline steps. A copy runs one scrum role whose agents/<role>.md "
                      "frontmatter does not say model: sonnet. Give it that file's text plus the role's inputs.")
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # an agent, environment or session id the API returns
-SCRUM_REPO = "https://github.com/trevorwhecht/scrum"
+SCRUM_SLUG = "trevorwhecht/scrum"  # the scrum tooling repo every API session mounts
+TOOLING_MOUNT = "/workspace/scrum-tooling"
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
 SLUG_RE = re.compile(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
@@ -209,14 +210,33 @@ def launch_prompt(job_id: str, feature: str) -> str:
     return LAUNCH.replace("$ID", job_id).replace("$FEAT", feature)
 
 
-def api_prompt(job_id: str, feature: str, repo_slug: str) -> str:
-    """A Managed Agents session's first message: clone the scrum repo to ~/scrum when missing and the project repo
-    with $GH_TOKEN (named, never its value), then launch_prompt."""
-    name = repo_slug.split("/")[-1]  # under ~/work, so a project named scrum never clones into the tooling's ~/scrum
-    return (f"You run in a fresh container. When ~/scrum is missing, run: git clone {SCRUM_REPO} ~/scrum. "
-            f"Then run: git clone https://x-access-token:$GH_TOKEN@github.com/{repo_slug}.git ~/work/{name}, cd ~/work/{name}, "
-            "and keep GH_TOKEN exported so gh and git push use it. Then, in that checkout: "
-            + launch_prompt(job_id, feature))
+def mounts(repo_slug: str, token: str) -> tuple[list[dict], str, str]:
+    """(resources, tooling path, project path) for POST /v1/sessions: the scrum repo at TOOLING_MOUNT and the project
+    at /workspace/<repo name>, each a github_repository the session's git proxy authorizes with token (never sent into
+    the container); a project that is the scrum repo itself is mounted once, at /workspace/scrum."""
+    def repo(slug, path):
+        return {"type": "github_repository", "url": f"https://github.com/{slug}", "authorization_token": token,
+                "mount_path": path}
+    if repo_slug.lower() == SCRUM_SLUG.lower():
+        return [repo(SCRUM_SLUG, "/workspace/scrum")], "/workspace/scrum", "/workspace/scrum"
+    project = f"/workspace/{repo_slug.split('/')[-1]}"
+    return [repo(SCRUM_SLUG, TOOLING_MOUNT), repo(repo_slug, project)], TOOLING_MOUNT, project
+
+
+def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
+    """A Managed Agents session's first message: link the mounted skill and agents into ~/.claude, read SKILL.md and
+    lanes/cloud.md by path, and run that file's Cloud job step with its API job deltas for job_id in the project
+    mount, ending with the feature text. It names no token and no slash command: the session has neither."""
+    skill = f"{tooling}/skills/trevskills-scrum"
+    where = (f"The scrum repo, which is also this job's project, is mounted at {project}" if tooling == project else
+             f"The scrum tooling repo is mounted at {tooling} and the project repo at {project}")
+    return (f"You run one scrum job in a fresh container with no slash commands, no Agent tool and no gh. {where} "
+            f"(the project's main checkout; its scrum/ folder is this job's throwaway board). First run: "
+            f"mkdir -p ~/.claude/skills && ln -sfn {skill} ~/.claude/skills/trevskills-scrum && "
+            f"ln -sfn {tooling}/agents ~/.claude/agents. Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
+            "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
+            f"job step with its API job deltas for job {job_id}, from {project}. The job's feature text follows.\n\n"
+            + feature)
 
 
 def repo_slug(url: str) -> str | None:
@@ -288,10 +308,19 @@ class HttpClient:
         """POST /v1/environments; the new environment's id."""
         return self._create("/v1/environments", body)
 
-    def start(self, prompt, on_session=None):
-        s = self._call("POST", "/v1/sessions", {"agent": self.agent, "environment_id": self.environment})
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
+        """POST /v1/sessions with the repos to mount (`resources`) and a hard spend cap of budget_cents (a whole number
+        of cents above 0, sent as the integer string the API takes), then the prompt as the first user.message."""
+        body = {"agent": self.agent, "environment_id": self.environment}
+        if resources:
+            body["resources"] = list(resources)
+        if budget_cents is not None:
+            if type(budget_cents) is not int or budget_cents < 1:
+                raise RuntimeError("a session budget is a whole number of cents above 0")
+            body["budget"] = {"type": "limit", "max_list_cost": {"amount": str(budget_cents), "currency": "USD"}}
+        s = self._call("POST", "/v1/sessions", body)
         sid = s.get("id") if isinstance(s, dict) else None
-        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        if not isinstance(sid, str) or not ID_RE.fullmatch(sid):
             raise RuntimeError("Managed Agents returned no session id")
         if on_session:  # the caller records the session before the prompt starts it, so a failed send leaves no orphan
             on_session({"id": sid, "url": self.CONSOLE + sid})
@@ -319,13 +348,19 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
         job.pop("outcome", None)
 
 
-def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
-    """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=...) once) and mark it
-    stage cloud with cloud=<session url>, runner "api" and apiSession=<id>. The mark is written as soon as the session
-    exists, before the prompt is sent (on_session), so a failed send leaves the job in stage cloud with its apiSession
-    and never requeues it. Returns the url; raises RuntimeError (the job untouched but its feature.md) when the client
-    fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
+def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float) -> str:
+    """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
+    budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
+    apiSession=<id> and apiCap=<the cap in dollars>. token (GH_TOKEN) goes only into the resources' authorization_token,
+    never the prompt, feature.md or the board. The mark is written as soon as the session exists, before the prompt is
+    sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
+    Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
+    client fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
     no token on this route may bill to Claude Code."""
+    cents = round(cap_usd * 100) if _num(cap_usd) else 0
+    if cents < 1:
+        raise RuntimeError("the session cap is under one cent")
+    resources, tooling, project = mounts(repo_slug, token)
     text = write_feature(root, job_id, feature)
     marked = []
 
@@ -334,11 +369,12 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
         if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
             raise RuntimeError("the Managed Agents reply had no session id or https URL")
         if not marked:
-            mark_cloud(root, job_id, url, runner="api", apiSession=sid)
+            mark_cloud(root, job_id, url, runner="api", apiSession=sid, apiCap=cents / 100)
             marked.append(url)
         return url
 
-    return mark(client.start(api_prompt(job_id, text, repo_slug), on_session=mark))
+    return mark(client.start(api_prompt(job_id, text, tooling, project), on_session=mark, resources=resources,
+                             budget_cents=cents))
 
 
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
