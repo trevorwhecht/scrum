@@ -42,6 +42,7 @@
 
    `- Auto continue: <n>` (optional, hand-added): serve.py starts one headless run-all per opted-in project in dashboard rank order (the Rank dialog, stored as `projects.json` order; `n` orders nothing); only `board.machine_ok` and `MAX_SESSIONS` gate new work, and no new work while free RAM or disk is low. First-run setup does not write it.
    `- Port to: <absolute dir>` (optional, hand-added): Merge's **Port** step files a cherry-pick item in that project's backlog for each merged job. onewitharts sets it to billmeez.
+   `- Features to: <folder> {needs #id}` (optional, hand-added): `board.py backlog-spec` also files each new follow-up that `jev-gate.py rank` calls a `feature` in that registered project's backlog, with the `{needs}` marker and its pre-written spec; the item stays on this board too. onewitharts sets it to `billmeez {needs #d14d}`.
 
    `- Test sign-in: <account> — credentials in <where>` is optional: the test account `scrum-review-ui` and `scrum-review-ux` sign in with to render signed-in pages. `<where>` is where the credentials live, such as an env var name or a file path; the line only points at them and never holds a password or token value. First-run setup writes it only when the repo's CLAUDE.md/AGENTS.md, rules files, README, seed script or e2e config already names a test account. Otherwise it writes no such line.
 

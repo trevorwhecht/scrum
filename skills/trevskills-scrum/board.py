@@ -1534,6 +1534,30 @@ def add_target(root, project):
     return None
 
 
+FEATURES_TO_RE = re.compile(r"^- Features to:[ \t]*(\S+)(?:[ \t]+\{needs #([a-z0-9]{4})\})?", re.M)
+
+
+def features_to(root):
+    """(folder, needs id or None) from project.md's `- Features to: <folder> {needs #id}` line; None without one."""
+    try:
+        m = FEATURES_TO_RE.search((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    return (m[1], m[2]) if m else None
+
+
+def jev_rank_kind(root, text):
+    """The kind jev-gate.py rank gives backlog text (`feature`, `bug`, ...), logged to jev.log; None on `none` or any error.
+    A network call: never under the board lock."""
+    try:
+        gate = jev_gate()
+        decision = gate.run("rank", lambda asked: gate.rank_ticket(text, Path(root), asked), Path(root) / "jev.log")
+    except (Exception, SystemExit):
+        return None
+    m = re.fullmatch(r"p[1-5] (\S+)", decision)
+    return m[1] if m else None
+
+
 def cmd_backlog_spec(root, job_id):
     """Ingest jobs/<id>/followups/*.md under the lock: each file adds an item (or matches an open one by exact text)
     and stores its spec at spec_path. Appends lines itself: backlog_op would flock .board.lock again and deadlock.
@@ -1541,10 +1565,13 @@ def cmd_backlog_spec(root, job_id):
     its flags and unless_open=<its text> (E2E_SLOW_ITEM for that item), so a rerun adds no copy: in add_target's backlog,
     listed under "moved" as {"project", "text"} when that is another project, else here under "added"; an unregistered
     Project is filed here as "<text> (for <folder>: not a registered project)". On a worker (on_worker) they are left
-    alone and counted nowhere. "moved" is in the result only when something was filed in another project."""
+    alone and counted nowhere. "moved" is in the result only when something was filed in another project.
+    project.md's `- Features to: <folder> {needs #id}` line also files each new item (a "Backlog: new" file, not an update)
+    that jev-gate rank calls a `feature` in that registered project's backlog with the {needs} marker and its spec,
+    outside the lock and not on a worker, listed under "moved"; the item stays here too."""
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
-    worker, adds, dupes = on_worker(), [], 0
+    worker, adds, dupes, feats = on_worker(), [], 0, []
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -1569,6 +1596,8 @@ def cmd_backlog_spec(root, job_id):
                 items.append({"done": False, "job": None, "text": text})
                 lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None}))
                 out["added"].append(text)
+                if kind == "new":
+                    feats.append((text, body))
             specs[text] = body
         if not specs and not adds and not dupes:
             raise SystemExit(f"backlog-spec {job_id}: no usable followups/*.md; backlog.md was not touched")
@@ -1591,6 +1620,18 @@ def cmd_backlog_spec(root, job_id):
             out["added"] += filed
         elif filed:
             out.setdefault("moved", []).extend({"project": opts["project"], "text": t} for t in filed)
+    dest = features_to(root) if feats and not worker else None
+    target = add_target(root, dest[0]) if dest else None
+    if target is not None and target != Path(root):
+        for text, body in feats:
+            if jev_rank_kind(root, text) != "feature":
+                continue
+            marker = f" {{needs #{dest[1]}}}" if dest[1] else ""
+            if cmd_backlog_add(target, [text + marker], unless_open=text):
+                path = spec_path(target, text)
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+                out.setdefault("moved", []).append({"project": dest[0], "text": text})
     return out
 
 
