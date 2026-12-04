@@ -11156,6 +11156,13 @@ class E2eSpecsTest(unittest.TestCase):
         self.assertEqual(board._e2e_command("FOO=1 BAR='x y' node run-e2e.js", ["e2e/a.spec.ts"]),
                          "FOO=1 BAR='x y' npx playwright test e2e/a.spec.ts")
 
+    def test_project_value(self):
+        text = "# P\n- E2E:   npx playwright test  \n  - Install: npm ci\n- Empty:\n"
+        self.assertEqual(board.project_value(text, "E2E"), "npx playwright test")
+        self.assertEqual(board.project_value(text, "Install"), "npm ci")
+        self.assertEqual(board.project_value(text, "Empty"), "")
+        self.assertEqual(board.project_value(text, "Missing"), "")
+
     def full_command(self, cmd):
         self.pfile.write_text(f"# Project\n- E2E: {cmd}\n- UI globs: *.tsx *.css src/components/ src/app/\n")
         out = self.change("src/app/layout.tsx")

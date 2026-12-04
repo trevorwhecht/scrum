@@ -4552,6 +4552,14 @@ def ui_globs(root):
     return _project_list(text, "UI globs") or None
 
 
+def project_value(text, label):
+    """The stripped value of project.md's first `- <label>:` line; "" when there is no such line."""
+    for line in text.splitlines():
+        if m := re.match(rf"^\s*-\s*{re.escape(label)}:(.*)$", line):
+            return m[1].strip()
+    return ""
+
+
 def _project_list(text, label):
     """The entries of project.md's `- <label>:` line; None when there is no such line, [] when it is empty or `none`."""
     for line in text.splitlines():
@@ -4825,8 +4833,8 @@ def e2e_specs(wt, base: str, project_file, budget=False) -> dict:
         text = Path(project_file).read_text(encoding="utf-8", errors="replace")
     except OSError:
         raise SystemExit(f"cannot read {project_file}")
-    m = re.search(r"^\s*-\s*E2E:(.*)$", text, re.M)
-    cmd = m[1].strip() if m and m[1].strip().lower() not in ("", "none") else None
+    cmd = project_value(text, "E2E")
+    cmd = None if cmd.lower() in ("", "none") else cmd
     full = _project_list(text, "E2E full globs")
     full = E2E_FULL_DEFAULT if full is None else full
     out = {"mode": "none", "command": None, "specs": [], "uncovered": [], "trigger": None}
