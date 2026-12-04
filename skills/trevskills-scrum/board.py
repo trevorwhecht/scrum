@@ -715,6 +715,13 @@ def held_from_prefix(items, text):
     return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
 
 
+def check_item_length(text):
+    """Refuse item text over ITEM_MAX: clean() would cut the end, which is where the inline Lane: and Complex: clauses sit."""
+    n = len(clean(text, None))
+    if n > ITEM_MAX:
+        raise SystemExit(f"backlog item text is {n} characters, over the {ITEM_MAX} cap; shorten it")
+
+
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
                by=None, critical=False, unless_open=None, id=None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
@@ -731,6 +738,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
         if op == "add":
             if not clean(text or ""):
                 raise SystemExit("backlog item text is empty")
+            check_item_length(text)
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
             if held_from_prefix(items, text):
@@ -754,6 +762,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             if text is not None:
                 if not clean(text):
                     raise SystemExit("backlog item text is empty")
+                check_item_length(text)
                 item["text"] = clean(text, ITEM_MAX)
             if points is not KEEP:
                 check_points(points)

@@ -38,6 +38,16 @@ class BacklogTest(unittest.TestCase):
     def text(self):
         return (self.root / "backlog.md").read_text()
 
+    def test_item_text_over_item_max_is_refused_not_cut(self):
+        long = "x" * (board.ITEM_MAX + 1)
+        before = self.text()
+        with self.assertRaisesRegex(SystemExit, rf"{board.ITEM_MAX + 1} characters.*{board.ITEM_MAX}"):
+            board.backlog_op(self.root, "add", text=long)
+        with self.assertRaisesRegex(SystemExit, "over the"):
+            board.backlog_op(self.root, "edit", index=1, text=long)
+        self.assertEqual(self.text(), before)
+        board.backlog_op(self.root, "add", text="y" * board.ITEM_MAX)
+
     def plain(self):  # the text without the {#id} every new item gets (job 679)
         return re.sub(r" \{#[a-z0-9]{4}\}", "", self.text())
 
