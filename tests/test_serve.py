@@ -4696,7 +4696,7 @@ class AiSettingsTest(unittest.TestCase):
         (self.reg / "CLAUDE.md").write_text("x")
         (self.reg / "CLAUDE.local.md").write_text("x")
         (self.reg / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": []}]}}))
-        (self.managed / "managed-settings.json").write_text("{}")
+        (self.managed / "managed-settings.json").write_text(json.dumps({"env": {"A": "1"}}))  # {} is an empty file: the inventory skips it
         order = ["skills", "mcp", "commands", "agents", "rules", "config", "hooks", "plugins", "settings"]
         want = {"global": [1, 1, 1, 1, 1, 2, 2, 1, 2], "r:reg": [1, 3, 2, 1, 1, 4, 3, 1, 3],
                 "m:code/x": [1, 1, 1, 1, 1, 2, 2, 1, 2], "m:listed": [1, 1, 1, 1, 1, 2, 2, 1, 2]}
@@ -17159,6 +17159,7 @@ class PulseTest(unittest.TestCase):
         for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json"), SCRUM_PULSE=str(self.log),
                                   SCRUM_PS=str(self.base / "ps.txt"),
                                   SCRUM_FREE_RAM="40", SCRUM_SWAP_PCT="3", SCRUM_CPU_LOAD_PCT="350",
+                                  SCRUM_FREE_DISK_GB="500", SCRUM_CPU_BUSY_PCT="10",  # real disk and CPU busy gate under load
                                   SCRUM_COOLDOWN=str(self.base / "cooldown")),
                   mock.patch.object(serve.board, "read_usage", lambda: usage)):
             p.start()
