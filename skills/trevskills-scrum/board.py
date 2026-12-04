@@ -4648,17 +4648,46 @@ MARKUP_LINE_RE = re.compile(
     rf"|^\s*(?!{_KW})[A-Za-z][A-Za-z,.'!?:-]*(\s+[A-Za-z][A-Za-z,.'!?:-]*)+\s*$")  # bare JSX text of two or more words
 
 
+def _renames(wt, base):
+    """{new path: old path} for each file `git diff -M --name-status base...HEAD` reports as renamed; None when unreadable."""
+    try:
+        parts = _git(wt, "diff", "-M", "--name-status", "-z", f"{base}...HEAD", "--").decode().split("\0")
+    except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return None
+    out, i = {}, 0
+    while i < len(parts) and parts[i]:
+        if parts[i].startswith(("R", "C")):
+            if parts[i].startswith("R"):
+                out[parts[i + 2]] = parts[i + 1]
+            i += 3
+        else:
+            i += 2
+    return out
+
+
 def _no_markup_change(wt, base, files):
-    """True when every file of `files` (UI-glob runtime paths) is a script file (ts/tsx/js/jsx) whose added and removed
-    lines in base...HEAD match none of MARKUP_LINE_RE: a logic-only change. Any other extension, an unreadable diff or
-    an empty `files` is False, so the reviewers run."""
+    """True when every file of `files` (UI-glob runtime paths) is a `*.baseline.json` (a guard's path-keyed counts,
+    never rendered) or a script file (ts/tsx/js/jsx) whose added and removed lines in base...HEAD match none of
+    MARKUP_LINE_RE: a logic-only change. A renamed file that is not an app route file is diffed against its old path,
+    so a move with import-only edits counts as no markup change. Any other extension, an unreadable diff or an empty
+    `files` is False, so the reviewers run."""
     if not files:
         return False
+    renames = None
     for f in files:
+        if f.endswith(".baseline.json"):
+            continue
         if not SCRIPT_EXT_RE.search(f):
             return False
+        if renames is None:
+            renames = _renames(wt, base)
+            if renames is None:
+                return False
+        old = renames.get(f)
+        paths = [old, f] if old and not APP_ROUTE_FILE_RE.search(f) and not APP_ROUTE_FILE_RE.search(old) else [f]
         try:
-            out = _git(wt, "-c", "core.quotePath=false", "diff", "-U0", "--no-color", f"{base}...HEAD", "--", f).decode()
+            out = _git(wt, "-c", "core.quotePath=false", "diff", "-M", "-U0", "--no-color", f"{base}...HEAD", "--",
+                       *paths).decode()
         except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError):
             return False
         for line in out.splitlines():
