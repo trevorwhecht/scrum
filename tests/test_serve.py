@@ -1247,7 +1247,7 @@ class ServeTest(unittest.TestCase):
         b = self.serve.board
         cases = (  # (title, Likely files, ram_room, launches, gate)
             ("Docs behind", ["docs/a.md", "docs/b.md"], 1, True, None),
-            ("Code behind", ["src/a.py", "src/b.py"], 1, False, "cpu_queue\n"),
+            ("Code behind", ["src/a.py", "src/b.py"], 1, False, "cpu_queue(other/999-held)\n"),
             ("Docs behind no RAM", ["docs/a.md", "docs/b.md"], 0, False, "ram_room("))
         for title, files, ram, launches, gate in cases:
             with self.subTest(title):

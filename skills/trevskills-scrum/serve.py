@@ -458,7 +458,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     for a launch held past RAM_HOLD_SECS while machine_ok(claim=True) passes) skips only the ram_room check. A RAM hold notes board.ram_room_reason (the readings), then ram_room:<id> per live run of the
     project (live_ids). A launched non-manual `start` of a board job appends {project, job, cpu} (the gate's reading)
     to PULSE_STARTS for pulse_tick. While the CPU gate is open, a non-manual `start` of any job other than cpu_first()
-    (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue, so that job starts ahead of new claims and other projects.
+    (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue(<project>/<job id>) naming that holder (job 1875), so that job starts ahead of new claims and other projects.
     `nice` (the UI sweep's UI_SWEEP_NICE) goes to board.spawn only when given; every other session keeps SESSION_NICE.
     A board job whose session is still alive (board.spawn's LiveSession, job 1275) starts nothing: one stderr line, its
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
@@ -490,7 +490,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             if ram_short or cpu_short or behind or net_short:
                 proc = None
                 gates = (["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
-                         if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else ["cpu_queue"])
+                         if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
                 for gate in gates:
                     board.note_queue_gate(root, job_id, gate, reason=(
                         f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
