@@ -20213,3 +20213,9 @@ class CreditTest(_OwnServer, unittest.TestCase):
         e.exception.close()
         self.assertEqual(e.exception.code, 403)
         self.assertEqual(json.loads((self.dir / "cloud-credit.json").read_text())["usd"], 40, "the 403 wrote nothing")
+
+    def test_post_refuses_huge_int(self):
+        for kind in ("cloud", "api"):
+            code, out = self.call_json("POST", "/api/credit", {"kind": kind, "usd": 10**400})
+            self.assertEqual((code, out), (400, {"error": "Type the dollars left as a number from 0 to 100000."}), kind)
+        self.assertFalse(self.dir.exists(), "the 400s wrote no credit file")

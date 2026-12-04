@@ -30,7 +30,7 @@ as the redacted content the item view shows (Markdown too: its secret-looking va
 docs and replies with suggested edits. Its log lands in the scrum/runs/ of the registered project serve.py runs from;
 nothing is applied except by hand in the editor.
 """
-import argparse, base64, collections, errno, fcntl, functools, hashlib, json, math, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7435,21 +7435,6 @@ def _credit_json(path):
     return obj if isinstance(obj, dict) else None
 
 
-def _credit_num(v):
-    return board.is_num(v) and math.isfinite(v)
-
-
-def _credit_when(v):
-    """An aware datetime for an ISO 8601 string (a trailing Z allowed, a naive one read as UTC), else None."""
-    if not isinstance(v, str):
-        return None
-    try:
-        d = datetime.fromisoformat(v)
-    except ValueError:
-        return None
-    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
-
-
 def credit_status(now=None):
     """GET /api/machine "credits": {"cloud": C, "api": A}, each None unless its file in credit_dir() parses with the
     right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left"} with usd a finite number
@@ -7460,10 +7445,10 @@ def credit_status(now=None):
     now = datetime.now(timezone.utc) if now is None else now
     c, a = _credit_json(credit_dir() / "cloud-credit.json"), _credit_json(credit_dir() / "api-credit.json")
     cloud = api = None
-    if c and _credit_num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
+    if c and cloud_runner._num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
         cloud = {"usd": c["usd"], "checked_at": c["checked_at"], "dispatched": c["dispatched"],
                  "left": round(c["usd"] - 5 * c["dispatched"], 2)}
-    if a and _credit_num(a.get("grant_usd")) and _credit_num(a.get("spent_usd")) and (ends := _credit_when(a.get("expires_at"))):
+    if a and cloud_runner._num(a.get("grant_usd")) and cloud_runner._num(a.get("spent_usd")) and (ends := cloud_runner._when(a.get("expires_at"))):
         api = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
                "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
     return {"cloud": cloud, "api": api}
@@ -7478,7 +7463,7 @@ def set_credit(kind, usd):
     cleared after it, as set_cooldown does, and the reply is the new credit_status()."""
     if kind not in ("cloud", "api"):
         return 400, {"error": "kind must be cloud or api"}
-    if not _credit_num(usd) or not 0 <= usd <= MAX_CREDIT_USD:
+    if not cloud_runner._num(usd) or not 0 <= usd <= MAX_CREDIT_USD:
         return 400, {"error": f"Type the dollars left as a number from 0 to {MAX_CREDIT_USD}."}
     folder = credit_dir()
     with CREDIT_LOCK:
@@ -7489,7 +7474,7 @@ def set_credit(kind, usd):
         else:
             path = folder / "api-credit.json"
             old = (_credit_json(path) or {}).get("expires_at")
-            obj = {"grant_usd": usd, "expires_at": old if _credit_when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
+            obj = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(obj) + "\n")
         os.replace(tmp, path)
