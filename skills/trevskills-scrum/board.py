@@ -4059,7 +4059,9 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         cells_g.append(f"setup {_mins(setup_wait)}")
     if queue_sleep and _mins(queue_sleep) != "0m":
         cells_g.append(f"asleep {_mins(queue_sleep)}")
-    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
+    human_q = _union_secs(_merge_spans([(max(a, x), min(b, y)) for a, b in human for x, y in pieces if min(b, y) > max(a, x)])) if queue and human else 0  # an answered ask inside the Queue is Human wait, not an unnamed gate (job 2594)
+    human_q = max(human_q - _union_secs(head_spans), 0)  # a head's span already holds its own part
+    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
         cells_g.append(f"unnamed {_mins(rest)}")
     gate_cell = ", ".join(cells_g) or "-"
     queue_cell = _mins(queue)
