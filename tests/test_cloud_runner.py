@@ -427,6 +427,144 @@ class SecretTest(Base):
             self.assertNotIn(value, out.getvalue() + err.getvalue())
 
 
+TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
+          "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
+
+
+class SetupClient:
+    """create_agent(body) / create_environment(body) -> the next id; each call recorded; fail_on names a call to refuse."""
+
+    def __init__(self, fail_on=None):
+        self.calls, self.fail_on, self.ids = [], fail_on, iter(["agent_worker1", "agent_coord1"])
+
+    def create_agent(self, body):
+        self.calls.append(("agent", body))
+        if self.fail_on == ("agent", len([c for c in self.calls if c[0] == "agent"])):
+            raise RuntimeError("Managed Agents POST agents: HTTP 500")
+        return next(self.ids)
+
+    def create_environment(self, body):
+        self.calls.append(("environment", body))
+        if self.fail_on == ("environment", 1):
+            raise RuntimeError("Managed Agents POST environments: HTTP 500")
+        return "env_new1"
+
+    def start(self, *a, **k):
+        raise AssertionError("setup starts no session")
+
+
+class SetupTest(Base):
+    HEAD = f"# cloud runner\nexport ANTHROPIC_API_KEY='{KEY}'\n\nGH_TOKEN={GH}\n"
+
+    def setup_run(self, text, client, mode=0o600):
+        path = self.base / "cloud-runner.env"
+        path.write_text(text)
+        os.chmod(path, mode)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cloud_runner.main(["setup"], client=client)
+        return code, out.getvalue(), err.getvalue(), path
+
+    def test_setup_creates_worker_agent_and_environment(self):
+        fake = SetupClient()
+        code, _, _, path = self.setup_run(self.HEAD + "PROVEN=0\n", fake, mode=0o640)
+        self.assertEqual(code, 0)
+        worker = {"name": "scrum-sonnet-worker", "description": cloud_runner.WORKER_DESCRIPTION,
+                  "model": "claude-sonnet-5-5", "tools": TOOLS}
+        coordinator = {"name": "scrum-coordinator", "description": cloud_runner.AGENT_DESCRIPTION,
+                       "model": "claude-opus-5-5", "tools": TOOLS,
+                       "multiagent": {"type": "multiagent_20261001",
+                                      "subagents": {"type": "enabled",
+                                                    "predefined_agents": ["agent_worker1", {"type": "self"}],
+                                                    "inline_agents": {"type": "disabled"}},
+                                      "workflows": {"type": "disabled"}}}
+        environment = {"name": "scrum-cloud-runner",
+                       "config": {"type": "cloud", "networking": {
+                           "type": "limited", "allow_package_managers": True,
+                           "allowed_hosts": ["github.com", "api.github.com", "codeload.github.com",
+                                             "objects.githubusercontent.com", "raw.githubusercontent.com"]}}}
+        self.assertEqual(fake.calls, [("agent", worker), ("agent", coordinator), ("environment", environment)])
+        self.assertEqual(path.read_text(), self.HEAD + "PROVEN=0\nMANAGED_WORKER_AGENT_ID=agent_worker1\n"
+                         "MANAGED_AGENT_ID=agent_coord1\nMANAGED_ENVIRONMENT_ID=env_new1\n")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+        self.assertEqual([p.name for p in self.base.iterdir() if p.name.startswith(".cloud-runner")], [])
+        self.assertEqual(cloud_runner.read_env(path)[0]["MANAGED_AGENT_ID"], "agent_coord1")
+
+    def test_setup_replaces_an_empty_id_line_in_place(self):
+        fake = SetupClient()
+        code, _, _, path = self.setup_run(self.HEAD + "MANAGED_AGENT_ID=\nPROVEN=1\n", fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(path.read_text(), self.HEAD + "MANAGED_AGENT_ID=agent_coord1\nPROVEN=1\n"
+                         "MANAGED_WORKER_AGENT_ID=agent_worker1\nMANAGED_ENVIRONMENT_ID=env_new1\n")
+
+    def test_setup_prints_no_value(self):
+        code, out, err, _ = self.setup_run(self.HEAD, SetupClient())
+        self.assertEqual(code, 0)
+        for name in ("MANAGED_WORKER_AGENT_ID", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID"):
+            self.assertIn(name, out)
+        for value in (KEY, GH, "agent_worker1", "agent_coord1", "env_new1"):
+            self.assertNotIn(value, out + err)
+        code, out, err, _ = self.setup_run(self.HEAD, SetupClient(fail_on=("environment", 1)))
+        self.assertEqual(code, 1)
+        for value in (KEY, GH, "agent_worker1", "agent_coord1"):
+            self.assertNotIn(value, out + err)
+
+    def test_setup_noop_when_both_ids_set(self):
+        text = self.HEAD + "MANAGED_AGENT_ID=agent_01ABC\nMANAGED_ENVIRONMENT_ID=env_01XYZ\n"
+        fake = SetupClient()
+        with mock.patch.object(cloud_runner.os, "replace", side_effect=AssertionError("no write")):
+            code, _, _, path = self.setup_run(text, fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(path.read_text(), text)
+
+    def test_setup_resumes_after_partial_failure(self):
+        fake = SetupClient(fail_on=("environment", 1))
+        code, _, _, path = self.setup_run(self.HEAD, fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(path.read_text(), self.HEAD + "MANAGED_WORKER_AGENT_ID=agent_worker1\n"
+                         "MANAGED_AGENT_ID=agent_coord1\n")  # both agent ids kept though the third call failed
+        again = SetupClient()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cloud_runner.main(["setup"], client=again), 0)
+        self.assertEqual([c[0] for c in again.calls], ["environment"])
+        self.assertEqual(cloud_runner.read_env(path)[0]["MANAGED_ENVIRONMENT_ID"], "env_new1")
+        # a stored worker with no coordinator: only the coordinator and environment are created, on that worker
+        stored = SetupClient()
+        stored.ids = iter(["agent_coord2"])
+        code, _, _, path = self.setup_run(self.HEAD + "MANAGED_WORKER_AGENT_ID=agent_old\n", stored)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in stored.calls], ["agent", "environment"])
+        self.assertEqual(stored.calls[0][1]["multiagent"]["subagents"]["predefined_agents"][0], "agent_old")
+        self.assertEqual(cloud_runner.read_env(path)[0]["MANAGED_AGENT_ID"], "agent_coord2")
+        # a failed second create keeps the worker it made
+        fake = SetupClient(fail_on=("agent", 2))
+        code, _, _, path = self.setup_run(self.HEAD, fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(path.read_text(), self.HEAD + "MANAGED_WORKER_AGENT_ID=agent_worker1\n")
+
+    def test_setup_missing_key_exits_1(self):
+        for text in ("# nothing\n", None):
+            with self.subTest(text=text):
+                fake, err = SetupClient(), io.StringIO()
+                path = self.base / "cloud-runner.env"
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cloud_runner.main(["setup"], client=fake), 1)
+                self.assertIn("ANTHROPIC_API_KEY", err.getvalue())
+                self.assertEqual(fake.calls, [])
+
+    def test_bad_id_never_written(self):
+        fake = SetupClient()
+        fake.ids = iter(["agent_x\nPROVEN=1"])
+        code, _, _, path = self.setup_run(self.HEAD, fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(path.read_text(), self.HEAD)
+
+
 class ProveTest(Base):
     def test_prove_one_short_session_with_fake_client(self):
         (self.base / "cloud-runner.env").write_text(ENV_TEXT.replace("PROVEN=1\n", ""))  # before the proof

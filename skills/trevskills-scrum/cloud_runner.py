@@ -4,9 +4,15 @@ offload_tick sends one backlog item to the cloud. The owa Console API credit goe
 session (start_api), then main's claude.ai cloud credit through a headless `claude --cloud` (start_cloud). Both come
 home through the cloud lane's own Sync (serve.py cloud_tick, board.py cloud-sync, cloud-home).
 
-`python3 cloud_runner.py prove` starts one short Managed Agents session and prints its cost estimate: the Human setup's
-one-cent proof that the call path bills the API credit. No value from cloud-runner.env is ever printed or logged."""
-import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+Job 1917: the API route is a worker too (serve.py offload_tick claims for it whenever a slot is free), its session
+mounts the scrum and project repos and runs under a spend cap, pushes branches only, and this Mac opens its PR at sync
+(board.api_open_pr) and merges it through cloud-home.
+
+`python3 cloud_runner.py setup` creates the Sonnet worker agent, the coordinator agent and the cloud environment and
+writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
+one-dollar cap and prints its cost: the Human setup's proof that the call path bills the API credit. No value from
+cloud-runner.env is ever printed or logged."""
+import json, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +33,18 @@ PROVE_WAIT = 600  # seconds prove waits for its session to end
 PROVE_POLL = 5
 PROVE_PROMPT = "Reply with one word: ok"
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
+MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
+WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
+ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+                 "raw.githubusercontent.com")
+TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
+          "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
+# The coordinator picks whom to spawn from each roster entry's name and description (managed-agents-multiagent.md).
+WORKER_DESCRIPTION = ("Runs one scrum role whose agents/<role>.md frontmatter says model: sonnet (review-code, "
+                      "review-e2e, review-ui, review-ux, tracker). Give it that file's text plus the role's inputs.")
+AGENT_DESCRIPTION = ("Runs one scrum job's pipeline steps. A copy runs one scrum role whose agents/<role>.md "
+                     "frontmatter does not say model: sonnet. Give it that file's text plus the role's inputs.")
+ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # an agent, environment or session id the API returns
 SCRUM_REPO = "https://github.com/trevorwhecht/scrum"
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
@@ -71,6 +89,69 @@ def read_env(path=None) -> tuple[dict, list[str]]:
             values[key.strip()] = value
     missing = [k for k in ENV_KEYS if not values.get(k)]
     return values, missing + ([] if values.get("PROVEN") == "1" else ["PROVEN"])
+
+
+def write_env(updates: dict, path=None) -> None:
+    """Set each KEY=value of updates in path (default env_path()) through a temp file and os.replace: a line read_env
+    reads as that key is rewritten in place (its `export ` prefix kept), a key with no line is appended, and every
+    other line and the file's mode are kept (0600 for a new file). Raises ValueError for a key that is not a plain
+    name or a value with a line break or quote, so a bad id can never add a line."""
+    path = Path(path or env_path())
+    for key, value in updates.items():
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) or not isinstance(value, str) or re.search(r"[\r\n'\"]", value):
+            raise ValueError(f"cloud-runner.env cannot hold {key if isinstance(key, str) else 'that key'}")
+    try:
+        text = path.read_text(encoding="utf-8")
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        text, mode = "", 0o600
+    lines, done = text.splitlines(keepends=True), set()
+    for i, line in enumerate(lines):
+        bare = line.strip()
+        if not bare or bare.startswith("#"):
+            continue
+        key, sep, _ = bare.removeprefix("export ").partition("=")
+        if sep and key.strip() in updates:
+            prefix = "export " if bare.startswith("export ") else ""
+            lines[i] = f"{prefix}{key.strip()}={updates[key.strip()]}\n"
+            done.add(key.strip())
+    added = [f"{k}={v}\n" for k, v in updates.items() if k not in done]
+    if added and lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += added
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join(lines))
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def worker_body() -> dict:
+    """POST /v1/agents body of the Sonnet worker: the roster agent with no multiagent of its own."""
+    return {"name": "scrum-sonnet-worker", "description": WORKER_DESCRIPTION, "model": WORKER_MODEL, "tools": TOOLS}
+
+
+def agent_body(worker_id: str) -> dict:
+    """POST /v1/agents body of the coordinator: the worker and a copy of itself on its roster, no inline agents and
+    no workflows (each scrum role is one thread)."""
+    return {"name": "scrum-coordinator", "description": AGENT_DESCRIPTION, "model": MODEL, "tools": TOOLS,
+            "multiagent": {"type": "multiagent_20261001",
+                           "subagents": {"type": "enabled", "predefined_agents": [worker_id, {"type": "self"}],
+                                         "inline_agents": {"type": "disabled"}},
+                           "workflows": {"type": "disabled"}}}
+
+
+def environment_body() -> dict:
+    """POST /v1/environments body: a cloud container whose network reaches package registries and ALLOWED_HOSTS only."""
+    return {"name": "scrum-cloud-runner",
+            "config": {"type": "cloud", "networking": {"type": "limited", "allow_package_managers": True,
+                                                       "allowed_hosts": list(ALLOWED_HOSTS)}}}
 
 
 def redact(text: str, env: dict) -> str:
@@ -176,7 +257,8 @@ class HttpClient:
     def __init__(self, env: dict):
         if "unittest" in sys.modules:
             raise RuntimeError("cloud_runner.HttpClient never runs under unittest; pass a fake client")
-        self.key, self.agent, self.environment = env["ANTHROPIC_API_KEY"], env["MANAGED_AGENT_ID"], env["MANAGED_ENVIRONMENT_ID"]
+        self.key = env["ANTHROPIC_API_KEY"]  # setup runs before the two ids exist
+        self.agent, self.environment = env.get("MANAGED_AGENT_ID"), env.get("MANAGED_ENVIRONMENT_ID")
 
     def _call(self, method, path, body=None):
         req = urllib.request.Request(self.BASE + path, method=method,
@@ -190,6 +272,21 @@ class HttpClient:
             raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: HTTP {e.code}") from None
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: {type(e).__name__}") from None
+
+    def _create(self, path, body) -> str:
+        made = self._call("POST", path, body)
+        made_id = made.get("id") if isinstance(made, dict) else None
+        if not isinstance(made_id, str) or not ID_RE.fullmatch(made_id):
+            raise RuntimeError(f"Managed Agents POST {path.split('/')[2]} returned no id")
+        return made_id
+
+    def create_agent(self, body) -> str:
+        """POST /v1/agents; the new agent's id."""
+        return self._create("/v1/agents", body)
+
+    def create_environment(self, body) -> str:
+        """POST /v1/environments; the new environment's id."""
+        return self._create("/v1/environments", body)
 
     def start(self, prompt, on_session=None):
         s = self._call("POST", "/v1/sessions", {"agent": self.agent, "environment_id": self.environment})
@@ -354,12 +451,51 @@ def settle(client, root, credit_path: Path, lock) -> list[tuple[str, float]]:
     return out
 
 
+def setup(client=None) -> int:
+    """`setup`: create what a Managed Agents session needs and write each id to cloud-runner.env as soon as its call
+    returns: the Sonnet worker (MANAGED_WORKER_AGENT_ID, reused when stored), the coordinator (MANAGED_AGENT_ID) and the
+    environment (MANAGED_ENVIRONMENT_ID). Both coordinator and environment ids set: nothing called or written, exit 0.
+    No ANTHROPIC_API_KEY: exit 1 naming it, nothing called. Prints key names only, never a value."""
+    env, _ = read_env()
+    if not env.get("ANTHROPIC_API_KEY"):
+        print(f"{env_path()} lacks: ANTHROPIC_API_KEY", file=sys.stderr)
+        return 1
+    if env.get("MANAGED_AGENT_ID") and env.get("MANAGED_ENVIRONMENT_ID"):
+        print("MANAGED_AGENT_ID and MANAGED_ENVIRONMENT_ID are set; nothing to create")
+        return 0
+    path, made = env_path(), {}
+
+    def keep(key, value):
+        write_env({key: value}, path)
+        made[key] = value
+        print(f"wrote {key}")
+
+    try:
+        client = client or HttpClient(env)
+        if not env.get("MANAGED_AGENT_ID"):
+            worker = env.get("MANAGED_WORKER_AGENT_ID")
+            if not worker:
+                keep("MANAGED_WORKER_AGENT_ID", client.create_agent(worker_body()))
+                worker = made["MANAGED_WORKER_AGENT_ID"]
+            keep("MANAGED_AGENT_ID", client.create_agent(agent_body(worker)))
+        if not env.get("MANAGED_ENVIRONMENT_ID"):
+            keep("MANAGED_ENVIRONMENT_ID", client.create_environment(environment_body()))
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
+        print(f"setup failed: {redact(str(e), {**env, **made})}; written: {', '.join(made) or 'nothing'}",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None, client=None) -> int:
-    """`prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one session with PROVE_PROMPT,
-    wait up to PROVE_WAIT s for it to end, and print the session id and its session_cost estimate, never a key."""
+    """`setup`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
+    session with PROVE_PROMPT, wait up to PROVE_WAIT s for it to end, and print the session id and its session_cost
+    estimate, never a key."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["setup"]:
+        return setup(client)
     if argv != ["prove"]:
-        print("usage: cloud_runner.py prove", file=sys.stderr)
+        print("usage: cloud_runner.py setup|prove", file=sys.stderr)
         return 2
     env, missing = read_env()
     missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1
