@@ -145,6 +145,16 @@ class PortSweepTest(unittest.TestCase):
         self.assertEqual(len(filed), 1)
         self.assertTrue(filed[0].startswith("Port owa PR #15 (Another fix, PR #15)"), filed)
 
+    def test_tick_warns_once_per_project_when_port_since_is_missing(self):
+        (self.src / "scrum" / "project.md").write_text(f"# Project\n- Port to: {self.tgt}\n")
+        serve.PORT_WARNED.clear()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            serve.port_sweep_tick("owa", self.src, self.src / "scrum")
+            serve.port_sweep_tick("owa", self.src, self.src / "scrum")
+        line = "port-sweep: owa: has `- Port to:` but no `- Port since: <sha>` line; nothing swept"
+        self.assertEqual(err.getvalue().count(line), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
