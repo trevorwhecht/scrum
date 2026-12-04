@@ -1,0 +1,410 @@
+"""Job 1889: cloud_runner.py, the overload offload's route pick, Managed Agents runner, cost math and spend write,
+`claude --cloud` dispatch and prove CLI. Every client is a fake and every subprocess run is injected: no test reaches
+the network, `claude` or a real credit file."""
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
+os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))
+os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))  # never the real processes.log
+os.environ["SCRUM_MUTE"] = "1"
+
+import board  # noqa: E402
+import cloud_runner  # noqa: E402
+
+NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+KEY, GH = "sk-ant-api03-SECRETKEYVALUE", "ghp_SECRETGITHUBTOKEN"
+ENV_TEXT = (f"ANTHROPIC_API_KEY={KEY}\nGH_TOKEN={GH}\nMANAGED_AGENT_ID=agent_01ABC\n"
+            "MANAGED_ENVIRONMENT_ID=env_01XYZ\nPROVEN=1\n")
+SPEC = "# Spec\n\n## Likely files\n- `src/a.py`\n"
+SESSION_URL = "https://platform.claude.com/sessions/sesn_1"
+
+
+def api(left, expired=False):
+    """credit_status()'s api shape with `left` dollars of a $200 grant."""
+    return {"grant_usd": 200, "spent_usd": 200 - left, "expires_at": "2026-12-13T18:27:00Z", "left": left,
+            "expired": expired}
+
+
+def cloud(usd, dispatched=0, age=timedelta(days=1)):
+    """credit_status()'s cloud shape typed `age` before NOW."""
+    return {"usd": usd, "checked_at": (NOW - age).strftime("%Y-%m-%dT%H:%M:%SZ"), "dispatched": dispatched,
+            "left": usd - 5 * dispatched}
+
+
+class FakeClient:
+    """start(prompt) -> {"id", "url"}; session(id) -> the next queued info for that id (the last one repeats)."""
+
+    def __init__(self, sessions=None, fail=None):
+        self.prompts, self.asked, self.sessions, self.fail = [], [], dict(sessions or {}), fail
+
+    def start(self, prompt):
+        self.prompts.append(prompt)
+        if self.fail:
+            raise self.fail
+        return {"id": "sesn_1", "url": SESSION_URL}
+
+    def session(self, session_id):
+        self.asked.append(session_id)
+        infos = self.sessions[session_id]
+        return infos.pop(0) if len(infos) > 1 else infos[0]
+
+
+class HeldLock:
+    """A lock that records whether it is held, so a test can check a write happened inside it."""
+
+    def __init__(self):
+        self.held, self._lock = False, threading.Lock()
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.held = True
+        return self
+
+    def __exit__(self, *exc):
+        self.held = False
+        self._lock.release()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        env = mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log"),
+                              SCRUM_CLOUD_RUNNER_ENV=str(self.base / "cloud-runner.env"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.root = self.base / "repo" / "scrum"
+
+    def claimed(self, job_id="007-fix-it", profile="# Project\n- Cloud environment: env_abc\n"):
+        """A board with job_id in stage spec as cmd_cloud_claim leaves it, its pre-written spec moved to spec.md."""
+        (self.root / "jobs" / job_id).mkdir(parents=True)
+        (self.root / "project.md").write_text(profile)
+        (self.root / "jobs" / job_id / "spec.md").write_text(SPEC)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": job_id, "title": "Fix it", "stage": "spec", "cloudClaim": True, "reason": None}]}))
+        return job_id
+
+    def job(self, job_id):
+        return board.find(board.read_board(self.root), job_id)
+
+    def log_lines(self):
+        path = board.processes_path()
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+
+class PickRouteTest(unittest.TestCase):
+    def test_api_first(self):
+        self.assertEqual(cloud_runner.pick_route({"api": api(150), "cloud": cloud(100)}, NOW, 0)[0], "api")
+        self.assertEqual(cloud_runner.pick_route({"api": api(150), "cloud": None}, NOW, 0)[0], "api")
+
+    def test_api_floor_ten_dollars(self):
+        self.assertEqual(cloud_runner.pick_route({"api": api(10), "cloud": cloud(100)}, NOW, 0)[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": api(10.01), "cloud": cloud(100)}, NOW, 0)[0], "api")
+
+    def test_api_floor_counts_in_flight(self):
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 1)[0], "api")  # 20 - 5 = 15
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 2)[0], "cloud")  # 20 - 10 = 10
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": None}, NOW, 2)[0], None)
+
+    def test_api_expired_falls_to_cloud(self):
+        self.assertEqual(cloud_runner.pick_route({"api": api(150, expired=True), "cloud": cloud(100)}, NOW, 0)[0],
+                         "cloud")
+        for bad in (None, "x", {"left": "lots", "expired": False}, {"left": 150}):
+            with self.subTest(api=bad):
+                self.assertEqual(cloud_runner.pick_route({"api": bad, "cloud": cloud(100)}, NOW, 0)[0], "cloud")
+
+    def test_cloud_check_floor_and_age(self):
+        pick = lambda c: cloud_runner.pick_route({"api": None, "cloud": c}, NOW, 0)[0]
+        self.assertEqual(pick(cloud(35, dispatched=2)), None)  # 35 is not above 25 + 10
+        self.assertEqual(pick(cloud(35.5, dispatched=2)), "cloud")
+        self.assertEqual(pick(cloud(100, age=timedelta(days=7))), None)  # 7 days old: not under 7 days
+        self.assertEqual(pick(cloud(100, age=timedelta(days=6, hours=23))), "cloud")
+        for bad in (None, "x", {"usd": 100, "checked_at": "never", "dispatched": 0},
+                    {"usd": 100, "checked_at": cloud(1)["checked_at"], "dispatched": "0"},
+                    {"usd": True, "checked_at": cloud(1)["checked_at"], "dispatched": 0}):
+            with self.subTest(cloud=bad):
+                self.assertEqual(pick(bad), None)
+
+    def test_neither_waits(self):
+        route, why = cloud_runner.pick_route({"api": None, "cloud": None}, NOW, 0)
+        self.assertIsNone(route)
+        self.assertIn("api credit", why)
+        self.assertIn("cloud credit", why)
+        self.assertEqual(cloud_runner.pick_route({}, NOW, 0)[0], None)
+
+
+class ApiRouteTest(Base):
+    def test_start_api_marks_job_cloud(self):
+        job_id, fake = self.claimed(), FakeClient()
+        url = cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm")
+        self.assertEqual(url, SESSION_URL)
+        self.assertEqual(len(fake.prompts), 1)
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["cloud"], job["runner"], job["apiSession"]),
+                         ("cloud", SESSION_URL, "api", "sesn_1"))
+        self.assertEqual((self.root / "jobs" / job_id / "feature.md").read_text(),
+                         "Fix it\n\n## Pre-written spec\n\n" + SPEC)
+
+    def test_start_api_refuses_reply_without_id_or_https_url(self):
+        job_id = self.claimed()
+        for reply in ({"id": "", "url": SESSION_URL}, {"id": "sesn_1", "url": "javascript:alert(1)"}, {}):
+            with self.subTest(reply=reply):
+                fake = FakeClient()
+                fake.start = lambda prompt, r=reply: r
+                with self.assertRaises(RuntimeError):
+                    cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm")
+                self.assertEqual(self.job(job_id)["stage"], "spec")
+
+    def test_prompt_carries_cloud_job_command(self):
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it\nmore", "trevorwhecht/mm")
+        scrum = prompt.index("git clone https://github.com/trevorwhecht/scrum ~/scrum")
+        project = prompt.index("github.com/trevorwhecht/mm.git")
+        first = prompt.index("First run: bash ~/scrum/cloud/setup.sh")
+        self.assertLess(scrum, project)
+        self.assertLess(project, first)
+        self.assertIn("$GH_TOKEN", prompt[:first])
+        self.assertTrue(prompt.endswith("/trevskills-scrum cloud-job 007-fix-it Fix it\nmore"), prompt[-80:])
+        # launch_prompt is the lane's Dispatch text word for word, with $ID and $FEAT filled in
+        lane = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "cloud.md").read_text()
+        text = re.search(r'--cloud "(First run: .*?)" < /dev/null', lane).group(1)
+        self.assertEqual(cloud_runner.launch_prompt("007-fix-it", "Fix it"),
+                         text.replace("$ID", "007-fix-it").replace("$FEAT", "Fix it"))
+        self.assertEqual(prompt[first:], cloud_runner.launch_prompt("007-fix-it", "Fix it\nmore"))
+
+    def test_no_claude_cli_on_api_route(self):
+        job_id = self.claimed()
+        boom = AssertionError("no subprocess on the api route")
+        with mock.patch.object(subprocess, "run", side_effect=boom), \
+                mock.patch.object(subprocess, "Popen", side_effect=boom):
+            cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm")
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
+
+    def test_real_client_refused_under_unittest(self):
+        env = dict(cloud_runner.read_env(self.base / "none.env")[0], ANTHROPIC_API_KEY=KEY, GH_TOKEN=GH,
+                   MANAGED_AGENT_ID="a", MANAGED_ENVIRONMENT_ID="e")
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")) as net:
+            with self.assertRaises(RuntimeError):
+                cloud_runner.HttpClient(env)
+        net.assert_not_called()
+
+    def test_repo_slug(self):
+        for url, want in (("https://github.com/trevorwhecht/mm.git", "trevorwhecht/mm"),
+                          ("git@github.com:trevorwhecht/mm.git", "trevorwhecht/mm"),
+                          ("https://github.com/trevorwhecht/mm", "trevorwhecht/mm"),
+                          ("https://gitlab.com/x/y.git", None), ("https://github.com/-x/y", None), ("", None)):
+            with self.subTest(url=url):
+                self.assertEqual(cloud_runner.repo_slug(url), want)
+
+
+class SpendTest(Base):
+    def credit(self, obj):
+        path = self.base / "api-credit.json"
+        path.write_text(obj if isinstance(obj, str) else json.dumps(obj))
+        return path
+
+    def test_session_cost_tokens_plus_runtime(self):
+        info = {"ended": True, "model": "claude-sonnet-4-6", "runtime_s": 1800,
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}
+        self.assertAlmostEqual(cloud_runner.session_cost(info), 3 + 1.5 + 0.5 * 0.08)  # tokens + half an hour
+
+    def test_unknown_model_priced_as_opus(self):
+        for model in ("mystery-1", None, 7):
+            with self.subTest(model=model):
+                info = {"ended": True, "model": model, "runtime_s": 0, "usage": {"input_tokens": 1_000_000}}
+                self.assertAlmostEqual(cloud_runner.session_cost(info), 5.0)
+        self.assertAlmostEqual(cloud_runner.session_cost({"usage": "bad", "runtime_s": "x"}), 0)
+
+    def test_add_spend_once_per_session(self):
+        job_id = self.claimed()
+        path = self.credit({"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 1.0})
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm")
+        done = {"ended": True, "model": "claude-opus-4-6", "runtime_s": 0, "usage": {"output_tokens": 100_000}}
+        fake = FakeClient({"sesn_1": [{"ended": False}, done]})
+        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [])  # still running: nothing written
+        self.assertEqual(json.loads(path.read_text())["spent_usd"], 1.0)
+        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [(job_id, 2.5)])
+        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [])
+        self.assertEqual(json.loads(path.read_text())["spent_usd"], 3.5)
+        self.assertEqual(fake.asked, ["sesn_1", "sesn_1"])  # the costed job is never asked again
+        self.assertEqual(self.job(job_id)["apiCost"], 2.5)
+        self.assertEqual([(l["result"], l["job"], l["credit"], l["cost"]) for l in self.log_lines()],
+                         [("spent", job_id, "api", 2.5)])
+
+    def test_add_spend_keeps_other_keys(self):
+        path = self.credit({"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 1.5, "note": "x"})
+        self.assertTrue(cloud_runner.add_spend(path, 2.25, HeldLock()))
+        self.assertEqual(json.loads(path.read_text()),
+                         {"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 3.75, "note": "x"})
+        for bad in ("{not json", json.dumps({"grant_usd": 200, "spent_usd": "x"}), json.dumps([1])):
+            with self.subTest(bad=bad):
+                path = self.credit(bad)
+                self.assertFalse(cloud_runner.add_spend(path, 2.25, HeldLock()))
+                self.assertEqual(path.read_text(), bad)
+        gone = self.base / "missing.json"
+        self.assertFalse(cloud_runner.add_spend(gone, 2.25, HeldLock()))
+        self.assertFalse(gone.exists())
+
+    def test_add_spend_holds_lock(self):
+        path = self.credit({"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 0})
+        lock, seen = HeldLock(), []
+        real_read, real_replace = Path.read_text, os.replace
+
+        def read(p, *a, **k):
+            if p == path:
+                seen.append(("read", lock.held))
+            return real_read(p, *a, **k)
+
+        def replace(src, dst):
+            if Path(dst) == path:
+                seen.append(("replace", lock.held))
+            return real_replace(src, dst)
+
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(cloud_runner.os, "replace", replace):
+            self.assertTrue(cloud_runner.add_spend(path, 1, lock))
+        self.assertEqual(seen, [("read", True), ("replace", True)])
+
+    def test_missing_credit_file_writes_no_cost(self):
+        job_id = self.claimed()
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm")
+        fake = FakeClient({"sesn_1": [{"ended": True, "model": "opus", "usage": {}, "runtime_s": 3600}]})
+        err, gone = io.StringIO(), self.base / "gone" / "api-credit.json"
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cloud_runner.settle(fake, self.root, gone, HeldLock()), [])
+            cloud_runner.settle(fake, self.root, gone, HeldLock())
+        self.assertNotIn("apiCost", self.job(job_id))  # retried once the file is back, never lost
+        self.assertEqual(err.getvalue().count("api-credit"), 1)
+
+
+class CloudRouteTest(Base):
+    def run_ok(self, out="Started https://claude.ai/code/session_ABC123 ok\nhttps://claude.ai/code/session_ZZZ\n"):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            return subprocess.CompletedProcess(argv, 0, out, None)
+        return run, calls
+
+    def test_start_cloud_argv_and_url(self):
+        job_id = self.claimed()
+        run, calls = self.run_ok()
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR="/tmp/owa"):
+            url = cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run,
+                                           credit_path=self.base / "cloud-credit.json", lock=HeldLock())
+        self.assertEqual(url, "https://claude.ai/code/session_ABC123")
+        feature = "Fix it\n\n## Pre-written spec\n\n" + SPEC
+        self.assertEqual((self.root / "jobs" / job_id / "feature.md").read_text(), feature)
+        (argv, kw), = calls
+        self.assertEqual(argv, ["script", "-q", "/dev/null", board.CLAUDE, "--settings",
+                                '{"remote":{"defaultEnvironmentId":"env_abc"}}', "--cloud",
+                                cloud_runner.launch_prompt(job_id, feature)])
+        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+        self.assertGreater(kw["timeout"], 0)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", kw["env"])
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["cloud"]), ("cloud", "https://claude.ai/code/session_ABC123"))
+        self.assertNotIn("runner", job)
+
+    def test_start_cloud_without_url_raises_and_keeps_stage(self):
+        job_id = self.claimed()
+        run, _ = self.run_ok("Error: not signed in\n")
+        path = self.base / "cloud-credit.json"
+        path.write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 2}))
+        with self.assertRaises(RuntimeError) as e:
+            cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run, credit_path=path,
+                                     lock=HeldLock())
+        self.assertIn("Error: not signed in", str(e.exception))
+        self.assertEqual(self.job(job_id)["stage"], "spec")
+        self.assertEqual(json.loads(path.read_text())["dispatched"], 2)
+
+    def test_start_cloud_without_environment_line_runs_nothing(self):
+        job_id = self.claimed(profile="# Project\n- Cloud environment: bad id;rm\n")
+        run, calls = self.run_ok()
+        self.assertIsNone(cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run,
+                                                   credit_path=self.base / "c.json", lock=HeldLock()))
+        self.assertEqual(calls, [])
+
+    def test_dispatched_incremented_under_lock(self):
+        job_id = self.claimed()
+        path = self.base / "cloud-credit.json"
+        path.write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 2}))
+        run, _ = self.run_ok()
+        lock, seen, real = HeldLock(), [], os.replace
+
+        def replace(src, dst):
+            if Path(dst) == path:  # board.json's own replace is not the credit write
+                seen.append(lock.held)
+            return real(src, dst)
+
+        with mock.patch.object(cloud_runner.os, "replace", replace):
+            cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run, credit_path=path,
+                                     lock=lock)
+        self.assertEqual(json.loads(path.read_text()),
+                         {"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 3})
+        self.assertEqual(seen, [True])
+
+
+class SecretTest(Base):
+    def test_read_env_missing_keys(self):
+        self.assertEqual(cloud_runner.read_env(self.base / "none.env"),
+                         ({}, ["ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID", "PROVEN"]))
+        path = self.base / "part.env"
+        path.write_text(f"# comment\nexport ANTHROPIC_API_KEY='{KEY}'\nGH_TOKEN=\nMANAGED_AGENT_ID=a\n")
+        values, missing = cloud_runner.read_env(path)
+        self.assertEqual(values["ANTHROPIC_API_KEY"], KEY)
+        self.assertEqual(missing, ["GH_TOKEN", "MANAGED_ENVIRONMENT_ID", "PROVEN"])
+        path.write_text(ENV_TEXT)
+        self.assertEqual(cloud_runner.read_env(path)[1], [])
+
+    def test_secret_never_logged(self):
+        path = self.base / "cloud-runner.env"
+        path.write_text(ENV_TEXT)
+        env = cloud_runner.read_env(path)[0]
+        self.assertEqual(cloud_runner.redact(f"HTTP 401 for {KEY} via {GH}; 1 job", env), "HTTP 401 for *** via ***; 1 job")
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "trevorwhecht/mm")
+        for value in (KEY, GH, "agent_01ABC", "env_01XYZ"):
+            self.assertNotIn(value, prompt)
+        out, err = io.StringIO(), io.StringIO()
+        fake = FakeClient({"sesn_1": [{"ended": True, "model": "claude-haiku-4-5", "usage": {"input_tokens": 10},
+                                       "runtime_s": 3}]})
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            cloud_runner.main(["prove"], client=fake)
+        for value in (KEY, GH):
+            self.assertNotIn(value, out.getvalue() + err.getvalue())
+
+
+class ProveTest(Base):
+    def test_prove_one_short_session_with_fake_client(self):
+        (self.base / "cloud-runner.env").write_text(ENV_TEXT.replace("PROVEN=1\n", ""))  # before the proof
+        fake = FakeClient({"sesn_1": [{"ended": False}, {"ended": True, "model": "claude-haiku-4-5",
+                                                          "usage": {"input_tokens": 20, "output_tokens": 2},
+                                                          "runtime_s": 36}]})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cloud_runner.time, "sleep") as nap:
+            self.assertEqual(cloud_runner.main(["prove"], client=fake), 0)
+        self.assertEqual(len(fake.prompts), 1)
+        self.assertNotIn("\n", fake.prompts[0])
+        self.assertIn("one word", fake.prompts[0])
+        self.assertEqual(fake.asked, ["sesn_1", "sesn_1"])
+        nap.assert_called()
+        self.assertIn("sesn_1", out.getvalue())
+        self.assertIn("$0.0008", out.getvalue())  # 30/1e6 + 0.01 h x $0.08 = $0.00083
+        self.assertNotIn(KEY, out.getvalue())
+
+    def test_prove_missing_env_exits_1(self):
+        (self.base / "cloud-runner.env").write_text(f"ANTHROPIC_API_KEY={KEY}\nMANAGED_AGENT_ID=agent_01ABC\n")
+        fake, err = FakeClient(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cloud_runner.main(["prove"], client=fake), 1)
+        self.assertIn("GH_TOKEN", err.getvalue())
+        self.assertIn("MANAGED_ENVIRONMENT_ID", err.getvalue())
+        self.assertNotIn(KEY, err.getvalue())
+        self.assertNotIn("agent_01ABC", err.getvalue())
+        self.assertEqual(fake.prompts, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
