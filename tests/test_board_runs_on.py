@@ -348,6 +348,10 @@ class RunsOnTest(unittest.TestCase):
                                                                updatedAt=now, held={"vm_pressure": 1860}),
             "memory gate named, cpu_load 2 h 1 min": self.held_job("018-i", lane="lilguy",
                                                                    held={"vm_pressure": 60, "cpu_load": 7260}),
+            "job 1858: 29 heads, 4 min 20 s each, 2 h 5 min": self.held_job(
+                "019-j", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 260 for i in range(29)}),
+            "split: swap 16 min + vm_pressure 16 min": self.held_job(
+                "019-k", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 960, "vm_pressure": 960}),
         }
         parent = {"id": PAR, "lane": "runall"}
         for why, job in released.items():
@@ -389,6 +393,12 @@ class RunsOnTest(unittest.TestCase):
             "held negative": self.held_job("047-h", lane="lilguy", held={"vm_pressure": -7260}),
             "no held": self.held_job("048-i", lane="lilguy", held=json.dumps({"vm_pressure": {"at": 1.0}})),
             "fit, no current-gates.json": self.held_job("049-j", fit=True),
+            "split: 29 heads, 3 min each, 1 h 27 min": self.held_job(
+                "060-a", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 180 for i in range(29)}),
+            "split: swap 14 min + vm_pressure 14 min": self.held_job(
+                "061-b", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 840, "vm_pressure": 840}),
+            "split: memory heads 20 min, not named in queue-gates.txt": self.held_job(
+                "062-c", gates="cpu_load(804%)\n", lane="lilguy", held={"swap": 600, "vm_pressure": 600, "cpu_load": 600}),
         }
         for why, job in kept.items():
             with self.subTest(why):

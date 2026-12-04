@@ -5866,8 +5866,9 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json, always; or lilguy as the local
     lilguy route takes it (board lane, `Lane: lilguy` anywhere in feature.md, or lilguy-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
-    head's "held" seconds in current-gates.json (note_current_gate, job 1485) are over SHOP_LILGUY_MEM_HELD_SECS for a
-    swap or vm_pressure head that queue-gates.txt names, else over SHOP_LILGUY_HELD_SECS (jobs 1246, 1518; play_queued
+    head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
+    that queue-gates.txt names, are over SHOP_LILGUY_MEM_HELD_SECS, or summed over every head are over
+    SHOP_LILGUY_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; play_queued
     and updatedAt never count, as later board writes push them forward; a missing or empty file, or a missing,
     malformed or non-positive held, keeps it excluded). cmd_ready never leaves an excluded job to the shop."""
     folder = Path(root) / "jobs" / job["id"]
@@ -5886,11 +5887,14 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     except OSError:
         gates = []
     mem = SHOP_MEM_GATES & {g.split("(", 1)[0] for g in gates}
+    total = mem_total = 0
     for head, rec in _health_file(folder / CURRENT_GATES, dict).items():
         held = rec.get("held") if isinstance(rec, dict) else None
-        limit = SHOP_LILGUY_MEM_HELD_SECS if head in mem else SHOP_LILGUY_HELD_SECS
-        if gates and type(held) in (int, float) and held > limit:
-            return False
+        if type(held) in (int, float) and held > 0:
+            total += held
+            mem_total += held if head in mem else 0
+    if gates and (total > SHOP_LILGUY_HELD_SECS or mem_total > SHOP_LILGUY_MEM_HELD_SECS):
+        return False
     return True
 
 
