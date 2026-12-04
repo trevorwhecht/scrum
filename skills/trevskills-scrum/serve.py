@@ -1323,12 +1323,13 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
     tail, is scanned for the word error (merge.md Prod runs). A hit in a bullet that exited 0 goes to `gate` (default
     data_run_gate: jev-gate.py prod-error); `handled` adds `    error found in output (Jev: handled): <first hit>` and
     the run goes on; `real`, a failed gate or a timeout adds Merge's plain `    error found in output: ` marker (the
-    first matching line, trimmed to 200 chars) and fails the run. A non-zero exit never asks Jev. The first failure
+    first matching line, trimmed to 200 chars) and fails the run. A non-zero exit never asks Jev, and nor does a run
+    with more than 20 matching lines (Jev would not see them all): it fails closed. The first failure
     stops the run. When it exits, whichever way, `resume` (default: board.spawn of `/trevskills-scrum resume <id>`)
     restarts the lane, which reads runs.md (ops-data.md step 7). A resume that raises board.LiveSession is retried
     every DATA_RUN_RESUME_WAIT seconds, DATA_RUN_RESUME_TRIES attempts in all, then runs.md and stderr get
-    `- data run: lane not resumed, session still live`; any other SystemExit/OSError ends with one stderr line. A flock on jobs/<id>/.data-run.lock keeps one runner per job: a second start while
-    one is going runs nothing and resumes nothing (the first resumes the lane), and the lock is released before resume.
+    `- data run: lane not resumed, session still live`; any other SystemExit/OSError ends with one stderr line.
+    A flock on jobs/<id>/.data-run.lock keeps one runner per job: a second start while one is going runs nothing and resumes nothing (the first resumes the lane), and the lock is released before resume.
     Returns the exit code of the last bullet run (0 when all five passed), or 1 when nothing could start."""
     root = Path(root)
     jdir = root / "jobs" / job_id
@@ -1370,17 +1371,18 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
                 f.seek(start)
-                tail, bad, hits = collections.deque(maxlen=DATA_RUN_TAIL), None, []
+                tail, bad, hits, nhits = collections.deque(maxlen=DATA_RUN_TAIL), None, [], 0
                 for t in f:  # the whole run's output, line by line: a long run's file never sits in memory
                     t = t.rstrip("\n")
                     tail.append(t)
                     if re.search(r"(?i)\berror\b", t):
+                        nhits += 1
                         if bad is None:
                             bad = t[:200]
                         if len(hits) < 20:
                             hits.append(t[:200])
             handled = False
-            if bad is not None and code == 0:
+            if bad is not None and code == 0 and nhits <= 20:  # more than 20 hits: Jev would not see them all, so fail closed
                 try:
                     handled = bool((gate or data_run_gate)(jdir, hits, list(tail)))
                 except (OSError, subprocess.SubprocessError):

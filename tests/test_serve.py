@@ -20005,6 +20005,15 @@ class DataRunTest(unittest.TestCase):
             self.assertIn("    error found in output: Error: row 4\n", (self.job / "prod.md").read_text())
             self.assertIn("(error word in output)\n", (self.job / "runs.md").read_text())
 
+    def test_more_than_20_error_lines_skip_the_gate_and_stop(self):
+        def gate(*a):
+            self.fail("gate asked")
+        self.out = "".join(f"warn: error {i} ignored\n" for i in range(20)) + "Error: real one\n" + "".join(f"row {i}\n" for i in range(25))
+        self.assertEqual(self.run_it(gate=gate), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("    error found in output: warn: error 0 ignored\n", (self.job / "prod.md").read_text())
+        self.assertIn("(error word in output)\n", (self.job / "runs.md").read_text())
+
     def test_gate_is_asked_only_for_an_exit_0_hit(self):
         def gate(*a):
             self.fail("gate asked")
