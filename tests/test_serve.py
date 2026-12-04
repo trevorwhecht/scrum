@@ -1270,6 +1270,57 @@ class ServeTest(unittest.TestCase):
                 else:
                     self.assertTrue(gates.startswith(gate), gates)
 
+    def slim_prompt_run(self, title, feature, action="start", parent=None, lane=None):
+        """The prompt serve.spawn hands board.spawn for a board job whose feature.md is `feature`, and the queued prompt."""
+        b = self.serve.board
+        job_id = self.gate_job(title, stage="spec")
+        with b.locked_board(self.root) as data:
+            job = b.find(data, job_id)
+            job["lane"] = lane
+            if parent:
+                job["parent"] = parent
+        (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / job_id / "feature.md").write_text(feature)
+        with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
+                mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                mock.patch.object(b, "live_sessions", return_value=0), \
+                mock.patch.object(b, "lilguy_read", return_value="sed -n '1,9p' /lanes/newjob.md"), \
+                mock.patch.object(b, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-{action}.log")) as bspawn:
+            self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}")
+        return job_id, bspawn.call_args.args[3]
+
+    def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
+        """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
+        job_id, prompt = self.slim_prompt_run("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+        self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
+        self.assertIn(f"/trevskills-scrum start {job_id}", prompt)  # the leftover-session scan still names the job
+        self.assertIn("lanes/lilguy.md", prompt)
+        self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
+        self.assertIn(f"ID={job_id}; ", prompt)
+        self.assertIn("B lilguy-fit $ID; cat ", prompt)
+        self.assertIn("never read SKILL.md", prompt)
+
+    def test_start_keeps_the_full_prompt_when_not_slim(self):
+        """Not fit, a non-start action, or a BigBoy child keeps the /trevskills-scrum prompt."""
+        cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", "start", None),
+                 ("Slim approve", "# x\nLane: lilguy\n\nChange README.md\n", "approve", None),
+                 ("Slim child", "# x\nLane: lilguy\n\nChange README.md\n", "start", "900-parent"))
+        for title, feature, action, parent in cases:
+            with self.subTest(title):
+                job_id, prompt = self.slim_prompt_run(title, feature, action, parent)
+                self.assertEqual(prompt, f"/trevskills-scrum {action} {job_id}")
+
+    def test_slim_start_queues_the_original_prompt(self):
+        """A held slim start stores the plain /trevskills-scrum prompt, so the queued retry re-decides."""
+        b = self.serve.board
+        job_id = self.gate_job("Slim queued", stage="spec")
+        (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / job_id / "feature.md").write_text("# x\nLane: lilguy\n\nChange README.md\n")
+        with mock.patch.dict(self.serve.RUNS, {}, clear=True), mock.patch.object(b, "ram_room", return_value=0):
+            self.assertIsNone(self.serve.spawn("repo", self.root, job_id, "start", f"/trevskills-scrum start {job_id}"))
+        self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], f"/trevskills-scrum start {job_id}")
+
     def test_spawn_queue_gate_dedup(self):
         job_id = self.gate_job("Gate dedup")
         self.assertIsNone(self.gate_spawn(job_id, ram=0))
