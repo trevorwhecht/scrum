@@ -42,6 +42,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "local"))  # HERE is resolved, so this is the real repo's local/
 import board  # noqa: E402
 import buildlock  # noqa: E402
+import cloud_runner  # noqa: E402
 import render  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
@@ -3222,6 +3223,166 @@ def cloud_tick(project, root, jobs, now=None):
         print(f"cloud-sync: {project}: {e}", file=sys.stderr, flush=True)
 
 
+
+OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM and CPU gates
+OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
+OFFLOAD_SETTLE_AT: dict[str, float] = {}  # project -> time.time() of offload_tick's last session cost check there
+OFFLOAD_SKIPPED: dict[str, str] = {}  # project -> the last `offload skipped` reason logged, so each reason logs once
+
+
+def offload_boards():
+    """The jobs list of every board.projects() board that reads; a missing or bad board.json is skipped."""
+    out = []
+    for repo in board.projects().values():
+        try:
+            out.append(board.read_board(Path(repo) / "scrum")["jobs"])
+        except (OSError, ValueError, SystemExit):
+            continue
+    return out
+
+
+def offload_tick(project, repo, root, jobs, now=None):
+    """Overload offload (job 1889, lanes/cloud.md step 4). Under unittest with SCRUM_CLOUD_RUNNER_ENV unset it returns
+    at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
+    cloud-runner.env holds every key, cloud_runner.settle writes ended sessions' costs to api-credit.json's spent_usd.
+    Then it claims and offloads at most one backlog item, only when all hold: an `- Auto continue:` line, no
+    cool-down, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
+    the last cloud_runner.RETRY_EVERY s, claimable(root), and the machine guard holding new work on RAM or CPU
+    (held_gate of machine_ok(claim=True) in OFFLOAD_GATES, or machine_ok passing while cpu_hot): a disk, session-cap
+    or soft cool-down refusal never offloads. It also waits while any board has a needs-human CLOUD_SETUP stop or
+    cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop key. cloud_runner.pick_route picks the credit (api, then
+    cloud, else wait); a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line
+    per distinct reason. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
+    proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
+    cloud-runner.env incomplete or unproven, the claimed job becomes a CLOUD_SETUP stop naming the missing keys.
+    Otherwise cloud_runner.start_api (a Managed Agents session) or start_cloud (`claude --cloud` on main's account)
+    starts it and an `offload` line is logged; a failed start of a job still in stage spec drops its feature.md (so
+    the claimed line reopens in place with its spec), aborts it with a requeue reason (cloud-runner.env values
+    redacted) and holds the project for RETRY_EVERY; an error once the job reached stage cloud only prints and holds.
+    It runs on offload_tick_bg's thread, never the watchdog thread (its starts and session checks can take minutes)."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV"):
+        return
+    now, root = time.time() if now is None else now, Path(root)
+    env, missing = cloud_runner.read_env()
+    if not [k for k in missing if k != "PROVEN"] and any(j.get("apiSession") and "apiCost" not in j for j in jobs) \
+            and now - OFFLOAD_SETTLE_AT.get(project, 0) >= cloud_runner.SETTLE_EVERY:
+        OFFLOAD_SETTLE_AT[project] = now
+        try:
+            cloud_runner.settle(cloud_runner.HttpClient(env), root, credit_dir() / "api-credit.json", CREDIT_LOCK)
+        except (Exception, SystemExit) as e:
+            print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
+    if auto_continue(root) is None or board.cooling_down() or board.shop_project_excluded(root) \
+            or now < OFFLOAD_RETRY_AT.get(project, 0) or not claimable(root):
+        return
+    why = board.machine_ok(root, claim=True)
+    if (held_gate(why) not in OFFLOAD_GATES) if why else not cpu_hot():
+        return
+    boards = offload_boards()
+    if any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP" for js in boards for j in js):
+        return  # the api credit waits on Trevor: the cloud credit never goes ahead of it
+    if sum(j.get("stage") == "cloud" and not j.get("shop") for js in boards for j in js) >= cloud_runner.MAX_IN_FLIGHT:
+        return
+    in_flight = sum(bool(j.get("apiSession")) and "apiCost" not in j for js in boards for j in js)
+    route, reason = cloud_runner.pick_route(credit_status(), datetime.now(timezone.utc), in_flight)
+    if route == "cloud" and cloud_runner.cloud_environment(root) is None:
+        route, reason = None, "no Cloud environment line in project.md"
+    if route is None:
+        if OFFLOAD_SKIPPED.get(project) != reason:
+            OFFLOAD_SKIPPED[project] = reason
+            board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
+        return
+    terms = board.main_only_terms()  # read before cmd_cloud_claim's lock
+
+    def skip(item):  # what the cloud lane would not take from here
+        spec = board.spec_path(root, item["text"])
+        text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
+        return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
+                    or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
+                    or board.names_main_only(item["text"] + "\n" + text, terms))
+
+    claimed = board.cmd_cloud_claim(root, 1, skip=skip)["claimed"]
+    if not claimed:
+        return
+    job_id, feature = claimed[0]["id"], claimed[0]["feature"]
+    if route == "api" and missing:
+        path = cloud_runner.env_path()
+        (root / "jobs" / job_id / "stop.md").write_text(
+            f"# Cloud setup\n\nThe overload offload sends backlog work to the owa API credit through Managed Agents. It "
+            f"reads `{str(path).replace(str(Path.home()), '~', 1)}`, one `KEY=value` line each, and it lacks: "
+            f"{', '.join(missing)}.\n\nAdd `PROVEN=1` only after `python3 skills/trevskills-scrum/cloud_runner.py prove` "
+            "ran and the Console billing page's API credit (Ultra) balance dropped by about one cent.\n")
+        board.cmd_ask(root, job_id, f"The overload offload needs {path.name} before it can use the API credit. It lacks "
+                      f"{', '.join(missing)}. The stop.md tab of this job says where the file goes and how to prove it.",
+                      [f"Saved it, requeue this item=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
+                      recommend=("a", "the offload starts once the file is complete and proven"), title="CLOUD_SETUP")
+        return
+    try:
+        if route == "api":
+            try:
+                url = board._git(repo, "remote", "get-url", "origin").decode().strip()
+            except (ValueError, OSError, subprocess.SubprocessError):
+                url = ""
+            if not (slug := cloud_runner.repo_slug(url)):
+                raise RuntimeError("origin is not a GitHub repo")
+            cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug)
+        elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
+                                      lock=CREDIT_LOCK) is None:
+            raise RuntimeError("no Cloud environment line in project.md")
+    except (Exception, SystemExit) as e:
+        why = board.clean(cloud_runner.redact(str(e), env), 200) or type(e).__name__
+        OFFLOAD_RETRY_AT[project] = now + cloud_runner.RETRY_EVERY
+        try:
+            stage = board.find(board.read_board(root), job_id).get("stage")
+        except (OSError, ValueError, SystemExit):
+            stage = None
+        if stage != "spec":  # it reached stage cloud (its session runs) or moved on: a requeue would run it twice
+            print(f"offload: {project}: {job_id}: error after the start, left in {stage}: {why}", file=sys.stderr, flush=True)
+            return
+        (root / "jobs" / job_id / "feature.md").unlink(missing_ok=True)  # the claimed line reopens in place, spec kept
+        try:
+            board.cmd_abort(root, job_id, True, f"requeue: cloud offload did not start: {why}")
+        except SystemExit as e2:
+            print(f"offload: {project}: {job_id}: {e2}", file=sys.stderr, flush=True)
+        print(f"offload: {project}: {job_id}: did not start: {why}", file=sys.stderr, flush=True)
+        return
+    OFFLOAD_SKIPPED.pop(project, None)
+    board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route)
+
+
+OFFLOAD_TICK_LOCK = threading.Lock()  # held while offload_tick_bg's thread runs its passes; one at a time, every project
+OFFLOAD_TICK_THREADS: list[threading.Thread] = []  # offload_tick_bg's threads still alive at the last start (tests join them)
+
+
+def offload_tick_bg(offloads) -> bool:
+    """Run offload_tick(project, repo, root, jobs) for each tuple of `offloads`, in turn, on one daemon thread, so a slow
+    `claude --cloud` (CLOUD_START_TIMEOUT) or Managed Agents call never holds the watchdog thread, as shop_tick_bg does.
+    One thread at a time across every project (OFFLOAD_TICK_LOCK, non-blocking): while the last one runs this returns
+    False and starts nothing, so the in-flight cap and the credit floors are never read by two passes at once. A pass
+    that fails prints `watchdog: <project>: offload: <e>` and the next project still gets its pass. Under unittest with
+    SCRUM_CLOUD_RUNNER_ENV unset (offload_tick's own no-op) it starts no thread. True when it started the thread."""
+    if not offloads or ("unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV")) \
+            or not OFFLOAD_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = offload_tick
+
+    def run():
+        try:
+            for project, repo, root, jobs in offloads:
+                try:
+                    tick(project, repo, root, jobs)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: offload: {e}", file=sys.stderr, flush=True)
+        finally:
+            OFFLOAD_TICK_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="offload-tick", daemon=True)
+        t.start()
+    except BaseException:
+        OFFLOAD_TICK_LOCK.release()
+        raise
+    OFFLOAD_TICK_THREADS[:] = [x for x in OFFLOAD_TICK_THREADS if x.is_alive()] + [t]
+    return True
+
 SHOP_RETRY_EVERY = 600  # seconds shop_tick calls a worker no shop function after a failed dispatch step there
 # ponytail: per-worker backoff; make it per-step or per-project if one project's clone failure stalls the others
 SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing
@@ -5816,8 +5977,8 @@ def watchdog_tick():
     3. Claim: only when passes 1 and 2 started nothing and nothing waits (and, in each claim, board.finish_first finds
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
-       auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every
-       tick, and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
+       auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
+       (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -5970,6 +6131,7 @@ def watchdog_tick():
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
+    offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -5989,6 +6151,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
             cloud_tick(project, root, jobs)
+            offloads.append((project, repo, root, jobs))  # job 1889: offload_tick runs on offload_tick_bg's thread
             try:  # its own guard: a project note failure must not skip shop_tick
                 project_notes_tick(project, root, jobs)
             except (Exception, SystemExit) as e:
@@ -6015,6 +6178,10 @@ def watchdog_tick():
         shop_tick_bg(shops)  # job 1794: every project's shop_tick, in turn, on one thread; none while the last still runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: shop: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        offload_tick_bg(offloads)  # job 1889: every project's offload_tick, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: offload: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:

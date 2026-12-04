@@ -1,0 +1,460 @@
+"""Job 1889: serve.py offload_tick sends one claimable backlog item to the cloud while this Mac's machine guard holds new
+work: the owa API credit (a Managed Agents session, a fake client here) first, then main's cloud credit (`claude
+--cloud`, an injected run here). No test reaches the network, `claude`, a real credit file or a Terminal window."""
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
+os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))
+os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))
+os.environ["SCRUM_MUTE"] = "1"
+os.environ.pop("SCRUM_SHOP", None)
+os.environ["SCRUM_IDLE_CLEANUP"] = "0"
+os.environ["SCRUM_PS"] = os.devnull
+os.environ["SCRUM_FREE_RAM"] = "100"
+os.environ["SCRUM_VM_PRESSURE"] = "1"
+os.environ["SCRUM_COOLDOWN"] = os.path.join(os.devnull, "no-cooldown")
+os.environ["SCRUM_SWAP_PCT"] = "1"
+os.environ["SCRUM_CPU_BUSY_PCT"] = "1"
+os.environ["SCRUM_CPU_LOAD_PCT"] = "1"
+os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ.pop("SCRUM_CLOUD_RUNNER_ENV", None)
+
+KEY, GH = "sk-ant-api03-SECRETKEYVALUE", "ghp_SECRETGITHUBTOKEN"
+ENV_TEXT = (f"ANTHROPIC_API_KEY={KEY}\nGH_TOKEN={GH}\nMANAGED_AGENT_ID=agent_01ABC\n"
+            "MANAGED_ENVIRONMENT_ID=env_01XYZ\nPROVEN=1\n")
+AUTO = "# Project\n- Test: x\n- Auto continue: 1\n- Cloud environment: env_abc\n"
+URL = "https://platform.claude.com/sessions/sesn_1"
+
+
+class FakeClient:
+    def __init__(self, fail=None):
+        self.prompts, self.fail, self.envs = [], fail, []
+
+    def __call__(self, env):  # stands in for the HttpClient class
+        self.envs.append(env)
+        return self
+
+    def start(self, prompt, on_session=None):
+        self.prompts.append(prompt)
+        if self.fail:
+            raise self.fail
+        info = {"id": f"sesn_{len(self.prompts)}", "url": URL}
+        if on_session:
+            on_session(info)
+        return info
+
+    def session(self, session_id):
+        return {"ended": False}
+
+
+class OffloadBase(unittest.TestCase):
+    def setUp(self):
+        import serve
+        self.serve, self.board, self.cr = serve, serve.board, serve.cloud_runner
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.envfile = self.base / "cloud-runner.env"
+        self.envfile.write_text(ENV_TEXT)
+        self.credits = self.base / "credits"
+        self.credits.mkdir()
+        self.api_credit(150)
+        env = mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(self.envfile), SCRUM_FREE_RAM="5",
+                              SCRUM_REGISTRY=str(self.base / "projects.json"), SCRUM_PULSE=str(self.base / "pulse.log"),
+                              SCRUM_COOLDOWN=str(self.base / "cooldown"),
+                              GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.projects = {}
+        self.client = FakeClient()
+        for p in (mock.patch.object(self.board, "projects", side_effect=lambda: dict(self.projects)),
+                  mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: False),
+                  mock.patch.object(serve, "credit_dir", return_value=self.credits),
+                  mock.patch.object(self.cr, "HttpClient", side_effect=lambda env: self.client(env)),
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
+            p.start()
+            self.addCleanup(p.stop)
+        for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIPPED):
+            d.clear()
+            self.addCleanup(d.clear)
+
+    # --- fixtures ---
+    def api_credit(self, left, expires="2099-01-01T00:00:00Z"):
+        (self.credits / "api-credit.json").write_text(
+            json.dumps({"grant_usd": 200, "expires_at": expires, "spent_usd": 200 - left}))
+
+    def cloud_credit(self, usd=100, dispatched=0):
+        (self.credits / "cloud-credit.json").write_text(json.dumps(
+            {"usd": usd, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "dispatched": dispatched}))
+
+    def project(self, name="mm", items=("Fix the widget",), jobs=(), profile=AUTO):
+        """A registered git repo `name` whose backlog holds `items` (each with a pre-written spec naming its own file)."""
+        repo = self.base / name
+        root = repo / "scrum"
+        (root / "jobs").mkdir(parents=True)
+        (root / "backlog-specs").mkdir()
+        (root / "project.md").write_text(profile)
+        (root / "backlog.md").write_text("# Backlog\n" + "".join(f"- [ ] {t}\n" for t in items))
+        for i, text in enumerate(items):
+            self.board.spec_path(root, text).write_text(f"# Spec\n\n## Likely files\n- `src/f{i}.py`\n")
+        (root / "board.json").write_text(json.dumps({"jobs": [dict({"reason": None}, **j) for j in jobs]}))
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", f"https://github.com/trevorwhecht/{name}.git"],
+                       check=True)
+        self.projects[name] = repo
+        return root
+
+    def tick(self, name="mm", now=None):
+        repo = self.projects[name]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.offload_tick(name, repo, repo / "scrum", self.board.read_board(repo / "scrum")["jobs"], now=now)
+        return err.getvalue()
+
+    def jobs(self, name="mm"):
+        return self.board.read_board(self.projects[name] / "scrum")["jobs"]
+
+    def backlog(self, name="mm"):
+        return (self.projects[name] / "scrum" / "backlog.md").read_text()
+
+    def logs(self):
+        path = self.board.processes_path()
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def assert_nothing(self, name="mm"):
+        self.assertEqual(self.jobs(name), [])
+        self.assertNotIn("- [x]", self.backlog(name))
+        self.assertEqual(self.client.prompts, [])
+
+    def assert_offloaded(self, name="mm"):
+        job, = self.jobs(name)
+        self.assertEqual((job["stage"], job["runner"], job["cloud"]), ("cloud", "api", URL))
+        return job
+
+
+class OffloadTriggerTest(OffloadBase):
+    def test_ram_and_cpu_holds_offload(self):
+        holds = ({"SCRUM_FREE_RAM": "5"}, {"SCRUM_VM_PRESSURE": "4"}, {"SCRUM_CPU_BUSY_PCT": "99"},
+                 {"SCRUM_CPU_LOAD_PCT": "350"})
+        for n, hold in enumerate(holds):
+            with self.subTest(hold=hold), mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "100", **hold}):
+                self.project(f"p{n}")
+                self.tick(f"p{n}")
+                self.assert_offloaded(f"p{n}")
+                del self.projects[f"p{n}"]  # off the registry, so its cloud job leaves the cap
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), \
+                mock.patch.object(self.serve, "cpu_hot", return_value=True):  # machine_ok passes, launch load too high
+            self.project("hot")
+            self.tick("hot")
+            self.assert_offloaded("hot")
+            del self.projects["hot"]
+        with mock.patch.object(self.board, "machine_ok", return_value="swap used 40.0% of RAM (> 25%)"):
+            self.project("swap")
+            self.tick("swap")
+            self.assert_offloaded("swap")
+
+    def test_machine_room_does_not_offload(self):
+        self.project()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):
+            self.tick()
+        self.assert_nothing()
+
+    def test_cooldown_never_offloads(self):
+        self.project()
+        (self.base / "cooldown").write_text("")
+        self.tick()
+        self.assert_nothing()
+        (self.base / "cooldown").unlink()
+        with mock.patch.object(self.board, "machine_ok", return_value="soft cool down: 4 of 4 sessions"):
+            self.tick()
+        self.assert_nothing()
+
+    def test_no_git_and_excluded_projects_skip(self):
+        for n, profile in enumerate((AUTO + "- Git: none\n", AUTO + "- Base branch: dev\n", AUTO + "- Dev: docker compose up\n",
+                                     AUTO + "- Runs on: main\n", AUTO.replace("- Auto continue: 1\n", ""))):
+            with self.subTest(profile=profile):
+                self.project(f"x{n}", profile=profile)
+                self.tick(f"x{n}")
+                self.assert_nothing(f"x{n}")
+
+    def test_disk_and_session_cap_do_not_offload(self):
+        self.project()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100", SCRUM_FREE_DISK_GB="1"):
+            self.tick()
+        self.assert_nothing()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), \
+                mock.patch.object(self.board, "live_sessions", return_value=self.board.MAX_SESSIONS):
+            self.tick()
+        self.assert_nothing()
+
+    def test_noop_under_unittest_without_env(self):
+        self.project()
+        boom = AssertionError("offload_tick must return before any read")
+        with mock.patch.dict(os.environ), mock.patch.object(self.board, "machine_ok", side_effect=boom), \
+                mock.patch.object(self.serve, "credit_status", side_effect=boom), \
+                mock.patch.object(self.cr, "read_env", side_effect=boom):
+            os.environ.pop("SCRUM_CLOUD_RUNNER_ENV")
+            self.tick()
+        self.assert_nothing()
+
+
+class OffloadClaimTest(OffloadBase):
+    def cloud_jobs(self, n, **extra):
+        return [{"id": f"{100 + i}-c{i}", "stage": "cloud", **extra} for i in range(n)]
+
+    def test_cap_of_four_in_flight_holds(self):
+        self.project("other", items=(), jobs=self.cloud_jobs(4))
+        self.project()
+        self.tick()
+        self.assert_nothing()
+        self.project("three", items=(), jobs=self.cloud_jobs(3))
+        del self.projects["other"]
+        self.tick()
+        self.assert_offloaded()
+
+    def test_shop_jobs_do_not_count_toward_cap(self):
+        self.project("other", items=(), jobs=self.cloud_jobs(4, shop="4242"))
+        self.project()
+        self.tick()
+        self.assert_offloaded()
+
+    def test_skip_leaves_main_only_and_digest_items(self):
+        items = ("Runs on: main. Fix the printer", "Apply digests/012/proposals.json p1", "Fix the widget")
+        self.project(items=items)
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the widget")
+        self.assertIn("- [ ] Runs on: main. Fix the printer\n- [ ] Apply digests/012/proposals.json p1\n", self.backlog())
+
+
+class OffloadSetupTest(OffloadBase):
+    def asked(self, name="mm"):
+        job, = [j for j in self.jobs(name) if j["stage"] == "needs-human"]
+        return job
+
+    def test_missing_env_asks_once(self):
+        self.envfile.unlink()
+        self.project(items=("Fix the widget", "Fix the gadget"))
+        self.tick()
+        job = self.asked()
+        self.assertEqual(job["stopTitle"], "CLOUD_SETUP")
+        for name in ("cloud-runner.env", "ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID",
+                     "PROVEN"):
+            self.assertIn(name, job["question"])
+        self.assertEqual([o["command"] for o in job["options"]],
+                         [f"abort {job['id']} --requeue", f"abort {job['id']} --cascade"])
+        self.assertEqual(job["recommend"]["key"], "a")
+        self.assertFalse(self.board.unreadable_question(job["question"]), job["question"])  # 40 words, no path
+        stop = (self.projects["mm"] / "scrum" / "jobs" / job["id"] / "stop.md").read_text()
+        self.assertIn(str(self.envfile).replace(str(Path.home()), "~", 1), stop)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.client.prompts, [])
+
+    def test_unproven_env_asks(self):
+        self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
+        self.project()
+        self.tick()
+        job = self.asked()
+        self.assertIn("PROVEN", job["question"])
+        self.assertNotIn("GH_TOKEN", job["question"])
+        for value in (KEY, GH, "agent_01ABC", "env_01XYZ"):
+            self.assertNotIn(value, json.dumps(self.jobs()))
+        self.assertEqual(self.client.prompts, [])
+
+    def test_open_setup_stop_holds_offload(self):
+        self.project("other", items=(), jobs=[{"id": "100-x", "stage": "needs-human", "stopTitle": "CLOUD_SETUP",
+                                               "question": "q", "options": []}])
+        self.project()
+        self.tick()
+        self.assert_nothing()
+        self.api_credit(5)  # the api credit out: the open stop still holds the cloud credit
+        self.cloud_credit()
+        self.tick()
+        self.assert_nothing()
+
+
+class OffloadCloudRouteTest(OffloadBase):
+    def setUp(self):
+        super().setUp()
+        self.api_credit(5)
+        self.runs = []
+        real = self.cr.start_cloud
+
+        def run(argv, **kw):
+            self.runs.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "https://claude.ai/code/session_ABC\n", None)
+        p = mock.patch.object(self.cr, "start_cloud", side_effect=lambda *a, **k: real(*a, **dict(k, run=run)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def skipped(self):
+        return [l for l in self.logs() if l["result"] == "offload skipped"]
+
+    def test_cloud_route_dispatches(self):
+        self.cloud_credit(dispatched=1)
+        self.project()
+        self.tick()
+        job, = self.jobs()
+        self.assertEqual((job["stage"], job["cloud"]), ("cloud", "https://claude.ai/code/session_ABC"))
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(json.loads((self.credits / "cloud-credit.json").read_text())["dispatched"], 2)
+        self.assertEqual([(l["result"], l["credit"]) for l in self.logs()], [("offload", "cloud")])
+
+    def test_failed_cloud_check_logs_once(self):
+        self.project()
+        self.tick()
+        self.tick()
+        self.assert_nothing()
+        self.assertEqual(len(self.skipped()), 1)
+        self.assertIn("cloud credit unknown", self.skipped()[0]["reason"])
+        self.cloud_credit(usd=30, dispatched=1)  # a new reason: one more line
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.skipped()), 2)
+        self.assertEqual(self.runs, [])
+
+    def test_no_cloud_environment_skips(self):
+        self.cloud_credit()
+        self.project(profile=AUTO.replace("- Cloud environment: env_abc\n", ""))
+        self.tick()
+        self.tick()
+        self.assert_nothing()
+        self.assertEqual([l["reason"] for l in self.skipped()], ["no Cloud environment line in project.md"])
+        self.assertEqual(self.runs, [])
+
+
+class OffloadFailTest(OffloadBase):
+    def test_failed_start_requeues_and_backs_off(self):
+        self.client.fail = RuntimeError(f"HTTP 401 for key {KEY}")
+        self.project()
+        now = time.time()
+        self.tick(now=now)
+        job, = self.jobs()
+        self.assertEqual(job["stage"], "aborted")
+        self.assertEqual(job["reason"], "requeue: cloud offload did not start: HTTP 401 for key ***")
+        self.assertEqual(self.backlog(), "# Backlog\n- [ ] Fix the widget\n")  # reopened in place, not a new line
+        self.assertTrue(self.board.spec_path(self.projects["mm"] / "scrum", "Fix the widget").is_file())
+        self.tick(now=now + self.cr.RETRY_EVERY - 1)
+        self.assertEqual(len(self.client.prompts), 1)
+        self.client.fail = None
+        self.tick(now=now + self.cr.RETRY_EVERY + 1)
+        self.assertEqual(len(self.client.prompts), 2)
+        self.assertNotIn(KEY, (self.base / "pulse.log").with_name("processes.log").read_text()
+                         if self.board.processes_path().exists() else "")
+
+    def test_error_after_stage_cloud_never_requeues(self):
+        real = self.cr.start_api
+
+        def start_then_fail(*a, **k):
+            real(*a, **k)  # the session started and the job is in stage cloud
+            raise OSError("disk full")
+
+        self.project()
+        with mock.patch.object(self.cr, "start_api", side_effect=start_then_fail):
+            err = self.tick()
+        job = self.assert_offloaded()
+        self.assertNotIn("requeue", str(job.get("reason")))
+        self.assertIn("- [x] Fix the widget", self.backlog())
+        self.assertIn("left in cloud", err)
+
+    def test_offload_logged(self):
+        self.project()
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(self.client.envs[0]["ANTHROPIC_API_KEY"], KEY)
+        line, = self.logs()
+        self.assertEqual((line["process"], line["result"], line["job"], line["credit"], line["repo"]),
+                         ("Cloud jobs", "offload", job["id"], "api", os.path.realpath(self.projects["mm"])))
+        prompt, = self.client.prompts
+        self.assertTrue(prompt.endswith(f"/trevskills-scrum cloud-job {job['id']} "
+                                        + (self.projects["mm"] / "scrum" / "jobs" / job["id"] / "feature.md").read_text()))
+        for value in (KEY, GH):
+            self.assertNotIn(value, prompt)
+
+    def test_settles_every_five_minutes(self):
+        self.project()
+        self.tick()
+        job = self.assert_offloaded()
+        ended = {"ended": True, "model": "claude-opus-4-6", "usage": {"output_tokens": 40_000}, "runtime_s": 0}
+        asked = []
+        self.client.session = lambda sid: asked.append(sid) or ended
+        now = time.time()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):  # room again: settling still runs
+            self.tick(now=now)
+            self.tick(now=now + 10)
+        self.assertEqual(asked, [job["apiSession"]])
+        self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["spent_usd"], 51)
+        self.assertEqual([(l["result"], l.get("cost")) for l in self.logs()], [("offload", None), ("spent", 1.0)])
+
+
+class OffloadThreadTest(OffloadBase):
+    def join(self):
+        for t in list(self.serve.OFFLOAD_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "offload thread finished")
+
+    def test_offload_tick_bg_one_pass_at_a_time(self):
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        self.addCleanup(self.join)
+
+        def tick(project, repo, root, jobs):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(self.serve, "offload_tick", side_effect=tick):
+            self.assertTrue(self.serve.offload_tick_bg([("mm", "r", "root", [])]))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.offload_tick_bg([("nn", "r", "root", [])]), "first pass still in flight")
+            release.set()
+            self.join()
+            self.assertTrue(self.serve.offload_tick_bg([("mm", "r", "root", []), ("nn", "r", "root", [])]))
+            self.join()
+        self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def test_no_thread_under_unittest_without_env(self):
+        with mock.patch.dict(os.environ), mock.patch.object(self.serve, "offload_tick",
+                                                            side_effect=AssertionError("no pass")):
+            os.environ.pop("SCRUM_CLOUD_RUNNER_ENV")
+            self.assertFalse(self.serve.offload_tick_bg([("mm", "r", "root", [])]))
+
+    def test_watchdog_returns_while_offload_start_hangs(self):
+        """A Managed Agents start that hangs holds only the offload thread: watchdog_tick returns while it still waits."""
+        release, started = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(self.join)
+        real = self.client.start
+
+        def slow_start(prompt, on_session=None):
+            started.set()
+            release.wait(60)
+            return real(prompt, on_session)
+
+        self.client.start = slow_start
+        self.project()
+        popen = subprocess.Popen
+
+        def no_session(argv, **kw):  # git runs; a claude session never starts
+            if "-p" in argv:
+                raise AssertionError(f"no claude session: {argv}")
+            return popen(argv, **kw)
+        with mock.patch.object(self.serve, "cloud_tick"), mock.patch.object(self.serve, "prune_worktrees"), \
+                mock.patch.object(self.serve, "shop_tick_bg"), mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                mock.patch.object(self.board.subprocess, "Popen", side_effect=no_session), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            self.assertTrue(started.wait(30), "the offload pass reached its start")
+            self.assertFalse(release.is_set())  # watchdog_tick returned with the start still hanging
+            self.assertTrue(any(t.is_alive() for t in self.serve.OFFLOAD_TICK_THREADS))
+            release.set()
+            self.join()
+        self.assert_offloaded()
+
+
+if __name__ == "__main__":
+    unittest.main()
