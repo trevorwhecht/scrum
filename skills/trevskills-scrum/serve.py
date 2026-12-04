@@ -2824,6 +2824,24 @@ def main_ff_tick(project, repo, root, jobs) -> bool:
     return spawned
 
 
+PORT_SWEPT: dict[str, str] = {}  # project -> default branch head port_sweep_tick last swept
+
+
+def port_sweep_tick(project, repo, root) -> list[str]:
+    """board.port_sweep for one project (job 1851): files the Merge port item in its `- Port to:` project's backlog for
+    each merged PR no Port line covers. Skipped while the default branch head equals the one last swept (PORT_SWEPT),
+    for a no-git project and on a shop or cloud worker (its backlogs never sync home). Logs a "Port sweep" run when it
+    filed something. Returns the texts filed."""
+    if board.no_git(root) or board.on_worker():
+        return []
+    head, filed = board.port_sweep(repo, last_head=PORT_SWEPT.get(project), estimate=True)
+    if head:
+        PORT_SWEPT[project] = head
+    if filed:
+        board.log_process("Port sweep", "filed", repo=str(repo), items=len(filed))
+    return filed
+
+
 def resume_held(project, root, job, jobs, now):
     """auto_resume for a limit-held job: wait for reset + 120 s and a free slot, then resume it in its stage; at AUTO_RESUME_MAX
     tries it is parked for Trevor (park_spent). Before the reset it resumes at once when board.pick_account offers an
@@ -5516,7 +5534,7 @@ def timed_step(name, fn, *args, clock=None, **kw):
 
 
 TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_busy", "hand_queue_tick", "play_queue_tick", "auto_resume",
-               "main_ff_tick", "terminal_batch_tick", "e2e_full_tick", "ui_sweep_tick", "idle_claim", "sweep_parents",
+               "main_ff_tick", "port_sweep_tick", "terminal_batch_tick", "e2e_full_tick", "ui_sweep_tick", "idle_claim", "sweep_parents",
                "cloud_tick", "project_notes_tick", "shop_tick", "prune_worktrees", "prod_errors_tick", "digest_retry_tick",
                "actions_alert", "idle_cleanup", "stop_leftovers", "report_hogs", "auto_continue_tick", "window_tick",
                "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick")  # watchdog_tick steps timed_step names when slow
@@ -5564,7 +5582,8 @@ def watchdog_tick():
        Plays (play_queue_tick) and auto-resume stalled or limit-held jobs (auto_resume), sharing one session budget
        from resume_budget() (RESUME_ROOM: board.ram_room(), 0 while a solo run holds the Mac, job 1361); a board.machine_ok refusal ends the pass for every project (a free-disk
        refusal first runs reclaim_disk on that project and checks again). Then resume
-       BigBoy parents waiting on the main checkout's fast-forward (main_ff_tick). Then start a due full E2E run on the main checkout (e2e_full_tick),
+       BigBoy parents waiting on the main checkout's fast-forward (main_ff_tick), then, in its own guard, file missing port
+       items for a `- Port to:` project (port_sweep_tick). Then start a due full E2E run on the main checkout (e2e_full_tick),
        then, in its own guard, a due UI sweep there (ui_sweep_tick).
        Each parked Terminal batch gets its lilguy window opened once (terminal_batch_tick). After every project's
        resumes, in each project where none of the three started anything, idle_claim starts one long-held job.
@@ -5597,7 +5616,7 @@ def watchdog_tick():
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
     its own guard; Trevor 2026-11-20). A no-git project (board.no_git, job 1362) runs every pass, and each git or gh
-    pass returns early for it (main_ff_tick, e2e_full_tick, ui_sweep_tick, reclaim_disk, cloud_tick, actions_alert)."""
+    pass returns early for it (main_ff_tick, port_sweep_tick, e2e_full_tick, ui_sweep_tick, reclaim_disk, cloud_tick, actions_alert)."""
     global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, MACHINE_WHY, CLAIM_OFF_BY
     CLAIM_OFF_BY = []
     with SHOP_SENT_LOCK:  # job 1794: before this tick's first board read, so it then holds each job a pass takes after it
@@ -5689,6 +5708,10 @@ def watchdog_tick():
                     idle.append((project, root, jobs))
                 busy[project] = resumed or busy[project]
                 pending = pending or resumed
+                try:  # its own guard: a port sweep failure never skips the passes below
+                    port_sweep_tick(project, repo, root)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: port sweep: {e}", file=sys.stderr, flush=True)
                 try:  # its own guard: a batch-window failure must not skip auto-play candidates or e2e
                     terminal_batch_tick(project, root, jobs)
                 except (Exception, SystemExit) as e:

@@ -55,6 +55,9 @@
   board.py rank-backlog [--all]    Jev rates each open backlog item with no {p:N} marker, or every open item with --all
                                    (jev-gate.py rank, plus critical for an agent "Critical:" item, logged to jev.log), writes
                                    the source-capped {p:N} where it changed, print {"rated","unrated","skipped"}
+  board.py port-sweep [--dry-run]  for each project whose project.md has `- Port to: <dir>` and `- Port since: <sha>`,
+                                   file the Merge port item in <dir>'s backlog for every merged PR after since that no
+                                   Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
   board.py manual-add "<item>"...  append "- [ ] <item>" lines to manual-checks.md (human-only checks; open duplicates
                                    and empty items are skipped), print the added texts as JSON
   board.py backlog-spec <id>       ingest jobs/<id>/followups/*.md: add or match backlog items, store each spec in
@@ -1546,6 +1549,107 @@ def features_to(root):
     return (m[1], m[2]) if m else None
 
 
+PORT_TO_RE = re.compile(r"^- Port to:[ \t]*(\S[^\n]*?)[ \t]*$", re.M)
+PORT_SINCE_RE = re.compile(r"^- Port since:[ \t]*([0-9a-f]{7,40})\b", re.M | re.I)
+PORT_NEEDS = {"billmeez": "s37g"}  # target folder -> the {needs #id} its port items wait on
+
+
+def default_head(repo):
+    """(ref, sha) of repo's default branch from local refs only: origin/HEAD's target, else origin/main, else HEAD.
+    Raises ValueError when none resolves."""
+    try:
+        refs = [_git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").decode().strip()]
+    except (ValueError, OSError, subprocess.SubprocessError):
+        refs = []
+    for ref in [*refs, "origin/main", "HEAD"]:
+        try:
+            return ref, _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").decode().strip()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+    raise ValueError(f"no default branch in {repo}")
+
+
+def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
+    """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
+    without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
+    its head equals last_head) and, for each subject ending `(#n)`, files the Merge port item in <dir>/scrum/backlog.md
+    through cmd_backlog_add unless covered: an open or done backlog line holding `Port` and the job's number (the
+    board.json job whose pr ends /pull/n) as a whole word or `#n` as a whole token, or a commit on <dir>'s default
+    branch naming the 9 character short sha (a target with no git: backlog lines only). A merge with no job is keyed
+    `PR #n`; a subject with no `(#n)` is no merge and is skipped. dry_run writes nothing; estimate spawns backlog-add's
+    estimate for each item filed. Local git and files only, no gh. Returns the item texts filed (dry_run: those it
+    would file), without PORT_NEEDS' {needs} marker."""
+    repo = Path(repo)
+    try:
+        text = (repo / "scrum" / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, []
+    to, since = PORT_TO_RE.search(text), PORT_SINCE_RE.search(text)
+    if not to or not since:
+        return None, []
+    target = Path(to[1])
+    _ref, head = default_head(repo)
+    if head == last_head:
+        return head, []
+    if not (target / "scrum").is_dir():
+        raise SystemExit(f"Port to {target} has no scrum/ folder")
+    log = _git(repo, "log", "--first-parent", "--format=%H%x00%s", f"{since[1]}..{head}", "--").decode(errors="replace")
+    try:
+        by_pr = {m[1]: j["id"].split("-", 1)[0] for j in read_board(repo / "scrum").get("jobs") or []
+                 if (m := re.search(r"/pull/(\d+)/?$", str(j.get("pr") or "")))}
+    except (OSError, ValueError, KeyError, AttributeError, SystemExit):
+        by_pr = {}
+    lines = [i["text"] for i in read_backlog(target / "scrum")[1] if "Port" in i["text"]]
+    todo = []
+    for row in reversed(log.splitlines()):  # oldest first
+        sha, _, subject = row.partition("\x00")
+        if not (m := PR_SUBJECT_RE.search(subject)):
+            continue
+        n, job = m[1], by_pr.get(m[1])
+        if any((job and re.search(rf"\b{re.escape(job)}\b", t)) or re.search(rf"(?<![\w#])#{n}(?!\w)", t) for t in lines):
+            continue
+        title = subject[:m.start()].strip().replace("'", "")
+        key = f"job {job}" if job else f"PR #{n}"
+        item = (f"Port {repo.name} {key} ({title}, PR #{n}): cherry-pick squash commit {sha} from {repo.name} main onto "
+                f"main; keep this repo's side where it deleted or moved a file and name the commit in the PR body.")
+        todo.append((sha, item))
+    if todo:
+        greps = [f"--grep={sha[:9]}" for sha, _ in todo]
+        try:
+            named = _git(target, "log", "--format=%B", "-F", *greps, default_head(target)[0], "--").decode(errors="replace")
+        except (ValueError, OSError, subprocess.SubprocessError):
+            named = ""  # a target with no git (or no commits): its backlog lines alone decide
+        todo = [(sha, item) for sha, item in todo if sha[:9] not in named]
+    if dry_run:
+        return head, [item for _, item in todo]
+    needs = f" {{needs #{PORT_NEEDS[target.name]}}}" if target.name in PORT_NEEDS else ""
+    # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
+    filed = [item for _, item in todo if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)]
+    if estimate:
+        spawn_estimates(target / "scrum", filed)
+    return head, filed
+
+
+def cmd_port_sweep(dry_run=False, estimate=False):
+    """port_sweep for every project in projects(); prints one line per item filed (dry_run: would file) and returns
+    the texts. A project whose sweep fails prints the reason to stderr and the others still run."""
+    out = []
+    for name, repo in projects().items():
+        try:
+            _head, texts = port_sweep(repo, dry_run=dry_run, estimate=estimate)
+            md = repo / "scrum" / "project.md"
+            if _head is None and md.is_file() and PORT_TO_RE.search(md.read_text(errors="replace")):
+                print(f"port-sweep: {name}: has `- Port to:` but no `- Port since: <sha>` line; nothing swept",
+                      file=sys.stderr)
+        except (OSError, ValueError, subprocess.SubprocessError, SystemExit) as e:
+            print(f"port-sweep: {name}: {e}", file=sys.stderr)
+            continue
+        for t in texts:
+            print(f"{'would file' if dry_run else 'filed'}: {t}")
+        out += texts
+    return out
+
+
 def jev_rank_kind(root, text):
     """The kind jev-gate.py rank gives backlog text (`feature`, `bug`, ...), logged to jev.log; None on `none` or any error.
     A network call: never under the board lock."""
@@ -1943,6 +2047,7 @@ PROCESSES = (
     ("Full E2E on main", ("e2e_full_tick", "e2e_full_run", "hot_stop_tick"), ("e2e-full.json", "e2e-full.log", "e2e-full-rerun.log")),
     ("UI sweep", ("ui_sweep_tick", "cmd_ui_sweep_record", "hot_stop_tick"), ("ui-sweep.json", "ui-sweep/*/review.md")),
     ("Prod error sweep", ("prod_errors_tick",), ("prod-errors.json",)),
+    ("Port sweep", ("port_sweep_tick", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert",), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
@@ -10316,6 +10421,7 @@ def main(argv=None):
     ba.add_argument("--project", metavar="FOLDER", help="with --job: the repo folder whose backlog files it at home")
     ba.add_argument("items", nargs="+")
     sub.add_parser("manual-add").add_argument("items", nargs="+")
+    sub.add_parser("port-sweep").add_argument("--dry-run", action="store_true")
     sub.add_parser("rank-backlog").add_argument("--all", action="store_true", dest="all_items")
     sub.add_parser("roadmap-show")
     rl = sub.add_parser("roadmap-link")
@@ -10596,6 +10702,11 @@ def main(argv=None):
     elif a.cmd == "spawn":
         proc, log = spawn(a.dir, a.id, a.action, a.prompt, model=a.model, caller=caller_claude_pid(), hot_hold=False)
         print(json.dumps({"log": log, "pid": proc.pid}))
+    elif a.cmd == "port-sweep":
+        if on_worker() and not a.dry_run:
+            raise SystemExit("port-sweep files into other projects' backlogs, which a shop or cloud worker never syncs "
+                             "home; nothing filed")
+        cmd_port_sweep(a.dry_run, estimate=True)
     elif a.cmd == "backlog-spec":
         out = cmd_backlog_spec(a.dir, a.id)
         print(json.dumps(out))
