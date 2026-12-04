@@ -49,7 +49,7 @@ If the job's `lane` is `fast`, see **Fast lane** instead of this section.
      Run follow-up mode: pre-write a spec for each Follow-ups bullet in decision.md.
      ```
    - Wait for it, then run `B backlog-spec $ID`; when it succeeds, run `B rank-backlog` once. Name any `skipped` files or `rank-backlog` failure in the final report only; neither stops the job.
-   - **Fallback:** if the spec writer fails, leaves no `$F/jobs/$ID/followups/*.md`, or `B backlog-spec $ID` exits non-zero, skip each bullet the repository shows is already done (name it in the final report), run the **Dupe check** and **Rank** (3c, `jev-gate.py dupe`) on each other bullet, then `B backlog-add "<item> (from $ID)" ...`, one argument per bullet.
+   - **Fallback:** if the spec writer fails, leaves no `$F/jobs/$ID/followups/*.md`, or `B backlog-spec $ID` exits non-zero, skip each bullet the repository shows is already done or an in-flight `→ <job>` line in `$F/backlog.md` covers (name it in the final report), run the **Dupe check** and **Rank** (3c, `jev-gate.py dupe`) on each other bullet, then `B backlog-add "<item> (from $ID)" ...`, one argument per bullet.
 
    This step never blocks or sets needs-human; go on to step 4.
 4. Route:
