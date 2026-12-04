@@ -31,14 +31,15 @@ URL = "https://platform.claude.com/sessions/sesn_1"
 
 class FakeClient:
     def __init__(self, fail=None):
-        self.prompts, self.fail, self.envs = [], fail, []
+        self.prompts, self.fail, self.envs, self.starts = [], fail, [], []
 
     def __call__(self, env):  # stands in for the HttpClient class
         self.envs.append(env)
         return self
 
-    def start(self, prompt, on_session=None):
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
         self.prompts.append(prompt)
+        self.starts.append({"resources": resources, "budget_cents": budget_cents})
         if self.fail:
             raise self.fail
         info = {"id": f"sesn_{len(self.prompts)}", "url": URL}
@@ -155,11 +156,11 @@ class OffloadTriggerTest(OffloadBase):
             self.tick("swap")
             self.assert_offloaded("swap")
 
-    def test_machine_room_does_not_offload(self):
+    def test_machine_room_offloads_too(self):  # job 1917 flipped test_machine_room_does_not_offload: a worker now
         self.project()
-        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
             self.tick()
-        self.assert_nothing()
+        self.assert_offloaded()
 
     def test_cooldown_never_offloads(self):
         self.project()
@@ -370,8 +371,10 @@ class OffloadFailTest(OffloadBase):
         self.assertEqual((line["process"], line["result"], line["job"], line["credit"], line["repo"]),
                          ("Cloud jobs", "offload", job["id"], "api", os.path.realpath(self.projects["mm"])))
         prompt, = self.client.prompts
-        self.assertTrue(prompt.endswith(f"/trevskills-scrum cloud-job {job['id']} "
-                                        + (self.projects["mm"] / "scrum" / "jobs" / job["id"] / "feature.md").read_text()))
+        self.assertIn("/workspace/scrum-tooling/skills/trevskills-scrum/lanes/cloud.md", prompt)  # job 1917's API prompt
+        self.assertIn(f"API job deltas for job {job['id']}, from /workspace/mm.", prompt)
+        self.assertTrue(prompt.endswith(
+            "\n\n" + (self.projects["mm"] / "scrum" / "jobs" / job["id"] / "feature.md").read_text()))
         for value in (KEY, GH):
             self.assertNotIn(value, prompt)
 
@@ -430,10 +433,10 @@ class OffloadThreadTest(OffloadBase):
         self.addCleanup(self.join)
         real = self.client.start
 
-        def slow_start(prompt, on_session=None):
+        def slow_start(prompt, on_session=None, **kw):
             started.set()
             release.wait(60)
-            return real(prompt, on_session)
+            return real(prompt, on_session, **kw)
 
         self.client.start = slow_start
         self.project()
@@ -454,6 +457,157 @@ class OffloadThreadTest(OffloadBase):
             release.set()
             self.join()
         self.assert_offloaded()
+
+
+class OffloadWorkerTest(OffloadBase):
+    """Job 1917: with room on this Mac (machine_ok passes, CPU not hot) the API runner still takes work, as a worker,
+    but only on the api route with cloud-runner.env complete and proven."""
+
+    def tick_room(self, name="mm"):
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
+            return self.tick(name)
+
+    def test_machine_room_offloads_on_api_route(self):
+        self.api_credit(30)
+        self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
+                                               "apiSession": "sesn_9", "apiCap": 4.25}])
+        root = self.project()
+        spec = self.board.spec_path(root, "Fix the widget")
+        spec.write_text("# Spec\nLane: standard\n\n## Likely files\n- `src/f0.py`\n")
+        self.tick_room()
+        job = self.assert_offloaded()
+        start, = self.client.starts
+        self.assertEqual(start["budget_cents"], 1575)  # min($20 standard cap, $30 - $4.25 held - $10 floor)
+        self.assertEqual(job["apiCap"], 15.75)
+        self.assertEqual([(r["url"], r["authorization_token"], r["mount_path"]) for r in start["resources"]],
+                         [("https://github.com/trevorwhecht/scrum", GH, "/workspace/scrum-tooling"),
+                          ("https://github.com/trevorwhecht/mm", GH, "/workspace/mm")])
+        self.assertEqual([(l["result"], l["credit"]) for l in self.logs()], [("offload", "api")])
+        self.assertNotIn(GH, json.dumps(self.jobs()) + self.client.prompts[0])
+
+        self.api_credit(60)
+        self.project("fast", items=("Fix the gadget",))
+        self.board.spec_path(self.projects["fast"] / "scrum", "Fix the gadget").write_text(
+            "# Spec\nLane: fast\n\n## Likely files\n- `src/g.py`\n")
+        self.tick_room("fast")
+        self.assertEqual(self.assert_offloaded("fast")["apiCap"], 8)  # the fast cap: $60 - $20 held - $10 leaves $30
+        self.assertEqual(self.client.starts[1]["budget_cents"], 800)
+
+    def test_machine_room_never_uses_cloud_credit(self):
+        self.api_credit(12)  # under the $10 floor plus the $3 smallest cap
+        self.cloud_credit()
+        self.project()
+        with mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no claude --cloud from room")):
+            self.tick_room()
+            self.assert_nothing()
+            self.api_credit(150, expires="2020-01-01T00:00:00Z")  # expired
+            self.tick_room()
+            self.assert_nothing()
+        self.assertEqual(self.logs(), [])
+
+    def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
+        self.project()
+        for n, text in enumerate((None, ENV_TEXT.replace("PROVEN=1\n", ""), ENV_TEXT.replace(f"GH_TOKEN={GH}\n", ""))):
+            with self.subTest(env=("missing", "unproven", "no GH_TOKEN")[n]):
+                if text is None:
+                    self.envfile.unlink()
+                else:
+                    self.envfile.write_text(text)
+                self.tick_room()
+                self.assert_nothing()
+        self.assertEqual(self.client.envs, [])
+        self.envfile.unlink()
+        self.tick()  # the RAM gate holds: an overload claim still asks for the setup
+        job, = self.jobs()
+        self.assertEqual((job["stage"], job["stopTitle"]), ("needs-human", "CLOUD_SETUP"))
+
+    def test_machine_room_keeps_every_other_hold(self):
+        self.project()
+        with mock.patch.object(self.board, "machine_ok", return_value="free disk 1.0 GB (< 20 GB)"):
+            self.tick_room()
+        (self.base / "cooldown").write_text("")
+        self.tick_room()
+        (self.base / "cooldown").unlink()
+        self.project("other", items=(), jobs=[{"id": f"10{i}-c", "stage": "cloud"} for i in range(4)])
+        self.tick_room()
+        self.assert_nothing()
+
+
+class ApiEndedTest(OffloadBase):
+    """Job 1917: an API job whose session ended (apiCost set) with no scrum-artifacts/<id> branch is brought home by
+    cloud_tick: its pushed scrum/<id> as a spec stall, else aborted with API_ENDED."""
+
+    def setUp(self):
+        super().setUp()
+        for d in (self.serve.CLOUD_LAST, self.serve.SHOP_PROBE_LAST):
+            d.clear()
+            self.addCleanup(d.clear)
+        self.pushed, self.branches, self.pulls = set(), set(), []
+        for p in (mock.patch.object(self.board, "artifacts_pushed", side_effect=lambda repo, i: i in self.pushed),
+                  mock.patch.object(self.board, "branch_pushed", side_effect=lambda repo, i: i in self.branches),
+                  mock.patch.object(self.board, "gh_api", side_effect=self.gh),
+                  mock.patch.object(self.board, "cloud_worktree",
+                                    side_effect=lambda repo, i, ref=None: f"/wt/scrum-{i}"),
+                  mock.patch.object(self.serve, "spawn", side_effect=AssertionError("no cloud-home session"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def gh(self, repo, endpoint, *flags):
+        if endpoint == self.board.CLOUD_PULLS:
+            return list(self.pulls)
+        raise AssertionError(f"unexpected gh api {endpoint} {flags}")
+
+    def api_jobs(self, *jobs, items=("Fix the widget",)):
+        """Board jobs (each claimed from one backlog line) with an API session."""
+        root = self.project(items=())
+        (root / "backlog.md").write_text("# Backlog\n" + "".join(
+            f"- [x] {t} → {j['id']}\n" for t, j in zip(items, jobs)))
+        for t, j in zip(items, jobs):  # start_api wrote feature.md
+            (root / "jobs" / j["id"]).mkdir()
+            (root / "jobs" / j["id"] / "feature.md").write_text(t + "\n")
+        (root / "board.json").write_text(json.dumps({"jobs": [
+            {"reason": None, "stage": "cloud", "runner": "api", "apiSession": f"sesn_{n}", "apiCap": 8,
+             "title": t, "cloud": URL, **j} for n, (t, j) in enumerate(zip(items, jobs))]}))
+        return root
+
+    def cloud_tick(self, root):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.cloud_tick("mm", root, self.board.read_board(root)["jobs"], now=time.time())
+        return err.getvalue()
+
+    def test_ended_without_result_requeues(self):
+        root = self.api_jobs({"id": "101-a", "apiCost": 3.5}, {"id": "102-b", "apiCost": 1.0, "parent": "100-p"},
+                             items=("Fix the widget", "Fix the gadget"))
+        self.cloud_tick(root)
+        a, b = self.jobs()
+        self.assertEqual((a["stage"], a["reason"]), ("aborted", "requeue: API session ended without a result"))
+        self.assertEqual((b["stage"], b["reason"]), ("aborted", "requeue: API session ended without a result"))
+        backlog = self.backlog()
+        self.assertIn("- [ ] Fix the widget\n", backlog)  # requeued
+        self.assertNotIn("- [ ] Fix the gadget", backlog)  # a BigBoy child is not
+
+    def test_ended_with_branch_comes_home(self):
+        root = self.api_jobs({"id": "101-a", "apiCost": 3.5})
+        self.branches.add("101-a")
+        self.cloud_tick(root)
+        job, = self.jobs()
+        self.assertEqual((job["stage"], job.get("stalled"), job["worktree"], job["branch"]),
+                         ("spec", True, "/wt/scrum-101-a", "scrum/101-a"))
+        self.assertNotIn("- [ ] Fix the widget", self.backlog())
+
+    def test_running_api_job_left_alone(self):
+        root = self.api_jobs({"id": "101-a"}, {"id": "102-b", "apiCost": 2.0}, items=("Fix the widget", "Fix the gadget"))
+        self.branches.update({"101-a", "102-b"})
+        self.pushed.add("102-b")  # ended with a result: the sync's PR step takes it, not the ended path
+        real = self.board.cmd_cloud_sync
+        seen = []
+        with mock.patch.object(self.board, "cmd_cloud_sync",
+                               side_effect=lambda r, ended=(): seen.append(sorted(ended)) or real(r, ended)), \
+                mock.patch.object(self.board, "_api_prs", return_value=False):
+            self.cloud_tick(root)
+        self.assertEqual(seen, [[]])
+        self.assertEqual([j["stage"] for j in self.jobs()], ["cloud", "cloud"])
 
 
 if __name__ == "__main__":

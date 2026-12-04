@@ -3196,7 +3196,12 @@ def cloud_tick(project, root, jobs, now=None):
     another project's backlog; job 1844), aborted with that reason and no requeue; once either abort took effect, shop_pr_close closes the job's open unlabelled PR, so the rerun opens no duplicate.
     A `moved to <folder> backlog` abort also gets board.cloud_pending_mark (job 1504), so a later tick that finds its
     scrum-artifacts/<id> branch spawns cloud-home, which files the move's followups/add-<n>.md at home.
-    A no-git project (board.no_git, job 1362) is skipped: none of its jobs goes to the cloud or the shop."""
+    A no-git project (board.no_git, job 1362) is skipped: none of its jobs goes to the cloud or the shop.
+    On the same probe cadence, a stage-cloud API job (runner api, no shop key, job 1917) whose session ended (apiCost
+    set by cloud_runner.settle) and that pushed no scrum-artifacts/<id> branch also goes to the sync as ended, at once,
+    so its pushed scrum/<id> comes home as a spec stall; one still in stage cloud after a sync with no error is aborted
+    with API_ENDED (requeued unless a BigBoy child). An API job without apiCost is never ended; one with its artifacts
+    branch is the sync's own (board._api_prs opens its PR)."""
     if board.cooling_down() or board.no_git(root):
         return
     now = time.time() if now is None else now
@@ -3205,24 +3210,34 @@ def cloud_tick(project, root, jobs, now=None):
     due = now - CLOUD_LAST.get(project, 0) >= CLOUD_EVERY
     probe = due or now - SHOP_PROBE_LAST.get(project, 0) >= SHOP_ENDED_EVERY
     try:
-        ended = {}
+        ended, api_gone = {}, []
         if probe:
             ended = {j["id"]: shop.ended(Path(root).parent.name, j["id"], int(j["shop"]),
                                          alias=j.get("worker") or shop.ALIAS)
                      for j in jobs if j.get("stage") == "cloud" and j.get("shop")}  # read before the sync, so a PR wins
+            api_gone = [j["id"] for j in jobs if j.get("stage") == "cloud" and j.get("runner") == "api"
+                        and not j.get("shop") and "apiCost" in j
+                        and not board.artifacts_pushed(Path(root).parent, j["id"])]
             SHOP_PROBE_LAST[project] = now
-        if not due and all(t is None for t in ended.values()):  # an ended shop session syncs at once, freeing its slot
+        if not due and not api_gone and all(t is None for t in ended.values()):  # an ended session syncs at once
             return
         CLOUD_LAST[project] = now
-        gone = [job_id for job_id, tail in ended.items() if isinstance(tail, str)]
+        gone = [job_id for job_id, tail in ended.items() if isinstance(tail, str)] + api_gone
         out = board.cmd_cloud_sync(root, ended=gone) if gone else board.cmd_cloud_sync(root)
         for m in out.get("moved") or []:
             board.log_process("Cloud jobs", m.get("state"), repo=str(Path(root).parent), job=m.get("id"), pr=m.get("pr"))
         if out.get("error"):
             board.log_process("Cloud jobs", "error", repo=str(Path(root).parent), error=out["error"])
             print(f"cloud-sync: {project}: {out['error']}", file=sys.stderr, flush=True)
-        elif ended:
+        elif ended or api_gone:
             live = {j["id"]: j for j in board.read_board(root)["jobs"]}
+            for job_id in api_gone:
+                if (live.get(job_id) or {}).get("stage") != "cloud":  # its branch came home, or it moved meanwhile
+                    continue
+                try:  # re-checks stage cloud under the lock
+                    board._cloud_abort(root, job_id, live[job_id].get("pr"), True, API_ENDED)
+                except SystemExit as e:
+                    print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
             for job_id, tail in ended.items():
                 job = live.get(job_id) or {}
                 if not isinstance(tail, str) or not job:  # a job gone from the board names no account
@@ -3279,15 +3294,19 @@ def offload_tick(project, repo, root, jobs, now=None):
     cloud-runner.env holds every key, cloud_runner.settle writes ended sessions' costs to api-credit.json's spent_usd.
     Then it claims and offloads at most one backlog item, only when all hold: an `- Auto continue:` line, no
     cool-down, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
-    the last cloud_runner.RETRY_EVERY s, claimable(root), and the machine guard holding new work on RAM or CPU
-    (held_gate of machine_ok(claim=True) in OFFLOAD_GATES, or machine_ok passing while cpu_hot): a disk, session-cap
-    or soft cool-down refusal never offloads. It also waits while any board has a needs-human CLOUD_SETUP stop or
-    cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop key. cloud_runner.pick_route picks the credit (api, then
-    cloud, else wait); a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line
-    per distinct reason. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
+    the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
+    RAM or CPU (its held_gate in OFFLOAD_GATES): a disk, session-cap or soft cool-down refusal never offloads. A RAM or
+    CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
+    a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
+    complete and proven and pick_route giving api, else it returns with nothing claimed, asked or logged. It also waits
+    while any board has a needs-human CLOUD_SETUP stop or cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop
+    key. cloud_runner.pick_route picks the credit (api, then cloud, else wait) after cloud_runner.held_usd of every
+    board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
+    reason. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
     proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
     cloud-runner.env incomplete or unproven, the claimed job becomes a CLOUD_SETUP stop naming the missing keys.
-    Otherwise cloud_runner.start_api (a Managed Agents session) or start_cloud (`claude --cloud` on main's account)
+    Otherwise cloud_runner.start_api (a Managed Agents session mounting the scrum and project repos with GH_TOKEN, its
+    budget cloud_runner.session_cap of the job's spec.md, the credit left and the held dollars) or start_cloud (`claude --cloud` on main's account)
     starts it and an `offload` line is logged; a failed start of a job still in stage spec drops its feature.md (so
     the claimed line reopens in place with its spec), aborts it with a requeue reason (cloud-runner.env values
     redacted) and holds the project for RETRY_EVERY; an error once the job reached stage cloud only prints and holds.
@@ -3307,15 +3326,21 @@ def offload_tick(project, repo, root, jobs, now=None):
             or now < OFFLOAD_RETRY_AT.get(project, 0) or not claimable(root):
         return
     why = board.machine_ok(root, claim=True)
-    if (held_gate(why) not in OFFLOAD_GATES) if why else not cpu_hot():
+    if why and held_gate(why) not in OFFLOAD_GATES:
         return
+    worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)
+    if worker and missing:
+        return  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
     boards = offload_boards()
     if any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP" for js in boards for j in js):
         return  # the api credit waits on Trevor: the cloud credit never goes ahead of it
     if sum(j.get("stage") == "cloud" and not j.get("shop") for js in boards for j in js) >= cloud_runner.MAX_IN_FLIGHT:
         return
-    in_flight = sum(bool(j.get("apiSession")) and "apiCost" not in j for js in boards for j in js)
-    route, reason = cloud_runner.pick_route(credit_status(), datetime.now(timezone.utc), in_flight)
+    held = cloud_runner.held_usd(boards)
+    credits = credit_status()
+    route, reason = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held)
+    if worker and route != "api":
+        return  # a worker spends only the API credit, and logs no skip: this Mac takes the work itself
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
     if route is None:
@@ -3356,7 +3381,11 @@ def offload_tick(project, repo, root, jobs, now=None):
                 url = ""
             if not (slug := cloud_runner.repo_slug(url)):
                 raise RuntimeError("origin is not a GitHub repo")
-            cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug)
+            spec = root / "jobs" / job_id / "spec.md"  # take_spec moved the item's pre-written spec here
+            cap = cloud_runner.session_cap(spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else "",
+                                           credits["api"]["left"], held)
+            cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug, token=env["GH_TOKEN"],
+                                   cap_usd=cap)
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:
             raise RuntimeError("no Cloud environment line in project.md")
@@ -3432,6 +3461,7 @@ SHOP_WHY = {}
 # never around a shop_worker reading, whose ssh probes can wait (job 1801)
 SHOP_WORKER_LOCK = threading.Lock()
 SHOP_ENDED = "requeue: shop session ended without a PR"
+API_ENDED = "requeue: API session ended without a result"  # cloud_tick: an API session ended with no artifacts or branch
 SHOP_UNREADY_S = 3600  # shop_unready_tick: a worker not ready this long texts once (job 1618)
 SHOP_UNREADY_REPEAT_S = 24 * 3600  # shop_unready_tick: still down this long after the last text: text once more (job 1694)
 def shop_unready_part(r: dict) -> str:
