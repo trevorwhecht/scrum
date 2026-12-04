@@ -37,11 +37,14 @@ class FakeClient:
         self.envs.append(env)
         return self
 
-    def start(self, prompt):
+    def start(self, prompt, on_session=None):
         self.prompts.append(prompt)
         if self.fail:
             raise self.fail
-        return {"id": f"sesn_{len(self.prompts)}", "url": URL}
+        info = {"id": f"sesn_{len(self.prompts)}", "url": URL}
+        if on_session:
+            on_session(info)
+        return info
 
     def session(self, session_id):
         return {"ended": False}
@@ -427,10 +430,10 @@ class OffloadThreadTest(OffloadBase):
         self.addCleanup(self.join)
         real = self.client.start
 
-        def slow_start(prompt):
+        def slow_start(prompt, on_session=None):
             started.set()
             release.wait(60)
-            return real(prompt)
+            return real(prompt, on_session)
 
         self.client.start = slow_start
         self.project()
