@@ -6409,10 +6409,24 @@ class BoardTest(unittest.TestCase):
         job = {"updatedAt": datetime.fromtimestamp(t0 + 39600, timezone.utc).isoformat()}
         ask = [(t0, t0 + 420)]  # the parked question, picked by terminal_batch_tick 7m later
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
-        self.assertEqual((cells[3], cells[4], cells[7]), ("10h10m", "unnamed 10h10m", "7m"))  # no file: today's cells
+        self.assertEqual((cells[3], cells[4], cells[7]), ("10h10m", "unnamed 10h03m", "7m"))  # no file: the 7m answered ask is Human wait, not unnamed
         (self.root / "jobs/j/terminal-opens.txt").write_text(f"{t0 + 600}\n{t0 + 1200}\n")  # a second open before the same run log counts once
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
-        self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 10m", "10h07m"))
+        self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 3m", "10h07m"))  # the 7m ask inside the 10m Queue is Human wait
+
+    def test_timing_answered_ask_in_queue_is_not_unnamed(self):
+        # Job 1873: a job parked on an answered ask (job 2594: Queue 4h39m, Human wait 4h36m) shows only the rest as unnamed.
+        t0 = 1_700_000_000
+        p = self.write("j/feature.md", "x\n")
+        os.utime(p, (t0, t0))
+        runs = self.root / "runs"
+        runs.mkdir()
+        (runs / (datetime.fromtimestamp(t0 + 16740, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        job = {"updatedAt": datetime.fromtimestamp(t0 + 18000, timezone.utc).isoformat()}
+        ask = [(t0 + 60, t0 + 16620)]  # 4h36m
+        cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
+        self.assertEqual((cells[3], cells[4], cells[7]), ("4h39m", "unnamed 3m", "4h36m"))
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][4], "unnamed 4h39m")
 
     def test_timing_terminal_wait_is_not_after_depends_on_queue(self):
         # Queue 0-60m, blocker done at 30m, Terminal window open 20m-60m: the 20m left of Queue all lies before the blocker.
