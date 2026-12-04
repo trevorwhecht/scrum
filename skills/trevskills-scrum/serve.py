@@ -6326,7 +6326,8 @@ def memory_holders() -> list[dict]:
     """The top 3 {"name", "gb"} memory groups, largest first, from one `top -l 1 -stats pid,mem,command` (MEM counts
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
     characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
-    interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex),
+    interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
+    process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837). top missing, failing,
     timing out or printing no row gives []."""
@@ -6337,16 +6338,31 @@ def memory_holders() -> list[dict]:
     rows = [m for line in (out.stdout.splitlines() if out.returncode == 0 else []) if (m := TOP_MEM_RE.match(line))]
     if not rows:
         return []
-    cmds = {pid: cmd for pid, _, _, cmd in process_scan()}
+    scan = process_scan()
+    cmds = {pid: cmd for pid, _, _, cmd in scan}
+    ppids = {pid: ppid for pid, ppid, _, _ in scan}
+
+    def scrum_session(cmd: str) -> bool:
+        return (board._is_claude(cmd) and ("-p" in cmd.split() or "--print" in cmd.split())) or is_codex(cmd)
+
+    def under_session(pid: int) -> bool:
+        seen = set()
+        while pid in ppids and pid not in seen:  # a scrum session's own jest, tsc and next children (job 1882)
+            seen.add(pid)
+            pid = ppids[pid]
+            if scrum_session(cmds.get(pid, "")):
+                return True
+        return False
+
     groups: dict[str, float] = {}
     others: dict[str, float] = {}
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
-        words = cmd.split()
         name = ("Chrome" if "Google Chrome" in cmd
-                else ("scrum sessions" if "-p" in words or "--print" in words else "claude chats") if board._is_claude(cmd)
-                else "scrum sessions" if is_codex(cmd)
-                else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS) else "other")
+                else "scrum sessions" if scrum_session(cmd)
+                else "claude chats" if board._is_claude(cmd)
+                else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
+                else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
         if name == "other":
             prog = hog_name(cmd) or "?"
