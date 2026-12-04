@@ -98,6 +98,7 @@ class OpsDataLane(unittest.TestCase):
         for p in ("names an `npm run <script>:prod` key", "append `Run: npm run <script>:prod [-- <args>]` to feature.md"):
             self.assertIn(p, s, p)
         self.assertIn("serve.py\" --data-run $ID", step(3))
+        self.assertIn("a second start while one is going runs nothing", step(3))
 
 
 if __name__ == "__main__":
