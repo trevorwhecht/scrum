@@ -14667,6 +14667,18 @@ class IdleCleanupTest(unittest.TestCase):
         pulse = [json.loads(l) for l in (self.base / "pulse.log").read_text().splitlines()]
         self.assertEqual([(p["orphan_killed"], p["cpu_min"], p["age_min"]) for p in pulse], [(61, 42.25, 125.5), (62, 0.0, 0.0)])
 
+    def test_stop_orphans_waste_command_drops_shell_snapshot_wrapper(self):
+        """Job 1867: the waste line's command starts at the leaked command, not the zsh shell-snapshot wrapper."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": "1779-x", "stage": "done"}]}
+        wrap = "/bin/zsh -c source /Users/t/.claude/shell-snapshots/snapshot-zsh-1-ab.sh 2>/dev/null || true && "
+        procs = [(71, 1, f"{wrap}eval 'cd {a}/.claude/worktrees/scrum-1779-x && sleep 99'"),
+                 (72, 1, f"{wrap}cd {a}/.claude/worktrees/scrum-1779-x && sleep 98"),
+                 (73, 1, f"/bin/zsh -c cd {a}/.claude/worktrees/scrum-1779-x && sleep 97")]
+        _, lines = self.reap({"a": a}, jobs, procs)
+        self.assertEqual([l["command"].split(" ")[0] for l in lines], ["'cd", "cd", "/bin/zsh"])
+        self.assertTrue(all("shell-snapshots" not in l["command"] for l in lines))
+
     def test_proc_times_reads_etime_and_time_from_one_ps_call(self):
         out = "  7  1-02:03:04  1:02:03\n  8  05:30  0:01.50\nbad line\n"
         with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=out)) as run:
