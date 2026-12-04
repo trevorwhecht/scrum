@@ -66,7 +66,24 @@ class MemoryHoldersTest(unittest.TestCase):
                "971    1.5G   python3\n")
         procs = PROCS + [(971, 1, 1.0, "python3 x.py")]
         self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 4.0},
-                                                       {"name": "other", "gb": 2.2}])
+                                                       {"name": "other", "gb": 2.2, "top": "python3 1.5 GB"}])
+
+    def test_other_sums_by_program_and_names_the_largest(self):
+        out = ("PID    MEM    COMMAND\n"
+               "10     5G     node\n"
+               "11     4G     node\n"
+               "12     6G     python3\n"
+               "13     500M   WindowServer\n"
+               "20     1G     Google Chrome He\n")
+        procs = [(10, 1, 1.0, "node /a/server.js"), (11, 1, 1.0, "/usr/local/bin/node /b/x.js"),
+                 (12, 1, 1.0, "python3 y.py"), (13, 1, 1.0, "/System/WindowServer -daemon")]
+        got = self.holders(out, procs)[0]
+        self.assertEqual(got[0], {"name": "other", "gb": 15.5, "top": "node 9.0 GB"})
+        self.assertEqual(serve.holder_text(got[0]), "other 15.5 GB (node 9.0 GB)")
+        self.assertNotIn("top", got[1])
+
+    def test_holder_text_without_top(self):
+        self.assertEqual(serve.holder_text({"name": "Chrome", "gb": 13.9}), "Chrome 13.9 GB")
 
     def test_pid_missing_from_ps_uses_tops_command(self):
         got, _ = self.holders("PID    MEM    COMMAND\n5000   2G     Google Chrome He\n6000   1G     claude\n", procs=[])
@@ -154,6 +171,11 @@ class StuckAlertMemoryTest(unittest.TestCase):
         serve.MEMORY_HOLDERS.update(at=serve.time.monotonic(), value=[{"name": "other", "gb": 9.0}])
         self.alert(0)
         self.assertTrue(self.alert(150).startswith(self.HEAD + self.MEM + ". Memory: other 9.0 GB. Biggest by memory: "))
+
+    def test_other_holder_names_its_largest_program(self):
+        serve.MEMORY_HOLDERS.update(at=serve.time.monotonic(), value=[{"name": "other", "gb": 15.6, "top": "node 9.2 GB"}])
+        self.alert(0)
+        self.assertTrue(self.alert(150).startswith(self.HEAD + self.MEM + ". Memory: other 15.6 GB (node 9.2 GB). Biggest by memory: "))
 
 
 if __name__ == "__main__":
