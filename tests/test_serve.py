@@ -1308,6 +1308,13 @@ class ServeTest(unittest.TestCase):
         self.assertIn("**Schema guard (deterministic):**", out)
         self.assertIn("`B set $ID stage=merging`", out)
         self.assertNotIn("## Migrate", out)
+        self.assertIn("five Bash calls", prompt)
+        self.assertIn("(5) `grep ", prompt)
+        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph lilguy.md step 3 waits on
+        out = subprocess.run(["sh", "-c", grep], capture_output=True, text=True).stdout
+        self.assertTrue(out.startswith("**Headless sessions block.**"), out)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn("never ends its turn while an agent or subprocess", out)
 
     def test_start_keeps_the_full_prompt_when_not_slim(self):
         """Not fit, a non-start action, or a BigBoy child keeps the /trevskills-scrum prompt."""

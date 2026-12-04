@@ -425,16 +425,18 @@ def slim_prompt(root, job, action, prompt):
     lane = board.LANE_DIR / "lilguy.md"
     skill = shlex.quote(str(board.LANE_DIR.parent / "SKILL.md"))
     merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
     boardpy = Path(board.__file__).resolve()
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
     return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
-            f"(about 60k tokens re-read every turn). In your first message make these four Bash calls together (one call each, "
+            f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "
             f"so no output passes the 30,000-character preview cut), each starting with `{defs}; `: "
-            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`. "
+            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
             f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
             f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
-            f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold. "
+            f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold; (5) prints SKILL.md's "
+            f"Headless sessions block, which says how to wait on the background check without ending the turn. "
             f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
             f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
             f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
