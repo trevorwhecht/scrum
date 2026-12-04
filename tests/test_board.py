@@ -5576,6 +5576,13 @@ class BoardTest(unittest.TestCase):
         (self.root / "questions.log").write_text("\n".join(lines) + "\n")
         self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 0, "questionsGrowth": 10, "reason": None})
 
+    def test_questions_lines_skips_bad_and_non_dict_lines(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "questions.log").write_text('{"n": 1}\n{bad\n[1, 2]\n"text"\n7\nnull\n{"n": 2}\n')
+        self.assertEqual(board.questions_lines(self.root), 2)
+        (self.root / "questions.log").unlink()
+        self.assertEqual(board.questions_lines(self.root), 0)
+
     def test_questions_trigger_waits_six_hours(self):
         self.write_questions_log(20)
         self.marker("001", "5\n")
