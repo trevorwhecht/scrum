@@ -1926,6 +1926,17 @@ class WorkerBacklogTest(unittest.TestCase):
         board.cmd_backlog_spec(self.root, self.JOB)
         self.assertEqual(len(self.open_lines(self.other)), 2)
 
+    def test_features_to_rerun_retries_failed_rank(self):
+        self.features(kinds=(None,))
+        self.assertEqual(self.open_lines(self.other), ["- [ ] Existing item"])
+        with mock.patch.object(board, "jev_rank_kind", return_value="feature"):
+            out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["moved"], [{"project": "otherrepo", "text": "Leads finder (from 042-x)"}])
+        self.assertEqual(len(self.open_lines(self.other)), 2)
+        with mock.patch.object(board, "jev_rank_kind", return_value="feature"):
+            board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(len(self.open_lines(self.other)), 2)
+
     def test_backlog_spec_ignores_adds_on_worker(self):
         self.write_add("add-1.md", "Backlog: add\nItem: Moved later\nProject: otherrepo\n")
         self.write_add("add-2.md", "Backlog: add\nItem: Home later\n")
