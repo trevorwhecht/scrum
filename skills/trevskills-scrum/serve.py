@@ -401,6 +401,35 @@ def stop_live_idle(project, job) -> bool:
     return bool(board.term_kill([pid], LIVE_IDLE_STOP_S))
 
 
+def cloud_home_prompt(root, job_id, prompt):
+    """Job 1900: the slim prompt for `/trevskills-scrum cloud-home <id>`, so the session never loads SKILL.md or re-reads
+    lanes/cloud.md through one oversized Bash call. Three separate Bash calls print the Cloud-home tail (cloud.md from its
+    `**Cloud-home tail**` line up to `4. **Offload**`), SKILL.md's Prerequisites paragraph and its Headless sessions block.
+    Any error keeps the plain prompt."""
+    try:
+        lane = shlex.quote(str(board.LANE_DIR / "cloud.md"))
+        skill_path = board.LANE_DIR.parent / "SKILL.md"
+        if not skill_path.is_file() or not (board.LANE_DIR / "cloud.md").is_file():
+            return prompt
+        skill = shlex.quote(str(skill_path))
+        boardpy = Path(board.__file__).resolve()
+        defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
+                f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
+    except (OSError, ValueError):
+        return prompt
+    tail = f"awk '/^ *\\*\\*Cloud-home tail\\*\\* \\(/{{f=1}} /^4\\. \\*\\*Offload\\*\\*/{{exit}} f' {lane}"
+    prereq = f"grep -A2 '^\\*\\*Prerequisites' {skill}"
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"
+    return (f"Slim cloud-home session for /trevskills-scrum cloud-home {job_id}. Do not invoke the trevskills-scrum skill and never "
+            f"read SKILL.md or cat lanes/cloud.md whole (a whole read overflows the 30,000-character preview and every Bash "
+            f"turn re-reads it). In your first message make these three Bash calls together (one call each), each starting "
+            f"with `{defs}; `: (1) `{tail}`; (2) `{prereq}`; (3) `{headless}`. (1) prints the Cloud-home tail of {lane}; "
+            f"(2) prints SKILL.md's Prerequisites; (3) prints its Headless sessions block. Check the Prerequisites, then run "
+            f"the Cloud-home tail for job {job_id} as printed, reading another lane file (merge.md, digest.md) only where "
+            f"the tail names it. If any of the three calls fails or prints nothing, run the plain `/trevskills-scrum cloud-home "
+            f"{job_id}` command instead, by invoking the trevskills-scrum skill with the argument `cloud-home {job_id}`.")
+
+
 def slim_prompt(root, job, action, prompt):
     """Job 1869: the prompt board.spawn runs. A `start` of a board job that board._lilguy_verdict calls fit (no parent or
     a Run-all parent, board.lilguy_read() found its anchors) gets a slim prompt that loads lanes/lilguy.md and only the
@@ -408,6 +437,8 @@ def slim_prompt(root, job, action, prompt):
     lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. Any other prompt,
     and the queued launch (which keeps the plain prompt), stay as given."""
     job_id = job.get("id")
+    if action == "cloud-home" and prompt == f"/trevskills-scrum cloud-home {job_id}":
+        return cloud_home_prompt(root, job_id, prompt)
     if action != "start" or prompt != f"/trevskills-scrum start {job_id}":
         return prompt
     try:
@@ -556,7 +587,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
         except (SystemExit, OSError):
             account = off_board or board.pick_account(time.time())[0]
         try:
-            proc, log = board.spawn(root, job_id, action, prompt, flags, account=account, **niced)
+            job = {"id": job_id}  # cloud-home (not GATED) reaches here for a board job, job 1900
+            proc, log = board.spawn(root, job_id, action, slim_prompt(root, job, action, prompt), flags, account=account, **niced)
             claude_missing_clear()
         except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
             claude_missing_note(time.time())
