@@ -1298,7 +1298,7 @@ class ServeTest(unittest.TestCase):
         self.assertIn("lanes/lilguy.md", prompt)
         self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
         self.assertIn(f"ID={job_id}; ", prompt)
-        self.assertIn("B lilguy-fit $ID; cat ", prompt)
+        self.assertIn("(1) `B lilguy-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
         self.assertIn("never read SKILL.md", prompt)
         self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
         self.assertIn("Schema guard", prompt)
@@ -1318,6 +1318,13 @@ class ServeTest(unittest.TestCase):
             with self.subTest(title):
                 job_id, prompt = self.slim_prompt_run(title, feature, action, parent)
                 self.assertEqual(prompt, f"/trevskills-scrum {action} {job_id}")
+
+    def test_start_of_an_ops_job_keeps_the_full_prompt(self):
+        """An ops-data or ops-content job is fit by the verdict but runs New job step 1d (Ops route) in the full skill."""
+        for kind in ("ops-data", "ops-content"):
+            with self.subTest(kind):
+                job_id, prompt = self.slim_prompt_run(f"Slim {kind}", f"# x\nKind: {kind}\nLane: lilguy\n\nChange README.md\n")
+                self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
 
     def test_slim_start_queues_the_original_prompt(self):
         """A held slim start stores the plain /trevskills-scrum prompt, so the queued retry re-decides."""
