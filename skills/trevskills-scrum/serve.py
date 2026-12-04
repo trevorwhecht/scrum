@@ -400,6 +400,47 @@ def stop_live_idle(project, job) -> bool:
     return bool(board.term_kill([pid], LIVE_IDLE_STOP_S))
 
 
+def slim_prompt(root, job, action, prompt):
+    """Job 1869: the prompt board.spawn runs. A `start` of a board job that board._lilguy_verdict calls fit (no parent or
+    a Run-all parent, board.lilguy_read() found its anchors) gets a slim prompt that loads lanes/lilguy.md and only the
+    read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B lilguy-fit` itself (writes
+    lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. Any other prompt,
+    and the queued launch (which keeps the plain prompt), stay as given."""
+    job_id = job.get("id")
+    if action != "start" or prompt != f"/trevskills-scrum start {job_id}":
+        return prompt
+    try:
+        jobs = board.read_board(root)["jobs"]
+        parent = next((j for j in jobs if j["id"] == job.get("parent")), None) if job.get("parent") else None
+        if job.get("parent") and (parent is None or parent.get("lane") != "runall"):
+            return prompt
+        feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+        if board.ops_kind(feature) or job.get("kind") in ("ops-data", "ops-content"):
+            return prompt  # New job step 1d (Ops route) runs in the full skill, never the lilguy build flow
+        read = board.lilguy_read()
+        if not read or not board._lilguy_verdict(root, job_id)["fit"]:
+            return prompt
+    except (SystemExit, OSError, ValueError, KeyError):
+        return prompt
+    lane = board.LANE_DIR / "lilguy.md"
+    skill = shlex.quote(str(board.LANE_DIR.parent / "SKILL.md"))
+    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
+    boardpy = Path(board.__file__).resolve()
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
+            f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
+    return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
+            f"(about 60k tokens re-read every turn). In your first message make these four Bash calls together (one call each, "
+            f"so no output passes the 30,000-character preview cut), each starting with `{defs}; `: "
+            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`. "
+            f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
+            f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
+            f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold. "
+            f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
+            f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
+            f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
+            f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
+
+
 def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "acceptEdits"), manual=False, idle=False,
           account=None, nice=None):
     """board.spawn (detached `claude -p`, runs/ log, runlog=, outcome cleared), plus the RUNS entry the dashboard
@@ -460,7 +501,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
                 try:
-                    proc, log = board.spawn(root, job_id, action, prompt, flags, **niced)
+                    proc, log = board.spawn(root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     claude_missing_clear()
                 except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
                     claude_missing_note(time.time())
