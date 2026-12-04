@@ -29,6 +29,9 @@
                                    then set the job stage=done
   board.py project-note "<line>"   append a spec's Project note line to project.md's "- Notes:" line (backup in
                                    project.md.bak; a line already in the file writes nothing), print {"added"}
+  board.py project-line "<Label>: <value>"
+                                   add "- <Label>: <value>" as project.md's last line unless a "- <Label>:" line
+                                   exists (backup in project.md.bak), print {"added"}
   board.py sync <id>              re-read jobs/<id>/ into the board, print round status as JSON
   board.py next                    claim the first "- [ ]" backlog item that waits on no {needs #id} prerequisite,
                                    no {after repo:job} job of another registered repo that is not done, no {setup: …} Human
@@ -8882,6 +8885,35 @@ def cmd_project_note(root, line) -> dict:
     return {"added": True}
 
 
+def cmd_project_line(root, line) -> dict:
+    """`project-line '<Label>: <value>'` (job 1854): add `- <Label>: <value>` (an optional leading `- ` is accepted) as
+    the last line of <root>/project.md, for a spec's `Project line:` form. Same lock, project.md.bak, tmp file and
+    os.replace as cmd_project_note. Writes nothing ({"added": false}) when project.md already has a line starting
+    `- <Label>:`. Every other byte stays. Never creates project.md."""
+    text_in = (line or "").strip().removeprefix("- ").strip()
+    label = text_in.partition(":")[0].strip()
+    if not text_in or not label or ":" not in text_in or "\n" in text_in or "\r" in text_in:
+        raise SystemExit("project-line: the line needs `<Label>: <value>` on one line")
+    path = Path(root) / "project.md"
+    if not path.is_file():
+        raise SystemExit("project-line: scrum/project.md is missing")
+    with open(path.with_name(".project.md.lock"), "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        try:
+            before = path.read_bytes()
+        except FileNotFoundError:
+            raise SystemExit("project-line: scrum/project.md is missing") from None
+        text = before.decode()
+        if re.search(r"^- " + re.escape(label) + r":", text, re.M):
+            return {"added": False}
+        out = text + ("\n" if text and not text.endswith("\n") else "") + f"- {label}: {text_in.partition(':')[2].strip()}\n"
+        path.with_name("project.md.bak").write_bytes(before)
+        tmp = path.with_name(f"project.md.{os.getpid()}.tmp")
+        tmp.write_bytes(out.encode())
+        os.replace(tmp, path)
+    return {"added": True}
+
+
 def log_note(root, job_id, action, text):
     """Append Trevor's typed rework or discuss text to questions.log as a `kind: note` line; blank text logs nothing.
     Takes the board's flock only, like serve.py `refused`: board.json is left as it was."""
@@ -10464,6 +10496,7 @@ def main(argv=None):
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
     sub.add_parser("project-note").add_argument("line")
+    sub.add_parser("project-line").add_argument("line")
     fu = sub.add_parser("followup")
     fu.add_argument("id")
     fu.add_argument("fix")
@@ -10640,6 +10673,8 @@ def main(argv=None):
         cmd_followup(a.dir, a.id, a.fix)
     elif a.cmd == "project-note":
         print(json.dumps(cmd_project_note(a.dir, a.line)))
+    elif a.cmd == "project-line":
+        print(json.dumps(cmd_project_line(a.dir, a.line)))
     elif a.cmd == "next":
         print(json.dumps(cmd_next(a.dir, a.index)))
     elif a.cmd == "cloud-claim":

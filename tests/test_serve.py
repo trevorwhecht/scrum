@@ -19442,6 +19442,52 @@ class ProjectNotesTickTest(unittest.TestCase):
         self.assertTrue(src[:at].rstrip().endswith("try:  # its own guard: a project note failure must not skip shop_tick"))
 
 
+class ProjectLineTickTest(unittest.TestCase):
+    """Job 1854: project_notes_tick sends a `Project line: <folder> - <Label>: <value>` to the folder's project.md."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        serve.PROJECT_NOTES_SEEN.clear()
+        self.addCleanup(serve.PROJECT_NOTES_SEEN.clear)
+        tmp = Path(tempfile.mkdtemp())
+        self.root = tmp / "own" / "scrum"
+        self.other = tmp / "other" / "scrum"
+        for d in (self.root, self.other):
+            d.mkdir(parents=True)
+            (d / "project.md").write_text("- Stack: x\n")
+        d = self.root / "jobs" / "001-a"
+        d.mkdir(parents=True)
+        self.spec = d / "spec.md"
+        self.jobs = [{"id": "001-a", "stage": "done"}]
+
+    def run_tick(self, spec):
+        self.spec.write_text(spec)
+        with mock.patch.object(self.serve.board, "projects", return_value={"Other": self.other.parent}), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.project_notes_tick("own", self.root, self.jobs)
+        return err.getvalue()
+
+    def test_line_lands_in_the_other_project_once(self):
+        err = self.run_tick("## Scope\nOut:\n- Project line: other - Port since: abc1234\n"
+                            "- Project line: Other - Features to: billmeez {needs #d14d}\n")
+        self.assertEqual(err, "")
+        self.assertEqual((self.other / "project.md").read_text(),
+                         "- Stack: x\n- Port since: abc1234\n- Features to: billmeez {needs #d14d}\n")
+        self.assertEqual((self.root / "project.md").read_text(), "- Stack: x\n")
+        self.serve.PROJECT_NOTES_SEEN.clear()  # a restart: the label is there, so nothing more is written
+        self.run_tick(self.spec.read_text())
+        self.assertEqual((self.other / "project.md").read_text().count("Port since"), 1)
+
+    def test_unknown_folder_and_bad_form_print_and_write_nothing(self):
+        err = self.run_tick("## Scope\n- Project line: nowhere - Port since: a\n- Project line: other Port since: a\n"
+                            "- Project note: still works.\n")
+        self.assertIn("no registered project 'nowhere'", err)
+        self.assertIn("Project line needs", err)
+        self.assertEqual((self.other / "project.md").read_text(), "- Stack: x\n")
+        self.assertEqual((self.root / "project.md").read_text(), "- Stack: x\n- Notes: still works.\n")
+
+
 class MachineHoldTest(unittest.TestCase):
     """Job 1540: a queued launch the machine_ok gate holds names that reason on the job (machine_hold), and the reason
     goes once the launch starts, is dropped or unqueued."""

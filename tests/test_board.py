@@ -17283,6 +17283,62 @@ class ProjectNoteTest(unittest.TestCase):
         self.assertFalse((self.root / "project.md.bak").exists())
 
 
+class ProjectLineTest(unittest.TestCase):
+    """Job 1854: `project-line '<Label>: <value>'` adds the line as project.md's last line, once per label."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir()
+        self.md = self.root / "project.md"
+
+    def test_adds_last_line_after_backup_under_lock(self):
+        before = b"# Project\n- Stack: x\n- Notes: A.\n"
+        self.md.write_bytes(before)
+        real_replace, replaced, locked = os.replace, [], []
+        real_flock = board.fcntl.flock
+
+        def spy_flock(f, op):
+            locked.append((Path(f.name), op))
+            return real_flock(f, op)
+
+        def spy_replace(src, dst):
+            replaced.append(Path(dst))
+            return real_replace(src, dst)
+
+        with mock.patch.object(board.os, "replace", side_effect=spy_replace), \
+                mock.patch.object(board.fcntl, "flock", side_effect=spy_flock):
+            r = run_board("--dir", str(self.root), "project-line", "- Features to: billmeez {needs #d14d}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"added": True})
+        self.assertEqual((self.root / "project.md.bak").read_bytes(), before)
+        self.assertEqual(self.md.read_bytes(), before + b"- Features to: billmeez {needs #d14d}\n")
+        self.assertEqual(replaced, [self.md])
+        self.assertEqual(locked[0], (self.root / ".project.md.lock", board.fcntl.LOCK_EX))
+
+    def test_no_trailing_newline_gets_one(self):
+        self.md.write_text("- Stack: x")
+        self.assertEqual(board.cmd_project_line(self.root, "Port since: abc1234"), {"added": True})
+        self.assertEqual(self.md.read_text(), "- Stack: x\n- Port since: abc1234\n")
+
+    def test_existing_label_writes_nothing(self):
+        self.md.write_text("- Port since: 1111111\n- Notes: Port since: x\n")
+        self.assertEqual(board.cmd_project_line(self.root, "Port since: abc1234"), {"added": False})
+        self.assertEqual(self.md.read_text(), "- Port since: 1111111\n- Notes: Port since: x\n")
+        self.assertFalse((self.root / "project.md.bak").exists())
+        self.md.write_text("- Notes: Port since: x\n")  # a label inside another line is not a line of its own
+        self.assertEqual(board.cmd_project_line(self.root, "Port since: abc1234"), {"added": True})
+
+    def test_refuses_bad_line_and_missing_file(self):
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_project_line(self.root, "Port since: a")
+        self.assertEqual(str(e.exception), "project-line: scrum/project.md is missing")
+        self.md.write_text("- Stack: x\n")
+        for bad in ("", "no colon", ": v", "a: b\nc: d"):
+            with self.assertRaises(SystemExit):
+                board.cmd_project_line(self.root, bad)
+        self.assertEqual(self.md.read_text(), "- Stack: x\n")
+
+
 class ShopLilguyRouteGuardTest(unittest.TestCase):
     """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B lilguy-fit has run."""
 

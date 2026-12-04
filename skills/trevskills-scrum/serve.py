@@ -3940,7 +3940,8 @@ PROJECT_NOTES_SEEN: set[str] = set()  # "<project>/<id>" done jobs whose spec.md
 
 def project_notes_tick(project, root, jobs) -> None:
     """Job 1369: for each `done` job not in PROJECT_NOTES_SEEN, read jobs/<id>/spec.md and call board.cmd_project_note
-    under PROJECT_MD_LOCK once per `Project note: <line>` line (an optional leading `- `) in its `## Scope` section.
+    under PROJECT_MD_LOCK once per `Project note: <line>` line (an optional leading `- `) in its `## Scope` section, and
+    board.cmd_project_line on the project board.add_target resolves for each `Project line: <folder> - <Label>: <value>`.
     A spec.md that does not exist yet (a shop job before Artifacts home) is retried next tick; once read, the job is
     never read again in this process, and cmd_project_note skips a line already in project.md, so a restart adds no
     second copy. A SystemExit or OSError prints one `project-notes: <project>: <id>: <error>` line and goes on."""
@@ -3959,6 +3960,20 @@ def project_notes_tick(project, root, jobs) -> None:
         PROJECT_NOTES_SEEN.add(key)
         for raw in (board.md_section(text, "Scope") or "").splitlines():
             line = raw.strip().removeprefix("- ")
+            if line.startswith("Project line:"):  # job 1854: `<registered project folder> - <Label>: <value>`
+                folder, sep, pline = line[len("Project line:"):].partition(" - ")
+                try:
+                    target = board.add_target(root, folder.strip()) if sep and folder.strip() else None
+                    if target is None:
+                        print(f"project-notes: {project}: {job['id']}: no registered project {folder.strip()!r}"
+                              if sep else f"project-notes: {project}: {job['id']}: Project line needs `<folder> - <Label>: <value>`",
+                              file=sys.stderr, flush=True)
+                        continue
+                    with PROJECT_MD_LOCK:
+                        board.cmd_project_line(target, pline)
+                except (SystemExit, OSError) as e:
+                    print(f"project-notes: {project}: {job['id']}: {e}", file=sys.stderr, flush=True)
+                continue
             if not line.startswith("Project note:") or not (note := line[len("Project note:"):].strip()):
                 continue
             try:
