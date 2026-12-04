@@ -1242,7 +1242,8 @@ DATA_RUN_TAIL = 20  # output lines a run's record keeps (Prod runs record format
 
 def data_run_bullets(line):
     """The five bullets of an ops-data `Run: npm run <script>:prod [-- <args>]` line (lanes/ops-data.md step 1), in
-    order: dev dry run, dev apply, prod dry run, prod apply, closing prod dry run. Each is one argv list; SystemExit
+    order: dev dry run, dev apply (args without --apply or --prod), prod dry run, prod apply, closing prod dry run (the
+    original args without --apply). Each is one (script, args) pair; SystemExit
     ("data run: ...") for a line that is not a clean `:prod` npm run bullet (board.prod_bullet's token check)."""
     text = line.strip()
     text = text[4:].strip() if text.startswith("Run:") else text
@@ -1250,8 +1251,9 @@ def data_run_bullets(line):
     if not script.endswith(":prod") or len(script) == len(":prod"):
         raise SystemExit(f"data run: {script} is not a :prod script")
     dev = script[:-len(":prod")]
-    base = [a for a in args if a not in ("--apply", "--prod")]
-    return [(dev, base), (dev, base + ["--apply"]), (script, base), (script, base + ["--apply"]), (script, base)]
+    base = [a for a in args if a not in ("--apply", "--prod")]  # dev never takes a script's own --prod guard
+    prod = [a for a in args if a != "--apply"]
+    return [(dev, base), (dev, base + ["--apply"]), (script, prod), (script, prod + ["--apply"]), (script, prod)]
 
 
 def data_run_text(script, args):
@@ -1262,9 +1264,12 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
     """Job 1871: run the job's `Run:` line (feature.md) unattended, the five bullets one at a time, each a detached
     `npm run` (its own session, output appended to jobs/<id>/dev-output.md). Every prod bullet first passes
     board.cmd_prod_ok (`B prod-ok`); each run is recorded in prod.md as `- run: <bullet> exit <code>` plus its last
-    DATA_RUN_TAIL output lines indented 4 spaces (an error word adds Merge's `    error found in output: ` marker and fails
-    the run), and one line in runs.md. The first failure stops the run. When it exits, whichever way, `resume` (default:
-    board.spawn of `/trevskills-scrum resume <id>`) restarts the lane, which reads runs.md (ops-data.md step 7).
+    DATA_RUN_TAIL output lines indented 4 spaces, and one line in runs.md. The whole output of the run, not only that
+    tail, is scanned for the word error (merge.md Prod runs); a hit adds Merge's `    error found in output: ` marker
+    (the first matching line, trimmed to 200 chars) and fails the run. The first failure stops the run. When it exits,
+    whichever way, `resume` (default: board.spawn of `/trevskills-scrum resume <id>`) restarts the lane, which reads
+    runs.md (ops-data.md step 7). A flock on jobs/<id>/.data-run.lock keeps one runner per job: a second start while
+    one is going runs nothing and resumes nothing (the first resumes the lane), and the lock is released before resume.
     Returns the exit code of the last bullet run (0 when all five passed), or 1 when nothing could start."""
     root = Path(root)
     jdir = root / "jobs" / job_id
@@ -1272,6 +1277,15 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
     def note(name, text):
         with (jdir / name).open("a", encoding="utf-8") as f:
             f.write(text)
+    lock = None
+    try:
+        lock = (jdir / ".data-run.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:  # another runner holds this job (it resumes the lane itself), or no job folder
+        if lock:
+            lock.close()
+        print(f"data run: {job_id} not started: {e}", file=sys.stderr, flush=True)
+        return 1
     code = 1
     try:
         m = DATA_RUN_LINE_RE.search((jdir / "feature.md").read_text())
@@ -1289,7 +1303,7 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
                     code = 1
                     break
             out = jdir / "dev-output.md"
-            with out.open("a+", encoding="utf-8") as f:
+            with out.open("a+", encoding="utf-8", errors="replace") as f:
                 f.write(f"\n## {text}\n")
                 f.flush()
                 start = f.tell()
@@ -1297,12 +1311,16 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
                 f.seek(start)
-                tail = f.read().splitlines()[-DATA_RUN_TAIL:]
-            bad = [t for t in tail if re.search(r"(?i)\berror\b", t)]
+                tail, bad = collections.deque(maxlen=DATA_RUN_TAIL), None
+                for t in f:  # the whole run's output, line by line: a long run's file never sits in memory
+                    t = t.rstrip("\n")
+                    tail.append(t)
+                    if bad is None and re.search(r"(?i)\berror\b", t):
+                        bad = t[:200]
             note("prod.md", f"- run: {text} exit {code}\n" + "".join(f"    {t}\n" for t in tail)
-                 + ("    error found in output: " + bad[0] + "\n" if bad else ""))
-            note("runs.md", f"- {text} exit {code}" + (" (error word in output)" if bad else "") + "\n")
-            if code or bad:
+                 + ("    error found in output: " + bad + "\n" if bad is not None else ""))
+            note("runs.md", f"- {text} exit {code}" + (" (error word in output)" if bad is not None else "") + "\n")
+            if code or bad is not None:
                 code = code or 1
                 break
     except (OSError, SystemExit) as e:
@@ -1312,6 +1330,7 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
             pass
         code = 1
     finally:
+        lock.close()  # frees the flock first, so the resumed lane can start a new run at once
         try:
             if resume:
                 resume(job_id)

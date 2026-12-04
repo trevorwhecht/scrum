@@ -19826,3 +19826,60 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual(self.run_it(), 1)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.resumed, ["007-x"])
+
+    def test_an_error_line_before_the_last_20_lines_fails_the_run(self):
+        # round 1 finding 1: merge.md Prod runs scans the whole output, not only the 20 lines the record keeps
+        self.out = "Error: row 4 " + "x" * 300 + "\n" + "".join(f"row {i} ok\n" for i in range(25))
+        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(len(self.calls), 1)
+        prod = (self.job / "prod.md").read_text()
+        self.assertIn("    row 5 ok\n", prod)
+        self.assertNotIn("    row 4 ok\n", prod)
+        self.assertIn("    row 24 ok\n    error found in output: Error: row 4 " + "x" * 187 + "\n", prod)
+        self.assertEqual(self.serve.board.prod_records(self.job / "prod.md"), [("frame:cc-tee", ["--limit", "5"], False)])
+        self.assertIn("- npm run frame:cc-tee -- --limit 5 exit 0 (error word in output)\n", (self.job / "runs.md").read_text())
+
+    def test_prod_bullets_keep_the_scripts_own_prod_guard(self):
+        # round 1 finding 2: only the dev pair drops --prod; the prod bullets take the original args without --apply
+        got = self.serve.data_run_bullets("Run: npm run frame:cc-tee:prod -- --prod --limit 5")
+        self.assertEqual(got, [("frame:cc-tee", ["--limit", "5"]), ("frame:cc-tee", ["--limit", "5", "--apply"]),
+                               ("frame:cc-tee:prod", ["--prod", "--limit", "5"]),
+                               ("frame:cc-tee:prod", ["--prod", "--limit", "5", "--apply"]),
+                               ("frame:cc-tee:prod", ["--prod", "--limit", "5"])])
+        (self.job / "feature.md").write_text("Datafix: frame it\nRun: npm run frame:cc-tee:prod -- --prod --limit 5\n")
+        self.out = "done 3 rows\n"
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual([c[0] for c in self.calls], [
+            ["npm", "run", "frame:cc-tee", "--", "--limit", "5"], ["npm", "run", "frame:cc-tee", "--", "--limit", "5", "--apply"],
+            ["npm", "run", "frame:cc-tee:prod", "--", "--prod", "--limit", "5"],
+            ["npm", "run", "frame:cc-tee:prod", "--", "--prod", "--limit", "5", "--apply"],
+            ["npm", "run", "frame:cc-tee:prod", "--", "--prod", "--limit", "5"]])
+
+    def test_a_second_runner_of_the_same_job_runs_nothing(self):
+        # round 1 note: a lane resumed mid-run that starts the runner again must not run the bullets a second time
+        (self.job / "prod.md").write_text("## Runs\n- run: npm run frame:cc-tee -- --limit 5 exit 0\n")
+        with (self.job / ".data-run.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.resumed, [])
+        self.assertEqual((self.job / "prod.md").read_text(), "## Runs\n- run: npm run frame:cc-tee -- --limit 5 exit 0\n")
+
+    def test_output_that_is_not_utf8_is_still_recorded(self):
+        def popen(argv, **kw):
+            self.calls.append((argv, kw))
+            kw["stdout"].buffer.write(b"row \xff ok\n")
+            kw["stdout"].buffer.flush()
+            return mock.Mock(wait=lambda: 0)
+        self.assertEqual(self.serve.data_run(self.root, "007-x", popen=popen, resume=self.resumed.append), 0)
+        self.assertEqual(len(self.calls), 5)
+        self.assertIn("- run: npm run frame:cc-tee -- --limit 5 exit 0\n    row � ok\n", (self.job / "prod.md").read_text())
+
+    def test_the_run_lock_is_free_when_the_lane_resumes(self):
+        def resume(job_id):
+            with (self.job / ".data-run.lock").open("a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError while the runner still holds it
+            self.resumed.append(job_id)
+        self.assertEqual(self.serve.data_run(self.root, "007-x", popen=self.popen, resume=resume), 0)
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.resumed, ["007-x"])
