@@ -1715,7 +1715,7 @@ def e2e_full_timed_out(output, test_dir) -> set[tuple[str, int]]:
 
 
 def e2e_full_record(root):
-  return rec if isinstance(rec := load_json(root / "e2e-full.json"), dict) else None
+  return board._health_file(root / "e2e-full.json", dict) or None
 
 
 def write_e2e_full(root, rec):
@@ -2609,7 +2609,7 @@ UI_SWEEP_NICE = 19  # ui_sweep_tick's session runs below every job session (boar
 # --- ui_sweep_tick: a later visual re-check of the screens merged on main (lanes/uisweep.md), on e2e_full_due's
 # schedule. One sweep in flight across projects: a `running` scrum/ui-sweep.json younger than E2E_FULL_STALE.
 def ui_sweep_record(root):
-  return rec if isinstance(rec := load_json(root / "ui-sweep.json"), dict) else None
+  return board._health_file(root / "ui-sweep.json", dict) or None
 
 
 def write_ui_sweep(root, rec):
@@ -7833,13 +7833,6 @@ def user_home():
     return Path(os.environ["CLAUDE_HOME"]).parent if os.environ.get("CLAUDE_HOME") else Path.home()
 
 
-def load_json(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return None
-
-
 def as_dict(v):
     return v if isinstance(v, dict) else {}
 
@@ -7887,7 +7880,7 @@ def ai_scopes(with_mac=True):
     registered = board.projects()
     scopes.update({f"r:{n}": ("registered", n, Path(p)) for n, p in registered.items()})
     if with_mac:
-        found = {os.path.realpath(k) for k in as_dict(as_dict(load_json(Path(home) / ".claude.json")).get("projects"))
+        found = {os.path.realpath(k) for k in as_dict(board._health_file(Path(home) / ".claude.json", dict).get("projects"))
                  if os.path.isdir(k)}
         walk_claude_dirs(home, 0, found)
         found -= {home} | {os.path.realpath(p) for p in registered.values()}
@@ -7905,15 +7898,15 @@ def ai_inventory(scope_id):
     root, home, user = scopes[scope_id][2], user_home(), claude_home()
     managed = managed_dir()
     claude_json = home / ".claude.json"
-    cj = as_dict(load_json(claude_json))
+    cj = board._health_file(claude_json, dict)
     raw = []  # (category, scope, name, path, is_json, entry, loc): loc is a JSON entry's key path from its file's root
 
     def md(cat, scope, paths, name=lambda p: p.stem):
         raw.extend((cat, scope, name(p), p, False, None, None) for p in sorted(paths) if p.is_file())
 
     def settings(scope, path):
-        data = load_json(path)
-        if not isinstance(data, dict):
+        data = board._health_file(path, dict)
+        if not data:
             return
         raw.append(("settings", scope, path.name, path, True, data, []))
         for event, entries in as_dict(data.get("hooks")).items():
@@ -7931,7 +7924,7 @@ def ai_inventory(scope_id):
             md(cat, scope, (d / cat).rglob("*.md"), lambda p, base=d / cat: ":".join(p.relative_to(base).with_suffix("").parts))
 
     settings("managed", managed / "managed-settings.json")
-    mcp("managed", managed / "managed-mcp.json", as_dict(load_json(managed / "managed-mcp.json")).get("mcpServers"))
+    mcp("managed", managed / "managed-mcp.json", board._health_file(managed / "managed-mcp.json", dict).get("mcpServers"))
     claude_dir("user", user)
     raw.extend(("skills", "user", n, p, False, None, None) for n, (src, p) in sorted(skill_files().items()) if src != "user")
     md("config", "user", [user / "CLAUDE.md"], lambda p: p.name)
@@ -7939,7 +7932,7 @@ def ai_inventory(scope_id):
     settings("user", user / "settings.json")
     plugins = user / "plugins" / "installed_plugins.json"
     real = root and os.path.realpath(root)
-    for k, records in as_dict(as_dict(load_json(plugins)).get("plugins")).items():
+    for k, records in as_dict(board._health_file(plugins, dict).get("plugins")).items():
         for i, r in enumerate(records if isinstance(records, list) else []):
             sc = as_dict(r).get("scope")
             if sc == "user" or (sc in ("project", "local") and real and isinstance(r.get("projectPath"), str)
@@ -7950,7 +7943,7 @@ def ai_inventory(scope_id):
         md("config", "project", [root / "CLAUDE.md"], lambda p: p.name)
         claude_dir("project", root / ".claude")
         settings("project", root / ".claude" / "settings.json")
-        mcp("project", root / ".mcp.json", as_dict(load_json(root / ".mcp.json")).get("mcpServers"))
+        mcp("project", root / ".mcp.json", board._health_file(root / ".mcp.json", dict).get("mcpServers"))
         md("config", "local", [root / "CLAUDE.local.md"], lambda p: p.name)
         settings("local", root / ".claude" / "settings.local.json")
         key = next((k for k in as_dict(cj.get("projects")) if os.path.realpath(k) == real), None)
@@ -9476,7 +9469,7 @@ def merged_settings(root, key):
     files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"] if root else []
     out = {}
     for f in files + [managed / "managed-settings.json"]:
-        out.update(as_dict(as_dict(load_json(f)).get(key)))
+        out.update(as_dict(board._health_file(f, dict).get(key)))
     return out
 
 
@@ -9486,7 +9479,7 @@ def audit(scope_id):
     if inv is None:
         return None
     root = ai_scopes(with_mac=scope_id.startswith("m:"))[scope_id][2]
-    cj = as_dict(load_json(user_home() / ".claude.json"))
+    cj = board._health_file(user_home() / ".claude.json", dict)
     skill_use, plugin_use = as_dict(cj.get("skillUsage")), as_dict(cj.get("pluginUsage"))
     overrides, plugins_on = merged_settings(root, "skillOverrides"), merged_settings(root, "enabledPlugins")
     counts, slow = transcript_counts()
@@ -9586,7 +9579,7 @@ TOGGLE_KEY = {"skills": "skillOverrides", "plugins": "enabledPlugins"}
 
 def managed_pins(cat, name):
     """True when managed settings have an entry for this skill or plugin, so no write of ours can change it."""
-    return name in as_dict(as_dict(load_json(managed_dir() / "managed-settings.json")).get(TOGGLE_KEY[cat]))
+    return name in as_dict(board._health_file(managed_dir() / "managed-settings.json", dict).get(TOGGLE_KEY[cat]))
 
 
 def ai_toggle(item_id, enable):
@@ -9606,7 +9599,7 @@ def ai_toggle(item_id, enable):
     local = root / ".claude" / "settings.local.json" if root else None
     # Write where the effective value is decided: project/local rows always in settings.local.json; a user row there too
     # when a project file (higher than user settings.json) already has an entry for it, whatever its value.
-    if row["scope"] != "user" or (root and any(name in as_dict(as_dict(load_json(f)).get(key))
+    if row["scope"] != "user" or (root and any(name in as_dict(board._health_file(f, dict).get(key))
                                                for f in (root / ".claude" / "settings.json", local))):
         target = local
     else:
@@ -9756,7 +9749,7 @@ def valid_proposal(p):
 
 def read_proposals(path):
     """(whole file, its raw proposal list); a missing or malformed file gives ({}, [])."""
-    data = as_dict(load_json(path))
+    data = board._health_file(path, dict)
     raw = data.get("proposals")
     return data, raw if isinstance(raw, list) else []
 
@@ -10540,7 +10533,7 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     """Trevor picked Apply it on a weekly global-edit job: write the proposal through digest_write_global while it is
     still the one this job asked, mark it applied, then record the pick and finish the job. A refusal (stale old text,
     not editable, write failed) writes nothing and leaves the job waiting, so Skip it still works."""
-    meta = as_dict(load_json(Path(root) / "jobs" / job_id / "weekly.json"))
+    meta = board._health_file(Path(root) / "jobs" / job_id / "weekly.json", dict)
     digest_id, pid = meta.get("digest"), meta.get("pid")
     if not (isinstance(digest_id, str) and board.DIGEST_RE.fullmatch(digest_id)
             and isinstance(pid, str) and PROPOSAL_ID_RE.fullmatch(pid)):
