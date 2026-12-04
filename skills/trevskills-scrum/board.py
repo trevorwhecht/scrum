@@ -11025,6 +11025,14 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         raise SystemExit(f"bad spawn action {action!r}")
     if model is not None and not MODEL_RE.fullmatch(model):
         raise SystemExit(f"bad model {model!r}; must match {MODEL_RE.pattern}")
+    if job_id.isdigit():  # job 1846: `start 2577` recorded no pid or runlog, so the watchdog ran a second session beside the live one
+        try:
+            ids = [j["id"] for j in read_board(root)["jobs"] if j["id"].startswith(f"{job_id}-")]
+        except (SystemExit, OSError):
+            ids = []
+        if len(ids) != 1:
+            raise SystemExit(f"bare job number {job_id}: " + (f"{len(ids)} board jobs start with it ({', '.join(ids)})" if ids else "no board job starts with it"))
+        job_id = ids[0]
     if model is None and action in ("start", "resume", "run-all", "cloud-home", "rework", "approve"):  # job 1261: run-all and cloud-home no longer run on the CLI default Opus; job 1344: rework and approve too
         model = orchestrator_model(root, job_id)
     prompt = prompt if prompt is not None else f"/trevskills-scrum {action} {job_id}"

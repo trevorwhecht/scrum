@@ -8892,6 +8892,27 @@ print("stub err", file=sys.stderr)
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
 
+    def test_spawn_bare_job_number(self):
+        """Job 1846: a bare job number resolves to the one board id that starts `<number>-`, before every later use."""
+        job_id = self.hot_job()
+        number = job_id.split("-")[0]
+        proc, log = board.spawn(self.root, number, "resume", "/p resume", model="sonnet")
+        proc.wait()
+        self.assertTrue(log.endswith(f"-resume-{job_id}.log"), log)
+        self.assertEqual(self.job_row(job_id)["runlog"], log)
+        self.assertEqual(self.job_row(job_id)["pid"], proc.pid)
+
+    def test_spawn_bare_job_number_refused(self):
+        """Job 1846: a bare number matching no board job, or more than one, launches nothing."""
+        job_id = self.hot_job()
+        number = job_id.split("-")[0]
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": f"{number}-a", "stage": "spec"}, {"id": f"{number}-b", "stage": "spec"}]}))
+        for bare, why in ((number, "2 board jobs start with it"), ("9999", "no board job starts with it")):
+            with self.subTest(bare=bare), self.assertRaises(SystemExit) as cm:
+                board.spawn(self.root, bare, "resume", "/p resume", model="sonnet")
+            self.assertIn(why, str(cm.exception))
+        self.assertFalse((self.root / "runs").exists() and list((self.root / "runs").iterdir()))
+
     def test_spawn_refused_at_hard_stop(self):
         """Trevor 2026-11-20: at HARD_STOP_PCT 7d spawn refuses every launch on that account, a click's too, before the
         stub runs; below it, or once that window has reset, there is no stop."""
