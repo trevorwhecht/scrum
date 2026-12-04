@@ -1279,6 +1279,9 @@ def datafix_text(root, job_id):
 
 DATA_RUN_LINE_RE = re.compile(r"^[ \t]*Run:[ \t]*(npm run \S+(?: -- \S+(?: \S+)*)?)[ \t]*$", re.M)
 DATA_RUN_TAIL = 20  # output lines a run's record keeps (Prod runs record format)
+DATA_RUN_RESUME_TRIES = 6  # resume attempts while the lane's own session is still live
+DATA_RUN_RESUME_WAIT = 10  # seconds between those attempts
+DATA_RUN_GATE_TIMEOUT = 90  # seconds jev-gate.py prod-error may take
 
 
 def data_run_bullets(line):
@@ -1301,15 +1304,30 @@ def data_run_text(script, args):
     return "npm run " + script + (" -- " + " ".join(args) if args else "")
 
 
-def data_run(root, job_id, popen=subprocess.Popen, resume=None):
+def data_run_gate(jdir, hits, tail):
+    """Ask Jev (`jev-gate.py prod-error <job dir>`, the sibling file) whether an error word in a run's output is
+    harmless. Stdin: the matching lines (each at most 200 chars, at most 20), then the last DATA_RUN_TAIL output lines.
+    True only for stdout `handled`; `real`, other output, a non-zero exit or a timeout is False. OSError and
+    TimeoutExpired propagate to data_run, which counts them as real."""
+    text = "\n".join([h[:200] for h in hits[:20]] + list(tail)[-DATA_RUN_TAIL:]) + "\n"
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("jev-gate.py")), "prod-error", str(jdir)], input=text,
+                       capture_output=True, text=True, timeout=DATA_RUN_GATE_TIMEOUT)
+    return r.returncode == 0 and r.stdout.strip() == "handled"
+
+
+def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep=time.sleep):
     """Job 1871: run the job's `Run:` line (feature.md) unattended, the five bullets one at a time, each a detached
     `npm run` (its own session, output appended to jobs/<id>/dev-output.md). Every prod bullet first passes
     board.cmd_prod_ok (`B prod-ok`); each run is recorded in prod.md as `- run: <bullet> exit <code>` plus its last
     DATA_RUN_TAIL output lines indented 4 spaces, and one line in runs.md. The whole output of the run, not only that
-    tail, is scanned for the word error (merge.md Prod runs); a hit adds Merge's `    error found in output: ` marker
-    (the first matching line, trimmed to 200 chars) and fails the run. The first failure stops the run. When it exits,
-    whichever way, `resume` (default: board.spawn of `/trevskills-scrum resume <id>`) restarts the lane, which reads
-    runs.md (ops-data.md step 7). A flock on jobs/<id>/.data-run.lock keeps one runner per job: a second start while
+    tail, is scanned for the word error (merge.md Prod runs). A hit in a bullet that exited 0 goes to `gate` (default
+    data_run_gate: jev-gate.py prod-error); `handled` adds `    error found in output (Jev: handled): <first hit>` and
+    the run goes on; `real`, a failed gate or a timeout adds Merge's plain `    error found in output: ` marker (the
+    first matching line, trimmed to 200 chars) and fails the run. A non-zero exit never asks Jev. The first failure
+    stops the run. When it exits, whichever way, `resume` (default: board.spawn of `/trevskills-scrum resume <id>`)
+    restarts the lane, which reads runs.md (ops-data.md step 7). A resume that raises board.LiveSession is retried
+    every DATA_RUN_RESUME_WAIT seconds, DATA_RUN_RESUME_TRIES attempts in all, then runs.md and stderr get
+    `- data run: lane not resumed, session still live`; any other SystemExit/OSError ends with one stderr line. A flock on jobs/<id>/.data-run.lock keeps one runner per job: a second start while
     one is going runs nothing and resumes nothing (the first resumes the lane), and the lock is released before resume.
     Returns the exit code of the last bullet run (0 when all five passed), or 1 when nothing could start."""
     root = Path(root)
@@ -1352,16 +1370,27 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
                 f.seek(start)
-                tail, bad = collections.deque(maxlen=DATA_RUN_TAIL), None
+                tail, bad, hits = collections.deque(maxlen=DATA_RUN_TAIL), None, []
                 for t in f:  # the whole run's output, line by line: a long run's file never sits in memory
                     t = t.rstrip("\n")
                     tail.append(t)
-                    if bad is None and re.search(r"(?i)\berror\b", t):
-                        bad = t[:200]
+                    if re.search(r"(?i)\berror\b", t):
+                        if bad is None:
+                            bad = t[:200]
+                        if len(hits) < 20:
+                            hits.append(t[:200])
+            handled = False
+            if bad is not None and code == 0:
+                try:
+                    handled = bool((gate or data_run_gate)(jdir, hits, list(tail)))
+                except (OSError, subprocess.SubprocessError):
+                    handled = False
+            marker = ("    error found in output (Jev: handled): " if handled else "    error found in output: ") + (bad or "") + "\n"
             note("prod.md", f"- run: {text} exit {code}\n" + "".join(f"    {t}\n" for t in tail)
-                 + ("    error found in output: " + bad + "\n" if bad is not None else ""))
-            note("runs.md", f"- {text} exit {code}" + (" (error word in output)" if bad is not None else "") + "\n")
-            if code or bad is not None:
+                 + (marker if bad is not None else ""))
+            note("runs.md", f"- {text} exit {code}" + ((" (error word in output, Jev: handled)" if handled else " (error word in output)")
+                                                      if bad is not None else "") + "\n")
+            if code or (bad is not None and not handled):
                 code = code or 1
                 break
     except (OSError, SystemExit) as e:
@@ -1372,13 +1401,26 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None):
         code = 1
     finally:
         lock.close()  # frees the flock first, so the resumed lane can start a new run at once
-        try:
-            if resume:
-                resume(job_id)
-            else:
-                board.spawn(root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
-        except (OSError, SystemExit) as e:  # a live session already holds the job: it reads runs.md itself
-            print(f"data run: no resume of {job_id}: {e}", file=sys.stderr, flush=True)
+        for attempt in range(DATA_RUN_RESUME_TRIES):
+            try:
+                if resume:
+                    resume(job_id)
+                else:
+                    board.spawn(root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+                break
+            except board.LiveSession:  # the lane's own session is still winding down: try again shortly
+                if attempt + 1 < DATA_RUN_RESUME_TRIES:
+                    sleep(DATA_RUN_RESUME_WAIT)
+                    continue
+                line = "data run: lane not resumed, session still live"
+                try:
+                    note("runs.md", f"- {line}\n")
+                except OSError:
+                    pass
+                print(line, file=sys.stderr, flush=True)
+            except (OSError, SystemExit) as e:
+                print(f"data run: no resume of {job_id}: {e}", file=sys.stderr, flush=True)
+                break
     return code
 
 

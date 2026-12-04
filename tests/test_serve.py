@@ -19842,8 +19842,8 @@ class DataRunTest(unittest.TestCase):
         code = self.codes.pop(0) if self.codes else 0
         return mock.Mock(wait=lambda: code)
 
-    def run_it(self):
-        return self.serve.data_run(self.root, "007-x", popen=self.popen, resume=self.resumed.append)
+    def run_it(self, **kw):
+        return self.serve.data_run(self.root, "007-x", popen=self.popen, resume=kw.pop("resume", self.resumed.append), **kw)
 
     def test_bullets_are_the_five_in_order(self):
         got = self.serve.data_run_bullets("Run: npm run frame:cc-tee:prod -- --limit 5 --apply")
@@ -19876,7 +19876,7 @@ class DataRunTest(unittest.TestCase):
 
     def test_an_error_word_in_output_fails_the_run(self):
         self.out = "Error: row 4\n"
-        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.run_it(gate=lambda *a: False), 1)
         self.assertEqual(len(self.calls), 1)
         self.assertIn("    error found in output: Error: row 4", (self.job / "prod.md").read_text())
 
@@ -19896,7 +19896,7 @@ class DataRunTest(unittest.TestCase):
     def test_an_error_line_before_the_last_20_lines_fails_the_run(self):
         # round 1 finding 1: merge.md Prod runs scans the whole output, not only the 20 lines the record keeps
         self.out = "Error: row 4 " + "x" * 300 + "\n" + "".join(f"row {i} ok\n" for i in range(25))
-        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.run_it(gate=lambda *a: False), 1)
         self.assertEqual(len(self.calls), 1)
         prod = (self.job / "prod.md").read_text()
         self.assertIn("    row 5 ok\n", prod)
@@ -19949,3 +19949,82 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual(self.serve.data_run(self.root, "007-x", popen=self.popen, resume=resume), 0)
         self.assertEqual(len(self.calls), 5)
         self.assertEqual(self.resumed, ["007-x"])
+
+    def test_resume_retries_while_a_session_is_live(self):
+        tries, sleeps = [], []
+        def resume(job_id):
+            tries.append(job_id)
+            if len(tries) < 3:
+                raise self.serve.board.LiveSession("live")
+        self.assertEqual(self.run_it(resume=resume, sleep=sleeps.append), 0)
+        self.assertEqual(len(tries), 3)
+        self.assertEqual(sleeps, [self.serve.DATA_RUN_RESUME_WAIT] * 2)
+        self.assertNotIn("not resumed", (self.job / "runs.md").read_text())
+
+    def test_resume_gives_up_after_the_tries(self):
+        tries = []
+        def resume(job_id):
+            tries.append(job_id)
+            raise self.serve.board.LiveSession("live")
+        self.assertEqual(self.run_it(resume=resume, sleep=lambda s: None), 0)
+        self.assertEqual(len(tries), self.serve.DATA_RUN_RESUME_TRIES)
+        self.assertIn("- data run: lane not resumed, session still live\n", (self.job / "runs.md").read_text())
+
+    def test_resume_other_refusal_is_not_retried(self):
+        tries = []
+        def resume(job_id):
+            tries.append(job_id)
+            raise self.serve.board.HardStop("stop")
+        self.assertEqual(self.run_it(resume=resume, sleep=lambda s: self.fail("slept")), 0)
+        self.assertEqual(len(tries), 1)
+        self.assertNotIn("not resumed", (self.job / "runs.md").read_text())
+
+    def test_a_handled_error_word_goes_on(self):
+        self.out = "Error: row 4\ndone\n"
+        asked = []
+        self.assertEqual(self.run_it(gate=lambda *a: asked.append(a) or True), 0)
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(len(asked), 5)
+        prod = (self.job / "prod.md").read_text()
+        self.assertIn("    error found in output (Jev: handled): Error: row 4\n", prod)
+        self.assertNotIn("    error found in output: ", prod)
+        self.assertIn("- npm run frame:cc-tee -- --limit 5 exit 0 (error word in output, Jev: handled)\n", (self.job / "runs.md").read_text())
+        self.assertTrue(all(r[2] for r in self.serve.board.prod_records(self.job / "prod.md")))
+
+    def test_a_real_or_failed_gate_stops_the_run(self):
+        def boom(*a):
+            raise OSError("no gate")
+        def slow(*a):
+            raise subprocess.TimeoutExpired("x", 90)
+        for gate in (lambda *a: False, boom, slow):
+            self.calls.clear()
+            (self.job / "runs.md").write_text("")
+            self.out = "Error: row 4\n"
+            self.assertEqual(self.run_it(gate=gate), 1)
+            self.assertEqual(len(self.calls), 1)
+            self.assertIn("    error found in output: Error: row 4\n", (self.job / "prod.md").read_text())
+            self.assertIn("(error word in output)\n", (self.job / "runs.md").read_text())
+
+    def test_gate_is_asked_only_for_an_exit_0_hit(self):
+        def gate(*a):
+            self.fail("gate asked")
+        self.out = "Error: row 4\n"
+        self.codes = [3]
+        self.assertEqual(self.run_it(gate=gate), 3)
+        self.calls.clear()
+        self.out = "all fine\n"
+        self.assertEqual(self.run_it(gate=gate), 0)
+
+    def test_data_run_gate_input_and_answer(self):
+        hits = [f"Error {i}" for i in range(20)]
+        tail = [f"row {i}" for i in range(20)]
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="handled\n")) as run:
+            self.assertIs(self.serve.data_run_gate(self.job, hits, tail), True)
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[0], sys.executable)
+        self.assertEqual(argv[1:], [str(Path(self.serve.__file__).with_name("jev-gate.py")), "prod-error", str(self.job)])
+        self.assertEqual(run.call_args[1]["input"], "\n".join(hits + tail) + "\n")
+        self.assertEqual(run.call_args[1]["timeout"], 90)
+        for out, rc in (("real\n", 0), ("handled\n", 1), ("whatever", 0)):
+            with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(returncode=rc, stdout=out)):
+                self.assertIs(self.serve.data_run_gate(self.job, hits, tail), False)
