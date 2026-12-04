@@ -1051,9 +1051,26 @@ function renderClaimHold(boards, names = []) {
   el.hidden = !recs.length;
 }
 
+// True while Trevor is mid-edit: a field has focus or holds typed text, or a dialog is open. Never reload then.
+function pageBusy() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;
+  if (document.querySelector("dialog[open]")) return true;
+  return [...document.querySelectorAll("input,textarea")].some(e => e.value !== e.defaultValue);
+}
+
+// Reloads the tab when api/machine's dashboard_stamp (serve.py dashboard_stamp) differs from the first one this tab read,
+// so a merged dashboard change shows without a manual reload; while pageBusy() it waits for the next poll.
+function reloadIfStale(m) {
+  const stamp = m?.dashboard_stamp;
+  if (!stamp) return;
+  reloadIfStale.loaded ||= stamp;
+  if (stamp !== reloadIfStale.loaded && !pageBusy()) location.reload();
+}
+
 async function poll() {
   // One api/machine request in flight per tab (kept on poll itself so the function stays self-contained): a slow server never gets a new one stacked every 2 s.
-  (poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); renderCooldown(m); });  // not awaited: memory_pressure never delays the board
+  (poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); renderCooldown(m); reloadIfStale(m); });  // not awaited: memory_pressure never delays the board
   getJson("api/closed-chats", []).then(renderClosedChats);  // not awaited, like api/machine
   missed = 0;
   try {

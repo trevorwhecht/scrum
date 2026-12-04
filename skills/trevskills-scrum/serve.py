@@ -10924,6 +10924,13 @@ def dashboard_csp(html: bytes) -> str:
     ])
 
 
+def dashboard_stamp():
+    """GET /api/machine "dashboard_stamp": the mtime and size of dashboard.html, so an open tab can tell its page is stale
+    (dashboard.html reloads when it differs from the first stamp the tab read)."""
+    st = (HERE / "dashboard.html").stat()
+    return f"{st.st_mtime_ns}-{st.st_size}"
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -10994,7 +11001,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/closed-chats":
             return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
-            return self.send_json(200, cached_machine_status())
+            return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": dashboard_stamp()})
         if path == "/api/runs":
             discusses = discuss_runs()
             with RUNS_LOCK:
