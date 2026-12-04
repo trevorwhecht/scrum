@@ -4942,19 +4942,27 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertNotRegex(cloud, r"--cloud +(-|\"\$)")  # no flag or "${E[@]}" between --cloud and its prompt
 
     def test_skill_cloud_credit_cache(self):
-        # The credit read is cached for 24 h so Trevor is not asked every batch; the cache is consulted before Chrome.
+        # Job 1888: the balance is typed on the dashboard (or asked once) and trusted for 7 days; Chrome never reads it.
         cloud = self.lane("cloud")
         for phrase in ("~/.claude/trevskills-scrum/cloud-credit.json", '"usd"', '"checked_at"', '"dispatched"',
-                       "under 24 h old", "$25 plus $5 per job dispatched since", "mkdir -p ~/.claude/trevskills-scrum",
+                       "under 7 days old", "$25 plus $5 per job dispatched since", "mkdir -p ~/.claude/trevskills-scrum",
                        '"dispatched": 0', "missing or unreadable"):
             self.assertIn(phrase, cloud, phrase)
         credit = cloud[cloud.index("**Credit check"):]
         credit = credit[:credit.index("\n")]
         self.assertLess(credit.index("cloud-credit.json"), credit.index("https://claude.ai/settings/usage"))
+        for phrase in ("AskUserQuestion", "Cloud credit unknown: type it on the dashboard.", "`claude -p`",
+                       "Cloud credit is $X, under $25. Fix: top up, then run cloud again.", "Cloud credit unreadable and unconfirmed."):
+            self.assertIn(phrase, credit, phrase)
+        self.assertNotIn("Chrome", credit)
+        self.assertNotIn("mcp__claude-in-chrome", cloud)
+        self.assertNotIn("under 24 h old", cloud)
         started = cloud.index("B set $ID stage=cloud cloud=$URL")
         self.assertIn("add 1 to `dispatched`", cloud[started:])
         readme = self.h2((ROOT / "README.md").read_text(), "## Cloud lane")
         self.assertIn("cloud-credit.json", readme)
+        self.assertIn("typed on the dashboard and cached for 7 days", readme)
+        self.assertNotIn("Claude in Chrome", readme)
 
     def test_skill_cloud_lane_inlines_digest_proposals(self):
         # jobs/ and digests/ stay on the Mac, so Dispatch inlines a pre-written spec and every digest proposal the item

@@ -109,6 +109,9 @@ class ServeTest(unittest.TestCase):
         ttl.start()
         self.addCleanup(ttl.stop)
         self.serve.BOARD_ACTIVITY_CACHE.clear()
+        credit = mock.patch.object(self.serve, "credit_dir", return_value=Path(self.tmp.name) / "no-credit")  # never the real credit files
+        credit.start()
+        self.addCleanup(credit.stop)
 
     @classmethod
     def tearDownClass(cls):
@@ -2481,7 +2484,7 @@ class ServeTest(unittest.TestCase):
         self.assertIsNone(self.serve.resume_refusal("repo", self.root, alone))
 
     def test_api_machine(self):
-        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "free_disk_gb", "free_ram_pct", "history",
+        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
                 "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "ttd", "usage",
                 "verdict"]
@@ -2496,6 +2499,7 @@ class ServeTest(unittest.TestCase):
         out.pop("history")  # earlier tests' samples; test_api_machine_sends_history_for_this_mac_and_each_shop pins it
         out.pop("soft_sessions")  # live sessions plus the registry's shop jobs; BoardTest.test_shop_jobs_by_worker pins the count
         out.pop("ttd")  # the live rate and backlog; tests/test_ttd.py pins it
+        out.pop("credits")  # the credit files; CreditTest pins them
         self.assertEqual(out, {"free_ram_pct": 14.0, "swap_pct": 3.0, "free_disk_gb": 50.0, "min_free_ram_pct": 20,
                                "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "free RAM 14% (< 20%)",
                                "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
@@ -2503,7 +2507,7 @@ class ServeTest(unittest.TestCase):
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
-            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions", "ttd")},
+            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions", "ttd", "credits")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
                               "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
@@ -2528,6 +2532,7 @@ class ServeTest(unittest.TestCase):
         out.pop("history")
         out.pop("soft_sessions")
         out.pop("ttd")
+        out.pop("credits")
         self.assertEqual((code, out), (200, {"free_ram_pct": None, "swap_pct": None, "free_disk_gb": None,
                                              "min_free_ram_pct": 20, "max_swap_pct": 25, "min_free_disk_gb": 10,
                                              "verdict": None, "usage": "unknown", "cooldown": False, "sessions": 0,
@@ -20054,3 +20059,125 @@ class DataRunTest(unittest.TestCase):
         for out, rc in (("real\n", 0), ("handled\n", 1), ("whatever", 0)):
             with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(returncode=rc, stdout=out)):
                 self.assertIs(self.serve.data_run_gate(self.job, hits, tail), False)
+
+
+class CreditTest(_OwnServer, unittest.TestCase):
+    """serve.credit_status (GET /api/machine "credits") and POST /api/credit (job 1888): the cloud-session and owa API
+    credit files in credit_dir(), here a temp folder."""
+
+    NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.start_server()
+        self.dir = Path(self.tmp.name) / "home" / "trevskills-scrum"  # not created: the POST makes it
+        patch = mock.patch.object(self.serve, "credit_dir", return_value=self.dir)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, name, text):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / name).write_text(text)
+
+    def test_credit_status_shapes(self):
+        self.write("cloud-credit.json", '{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}')
+        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z"}')
+        self.assertEqual(self.serve.credit_status(self.NOW), {
+            "cloud": {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3, "left": 135},
+            "api": {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z", "left": 67.5, "expired": False}})
+        self.assertIs(self.serve.credit_status(datetime(2026, 12, 14, tzinfo=timezone.utc))["api"]["expired"], True)
+        self.assertIs(self.serve.credit_status(datetime(2026, 12, 13, 23, 59, 58, tzinfo=timezone.utc))["api"]["expired"], False)
+        self.write("cloud-credit.json", '{"usd": 20, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 7}')
+        self.assertEqual(self.serve.credit_status(self.NOW)["cloud"]["left"], -15, "many dispatches: left goes negative")
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="50"):
+            code, out = self.call_json("GET", "/api/machine")
+        self.assertEqual((code, out["credits"]["cloud"]["left"], out["credits"]["api"]["left"]), (200, -15, 67.5))
+
+    def test_credit_status_bad_files(self):
+        self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": None}, "no folder, no files")
+        good_c = {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}
+        good_a = {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z"}
+        bad_c = ["{not json", "[]", '"usd"', json.dumps({k: v for k, v in good_c.items() if k != "usd"}),
+                 json.dumps({k: v for k, v in good_c.items() if k != "checked_at"}),
+                 json.dumps({k: v for k, v in good_c.items() if k != "dispatched"}),
+                 json.dumps({**good_c, "usd": True}), json.dumps({**good_c, "usd": "150"}), json.dumps({**good_c, "usd": None}),
+                 json.dumps({**good_c, "checked_at": 5}), json.dumps({**good_c, "dispatched": 1.5}),
+                 json.dumps({**good_c, "dispatched": True}), '{"usd": NaN, "checked_at": "x", "dispatched": 0}',
+                 '{"usd": Infinity, "checked_at": "x", "dispatched": 0}']
+        bad_a = ["{not json", "[]", json.dumps({k: v for k, v in good_a.items() if k != "grant_usd"}),
+                 json.dumps({k: v for k, v in good_a.items() if k != "spent_usd"}),
+                 json.dumps({k: v for k, v in good_a.items() if k != "expires_at"}),
+                 json.dumps({**good_a, "grant_usd": False}), json.dumps({**good_a, "spent_usd": "1"}),
+                 json.dumps({**good_a, "expires_at": "Dec 13"}), json.dumps({**good_a, "expires_at": 1765670399}),
+                 '{"grant_usd": NaN, "spent_usd": 0, "expires_at": "2026-12-13T23:59:59Z"}']
+        for c, a in zip(bad_c, bad_a + bad_a[:len(bad_c) - len(bad_a)]):
+            self.write("cloud-credit.json", c)
+            self.write("api-credit.json", a)
+            self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": None}, (c, a))
+        self.write("api-credit.json", json.dumps(good_a))
+        (self.dir / "cloud-credit.json").unlink()
+        self.assertIsNone(self.serve.credit_status(self.NOW)["cloud"], "one missing file leaves the other's reading")
+        self.assertEqual(self.serve.credit_status(self.NOW)["api"]["left"], 67.5)
+
+    def test_post_cloud_writes_shape(self):
+        self.serve.MACHINE_CACHE.update(at=time.monotonic(), value={"stale": True})
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        code, out = self.call_json("POST", "/api/credit", {"kind": "cloud", "usd": 142.5})
+        after = datetime.now(timezone.utc)
+        saved = json.loads((self.dir / "cloud-credit.json").read_text())
+        self.assertEqual(sorted(saved), ["checked_at", "dispatched", "usd"])
+        self.assertEqual((saved["usd"], saved["dispatched"]), (142.5, 0))
+        self.assertRegex(saved["checked_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        at = datetime.strptime(saved["checked_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        self.assertTrue(before <= at <= after, (before, at, after))
+        self.assertEqual(code, 200)
+        self.assertEqual(out["cloud"], {"usd": 142.5, "checked_at": saved["checked_at"], "dispatched": 0, "left": 142.5})
+        self.assertIsNone(out["api"])
+        self.assertEqual(self.serve.MACHINE_CACHE, {}, "the next /api/machine read shows the new balance")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["cloud-credit.json"], "no temp file left behind")
+        self.write("cloud-credit.json", '{"usd": 10, "checked_at": "2026-01-01T00:00:00Z", "dispatched": 9}')
+        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "cloud", "usd": 0})[0], 200, "zero is allowed")
+        saved = json.loads((self.dir / "cloud-credit.json").read_text())
+        self.assertEqual((saved["usd"], saved["dispatched"]), (0, 0), "a new balance resets dispatched")
+
+    def test_post_api_keeps_expires_at(self):
+        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}')
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "usd": 55})
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
+                         {"grant_usd": 55, "expires_at": "2027-01-31T00:00:00Z", "spent_usd": 0})
+        self.assertEqual((code, out["api"]["left"], out["api"]["expires_at"]), (200, 55, "2027-01-31T00:00:00Z"))
+        self.assertFalse((self.dir / "cloud-credit.json").exists(), "an api save never writes the cloud file")
+
+    def test_post_api_without_file_uses_default_expiry(self):
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "usd": 80})
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
+                         {"grant_usd": 80, "expires_at": "2026-12-13T23:59:59Z", "spent_usd": 0})
+        self.assertEqual((code, out["api"]["grant_usd"]), (200, 80))
+        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 0, "expires_at": "soon"}')
+        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "api", "usd": 70})[0], 200)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["expires_at"], "2026-12-13T23:59:59Z",
+                         "an unparseable expires_at falls back to the default")
+
+    def test_post_refuses_bad_input(self):
+        cloud, api = b'{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}', b'{"grant_usd": 80, "spent_usd": 1, "expires_at": "x"}'
+        self.dir.mkdir(parents=True)
+        (self.dir / "cloud-credit.json").write_bytes(cloud)
+        (self.dir / "api-credit.json").write_bytes(api)
+        bad = [{"kind": "codex", "usd": 5}, {"usd": 5}, {"kind": None, "usd": 5}, {"kind": "cloud"}, {"kind": "api", "usd": None},
+               {"kind": "cloud", "usd": True}, {"kind": "api", "usd": False}, {"kind": "cloud", "usd": "40"},
+               {"kind": "cloud", "usd": -0.01}, {"kind": "api", "usd": float("nan")}, {"kind": "cloud", "usd": float("inf")},
+               {"kind": "cloud", "usd": 100000.01}, {"kind": "api", "usd": [5]}]
+        for body in bad:
+            code, out = self.call_json("POST", "/api/credit", body)
+            self.assertEqual(code, 400, body)
+            self.assertIsInstance(out["error"], str, body)
+            self.assertEqual(((self.dir / "cloud-credit.json").read_bytes(), (self.dir / "api-credit.json").read_bytes()), (cloud, api), body)
+        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "cloud", "usd": 40})[0], 200)
+        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "cloud", "usd": "x"})[1],
+                         {"error": "Type the dollars left as a number from 0 to 100000."})
+        r = urllib.request.Request(self.base + "/api/credit", method="POST", data=b'{"kind": "cloud", "usd": 5}',
+                                   headers={"Content-Type": "application/json", "Host": "evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(r, timeout=30)
+        e.exception.close()
+        self.assertEqual(e.exception.code, 403)
+        self.assertEqual(json.loads((self.dir / "cloud-credit.json").read_text())["usd"], 40, "the 403 wrote nothing")

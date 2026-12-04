@@ -30,7 +30,7 @@ as the redacted content the item view shows (Markdown too: its secret-looking va
 docs and replies with suggested edits. Its log lands in the scrum/runs/ of the registered project serve.py runs from;
 nothing is applied except by hand in the editor.
 """
-import argparse, base64, collections, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, errno, fcntl, functools, hashlib, json, math, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7217,6 +7217,88 @@ def set_soft_cooldown(on):
     return 200, {"soft": on}
 
 
+CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
+API_CREDIT_EXPIRES = "2026-12-13T23:59:59Z"  # end of the owa API credit grant (UTC); set_credit's expires_at with none on file
+MAX_CREDIT_USD = 100000  # a typo guard: set_credit refuses a typed balance above it
+
+
+def credit_dir() -> Path:
+    """The folder of cloud-credit.json (lanes/cloud.md Credit check) and api-credit.json; tests patch it."""
+    return Path.home() / ".claude" / "trevskills-scrum"
+
+
+def _credit_json(path):
+    """path's parsed JSON object, else None (missing, unreadable, bad JSON or not an object)."""
+    try:
+        obj = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _credit_num(v):
+    return board.is_num(v) and math.isfinite(v)
+
+
+def _credit_when(v):
+    """An aware datetime for an ISO 8601 string (a trailing Z allowed, a naive one read as UTC), else None."""
+    if not isinstance(v, str):
+        return None
+    try:
+        d = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def credit_status(now=None):
+    """GET /api/machine "credits": {"cloud": C, "api": A}, each None unless its file in credit_dir() parses with the
+    right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left"} with usd a finite number
+    (not a bool), checked_at a str, dispatched an int and left = usd - 5 * dispatched (the cloud lane's $5 per job
+    dispatched since). A from api-credit.json: {"grant_usd", "spent_usd", "expires_at", "left", "expired"} with finite
+    numeric grant_usd and spent_usd, a parseable ISO expires_at, left = grant_usd - spent_usd and expired true once
+    now (an aware datetime, default the current time) is past expires_at. Never raises on a bad file."""
+    now = datetime.now(timezone.utc) if now is None else now
+    c, a = _credit_json(credit_dir() / "cloud-credit.json"), _credit_json(credit_dir() / "api-credit.json")
+    cloud = api = None
+    if c and _credit_num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
+        cloud = {"usd": c["usd"], "checked_at": c["checked_at"], "dispatched": c["dispatched"],
+                 "left": round(c["usd"] - 5 * c["dispatched"], 2)}
+    if a and _credit_num(a.get("grant_usd")) and _credit_num(a.get("spent_usd")) and (ends := _credit_when(a.get("expires_at"))):
+        api = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
+               "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
+    return {"cloud": cloud, "api": api}
+
+
+def set_credit(kind, usd):
+    """POST /api/credit {"kind": "cloud" | "api", "usd": X}: Trevor's typed balance (claude.ai has no API for it).
+    cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC, seconds, Z>, "dispatched": 0}; api
+    overwrites api-credit.json with {"grant_usd": X, "expires_at": <the file's parseable expires_at, else
+    API_CREDIT_EXPIRES>, "spent_usd": 0}. X is a finite number (not a bool) from 0 to MAX_CREDIT_USD, else a 400 that
+    writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
+    cleared after it, as set_cooldown does, and the reply is the new credit_status()."""
+    if kind not in ("cloud", "api"):
+        return 400, {"error": "kind must be cloud or api"}
+    if not _credit_num(usd) or not 0 <= usd <= MAX_CREDIT_USD:
+        return 400, {"error": f"Type the dollars left as a number from 0 to {MAX_CREDIT_USD}."}
+    folder = credit_dir()
+    with CREDIT_LOCK:
+        folder.mkdir(parents=True, exist_ok=True)
+        if kind == "cloud":
+            path = folder / "cloud-credit.json"
+            obj = {"usd": usd, "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "dispatched": 0}
+        else:
+            path = folder / "api-credit.json"
+            old = (_credit_json(path) or {}).get("expires_at")
+            obj = {"grant_usd": usd, "expires_at": old if _credit_when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(obj) + "\n")
+        os.replace(tmp, path)
+    with MACHINE_LOCK:
+        MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new balance
+    return 200, credit_status()
+
+
 CLOSED_CHATS_LOCK = threading.Lock()
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -7634,7 +7716,7 @@ def machine_status():
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
     entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one.
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
-    list (top runs in the background, never on this poll)."""
+    list (top runs in the background, never on this poll); "credits" is credit_status()."""
     r = lambda v: None if v is None else round(v, 1)
     now, ram, cpu = time.time(), r(board.free_ram_pct()), r(board.cpu_load_pct())
     return {"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
@@ -7650,7 +7732,7 @@ def machine_status():
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
                      for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),
-            "ttd": ttd_status()}
+            "ttd": ttd_status(), "credits": credit_status()}
 
 
 def machine_usage(now):
@@ -10890,6 +10972,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = set_soft_cooldown(body.get("soft"))
             elif path == "/api/cooldown":
                 code, obj = set_cooldown(body.get("on"), body.get("worker"))
+            elif path == "/api/credit":
+                code, obj = set_credit(body.get("kind"), body.get("usd"))
             elif path == "/api/closed-chats":
                 code, obj = add_closed_chat(body)
             elif path == "/api/closed-chats/resume":

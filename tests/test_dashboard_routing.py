@@ -53,7 +53,7 @@ class RouteTags(unittest.TestCase):
 class RoutingText(unittest.TestCase):
     def test_ai_usage_button_hint_and_click(self):
         """Row 2 replaces the Codex header button: one static #aiUsage button whose click (Enter and Space too, as a
-        button) opens the Usage dialog once a routing status has loaded."""
+        button) opens the Usage dialog once a routing status or the credits (job 1888) have loaded."""
         text = DASHBOARD.read_text()
         self.assertNotIn('id="routing"', text)
         self.assertNotIn("function routingText(", text)
@@ -63,7 +63,7 @@ class RoutingText(unittest.TestCase):
         self.assertIn("refreshed every 60 s", hint)
         self.assertIn("Claude is each account's weekly used %", hint)
         self.assertIn("Opens the Usage dialog", hint)
-        self.assertIn('$("aiUsage").addEventListener("click", () => { if (usage) { $("usage").showModal(); loadWindows(); } });', text)
+        self.assertIn('$("aiUsage").addEventListener("click", () => { if (usage || aiCredits) { $("usage").showModal(); loadWindows(); } });', text)
         load = text[text.index("async function loadRouting()"):]
         load = load[:load.index("\n}\n")]
         self.assertIn('$("usageRows").innerHTML = usageRows(s)', load, "the Usage dialog's rows still come from the 60 s poll")
