@@ -2352,7 +2352,7 @@ class ServeTest(unittest.TestCase):
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
-                "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "usage",
+                "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "ttd", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
         cores.start()
