@@ -1906,6 +1906,62 @@ def cmd_digest_due(root):
     return {"due": reason is not None, "undigested": n, "questionsGrowth": growth, "reason": reason}
 
 
+TTD_DAYS = 7  # the window ttd_rate averages over
+
+
+def ttd_path():
+    """ttd.json, the TTD meter's rate: $SCRUM_TTD when set and non-empty, else beside projects.json."""
+    return Path(os.environ.get("SCRUM_TTD") or registry_path().parent / "ttd.json")
+
+
+def ttd_rate(now=None):
+    """Scrum's recent speed across every registered project: the backlog points of the items whose job is done with
+    updatedAt in the last TTD_DAYS days, per wall-clock hour (cool downs and idle nights count). Returns and writes
+    {"pts_per_hour", "done_items", "done_points", "days", "at"} to ttd_path() (tmp + os.replace). A project whose board
+    or backlog cannot be read is skipped."""
+    now = time.time() if now is None else now
+    since, items, points = now - TTD_DAYS * 86400, 0, 0
+    for repo in projects().values():
+        root = repo / "scrum"
+        try:
+            stamps = {j.get("id"): _epoch(j.get("updatedAt")) for j in read_board(root)["jobs"] if j.get("stage") == "done"}
+            for item in read_backlog(root)[1]:
+                at = stamps.get(item["job"]) if item["done"] and item["job"] else None
+                if at is not None and since <= at <= now:
+                    items += 1
+                    points += item["points"] or 0
+        except (SystemExit, OSError, KeyError, TypeError, AttributeError):
+            continue
+    out = {"pts_per_hour": round(points / (TTD_DAYS * 24), 2), "done_items": items, "done_points": points,
+           "days": TTD_DAYS, "at": int(now)}
+    path = ttd_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(out) + "\n")
+    os.replace(tmp, path)
+    return out
+
+
+def ttd_left(root, jobs):
+    """(items, points, unpointed) of the work scrum can still do without Trevor in one project: every open backlog item
+    with no {setup: ...}, plus every claimed item whose job is not done or aborted (in flight). `points` sums the
+    pointed ones; `unpointed` counts the rest, which the caller prices at the rate window's average."""
+    stage = {j.get("id"): j.get("stage") for j in jobs}
+    items = points = unpointed = 0
+    for item in read_backlog(root)[1]:
+        if item["done"]:
+            if not item["job"] or item["job"] not in stage or stage[item["job"]] in ("done", "aborted"):
+                continue
+        elif item["setup"] or flag_item(item["text"]):
+            continue
+        items += 1
+        if item["points"]:
+            points += item["points"]
+        else:
+            unpointed += 1
+    return items, points, unpointed
+
+
 def cmd_digest_start(root):
     """Claim every undigested done job as digest NNN, under the lock, so two triggers never share a job. Also starts
     with no jobs when questions.log grew QUESTIONS_DIGEST_LINES own lines and the last digest is QUESTIONS_DIGEST_MIN_SECS old; questions.lines records its count.
@@ -1966,6 +2022,10 @@ def cmd_digest_start(root):
         write_tokens(root, digest_id)
     except (SystemExit, OSError, ValueError, TypeError, subprocess.TimeoutExpired) as e:
         print(f"digest-start: tokens: {e}", file=sys.stderr)
+    try:  # the TTD meter's rate, refreshed by every digest of any project
+        ttd_rate()
+    except (SystemExit, OSError, ValueError, TypeError) as e:
+        print(f"digest-start: ttd: {e}", file=sys.stderr)
     return out
 
 
