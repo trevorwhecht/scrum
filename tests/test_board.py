@@ -3233,6 +3233,15 @@ class BoardTest(unittest.TestCase):
                          "# Backlog\n- [ ] Plain\n- [x] Low {p:1} → 002-low\n- [x] High {p:5} → 001-high\n"
                          "- [ ] Parked {p:5} {setup: Buy}\n")
 
+    def test_cloud_claim_skip_leaves_item_open(self):
+        self.cloud_backlog([("Main only", ["m.py"]), ("Free", ["f.py"])])
+        asked = []
+        out = board.cmd_cloud_claim(self.root, 2, skip=lambda item: asked.append(item["text"]) or item["text"] == "Main only")
+        self.assertEqual(out, {"claimed": [{"id": "001-free", "feature": "Free"}]})
+        self.assertEqual(asked, ["Main only", "Free"])
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n- [ ] Main only\n- [x] Free → 001-free\n")
+        self.assertTrue(self.spec_file("Main only").exists())
+
     def test_cloud_claim_skips_item_overlapping_earlier_pick(self):
         self.cloud_backlog([("A", ["a.py"]), ("B", ["a.py", "b.py"]), ("C", ["c.py"])])
         out = board.cmd_cloud_claim(self.root, 3)
