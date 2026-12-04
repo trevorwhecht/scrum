@@ -93,6 +93,12 @@ class OpsDataLane(unittest.TestCase):
                   "steps 2 to 6 never run", "`prod-ok` is never called"):
             self.assertIn(p, s, p)
 
+    def test_unattended_datafix_run(self):
+        s = step(1)
+        for p in ("names an `npm run <script>:prod` key", "append `Run: npm run <script>:prod [-- <args>]` to feature.md"):
+            self.assertIn(p, s, p)
+        self.assertIn("serve.py\" --data-run $ID", step(3))
+
 
 if __name__ == "__main__":
     unittest.main()
