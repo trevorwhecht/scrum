@@ -1230,10 +1230,7 @@ def registry_lock():
 
 def write_registry(paths):
     """Replace projects.json atomically (tmp + os.replace). Call it under registry_lock()."""
-    path = registry_path()
-    tmp = path.with_name("projects.json.tmp")
-    tmp.write_text(json.dumps(paths, indent=2) + "\n")
-    os.replace(tmp, path)
+    _write_json(registry_path(), paths)
 
 
 def cmd_register(repo):
@@ -1971,14 +1968,7 @@ def ttd_rate(now=None):
            "days": TTD_DAYS, "at": int(now)}
     path = ttd_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")  # per-call name: concurrent digests never share one
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(json.dumps(out) + "\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    _write_json(path, out, indent=None)  # per-call tmp name: concurrent digests never share one
     return out
 
 
@@ -4417,10 +4407,17 @@ def _scorecard(root, e, t, board, questions, acc=None):
     }
 
 
-def _write_json(path, data):
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, path)
+def _write_json(path, data, indent=2):
+    """Write json.dumps(data, indent=indent) + newline to path atomically: a per-call mkstemp name in path.parent (so
+    concurrent writers never share a tmp file), then os.replace. On any error the tmp file is removed and it re-raises."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=indent) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def cmd_window_report(root, now=None) -> list[dict]:
@@ -5240,9 +5237,7 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
            "result": "fail" if items else "pass", "findings": len(items), "dir": rec["dir"]}
     if retry:
         out["retry"] = list(dict.fromkeys(retry))
-    tmp = Path(root) / "ui-sweep.json.tmp"
-    tmp.write_text(json.dumps(out, indent=1) + "\n")
-    os.replace(tmp, Path(root) / "ui-sweep.json")
+    _write_json(Path(root) / "ui-sweep.json", out, indent=1)
     log_process("UI sweep", out["result"], repo=str(Path(root).parent), findings=out["findings"], dir=out["dir"])
     return out
 
@@ -11146,9 +11141,7 @@ def cmd_live_record(root: Path, job_id: str) -> int:
         job = find(board, job_id)
         if not recordable(job):  # re-checked under the lock: a racing live-record or stage change wins
             return 0
-        tmp = path.with_name("live-checks.json.tmp")
-        tmp.write_text(json.dumps(checks, indent=1) + "\n")
-        os.replace(tmp, path)
+        _write_json(path, checks, indent=1)
         job["liveCheck"] = live_state(checks)
     return len(checks)
 
