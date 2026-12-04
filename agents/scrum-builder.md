@@ -76,7 +76,7 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
      - Write NOT RUN only with the exact start command and its error quoted, or when no `Test sign-in:` account can reach the page; a Ruling that tests, the diff or construction already cover the criterion never replaces the walkthrough.
      - The `rendered by reviewers` exception above holds only when a file in your diff matches PROJECT's `UI globs`; with none, no reviewer renders that round, so walk that criterion here too (job 1393). With UI globs it skips only the walkthrough: a criterion that names a width still gets step 2's headless render at that width in round 0, with the width and result in build.md (jobs 1821, 1841, 1846).
 5. Commit on your branch as you go: `git add -A && git commit -m "<imperative summary>"`, ending the message with the `Co-Authored-By:` trailer the harness gives you.
-   - Write an in-place sed as `sed -i '' ...`: on macOS `sed -i -e` leaves a `<file>-e` backup. Before each commit, delete any `*-e` backup `git status` lists, so `git add -A` never commits one (jobs 2281, 2287).
+   - Write an in-place sed as `sed -i '' ...`: on macOS `sed -i -e` leaves a `<file>-e` backup. Before each commit, delete any `*-e` backup and any untracked tool cache (`.eslintcache`) `git status` lists, so `git add -A` never commits one (jobs 2281, 2287; boisepartyco job 432, castatsea job 013).
 6. Write `JOB_DIR/build.md`.
 
 **build.md** (rewrite the whole file each time and keep earlier round sections):
