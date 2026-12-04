@@ -5082,17 +5082,6 @@ def proc_times(pids: list[int]) -> dict[int, tuple[float, float]]:
             if len(p) == 3 and p[0].isdigit()}
 
 
-def proc_ages(pids: list[int]) -> dict[int, float]:
-    """{pid: minutes since it started} from one `ps -o pid=,etime= -p <pids>` call (timeout 5 s), each etime read with
-    cpu_minutes. ps missing, failing or timing out gives {}; a pid ps does not print (it ended) is left out."""
-    try:
-        out = subprocess.run(["ps", "-o", "pid=,etime=", "-p", ",".join(map(str, pids))], capture_output=True,
-                             text=True, timeout=5).stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    return {int(p[0]): cpu_minutes(p[1]) for p in map(str.split, out.splitlines()) if len(p) == 2 and p[0].isdigit()}
-
-
 def clean_head(cwd: str) -> str | None:
     """`git rev-parse HEAD` of the checkout holding cwd when its tracked tree is clean (`git status --porcelain
     --untracked-files=no` prints nothing, as e2e_full_tick checks); None when a tracked file changed or git fails."""
@@ -5136,7 +5125,7 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
     line below it is part of that run. Its cwd (one proc_cwds call) must be in a project's repo that owns the command,
     and its head is clean_head(cwd); a run failing either is skipped.
     Twins: 2+ runs with one project, command, head and checkout_rel(cwd) (the same relative command in two
-    subdirectories is not a twin). One proc_ages call ages them all (a group with a pid it lacks is
+    subdirectories is not a twin). One proc_times call ages them all (a group with a pid it lacks is
     skipped); the oldest, or on a tie the lower pid, is kept, and each other run gets stop_tree and one
     board.log_waste("same-tests", ..., kept=, head=, command=, via=, ages=) line: via is the nearest claude process above
     both runs as {"pid", "job", "agent"} (claude_step; None when they share none), ages {"kept", "stopped"} in minutes.
@@ -5191,7 +5180,8 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
         if heads[cwd]:
             groups.setdefault((name, c, heads[cwd], checkout_rel(cwd)), []).append((pid, cwd))
     twins = {key: runs for key, runs in groups.items() if len(runs) > 1}
-    ages = proc_ages(sorted(pid for runs in twins.values() for pid, _ in runs)) if twins else {}
+    times = proc_times(sorted(pid for runs in twins.values() for pid, _ in runs)) if twins else {}
+    ages = {pid: t[0] for pid, t in times.items()}
     job_ids = lambda *dirs: list(dict.fromkeys(j["id"] for j in map(job_for_cwd, dirs) if j and j.get("id")))
     line_of = {p: ln for p, _, _, ln in procs}
 
