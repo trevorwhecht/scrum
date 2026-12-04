@@ -1939,9 +1939,14 @@ def ttd_rate(now=None):
            "days": TTD_DAYS, "at": int(now)}
     path = ttd_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(out) + "\n")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")  # per-call name: concurrent digests never share one
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(out) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     return out
 
 
