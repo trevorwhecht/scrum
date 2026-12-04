@@ -46,7 +46,7 @@ A diff that adds or removes a JSX prop, or changes props, state or data plumbing
 When every UI-glob file in the diff changes no rendered output, meaning only comments, lint-disable comments, types or annotations, imports, or removal of unused code, with no JSX, className, CSS or user-visible copy change, skip steps 1-4: start no server and open no `DEV_URL`. Write `Rendered: n/a — no rendered change: <one line why, naming the files>` and `VERDICT: PASS` (unless another finding is `[blocking]` with confidence ≥ 80).
 
 **Environment-blocked render.** Only when the harness above also could not render the new element, and the environment, not the diff, stopped you (the fresh server could not start for a reason outside the changed files, Chrome could not launch, or a required session backend was unreachable), write `Rendered: blocked — <env reason>` instead.
-- A small or copy-only diff, another server on a port, a missing seeded row or a denied sign-in script is never an env reason: start your own server, create the row, or use the `/tmp` harness.
+- A small, copy-only or logic-only diff, a busy port, a missing row or a denied sign-in script is never an env reason: start your own server, create the row, or use the `/tmp` harness.
 - It is non-blocking: write `VERDICT: PASS` (unless another finding is `[blocking]` with confidence ≥ 80), and add one bullet to the output's `Out of scope` section that begins `Manual smoke:` and names the page and the new element to check, e.g. `- Manual smoke: <page> — check <new element> at 390 px and 1440 px`.
 - A server that fails to start because of a traceback in a changed file, or a page that renders without the new element, is a defect in the diff: that stays `Rendered: no — <reason>` and `VERDICT: CHANGES`.
 
