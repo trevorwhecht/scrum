@@ -17386,3 +17386,64 @@ class ShopLilguyRouteGuardTest(unittest.TestCase):
             next(j for j in b["jobs"] if j["id"] == other)["parent"] = parent
         with self.assertRaises(SystemExit):
             board.cmd_set(self.root, other, ["lane=standard"])
+
+
+class ItemStatusTest(unittest.TestCase):
+    """Job 1863: `item-status <#id>` says whether a backlog item is open or claimed, and where its job stands."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        self.pulse = Path(self.tmp.name) / "pulse.log"
+        env = mock.patch.dict(os.environ, {"SCRUM_PULSE": str(self.pulse)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def files(self, backlog, jobs=()):
+        (self.root / "backlog.md").write_text("# Backlog\n" + backlog)
+        (self.root / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+
+    def test_claimed_item_shows_job_stage_pr_and_merged(self):
+        self.files("- [x] Shipped thing {#y5va} → 2507-shipped-thing\n",
+                   [{"id": "2507-shipped-thing", "stage": "done", "pr": "https://github.com/o/r/pull/9"}])
+        out = run_board("--dir", str(self.root), "item-status", "#y5va")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            "item #y5va: claimed",
+            "job: 2507-shipped-thing",
+            "stage: done",
+            "pr: https://github.com/o/r/pull/9",
+            "merged: yes"])
+
+    def test_claimed_item_in_flight_is_not_merged(self):
+        self.files("- [x] Thing {#ab12} → 2600-thing\n", [{"id": "2600-thing", "stage": "review", "pr": None}])
+        out = run_board("--dir", str(self.root), "item-status", "ab12")
+        self.assertEqual(out.stdout.splitlines(), [
+            "item #ab12: claimed", "job: 2600-thing", "stage: review", "pr: none", "merged: no"])
+
+    def test_open_item_prints_latest_guard_line(self):
+        self.files("- [ ] Waiting thing {#cd34}\n")
+        self.pulse.write_text(json.dumps({"t": 1, "guard": "old reason"}) + "\n"
+                              + json.dumps({"t": 2, "guard": "ram_room(free=3)"}) + "\n"
+                              + json.dumps({"t": 3, "guard": None}) + "\n" + "not json\n")
+        out = run_board("--dir", str(self.root), "item-status", "#cd34")
+        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", "guard: ram_room(free=3) (t=2)"])
+
+    def test_open_item_with_no_guard_line(self):
+        self.files("- [ ] Waiting thing {#cd34}\n")
+        out = run_board("--dir", str(self.root), "item-status", "#cd34")
+        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", "guard: none"])
+
+    def test_claimed_item_skips_guard(self):
+        self.files("- [x] Thing {#ab12} → 2600-thing\n", [{"id": "2600-thing", "stage": "build"}])
+        self.pulse.write_text(json.dumps({"t": 2, "guard": "x"}) + "\n")
+        out = run_board("--dir", str(self.root), "item-status", "#ab12")
+        self.assertNotIn("guard", out.stdout)
+
+    def test_unknown_item_and_missing_job(self):
+        self.files("- [x] Thing {#ab12} → 2600-thing\n")
+        self.assertNotEqual(run_board("--dir", str(self.root), "item-status", "#zzzz").returncode, 0)
+        out = run_board("--dir", str(self.root), "item-status", "#ab12")
+        self.assertEqual(out.stdout.splitlines(), ["item #ab12: claimed", "job: 2600-thing", "stage: not on the board"])
