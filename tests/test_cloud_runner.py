@@ -109,12 +109,23 @@ class PickRouteTest(unittest.TestCase):
 
     def test_api_floor_ten_dollars(self):
         self.assertEqual(cloud_runner.pick_route({"api": api(10), "cloud": cloud(100)}, NOW, 0)[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": api(10.01), "cloud": cloud(100)}, NOW, 0)[0], "api")
+        self.assertEqual(cloud_runner.pick_route({"api": api(10.01), "cloud": cloud(100)}, NOW, 0)[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": api(13), "cloud": cloud(100)}, NOW, 0)[0], "api")
 
     def test_api_floor_counts_in_flight(self):
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 1)[0], "api")  # 20 - 5 = 15
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 2)[0], "cloud")  # 20 - 10 = 10
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": None}, NOW, 2)[0], None)
+        # the hold is dollars: each uncosted API job's apiCap
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 5)[0], "api")  # 20-5-10 = 5
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 8)[0], "cloud")  # 2 < 3
+        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": None}, NOW, 8)[0], None)
+
+    def test_api_needs_min_cap_after_holds(self):
+        pick = lambda left, held: cloud_runner.pick_route({"api": api(left), "cloud": None}, NOW, held)[0]
+        self.assertEqual(pick(13, 0), "api")  # 13 - 0 - 10 = 3, the smallest cap a session gets
+        self.assertEqual(pick(12.99, 0), None)
+        self.assertEqual(pick(40, 27), "api")
+        self.assertEqual(pick(40, 27.01), None)
+        route, why = cloud_runner.pick_route({"api": api(40), "cloud": None}, NOW, 28)
+        self.assertIn("$28.00 held", why)
 
     def test_api_expired_falls_to_cloud(self):
         self.assertEqual(cloud_runner.pick_route({"api": api(150, expired=True), "cloud": cloud(100)}, NOW, 0)[0],
@@ -245,6 +256,22 @@ class ApiRouteTest(Base):
             with self.subTest(budget=bad), self.assertRaises(RuntimeError):
                 client.start("go", budget_cents=bad)
 
+    def test_cap_is_lane_cap_or_what_is_left(self):
+        fast, std = SPEC.replace("# Spec\n", "# Spec\nLane: fast\n"), SPEC.replace("# Spec\n", "# Spec\nLane: standard\n")
+        self.assertEqual(cloud_runner.LANE_CAP_USD, {"fast": 8, "standard": 20})
+        for text, want in ((fast, 8), (std, 20), ("Lane: debug\n", 20), ("Lane: lilguy — mechanical\n", 20),
+                           ("Lane: bigboy\n", 20), (SPEC, 20), ("", 20), ("Use Lane: fast here\n", 20)):
+            with self.subTest(text=text):
+                self.assertEqual(cloud_runner.lane_cap(text), want)
+        self.assertEqual(cloud_runner.session_cap(fast, 100, 0), 8)  # the lane cap
+        self.assertEqual(cloud_runner.session_cap(std, 25, 2.5), 12.5)  # what is left: 25 - 2.5 - 10
+        self.assertEqual(cloud_runner.session_cap(std, 23.456, 0), 13.45)  # whole cents, rounded down
+        boards = [[{"id": "a", "apiSession": "s1", "apiCap": 8}, {"id": "b", "apiSession": "s2"},
+                   {"id": "c", "apiSession": "s3", "apiCap": 20, "apiCost": 4.1}, {"id": "d", "stage": "cloud"}],
+                  [{"id": "e", "apiSession": "s4", "apiCap": 12.5}, {"id": "f", "apiSession": "s5", "apiCap": "x"}]]
+        self.assertEqual(cloud_runner.held_usd(boards), 8 + 5 + 12.5 + 5)  # no or bad apiCap holds API_HOLD_USD
+        self.assertEqual(cloud_runner.held_usd([]), 0)
+
     def test_no_claude_cli_on_api_route(self):
         job_id = self.claimed()
         boom = AssertionError("no subprocess on the api route")
@@ -280,6 +307,33 @@ class SpendTest(Base):
         info = {"ended": True, "model": "claude-sonnet-4-6", "runtime_s": 1800,
                 "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}
         self.assertAlmostEqual(cloud_runner.session_cost(info), 3 + 1.5 + 0.5 * 0.08)  # tokens + half an hour
+
+    def test_reported_list_cost_wins(self):
+        info = {"ended": True, "model": "claude-opus-4-6", "runtime_s": 3600, "cost_usd": 1.23,
+                "usage": {"output_tokens": 1_000_000}}
+        self.assertEqual(cloud_runner.session_cost(info), 1.23)
+        self.assertEqual(cloud_runner.session_cost({**info, "cost_usd": 0}), 0)
+        client = object.__new__(cloud_runner.HttpClient)
+        client._call = lambda method, path, body=None: {
+            "status": "idle", "model": "claude-opus-5-5", "stats": {"active_seconds": 60},
+            "usage": {"input_tokens": 5, "list_cost": {"amount": "1234", "currency": "USD"}}}
+        got = client.session("sesn_1")
+        self.assertEqual((got["ended"], got["cost_usd"]), (True, 12.34))
+        self.assertEqual(cloud_runner.session_cost(got), 12.34)
+
+    def test_estimate_when_no_list_cost(self):
+        info = {"ended": True, "model": "claude-sonnet-4-6", "runtime_s": 1800,
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}
+        for bad in (None, -0.01, float("nan"), float("inf"), "1.0", True):
+            with self.subTest(cost=bad):
+                self.assertAlmostEqual(cloud_runner.session_cost({**info, "cost_usd": bad}), 3 + 1.5 + 0.5 * 0.08)
+        client = object.__new__(cloud_runner.HttpClient)
+        for list_cost in (None, {"amount": "12.5", "currency": "USD"}, {"amount": "100", "currency": "EUR"},
+                          {"amount": 100, "currency": "USD"}, {"amount": "-5", "currency": "USD"}, "100"):
+            with self.subTest(list_cost=list_cost):
+                client._call = lambda method, path, body=None, lc=list_cost: {"status": "running",
+                                                                              "usage": {"list_cost": lc}}
+                self.assertIsNone(client.session("sesn_1")["cost_usd"])
 
     def test_unknown_model_priced_as_opus(self):
         for model in ("mystery-1", None, 7):
@@ -648,6 +702,17 @@ class ProveTest(Base):
         self.assertIn("sesn_1", out.getvalue())
         self.assertIn("$0.0008", out.getvalue())  # 30/1e6 + 0.01 h x $0.08 = $0.00083
         self.assertNotIn(KEY, out.getvalue())
+
+    def test_prove_sets_budget(self):
+        (self.base / "cloud-runner.env").write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
+        fake = FakeClient({"sesn_1": [{"ended": True, "model": "claude-haiku-4-5", "cost_usd": 0.03,
+                                       "usage": {"input_tokens": 20}, "runtime_s": 36}]})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cloud_runner.main(["prove"], client=fake), 0)
+        self.assertEqual(fake.starts, [{"resources": (), "budget_cents": 100}])
+        self.assertEqual(cloud_runner.PROVE_CAP_CENTS, 100)
+        self.assertIn("reported cost $0.0300", out.getvalue())
 
     def test_prove_missing_env_exits_1(self):
         (self.base / "cloud-runner.env").write_text(f"ANTHROPIC_API_KEY={KEY}\nMANAGED_AGENT_ID=agent_01ABC\n")

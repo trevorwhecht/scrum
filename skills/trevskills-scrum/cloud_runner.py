@@ -12,7 +12,7 @@ mounts the scrum and project repos and runs under a spend cap, pushes branches o
 writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
 one-dollar cap and prints its cost: the Human setup's proof that the call path bills the API credit. No value from
 cloud-runner.env is ever printed or logged."""
-import json, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import json, math, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,8 +23,11 @@ MAX_IN_FLIGHT = 4  # stage-cloud jobs with no shop key across every board: the c
 SETTLE_EVERY = 300  # seconds between offload_tick's session cost checks per project
 RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
 RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
-API_FLOOR_USD = 10  # the API route runs only while more than this is left ...
-API_HOLD_USD = 5  # ... after holding this much for each API job in flight and not yet costed
+API_FLOOR_USD = 10  # the API route keeps this much of the credit unspent ...
+API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
+API_MIN_CAP_USD = 3  # ... and starts a session only when at least this is left for its cap
+LANE_CAP_USD = {"fast": 8, "standard": 20}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
+PROVE_CAP_CENTS = 100  # prove's session budget
 CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
 CLOUD_PER_JOB_USD = 5
 CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
@@ -177,22 +180,46 @@ def _num(v) -> bool:
     return board.is_num(v) and v == v and abs(v) != float("inf")
 
 
-def pick_route(credits: dict, now: datetime, in_flight_api: int) -> tuple[str | None, str]:
+def held_usd(boards) -> float:
+    """Dollars held for API sessions not yet costed: over every board's jobs (a list of job lists), each job with
+    apiSession and no apiCost holds its apiCap, or API_HOLD_USD when it has no usable one."""
+    held = 0.0
+    for jobs in boards:
+        for job in jobs:
+            if isinstance(job, dict) and job.get("apiSession") and "apiCost" not in job:
+                cap = job.get("apiCap")
+                held += cap if _num(cap) and cap >= 0 else API_HOLD_USD
+    return held
+
+
+def lane_cap(spec_text: str) -> int:
+    """LANE_CAP_USD for the spec's first `Lane:` line (its first word), 20 for any other or missing lane."""
+    m = re.search(r"^Lane:[ \t]*([A-Za-z]+)", spec_text or "", re.M)
+    return LANE_CAP_USD.get(m[1].lower() if m else "", LANE_CAP_USD["standard"])
+
+
+def session_cap(spec_text: str, left_usd: float, held: float) -> float:
+    """A session's spend cap in dollars, whole cents rounded down: min(lane_cap, left - held - API_FLOOR_USD)."""
+    cap = min(lane_cap(spec_text), left_usd - held - API_FLOOR_USD)
+    return math.floor(round(cap * 100, 6)) / 100
+
+
+def pick_route(credits: dict, now: datetime, held_usd: float) -> tuple[str | None, str]:
     """Which credit the next offload spends, from serve.credit_status()'s {"api", "cloud"} (pure): ("api", why) while
-    the api credit parses, has not expired and left - API_HOLD_USD * in_flight_api > API_FLOOR_USD; else ("cloud", why)
-    while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
-    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else (None, why): wait, claim nothing. A missing or
-    malformed credit counts as out."""
+    the api credit parses, has not expired and left - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD (held_usd: the
+    dollars cloud_runner.held_usd() counts); else ("cloud", why) while the cloud credit parses, checked_at is under
+    CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check);
+    else (None, why): wait, claim nothing. A missing or malformed credit counts as out."""
     credits = credits if isinstance(credits, dict) else {}
     a, c = credits.get("api"), credits.get("cloud")
     if not (isinstance(a, dict) and _num(a.get("left")) and type(a.get("expired")) is bool):
         api_why = "api credit unknown"
     elif a["expired"]:
         api_why = "api credit expired"
-    elif a["left"] - API_HOLD_USD * in_flight_api > API_FLOOR_USD:
-        return "api", f"api credit ${a['left']:.2f} left, {in_flight_api} in flight"
+    elif a["left"] - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD:
+        return "api", f"api credit ${a['left']:.2f} left, ${held_usd:.2f} held"
     else:
-        api_why = f"api credit at the ${API_FLOOR_USD} floor"
+        api_why = f"api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${held_usd:.2f} held"
     when = _when(c.get("checked_at")) if isinstance(c, dict) else None
     if not (when and _num(c.get("usd")) and type(c.get("dispatched")) is int):
         cloud_why = "cloud credit unknown: type it on the dashboard"
@@ -267,9 +294,11 @@ def write_feature(root, job_id: str, feature: str) -> str:
 
 
 class HttpClient:
-    """The Managed Agents API over urllib (unverified shapes: the Human setup proof and `## Waiting on setup` fix them
-    against the real API). Never constructed under unittest: tests pass a fake with start(prompt) -> {"id", "url"} and
-    session(id) -> {"ended", "model", "usage", "runtime_s"}. GH_TOKEN is not sent: the Console environment holds it."""
+    """The Managed Agents API over urllib (shapes from the claude-api skill's docs, unmeasured until the Human setup's
+    live run). Never constructed under unittest: tests pass a fake with create_agent / create_environment(body) -> id,
+    start(prompt, on_session, resources=, budget_cents=) -> {"id", "url"} and session(id) -> {"ended", "model", "usage",
+    "runtime_s", "cost_usd"}. GH_TOKEN is sent only as each mounted repo's authorization_token, which the session's
+    git proxy holds outside the container."""
     BASE = "https://api.anthropic.com"
     BETA = "managed-agents-2026-04-01"
     CONSOLE = "https://platform.claude.com/sessions/"
@@ -329,12 +358,18 @@ class HttpClient:
         return {"id": sid, "url": self.CONSOLE + sid}
 
     def session(self, session_id):
+        """{"ended", "model", "usage", "runtime_s", "cost_usd"}: cost_usd is the session's usage.list_cost (cents as
+        an integer string, USD) in dollars, else None."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
         s = s if isinstance(s, dict) else {}
         stats = s.get("stats") if isinstance(s.get("stats"), dict) else {}
-        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"),
-                "usage": s.get("usage") if isinstance(s.get("usage"), dict) else {},
-                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0}
+        usage = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+        cost = usage.get("list_cost") if isinstance(usage.get("list_cost"), dict) else {}
+        amount = cost.get("amount")
+        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"), "usage": usage,
+                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0,
+                "cost_usd": int(amount) / 100 if cost.get("currency") == "USD" and isinstance(amount, str)
+                and re.fullmatch(r"[0-9]+", amount) else None}
 
 
 def mark_cloud(root, job_id: str, url: str, **extra) -> None:
@@ -414,9 +449,12 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
 
 
 def session_cost(info: dict) -> float:
-    """USD for one ended session: board.row_cost of its usage (opus prices when the model names no listed family, so
-    spend is never under-counted) plus runtime_s / 3600 * RUNTIME_USD_PER_HOUR."""
+    """USD for one ended session: its reported cost_usd (the API's list cost) when that is a finite number of 0 or
+    more, else an estimate: board.row_cost of its usage (opus prices when the model names no listed family, so spend
+    is never under-counted) plus runtime_s / 3600 * RUNTIME_USD_PER_HOUR."""
     info = info if isinstance(info, dict) else {}
+    if _num(info.get("cost_usd")) and info["cost_usd"] >= 0:
+        return info["cost_usd"]
     model = info.get("model")
     if not (isinstance(model, str) and any(f in model for f in board.PRICES_USD_PER_MTOK)):
         model = "opus"
@@ -525,8 +563,8 @@ def setup(client=None) -> int:
 
 def main(argv=None, client=None) -> int:
     """`setup`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
-    session with PROVE_PROMPT, wait up to PROVE_WAIT s for it to end, and print the session id and its session_cost
-    estimate, never a key."""
+    session with PROVE_PROMPT under a PROVE_CAP_CENTS budget, wait up to PROVE_WAIT s for it to end, and print the
+    session id and its session_cost (the reported list cost, else the estimate), never a key."""
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["setup"]:
         return setup(client)
@@ -540,7 +578,7 @@ def main(argv=None, client=None) -> int:
         return 1
     try:
         client = client or HttpClient(env)
-        sid = client.start(PROVE_PROMPT)["id"]
+        sid = client.start(PROVE_PROMPT, budget_cents=PROVE_CAP_CENTS)["id"]
         deadline = time.monotonic() + PROVE_WAIT
         while not (info := client.session(sid)).get("ended"):
             if time.monotonic() > deadline:
@@ -550,8 +588,9 @@ def main(argv=None, client=None) -> int:
     except (RuntimeError, KeyError, TypeError) as e:
         print(f"prove failed: {redact(str(e), env)}", file=sys.stderr)
         return 1
-    print(f"session {sid} ended; estimated cost ${session_cost(info):.4f}. Check the Console billing page's API credit "
-          "(Ultra) balance dropped by about that, then add PROVEN=1 to the env file.")
+    known = _num(info.get("cost_usd")) and info["cost_usd"] >= 0
+    print(f"session {sid} ended; {'reported' if known else 'estimated'} cost ${session_cost(info):.4f}. Check the "
+          "Console billing page's API credit (Ultra) balance dropped by about that, then add PROVEN=1 to the env file.")
     return 0
 
 
