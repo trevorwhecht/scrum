@@ -191,11 +191,13 @@ class HttpClient:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: {type(e).__name__}") from None
 
-    def start(self, prompt):
+    def start(self, prompt, on_session=None):
         s = self._call("POST", "/v1/sessions", {"agent": self.agent, "environment_id": self.environment})
         sid = s.get("id") if isinstance(s, dict) else None
         if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
             raise RuntimeError("Managed Agents returned no session id")
+        if on_session:  # the caller records the session before the prompt starts it, so a failed send leaves no orphan
+            on_session({"id": sid, "url": self.CONSOLE + sid})
         self._call("POST", f"/v1/sessions/{sid}/events",
                    {"events": [{"type": "user.message", "content": [{"type": "text", "text": prompt}]}]})
         return {"id": sid, "url": self.CONSOLE + sid}
@@ -221,17 +223,25 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
 
 
 def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
-    """Start the claimed job in one Managed Agents session (client.start(api_prompt) once) and mark it stage cloud with
-    cloud=<session url>, runner "api" and apiSession=<id>. Returns the url; raises RuntimeError (the job untouched
-    but its feature.md) when the client fails or replies with no session id or https URL. Never runs a subprocess:
+    """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=...) once) and mark it
+    stage cloud with cloud=<session url>, runner "api" and apiSession=<id>. The mark is written as soon as the session
+    exists, before the prompt is sent (on_session), so a failed send leaves the job in stage cloud with its apiSession
+    and never requeues it. Returns the url; raises RuntimeError (the job untouched but its feature.md) when the client
+    fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
     no token on this route may bill to Claude Code."""
     text = write_feature(root, job_id, feature)
-    info = client.start(api_prompt(job_id, text, repo_slug))
-    sid, url = (info.get("id"), info.get("url")) if isinstance(info, dict) else (None, None)
-    if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
-        raise RuntimeError("the Managed Agents reply had no session id or https URL")
-    mark_cloud(root, job_id, url, runner="api", apiSession=sid)
-    return url
+    marked = []
+
+    def mark(info):
+        sid, url = (info.get("id"), info.get("url")) if isinstance(info, dict) else (None, None)
+        if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
+            raise RuntimeError("the Managed Agents reply had no session id or https URL")
+        if not marked:
+            mark_cloud(root, job_id, url, runner="api", apiSession=sid)
+            marked.append(url)
+        return url
+
+    return mark(client.start(api_prompt(job_id, text, repo_slug), on_session=mark))
 
 
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
@@ -251,12 +261,15 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
     try:
         r = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=CLOUD_START_TIMEOUT, env=env, cwd=str(repo))
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"claude --cloud printed no session URL in {CLOUD_START_TIMEOUT} s") from None
+        out, timed_out = r.stdout or "", False
+    except subprocess.TimeoutExpired as e:  # a session URL printed before the timeout is a running session: keep it
+        out, timed_out = e.output or "", True
+        out = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
     except OSError as e:
         raise RuntimeError(f"claude --cloud did not run: {type(e).__name__}") from None
-    out = r.stdout or ""
     m = SESSION_URL_RE.search(out)
+    if not m and timed_out:
+        raise RuntimeError(f"claude --cloud printed no session URL in {CLOUD_START_TIMEOUT} s")
     if not m:
         last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "no output")
         raise RuntimeError(f"claude --cloud printed no session URL: {board.clean(last, 200)}")

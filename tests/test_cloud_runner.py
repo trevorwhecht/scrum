@@ -41,11 +41,14 @@ class FakeClient:
     def __init__(self, sessions=None, fail=None):
         self.prompts, self.asked, self.sessions, self.fail = [], [], dict(sessions or {}), fail
 
-    def start(self, prompt):
+    def start(self, prompt, on_session=None):
+        info = {"id": "sesn_1", "url": SESSION_URL}
+        if on_session:
+            on_session(info)
         self.prompts.append(prompt)
         if self.fail:
             raise self.fail
-        return {"id": "sesn_1", "url": SESSION_URL}
+        return info
 
     def session(self, session_id):
         self.asked.append(session_id)
@@ -149,12 +152,19 @@ class ApiRouteTest(Base):
         self.assertEqual((self.root / "jobs" / job_id / "feature.md").read_text(),
                          "Fix it\n\n## Pre-written spec\n\n" + SPEC)
 
+    def test_start_api_marks_job_before_the_prompt_is_sent(self):
+        job_id, fake = self.claimed(), FakeClient(fail=RuntimeError("send failed"))
+        with self.assertRaises(RuntimeError):
+            cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm")
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["apiSession"]), ("cloud", "sesn_1"))
+
     def test_start_api_refuses_reply_without_id_or_https_url(self):
         job_id = self.claimed()
         for reply in ({"id": "", "url": SESSION_URL}, {"id": "sesn_1", "url": "javascript:alert(1)"}, {}):
             with self.subTest(reply=reply):
                 fake = FakeClient()
-                fake.start = lambda prompt, r=reply: r
+                fake.start = lambda prompt, on_session=None, r=reply: r
                 with self.assertRaises(RuntimeError):
                     cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm")
                 self.assertEqual(self.job(job_id)["stage"], "spec")
@@ -325,6 +335,19 @@ class CloudRouteTest(Base):
         self.assertIn("Error: not signed in", str(e.exception))
         self.assertEqual(self.job(job_id)["stage"], "spec")
         self.assertEqual(json.loads(path.read_text())["dispatched"], 2)
+
+    def test_start_cloud_keeps_url_printed_before_timeout(self):
+        job_id = self.claimed()
+        path = self.base / "cloud-credit.json"
+        path.write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 2}))
+
+        def run(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, 1, output=b"see https://claude.ai/code/session_ABC123\n")
+        self.assertEqual(cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run,
+                                                  credit_path=path, lock=HeldLock()),
+                         "https://claude.ai/code/session_ABC123")
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
+        self.assertEqual(json.loads(path.read_text())["dispatched"], 3)
 
     def test_start_cloud_without_environment_line_runs_nothing(self):
         job_id = self.claimed(profile="# Project\n- Cloud environment: bad id;rm\n")
