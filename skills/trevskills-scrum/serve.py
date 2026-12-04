@@ -588,7 +588,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             account = off_board or board.pick_account(time.time())[0]
         try:
             job = {"id": job_id}  # cloud-home (not GATED) reaches here for a board job, job 1900
-            proc, log = board.spawn(root, job_id, action, slim_prompt(root, job, action, prompt), flags, account=account, **niced)
+            proc, log = board.spawn(root, job_id, action, slim_prompt(root, job, action, prompt) if action == "cloud-home" else prompt, flags, account=account, **niced)
             claude_missing_clear()
         except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
             claude_missing_note(time.time())
