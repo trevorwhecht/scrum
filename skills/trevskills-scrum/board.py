@@ -7652,10 +7652,22 @@ def project_has_no_ui(root) -> bool:
         return False
 
 
+def _ask_only_ops_data(root, job: dict) -> bool:
+    """True when the job is ops-data (the board `kind`, else feature.md's `Kind:` line) and feature.md has no `Run: `
+    line, so it only asks Trevor and runs nothing (job 1872). No Jev call; a missing id or feature.md is False."""
+    if not job.get("id"):
+        return False
+    try:
+        text = (Path(root) / "jobs" / str(job["id"]) / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return (job.get("kind") == "ops-data" or ops_kind(text) == "ops-data") and not RUN_LINE_RE.search(text)
+
+
 def light_job(root, job: dict) -> bool:
-    """True when the job's lane (job_lane) is in LIGHT_LANES, or project.md says no Build and no UI (_project_light).
-    A job with no id or no folder is not light by lane."""
-    return job_lane(root, job) in LIGHT_LANES or _project_light(root)
+    """True when the job's lane (job_lane) is in LIGHT_LANES, project.md says no Build and no UI (_project_light), or
+    it is an ops-data job with no `Run: ` line (_ask_only_ops_data). A job with no id or no folder is not light by lane."""
+    return job_lane(root, job) in LIGHT_LANES or _project_light(root) or _ask_only_ops_data(root, job)
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac

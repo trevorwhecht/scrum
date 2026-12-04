@@ -3776,6 +3776,22 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.header_in("Fix x\nLane: fast, then more.\n", "Lane", board.LANES), "fast")
         self.assertIn("Lane: debug", board.feature_text("Fix x. Lane: debug, cause unknown. Complex: no."))
 
+    def test_light_job_ops_data_without_run_line(self):
+        """An ops-data job whose feature.md has no `Run: ` line only asks Trevor, so it is light (job 1872)."""
+        d = self.root / "jobs" / "7-z"
+        d.mkdir(parents=True)
+        job = {"id": "7-z", "lane": "standard"}
+        (d / "feature.md").write_text("Kind: ops-data\nAsk Trevor which rows to drop.\n")
+        self.assertTrue(board.light_job(self.root, job), "Kind line, no Run")
+        (d / "feature.md").write_text("Kind: ops-data\nRun: npm run fix:prod\n")
+        self.assertFalse(board.light_job(self.root, job), "a Run line makes it a full session")
+        self.assertTrue(board.light_job(self.root, {**job, "kind": "ops-data"}) is False, "stored kind, Run line")
+        (d / "feature.md").write_text("Ask Trevor which rows to drop.\n")
+        self.assertTrue(board.light_job(self.root, {**job, "kind": "ops-data"}), "stored kind, no Run")
+        self.assertFalse(board.light_job(self.root, job), "no kind at all")
+        (d / "feature.md").write_text("Kind: ops-content\nAsk Trevor.\n")
+        self.assertFalse(board.light_job(self.root, job), "ops-content is not light")
+
     def test_light_job_project_profile(self):
         """project.md's Build: none and Has UI: no make a standard-lane job light; anything else or missing is not."""
         d = self.root / "jobs" / "6-y"
