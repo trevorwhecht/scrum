@@ -18158,8 +18158,17 @@ class ProdErrorsTest(unittest.TestCase):
         self.sweep([new, old])
         self.assertTrue(self.backlog()[0]["text"].endswith(" — `Error: 'new' 2`"), self.backlog()[0]["text"])
         full = self.serve.prod_error_full_line
-        self.assertEqual(full("x" * 500), "x" * 400)
-        self.assertEqual(full("a@b.com " + "y" * 500), "[email] " + "y" * 392)
+        self.assertEqual(full("x" * 2000), "x" * 1500)
+        self.assertEqual(full("x" * 1200), "x" * 1200)
+        self.assertEqual(full("a@b.com " + "y" * 2000), "[email] " + "y" * 1492)
+
+    def test_long_first_line_item_fits_item_max_and_ends_with_full_line(self):
+        board = self.serve.board
+        self.sweep([self.row("/api/" + "r" * 300, "Error: " + "q" * 1500, 1762736400000)])
+        text = self.backlog()[0]["text"]
+        self.assertLessEqual(len(text), board.ITEM_MAX)
+        self.assertTrue(text.endswith("q`"), text[-20:])
+        self.assertIn(" — `Error: qqq", text)
 
     def test_full_line_missing_message_adds_no_suffix(self):
         full = self.serve.prod_error_full_line

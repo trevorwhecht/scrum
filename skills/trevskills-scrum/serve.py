@@ -4648,12 +4648,12 @@ def prod_error_signature(row: dict) -> tuple[str, str, str]:
 
 def prod_error_full_line(raw) -> str:
     """The first non-blank line of a prod error message for a backlog line: emails masked, backticks quoted,
-    whitespace collapsed, capped at 400 chars; "" for a missing or non-string message."""
+    whitespace collapsed, capped at 1500 chars; "" for a missing or non-string message."""
     if not isinstance(raw, str):
         return ""
     first = next((ln for ln in raw.splitlines() if ln.strip()), "")
     first = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[email]", first).replace("`", "'")
-    return re.sub(r"\s+", " ", first).strip()[:400]
+    return re.sub(r"\s+", " ", first).strip()[:1500]
 
 
 def prod_errors_fetch(repo, project) -> list[dict] | None:
@@ -4733,7 +4733,7 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         route, msg = (str(g[k]).replace("`", "'") for k in ("route", "message"))
         text = (f"Prod error on `{route}`: `{msg}` — {g['count']}x in 24 h, first seen {iso(g['first'])}, "
                 f"last seen {iso(g['last'])}, deployment {g['deployment']} (sig {sig})")
-        full = prod_error_full_line(g["full"])
+        full = prod_error_full_line(g["full"])[:max(0, board.ITEM_MAX - len(text) - 5)]  # the item stays within ITEM_MAX
         text += f" — `{full}`" if full else ""
         added += bool(board.cmd_backlog_add(root, [text], unless_open=f"(sig {sig})"))
     if over:
@@ -7426,15 +7426,6 @@ def credit_dir() -> Path:
     return Path.home() / ".claude" / "trevskills-scrum"
 
 
-def _credit_json(path):
-    """path's parsed JSON object, else None (missing, unreadable, bad JSON or not an object)."""
-    try:
-        obj = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    return obj if isinstance(obj, dict) else None
-
-
 def credit_status(now=None):
     """GET /api/machine "credits": {"cloud": C, "api": A}, each None unless its file in credit_dir() parses with the
     right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left"} with usd a finite number
@@ -7443,7 +7434,7 @@ def credit_status(now=None):
     numeric grant_usd and spent_usd, a parseable ISO expires_at, left = grant_usd - spent_usd and expired true once
     now (an aware datetime, default the current time) is past expires_at. Never raises on a bad file."""
     now = datetime.now(timezone.utc) if now is None else now
-    c, a = _credit_json(credit_dir() / "cloud-credit.json"), _credit_json(credit_dir() / "api-credit.json")
+    c, a = (board._health_file(credit_dir() / f"{k}-credit.json", dict) for k in ("cloud", "api"))
     cloud = api = None
     if c and cloud_runner._num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
         cloud = {"usd": c["usd"], "checked_at": c["checked_at"], "dispatched": c["dispatched"],
@@ -7473,7 +7464,7 @@ def set_credit(kind, usd):
             obj = {"usd": usd, "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "dispatched": 0}
         else:
             path = folder / "api-credit.json"
-            old = (_credit_json(path) or {}).get("expires_at")
+            old = board._health_file(path, dict).get("expires_at")
             obj = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(obj) + "\n")
