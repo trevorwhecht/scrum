@@ -420,11 +420,16 @@ def slim_prompt(root, job, action, prompt):
     except (SystemExit, OSError, ValueError, KeyError):
         return prompt
     lane = board.LANE_DIR / "lilguy.md"
+    skill = shlex.quote(str(board.LANE_DIR.parent / "SKILL.md"))
+    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
     boardpy = Path(board.__file__).resolve()
     return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
             f"(about 60k tokens re-read every turn). In your first Bash call, in this order: "
             f"`REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
-            f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}; B lilguy-fit $ID; cat {shlex.quote(str(lane))}; {read}`. "
+            f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}; B lilguy-fit $ID; cat {shlex.quote(str(lane))}; {read}; {merge}`. "
+            f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
+            f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
+            f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold. "
             f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
             f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
             f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "

@@ -1300,6 +1300,14 @@ class ServeTest(unittest.TestCase):
         self.assertIn(f"ID={job_id}; ", prompt)
         self.assertIn("B lilguy-fit $ID; cat ", prompt)
         self.assertIn("never read SKILL.md", prompt)
+        self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
+        self.assertIn("Schema guard", prompt)
+        self.assertIn("WT, BASE and DEFAULT", prompt)
+        awk = prompt[prompt.index("awk '"):].split("`")[0]
+        out = subprocess.run(["sh", "-c", awk], capture_output=True, text=True).stdout
+        self.assertIn("**Schema guard (deterministic):**", out)
+        self.assertIn("`B set $ID stage=merging`", out)
+        self.assertNotIn("## Migrate", out)
 
     def test_start_keeps_the_full_prompt_when_not_slim(self):
         """Not fit, a non-start action, or a BigBoy child keeps the /trevskills-scrum prompt."""
