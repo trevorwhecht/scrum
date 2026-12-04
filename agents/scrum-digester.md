@@ -22,6 +22,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 **Trevor asked.** From `notes.md`'s `## Trevor asked` section:
 - Every entry with `fixed by: none` or `asked again after fix: yes` becomes exactly one proposal: an edit when one would make the pipeline do what he asked, otherwise the **Backlog fallback**.
 - Its `why` starts `Trevor asked:` and names the entry's count, dates and quote.
+- Its `backlog` line, when it has one, copies 6 or more of his words in a row from the quote, so `board.py digest-trevor` (TREVOR_MATCH_WORDS) lists the job as `matched:` under his later asks.
 - These proposals take the lowest ids, ahead of every proposal drawn only from job artifacts. They count toward the at-most-8 cap.
 **History.** Never re-propose what `history.md` lists as proposed, applied, queued or closed:
 - Skip a finding whose earlier proposal is `pending`, `queued` or `applied`, unless the notes cite new evidence (a job after that digest) that the fix failed. Then say `fix didn't work: digest <id> <pid>` in `why` and propose a different fix, never the same text.
