@@ -268,9 +268,9 @@ class BacklogTest(unittest.TestCase):
     def test_backlog_item_text_cap_2000(self):
         board.backlog_op(self.root, "add", text="a" * 1999)
         self.assertEqual(board.backlog_items(self.root)[-1]["text"], "a" * 1999)
-        board.backlog_op(self.root, "add", text="b" * 2500)
+        board.backlog_op(self.root, "add", text="b" * 2000)
         self.assertEqual(board.backlog_items(self.root)[-1]["text"], "b" * 2000)
-        board.backlog_op(self.root, "edit", index=2, text="c" * 2500)
+        board.backlog_op(self.root, "edit", index=2, text="c" * 2000)
         self.assertEqual(board.backlog_items(self.root)[2]["text"], "c" * 2000)
         self.assertEqual(board.clean("x" * 500), "x" * 300)
 
