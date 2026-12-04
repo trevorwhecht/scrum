@@ -216,14 +216,20 @@ def net_down():
     return down
 
 
+DOC_SUFFIXES = (".md", ".mdx", ".txt")  # a fast job whose Likely files all end so is docs only (job 1866)
+
+
 def cpu_exempt(root, job):
     """A fast or debug job (board.job_lane) whose Likely files (board.child_files) are all tests or exactly one file,
-    while board.live_sessions() is under MAX_SESSIONS: small enough that spawn's CPU launch gate lets it through
-    (idle_claim's machine_ok gate does not). The RAM gate still holds it."""
-    if board.job_lane(root, job) not in ("fast", "debug"):
+    or a fast job whose Likely files all end in DOC_SUFFIXES (job 1866), while board.live_sessions() is under
+    MAX_SESSIONS: small enough that spawn's CPU launch gate and cpu_queue wait let it through (idle_claim's
+    machine_ok gate does not). The RAM gate still holds it."""
+    lane = board.job_lane(root, job)
+    if lane not in ("fast", "debug"):
         return False
     files = board.child_files(Path(root) / "jobs", job["id"])
-    return bool(files) and (len(files) == 1 or all(map(board.is_test_path, files))) \
+    docs = lane == "fast" and all(f.lower().endswith(DOC_SUFFIXES) for f in files)
+    return bool(files) and (len(files) == 1 or docs or all(map(board.is_test_path, files))) \
         and board.live_sessions() < board.MAX_SESSIONS
 
 
@@ -409,7 +415,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     for a launch held past RAM_HOLD_SECS while machine_ok(claim=True) passes) skips only the ram_room check. A RAM hold notes board.ram_room_reason (the readings), then ram_room:<id> per live run of the
     project (live_ids). A launched non-manual `start` of a board job appends {project, job, cpu} (the gate's reading)
     to PULSE_STARTS for pulse_tick. While the CPU gate is open, a non-manual `start` of any job other than cpu_first()
-    (the longest-held CPU launch) is queued too, noted cpu_queue, so that job starts ahead of new claims and other projects.
+    (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue, so that job starts ahead of new claims and other projects.
     `nice` (the UI sweep's UI_SWEEP_NICE) goes to board.spawn only when given; every other session keeps SESSION_NICE.
     A board job whose session is still alive (board.spawn's LiveSession, job 1275) starts nothing: one stderr line, its
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
@@ -432,8 +438,11 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             cpu = None if manual else board.cpu_load_pct()
             light = board.light_job(root, job)
             ram_short = not idle and board.ram_room(floor=0, light=light) < 1
-            cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not cpu_exempt(root, job)
-            first = None if manual or cpu_short or action != "start" else cpu_first()
+            # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
+            exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
+                      and cpu_exempt(root, job))
+            cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
+            first = None if manual or exempt or cpu_short or action != "start" else cpu_first()
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             if ram_short or cpu_short or behind or net_short:
                 proc = None

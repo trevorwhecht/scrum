@@ -1212,7 +1212,12 @@ class ServeTest(unittest.TestCase):
             ("Fast two", "fast", ["src/a.py", "src/b.py"], 0, 1, False),
             ("Fast no spec", "fast", None, 0, 1, False),
             ("Fast full", "fast", ["src/a.py"], b.MAX_SESSIONS, 1, False),
-            ("Fast no RAM", "fast", ["src/a.py"], 0, 0, False))
+            ("Fast no RAM", "fast", ["src/a.py"], 0, 0, False),
+            ("Fast docs", "fast", ["docs/a.md", "docs/b.mdx", "NOTES.txt"], 0, 1, True),  # job 1866
+            ("Fast docs and code", "fast", ["docs/a.md", "src/a.py"], 0, 1, False),
+            ("Standard docs", "standard", ["docs/a.md", "docs/b.md"], 0, 1, False),
+            ("Fast docs full", "fast", ["docs/a.md", "docs/b.md"], b.MAX_SESSIONS, 1, False),
+            ("Fast docs no RAM", "fast", ["docs/a.md", "docs/b.md"], 0, 0, False))
         for title, lane, files, live, ram, launches in cases:
             with self.subTest(title):
                 job_id = self.gate_job(title, stage="spec")
@@ -1235,6 +1240,35 @@ class ServeTest(unittest.TestCase):
                     self.assertEqual(gates, "cpu_load(501%)\n")
                 else:
                     self.assertTrue(gates.startswith("ram_room("), gates)
+
+    def test_spawn_cpu_exempt_skips_cpu_queue(self):
+        """Job 1866: a cpu_exempt start (a fast job of docs only) launches while another CPU-held launch is cpu_first;
+        a start that is not exempt is queued behind it (cpu_queue), and the RAM gate still holds the exempt one."""
+        b = self.serve.board
+        cases = (  # (title, Likely files, ram_room, launches, gate)
+            ("Docs behind", ["docs/a.md", "docs/b.md"], 1, True, None),
+            ("Code behind", ["src/a.py", "src/b.py"], 1, False, "cpu_queue\n"),
+            ("Docs behind no RAM", ["docs/a.md", "docs/b.md"], 0, False, "ram_room("))
+        for title, files, ram, launches, gate in cases:
+            with self.subTest(title):
+                job_id = self.gate_job(title, stage="spec")
+                with b.locked_board(self.root) as data:
+                    b.find(data, job_id)["lane"] = "fast"
+                (self.root / "jobs" / job_id / "spec.md").write_text(
+                    "# x\nLane: fast\n\n## Likely files\n" + "".join(f"- `{f}`\n" for f in files))
+                with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
+                        mock.patch.object(b, "ram_room", return_value=ram), \
+                        mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                        mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(self.serve, "cpu_first", return_value=("other", "999-held")), \
+                        mock.patch.object(b, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-start.log")):
+                    got = self.serve.spawn("repo", self.root, job_id, "start", f"/trevskills-scrum start {job_id}")
+                self.assertEqual(got, f"runs/{job_id}-start.log" if launches else None)
+                gates = self.gates_file(job_id).read_text() if self.gates_file(job_id).exists() else None
+                if gate is None:
+                    self.assertIsNone(gates)
+                else:
+                    self.assertTrue(gates.startswith(gate), gates)
 
     def test_spawn_queue_gate_dedup(self):
         job_id = self.gate_job("Gate dedup")
