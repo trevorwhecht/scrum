@@ -1443,6 +1443,28 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
 # --- manual-checks.md: "- [ ] text" follow-ups only a human can do; Trevor ticks them on the dashboard ---
 MANUAL_HEADER = "# Manual checks"
 MANUAL_RE = re.compile(r"^- \[( |x)\] (.*?)\s*$")
+# job 1922: a manual check's trailing {reply: <sender domain> [<YYYY-MM-DD>]} marker; serve.py reply_tick watches Gmail for it
+REPLY_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+REPLY_RE = re.compile(r"\s*\{reply:\s*(" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
+
+
+def reply_marker(text):
+    """(domain, date) of text's trailing {reply: <domain>} or {reply: <domain> <YYYY-MM-DD>} marker (date None when it
+    has none; domain lower-cased), else None, also for a bad domain or a date that is no calendar day."""
+    m = REPLY_RE.search(text or "")
+    if not m:
+        return None
+    if m.group(2):
+        try:
+            datetime.strptime(m.group(2), "%Y-%m-%d")
+        except ValueError:
+            return None
+    return m.group(1).lower(), m.group(2)
+
+
+def reply_strip(text):
+    """text without its trailing {reply: …} marker (text itself when it has none)."""
+    return REPLY_RE.sub("", text) if reply_marker(text) else text
 
 
 def read_manual(root):
@@ -1457,18 +1479,29 @@ def read_manual(root):
 
 
 def manual_items(root):
-    return [{k: v for k, v in item.items() if k != "line"} for item in read_manual(root)[1]]
+    """The manual checks without their line numbers; one with a {reply: …} marker also gets
+    `reply` {"domain", "since"} (since: the marker's date, or None)."""
+    out = []
+    for item in read_manual(root)[1]:
+        item = {k: v for k, v in item.items() if k != "line"}
+        if mark := reply_marker(item["text"]):
+            item["reply"] = {"domain": mark[0], "since": mark[1]}
+        out.append(item)
+    return out
 
 
 def _append_manual(root, texts):
-    """Append "- [ ] <text>" for each text that is non-empty and not already open. Caller holds the board lock.
+    """Append "- [ ] <text>" for each text that is non-empty and not already open (compared without any {reply: …}
+    marker). A {reply: <domain>} marker with no date gets today's UTC date (job 1922). Caller holds the board lock.
     Returns the texts as stored."""
     lines, items = read_manual(root)
-    open_texts, added = {i["text"] for i in items if not i["done"]}, []
+    open_texts, added = {reply_strip(i["text"]) for i in items if not i["done"]}, []
     for t in texts:
         t = clean(t, ITEM_MAX)
-        if t and t not in open_texts:
-            open_texts.add(t)
+        if (mark := reply_marker(t)) and not mark[1]:
+            t = f"{reply_strip(t)} {{reply: {mark[0]} {now()[:10]}}}"
+        if t and reply_strip(t) not in open_texts:
+            open_texts.add(reply_strip(t))
             added.append(t)
             lines.append(f"- [ ] {t}")
     if added:
@@ -6323,7 +6356,9 @@ def cmd_triage_apply(root, triage_id):
                     reason = clean(e["reason"])
                     lines[got[0]["line"]] = gone(got[0]["text"]) + f" <!-- manual check: {reason} -->"
                     dropped.add(got[0]["id"])
-                    manual.append(got[0]["text"])
+                    reply = e.get("reply") if isinstance(e.get("reply"), str) else ""
+                    mark = reply_marker(f"x {{reply: {reply.strip()}}}") if reply.strip() else None
+                    manual.append(got[0]["text"] + (f" {{reply: {mark[0]}}}" if mark and not mark[1] else ""))
                     report["Manual"].append(f"- {got[0]['text']} — {reason}\n")
                 else:
                     got[0].update(points=pts, why=why)

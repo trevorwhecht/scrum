@@ -17857,3 +17857,49 @@ class WriteJsonTest(unittest.TestCase):
                 board._write_json(self.path, {"new": 1})
         self.assertEqual(self.path.read_text(), "old\n")
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+
+
+class ReplyMarkerTest(unittest.TestCase):
+    """Job 1922: a manual check's trailing {reply: <domain> [<YYYY-MM-DD>]} marker names the vendor whose email it waits on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        clock = mock.patch.object(board, "now", return_value="2026-12-04T10:00:00+00:00")
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_reply_marker(self):
+        self.assertEqual(board.reply_marker("after SanMar onboarding, do X {reply: sanmar.com 2026-11-10}"),
+                         ("sanmar.com", "2026-11-10"))
+        self.assertEqual(board.reply_marker("after SanMar onboarding, do X {reply: sanmar.com}"), ("sanmar.com", None))
+        self.assertIsNone(board.reply_marker("after SanMar onboarding, do X"))
+        self.assertIsNone(board.reply_marker("x {reply: -rf 2026-11-10}"))
+        self.assertIsNone(board.reply_marker("x {reply: sanmar.com 2026-13-40}"))
+        self.assertIsNone(board.reply_marker("x {reply: sanmar.com} and more"))
+
+    def test_manual_add_stamps_today(self):
+        self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: a.com}", "plain", "y {reply: b.com 2026-11-01}"]),
+                         ["x {reply: a.com 2026-12-04}", "plain", "y {reply: b.com 2026-11-01}"])
+        self.assertEqual((self.root / "manual-checks.md").read_text(),
+                         "# Manual checks\n- [ ] x {reply: a.com 2026-12-04}\n- [ ] plain\n- [ ] y {reply: b.com 2026-11-01}\n")
+        self.assertEqual(board.manual_items(self.root), [
+            {"index": 0, "done": False, "text": "x {reply: a.com 2026-12-04}",
+             "reply": {"domain": "a.com", "since": "2026-12-04"}},
+            {"index": 1, "done": False, "text": "plain"},
+            {"index": 2, "done": False, "text": "y {reply: b.com 2026-11-01}",
+             "reply": {"domain": "b.com", "since": "2026-11-01"}}])
+        self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: a.com}"]), [])  # already open, whatever the date
+
+    def test_triage_manual_reply(self):
+        self.root.mkdir(parents=True)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] after SanMar onboarding, do X\n- [ ] Check Safari\n")
+        tid = board.cmd_triage_start(self.root)["id"]
+        (self.root / "triage" / tid / "plan.json").write_text(json.dumps({"manual": [
+            {"item": "after SanMar onboarding, do X", "reason": "waits on SanMar's email", "reply": "sanmar.com"},
+            {"item": "Check Safari", "reason": "needs a real Safari"}]}))
+        self.assertEqual(board.cmd_triage_apply(self.root, tid)["manual"], 2)
+        self.assertEqual((self.root / "manual-checks.md").read_text(),
+                         "# Manual checks\n- [ ] after SanMar onboarding, do X {reply: sanmar.com 2026-12-04}\n"
+                         "- [ ] Check Safari\n")
