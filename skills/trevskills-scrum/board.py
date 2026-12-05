@@ -3918,10 +3918,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         claimed = float((folder / "claimed-at.txt").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         claimed = None
-    cloud = None
+    cloud = shop_at = None
     if job.get("worker") or job.get("shop"):  # a shop run: spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
         try:
-            cloud = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
+            cloud = shop_at = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
         except (OSError, ValueError):
             cloud = claimed or created  # jobs dispatched before shop-at.txt: the claim wrote feature.md within minutes of it
         spec_at = cloud
@@ -3980,7 +3980,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     waits = sum(len(E2E_LOCK_RE.findall(t)) for t in _round_text(folder, "check.md")) + len(queued)
     spec = spec_at - created if spec_at and created else None
     # cmd_ready's claim: a BigBoy child's dependency wait counts as Queue, not Spec; with no claim (a hand start) the first run log before spec.md stands in
-    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), None)
+    # a shop run with no claim and no local run log before shop-at.txt was held in the queue, and its spec writer ran on the worker (Cloud): shop-at.txt is the claim (job 1953)
+    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), shop_at)
     spec_from = created
     dep_pieces = []  # the dependency waits moved from Spec to Queue
     if claim and spec_at and created and created <= claim <= spec_at:
