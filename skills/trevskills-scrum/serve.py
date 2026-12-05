@@ -7644,7 +7644,7 @@ def resume_closed_chat(session) -> tuple[int, dict]:
 
 
 def dismiss_closed_chat(session) -> tuple[int, dict]:
-    """POST /api/closed-chats/dismiss: drop the entry and list the session in continue-done.txt, so /trevskills-open-chats skips it."""
+    """POST /api/closed-chats/dismiss: drop the entry and list the session in continue-done.txt, so /trevskills-unfinished skips it."""
     if not isinstance(session, str) or not take_closed_chat(session):
         return 404, {"error": "no such closed chat"}
     done = Path.home() / ".claude" / "trevskills-scrum" / "continue-done.txt"
