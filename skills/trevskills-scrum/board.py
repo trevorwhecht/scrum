@@ -7644,7 +7644,8 @@ COOLING_CLAIM = f"{COOLING}: no new backlog claim. Fix: click Resume work in the
 def cooldown_path(worker=None):
     """Trevor's cool-down flag (the dashboard's Cool down button): while it exists no new work starts on its own (backlog
     claims, Run-all and BigBoy child claims, wake-waiting, auto-continue, the next roadmap step, the
-    bad-window digest); work already started finishes, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) and the
+    bad-window digest); a running job finishes its agent step and parks at its next column (cmd_set, park_caller; job
+    1994) until the flag is gone, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) and the
     cloud (cloud-claim, serve.offload_tick; Trevor 2026-12-05) are not held: they still claim and launch work while cool-down is on. worker= (a shop.workers() alias) names that worker's own flag beside it,
     cooldown-<alias> (its Cool down button in the meter): while it exists serve.shop_worker sends that worker no new work."""
     path = Path(os.environ.get("SCRUM_COOLDOWN") or Path.home() / ".claude" / "trevskills-scrum" / "cooldown")
@@ -10275,8 +10276,8 @@ def lock_rank(cwd) -> int:
 
 
 def cmd_cooldown_park(root, job_id) -> dict:
-    """cooldown-park: Never parks and writes nothing (job 1346): cool down holds only new claims, so a started job
-    carries on. Kept for sessions running an older lane copy that still calls it. Returns {"parked": False}."""
+    """cooldown-park: Never parks and writes nothing (job 1346). Kept for sessions running an older lane copy that still
+    calls it; the cool-down park is cmd_set's at the next column (park_caller, job 1994). Returns {"parked": False}."""
     return {"parked": False}
 
 

@@ -2946,6 +2946,19 @@ class ServeTest(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(self.stage_of(job_id)["play_queued"], "2026-10-25T10:00:00+00:00")
 
+    def test_cooldown_parked_manual_resume_starts(self):
+        """Job 1994: Trevor's Resume click (manual) on a card parked for cool down starts it while the flag is on."""
+        b = self.serve.board
+        job_id = b.cmd_new(self.root, "Parked for cool down")
+        self.addCleanup(self.edit_job, job_id, stage="aborted", stalled=None, play_queued=None)
+        self.edit_job(job_id, stage="build", stalled=True, reason=b.STALL + b.COOLDOWN_PARK)
+        with self.cooling(), mock.patch.object(self.serve, "spawn") as spawn:
+            self.assertTrue(b.cooling_down())
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+                             (202, {"id": job_id, "action": "resume"}))
+        self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
+        self.assertIs(spawn.call_args.kwargs.get("manual"), True)
+
     def test_play_queue_tick_starts_new_shape_stalled(self):
         b = self.serve.board
         job_id = b.cmd_new(self.root, "Queued new-shape stall")
@@ -8608,7 +8621,7 @@ class AutoResumeTest(unittest.TestCase):
             ("room", plain, {"room": 0}, [], "resume_room\n"),
             ("e2e", f"stalled: {s.E2E_WAIT}", {}, [checking], "e2e_queue\n"),
             ("check", f"stalled: {s.CHECK_WAIT}", {"check_free": False}, [], "check_queue\n"),
-            ("cool", f"stalled: {b.COOLDOWN_PARK}", {"cooling": True}, [], None),  # job 1346: resumed while cooling
+            ("cool", f"stalled: {b.COOLDOWN_PARK}", {"cooling": True}, [], "cool_down\n"),  # job 1994: held while cooling
             ("resumed", plain, {}, [], None))
         for name, reason, p, extra, want in cases:
             with self.subTest(name):
@@ -9197,31 +9210,35 @@ class AutoResumeTest(unittest.TestCase):
 
     PARKED = "stalled: parked for cool down; resumes when cool down ends"
 
-    def test_cooldown_parked_resumes_while_cooling(self):
-        """Job 1346: a park left over from job 622 resumes while cooling down, writing no cool_down stall hold."""
+    def test_cooldown_parked_held_while_cooling(self):
+        """Job 1994 (reverses job 1346): a job parked at its next column for cool down starts no session while the flag
+        is on, spends no try, is not busy (claims run and name their own cool-down hold) and notes cool_down."""
         s = self.serve
         flag = self.root / "cooldown"
         flag.write_text("")
         (self.root / "jobs" / "far").mkdir(parents=True, exist_ok=True)
         self.jobs = [{"id": "far", "stage": "build", "stalled": True, "reason": self.PARKED}]
-        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), mock.patch.object(s, "resume_refusal", return_value=None), \
                 mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "running", return_value=False):
             self.assertTrue(s.board.cooling_down())
-            self.assertIs(s.auto_resume("p", self.root, self.jobs), True)
-        resume.assert_called_once()
-        self.assertEqual(resume.call_args.args[2]["id"], "far")
-        self.assertEqual(s.AUTO_RESUME["p/far"][0], 1)
-        self.assertFalse((self.root / "jobs" / "far" / "stall-holds.txt").exists())
+            self.assertIs(s.auto_resume("p", self.root, self.jobs), False)
+            self.assertIs(s.auto_resume("p", self.root, self.jobs), False)
+        self.assertEqual(resume.call_args_list, [])
+        self.assertNotIn("p/far", s.AUTO_RESUME)
+        self.assertEqual((self.root / "jobs" / "far" / "stall-holds.txt").read_text(), "cool_down\n")
 
     def test_cooldown_parked_resumes_after(self):
+        """Held while the flag is on, then resumed on the first pass after it is gone, whatever its parent and its spent
+        per-stage resume."""
         s = self.serve
         flag = self.root / "cooldown"
         flag.write_text("")
         self.jobs = [{"id": "far", "stage": "build", "stalled": True, "reason": self.PARKED, "parent": "ra"},
                      {"id": "ra", "stage": "running", "lane": "runall"}]
         s.STALL_RESUMED.add("p/far/build")  # its one non-limit resume in build is already spent
-        flag.unlink()
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            self.assertEqual(self.sweep(), [], "held while cooling")
+            flag.unlink()
             self.assertEqual(self.sweep(), ["far"])
         self.assertEqual(s.AUTO_RESUME["p/far"][0], 1)
 
@@ -15294,6 +15311,21 @@ class RestartBlockersTest(unittest.TestCase):
                          ["proj/009", "proj/noid"])
         self.serve.E2E_FULL["running"] = "proj"
         self.assertEqual(self.blockers(quiet), ["proj/E2E full run"])
+
+    def test_parked_job_not_a_restart_blocker(self):
+        """Job 1994: a job parked at its next column for cool down never keeps a restart unsafe, and respawn_exited
+        never respawns its ended session."""
+        s, b = self.serve, self.serve.board
+        parked = {"id": "010-parked", "stage": "check", "stalled": True, "reason": b.STALL + b.COOLDOWN_PARK}
+        self.assertEqual(self.blockers([parked, {"id": "011-run", "stage": "review"}]), ["proj/011"])
+        proc = mock.Mock(); proc.poll.return_value = 0
+        with s.RUNS_LOCK:
+            s.RUNS["proj/010-parked"] = {"action": "start", "started": time.time() - 30, "proc": proc, "log": "runs/x.log"}
+        self.addCleanup(s.RUNS.pop, "proj/010-parked", None)
+        with mock.patch.object(s, "resume_job") as resume, mock.patch.object(b, "session_alive_fn", return_value=lambda j: False):
+            self.assertEqual(s.respawn_exited("proj", self.root), [])
+        self.assertEqual(resume.call_args_list, [])
+        self.assertTrue(s.RUNS["proj/010-parked"]["handled"])
 
     def test_machine_status_lists_them(self):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "618-a", "stage": "check"}]}))
