@@ -7804,7 +7804,9 @@ def cooldown_chime():
 def set_cooldown(on, worker=None):
     """POST /api/cooldown {"on": bool}: create or remove the flag file. An explicit set, so a double click or a stale
     tab can't flip it the wrong way. With "worker" (job 1185), that shop Mac's own flag (board.cooldown_path(worker))
-    instead; a worker that is not a current shop.workers() alias is refused, so no path is built from request text."""
+    instead; a worker that is not a current shop.workers() alias is refused, so no path is built from request text.
+    Takes no MACHINE_LOCK and clears no cache (job 1994: a slow machine_status read held the lock and the click hung):
+    cached_machine_status overlays every flag on each return."""
     global COOLDOWN_CHIMED
     if type(on) is not bool:
         return 400, {"error": "on must be true or false"}
@@ -7818,8 +7820,6 @@ def set_cooldown(on, worker=None):
         flag.unlink(missing_ok=True)
         if worker is None:
             COOLDOWN_CHIMED = False
-    with MACHINE_LOCK:
-        MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new cool-down
     return 200, {"cooldown": on} if worker is None else {"cooldown": on, "worker": worker}
 
 
@@ -8266,17 +8266,21 @@ def save_attachment(root, data, mime):
 
 
 MACHINE_TTL = 5  # seconds /api/machine reuses its last reading; about two 2 s dashboard polls
-MACHINE_CACHE = {}  # {"at": time.monotonic(), "value": machine_status()}; set_cooldown clears it
+MACHINE_CACHE = {}  # {"at": time.monotonic(), "value": machine_status()}; set_credit clears it
 MACHINE_LOCK = threading.Lock()
 
 
 def cached_machine_status():
     """GET /api/machine: machine_status(), reused while younger than MACHINE_TTL, since memory_pressure and sysctl fork
-    on every read. The claim and resume gates call board.machine_ok directly, uncached."""
+    on every read. The claim and resume gates call board.machine_ok directly, uncached. Every return overlays
+    "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994), on a copy, so a Cool
+    down click shows on the next poll even from a reading taken before it."""
     with MACHINE_LOCK:  # held while reading, so concurrent tabs share one set of forks
         if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
-        return MACHINE_CACHE["value"]
+        value = MACHINE_CACHE["value"]
+    return {**value, "cooldown": board.cooling_down(),
+            "shop": [{**e, "cooldown": board.cooling_down(e["name"])} for e in value.get("shop") or []]}
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh

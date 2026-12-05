@@ -3460,7 +3460,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Cache added"})[0], 200)
         self.assertEqual([i["text"] for i in self.req("GET", "/api/p/repo/backlog")[1]][-1], "Cache added")
 
-    def test_api_machine_cached_and_cleared_by_cooldown(self):
+    def test_api_machine_cached_and_cooldown_overlaid(self):
         self.assertEqual(self.serve.MACHINE_TTL, 0, "ServeTest.setUp turns the cache off")
         ttl = mock.patch.object(self.serve, "MACHINE_TTL", 5)
         ttl.start()
@@ -3475,7 +3475,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual((ram.call_count, swap.call_count), (0, 0))
                 self.assertEqual(self.raw_post("/api/cooldown", {"on": True}), (200, {"cooldown": True}))
                 m = self.req("GET", "/api/machine")[1]
-                self.assertEqual((m["cooldown"], m["free_ram_pct"]), (True, 11.0), "Cool down cleared the cache")
+                self.assertEqual((m["cooldown"], m["free_ram_pct"]), (True, 50.0),
+                                 "job 1994: the flag shows at once over the cached reading")
+                self.assertEqual((ram.call_count, swap.call_count), (0, 0), "Cool down read nothing again")
                 self.serve.MACHINE_CACHE["at"] -= 6  # older than MACHINE_TTL
                 ram.return_value = 12.0
                 self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 12.0)
