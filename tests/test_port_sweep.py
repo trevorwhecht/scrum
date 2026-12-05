@@ -114,6 +114,15 @@ class PortSweepTest(unittest.TestCase):
         item = next(i for i in self.open_items() if b in i["text"])
         self.assertEqual(item["needs"], ["s37g", "zz99"])
 
+    def test_older_commit_does_not_wait_on_a_newer_open_item(self):
+        a = self.commit_file("Touch shared (#21)", "shared.ts")
+        b = self.commit_file("Touch shared again (#22)", "shared.ts")
+        with self.backlog.open("a") as f:
+            f.write(f"- [ ] Port owa job 2700 (x, PR #22): cherry-pick squash commit {b} from owa main onto main {{#zz99}}\n")
+        board.cmd_port_sweep()
+        item = next(i for i in self.open_items() if a in i["text"])
+        self.assertEqual(item["needs"], ["s37g"])
+
     def test_concurrent_sweep_filing_first_leaves_one_line(self):
         real = board.cmd_backlog_add
         def racing(root, items, *a, **kw):  # another sweep files the same item after this one's coverage read

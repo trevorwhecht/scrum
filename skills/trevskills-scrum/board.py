@@ -1636,6 +1636,16 @@ def commit_files(repo, sha):
     return {f for f in out.splitlines() if f}
 
 
+def commit_precedes(repo, older, newer):
+    """True when commit `older` is an ancestor of `newer` in repo (so cherry-picking it first keeps history's order);
+    False when it is not, or when git cannot tell."""
+    try:
+        _git(repo, "merge-base", "--is-ancestor", older, newer)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
     without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
@@ -1649,7 +1659,7 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     estimate for each item filed. Local git and files only, no gh. Returns the item texts filed (dry_run: those it
     would file), without any {needs} marker. A filed item's {needs} lists PORT_NEEDS' id and the id of every earlier port
     item (filed in this sweep, or open or in flight in the target backlog, its commit sha in its text) whose commit
-    shares a changed file with its own, so the later cherry-pick waits for the earlier merge."""
+    is an ancestor of its own and shares a changed file with it, so the later cherry-pick waits for the earlier merge."""
     repo = Path(repo)
     try:
         text = (repo / "scrum" / "project.md").read_text(encoding="utf-8", errors="replace")
@@ -1707,11 +1717,11 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     for i in read_backlog(target / "scrum")[1]:
         if f"Port {repo.name}" in i["text"] and i["id"] and (not i["done"] or (i["job"] in stage and stage[i["job"]] not in ("done", "aborted"))):
             if m := re.search(r"\b[0-9a-f]{40}\b", i["text"]):
-                earlier.append((i["id"], commit_files(repo, m[0])))
+                earlier.append((i["id"], commit_files(repo, m[0]), m[0]))
     filed = []
     for sha, item in todo:
         files = commit_files(repo, sha)
-        shared = [n for n, f in earlier if f & files and n not in base_needs]
+        shared = [n for n, f, old in earlier if f & files and n not in base_needs and commit_precedes(repo, old, sha)]
         needs = f" {{needs {' '.join('#' + n for n in [*base_needs, *shared])}}}" if base_needs or shared else ""
         # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
         added = cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)
@@ -1721,7 +1731,7 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
         new_id = next((i["id"] for i in read_backlog(target / "scrum")[1]
                        if i["id"] and not i["done"] and (i["text"] == clean(item, ITEM_MAX) if added else item in i["text"])), None)
         if new_id:
-            earlier.append((new_id, files))
+            earlier.append((new_id, files, sha))
     if estimate:
         spawn_estimates(target / "scrum", filed)
     return head, filed
