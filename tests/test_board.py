@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -3545,6 +3545,85 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.cmd_cooldown_park(self.root, job_id), {"parked": False}, name)
             job = board.find(board.read_board(self.root), job_id)
             self.assertEqual((job["play_queued"], job["queued_launch"]), (5.0, queued), name)
+
+    def park_set(self, job_id, pairs, caller=4242, cli=True, internal=False):
+        """`board.py set <id> <pairs>` (cli) or serve.py's in-process cmd_set, from a mocked headless caller pid
+        (job 1994). Returns (the job after it, the board as the SIGTERM saw it or None when none was sent)."""
+        seen = []
+        kill = mock.patch.object(board.os, "kill", side_effect=lambda pid, sig: seen.append(
+            (pid, sig, dict(board.find(board.read_board(self.root), job_id)))))
+        with mock.patch.object(board, "headless_caller_pid", return_value=caller, create=True), kill:
+            if cli:
+                r = run_board("--dir", str(self.root), "set", job_id, *pairs)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            else:
+                board.cmd_set(self.root, job_id, list(pairs), internal=internal)
+        return self.by_id()[job_id], (seen[0] if seen else None)
+
+    def test_set_parks_at_next_column_while_cooling(self):
+        """Job 1994: while cooling down, the job's own headless session moving it to its next WATCHED column parks it
+        there in the same locked write (stalled, COOLDOWN_PARK, new stage kept), then SIGTERMs that session."""
+        job_id = board.cmd_new(self.root, "a job", started_by="serve")
+        self.edit_jobs(**{job_id: {"stage": "spec", "pid": 4242}})
+        with self.cooling():
+            job, killed = self.park_set(job_id, ["stage=build", "reason="])
+        self.assertEqual((job["stage"], job.get("stalled"), job.get("reason")),
+                         ("build", True, "stalled: parked for cool down; resumes when cool down ends"))
+        self.assertIsNotNone(killed, "no SIGTERM sent to the caller")
+        pid, sig, at_kill = killed
+        self.assertEqual((pid, sig), (4242, signal.SIGTERM))
+        self.assertEqual((at_kill["stage"], at_kill.get("stalled")), ("build", True))  # written before the signal
+
+    def test_set_park_skips(self):
+        """Job 1994: the park skips every stage, job and caller below: no `stalled`, no signal. The first two rows park
+        (controls), so the table fails while the park is missing."""
+        future = time.time() + 600
+        rows = (  # name, board edits, pairs, mode (cli / needs-human / serve / chat / off), feature.md mtime, parks
+            ("control: spec to build", {}, ["stage=build"], "cli", None, True),
+            ("control: hand job, feature.md older than the flag", {"started_by": "hand"}, ["stage=build"], "cli",
+             time.time() - 600, True),
+            ("to done", {"stage": "merging"}, ["stage=done"], "cli", None, False),
+            ("to needs-human", {}, ["stage=needs-human"], "needs-human", None, False),
+            ("to cloud", {}, ["stage=cloud"], "cli", None, False),
+            ("to waiting (backlog is no board stage)", {}, ["stage=waiting"], "cli", None, False),
+            ("no stage change", {"stage": "build"}, ["stage=build"], "cli", None, False),
+            ("no stage pair", {}, ["reason=x"], "cli", None, False),
+            ("manual_run", {"manual_run": True}, ["stage=build"], "cli", None, False),
+            ("hand job, feature.md newer than the flag", {"started_by": "hand"}, ["stage=build"], "cli", future, False),
+            ("lilguy lane", {"lane": "lilguy"}, ["stage=build"], "cli", None, False),
+            ("another job's session", {"pid": 999}, ["stage=build"], "cli", None, False),
+            ("interactive chat (not claude -p)", {}, ["stage=build"], "chat", None, False),
+            ("serve.py itself (in-process cmd_set)", {}, ["stage=build"], "serve", None, False),
+            ("cool down off", {}, ["stage=build"], "off", None, False),
+        )
+        for name, edits, pairs, mode, feature_at, parks in rows:
+            with self.subTest(name):
+                job_id = board.cmd_new(self.root, name, started_by="serve")
+                self.edit_jobs(**{job_id: {"stage": "spec", "pid": 4242, **edits}})
+                with self.cooling() if mode != "off" else mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(
+                        Path(self.tmp.name) / "no-flag")):
+                    if feature_at is not None:
+                        feature = self.write(f"{job_id}/feature.md", "x")
+                        os.utime(feature, (feature_at, feature_at))
+                    job, killed = self.park_set(job_id, pairs, caller=None if mode == "chat" else 4242,
+                                                cli=mode not in ("serve", "needs-human"), internal=mode == "needs-human")
+                self.assertEqual((bool(job.get("stalled")), killed is not None), (parks, parks))
+                if not parks:
+                    self.assertNotEqual(job.get("reason"), board.STALL + board.COOLDOWN_PARK)
+
+    def test_headless_caller_pid_reads_print_flag(self):
+        """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
+        no claude ancestor, or a failed ps (no park on a guess)."""
+        def ps(out=None, err=None):
+            return mock.patch.object(board.subprocess, "run", side_effect=err,
+                                     return_value=subprocess.CompletedProcess([], 0, out or "", ""))
+        cases = (("claude -p prompt", 77, None, 77), ("/opt/bin/claude --print x", 77, None, 77),
+                 ("claude --resume abc", 77, None, None), ("", 77, None, None), ("claude -p x", None, None, None),
+                 ("claude -p x", 77, OSError("ps"), None))
+        for out, pid, err, want in cases:
+            with self.subTest(out=out, pid=pid, err=err), ps(out, err), \
+                    mock.patch.object(board, "caller_claude_pid", return_value=pid):
+                self.assertEqual(board.headless_caller_pid(), want)
 
     @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # heavy starts count 2 young: keep 2 per batch
     def test_ready_cooling_down_claims_nothing(self):
