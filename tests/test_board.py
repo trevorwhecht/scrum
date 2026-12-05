@@ -3680,6 +3680,102 @@ class BoardTest(unittest.TestCase):
                 mock.patch.object(board.subprocess, "run", side_effect=AssertionError("sysctl with no flag")):
             self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
 
+    def test_cooldown_eta(self):
+        """Job 1994: the latest expected end among the running steps: a step's start (updatedAt) plus its (lane, stage)
+        median (no lane: standard); now + 60 for a step already past it; a stage-cloud shop job walks spec, build,
+        check, review from its shop_at; None when nothing runs or any running step has no median or no start."""
+        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
+               ("standard", "review"): 100, ("fast", "spec"): 120}
+        no_review = {k: v for k, v in med.items() if k != ("standard", "review")}
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        build = {"stage": "build", "lane": "standard", "updatedAt": iso(9700)}
+        cases = (
+            ("nothing running", [], med, None),
+            ("one step", [build], med, 10300),
+            ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
+            ("past its median", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, 10060),
+            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, 10060),
+            ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
+            ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
+            ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
+            ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
+            ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
+            ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
+            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, 10060),
+            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, 10300),
+            ("shop lane with no history", [{"stage": "cloud", "lane": "odd", "shop_at": 9500}], med, None),
+            ("shop with no dispatch time", [{"stage": "cloud", "lane": "standard"}], med, None),
+            ("walk ends before a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], no_review, 10300),
+            ("walk reaches a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], no_review, None),
+        )
+        for name, jobs, medians, want in cases:
+            with self.subTest(name):
+                self.assertEqual(board.cooldown_eta(jobs, medians, 10000.0), want)
+
+    def test_stage_medians_from_done_jobs(self):
+        """Job 1994: per (lane, stage) the median seconds of the newest done local jobs' stage spans, read from their
+        file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
+        the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
+        check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
+        file skips its stage and a negative span is dropped; shop, API and unfinished jobs are skipped."""
+        T = 1_000_000
+        jobs = self.root / "jobs"
+
+        def put(job_id, rel, at, text=""):
+            p = jobs / job_id / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            os.utime(p, (T + at, T + at))
+
+        def run_log(job_id, at):
+            (self.root / "runs").mkdir(parents=True, exist_ok=True)
+            stamp = datetime.fromtimestamp(T + at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            (self.root / "runs" / f"{stamp}-start-{job_id}.log").write_text("", encoding="utf-8")
+
+        board_jobs = []
+
+        def job(job_id, done_at, **fields):
+            board_jobs.append({"id": job_id, "stage": "done",
+                               "updatedAt": datetime.fromtimestamp(T + done_at, timezone.utc).isoformat(), **fields})
+        # A: spec 300 (from the claim), build 500 (from the start log), check 350, review 100, approve 100, merging 200
+        put("a", "feature.md", 0); put("a", "claimed-at.txt", 0, str(T + 100)); put("a", "spec.md", 400)
+        run_log("a", 450); put("a", "build.md", 950); put("a", "round-1/check.md", 1300)
+        put("a", "round-1/review-code.md", 1350); put("a", "round-1/review-ui.md", 1400); put("a", "decision.md", 1500)
+        job("a", 1700)
+        # B: a claim after spec.md is not sane; two rounds: build 800 from round 1's newest file, check 300, review 50,
+        # approve 150, merging 100
+        put("b", "feature.md", 0); put("b", "claimed-at.txt", 0, str(T + 5000)); put("b", "spec.md", 200)
+        run_log("b", 150); put("b", "round-1/check.md", 500); put("b", "round-1/review-code.md", 600)
+        put("b", "build.md", 1400); put("b", "round-2/check.md", 1700); put("b", "round-2/review-code.md", 1750)
+        put("b", "decision.md", 1900)
+        job("b", 2000, lane="standard")
+        # C: spec 900, build 400, check 400, review 300, no decision.md (no approve), merging 250 from the review
+        put("c", "feature.md", 0); put("c", "spec.md", 900); put("c", "build.md", 1300); put("c", "round-1/check.md", 1700)
+        put("c", "round-1/review-ux.md", 2000)
+        job("c", 2250)
+        # D, E (fast): spec 60 and 100; D has no build.md and E's is older than its spec.md, so no build span;
+        # check 140 each from the last mark; merging 100 each
+        put("d", "feature.md", 0); put("d", "spec.md", 60); put("d", "round-1/check.md", 200)
+        job("d", 300, lane="fast")
+        put("e", "feature.md", 0); put("e", "spec.md", 100); put("e", "build.md", 50); put("e", "round-1/check.md", 240)
+        job("e", 340, lane="fast")
+        # skipped: a shop job, an API job, a shop pid with no worker field, and a job not done
+        for job_id, fields in (("f", {"worker": "shopmac"}), ("h", {"runner": "api"}), ("i", {"shop": "4242"}),
+                               ("g", {"stage": "build"})):
+            put(job_id, "feature.md", 0); put(job_id, "spec.md", 1)
+            job(job_id, 50, **fields)
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
+        self.assertEqual(board.stage_medians(self.root),
+                         {("standard", "spec"): 300, ("standard", "build"): 500, ("standard", "check"): 350,
+                          ("standard", "review"): 100, ("standard", "approve"): 125, ("standard", "merging"): 200,
+                          ("fast", "spec"): 80, ("fast", "check"): 140, ("fast", "merging"): 100})
+        with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
+            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], 550)
+        self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
+        (self.root / "board.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(board.stage_medians(self.root), {}, "an unreadable board")
+
     @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # heavy starts count 2 young: keep 2 per batch
     def test_ready_cooling_down_claims_nothing(self):
         parent, (a, b) = self.runall(2)

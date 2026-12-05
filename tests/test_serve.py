@@ -2580,7 +2580,7 @@ class ServeTest(unittest.TestCase):
         self.assertIsNone(self.serve.resume_refusal("repo", self.root, alone))
 
     def test_api_machine(self):
-        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "free_disk_gb", "free_ram_pct", "history",
+        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "eta_at", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
                 "restart_waiting", "sessions", "shop", "swap_pct", "ttd", "usage",
                 "verdict"]
@@ -2598,7 +2598,7 @@ class ServeTest(unittest.TestCase):
         self.assertRegex(out.pop("dashboard_stamp"), r"^\d+-\d+$")  # dashboard.html's mtime and size; the page reloads on a change
         self.assertEqual(out, {"free_ram_pct": 14.0, "swap_pct": 3.0, "free_disk_gb": 50.0, "min_free_ram_pct": 20,
                                "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "free RAM 14% (< 20%)",
-                               "usage": "unknown", "cooldown": False, "sessions": 0,
+                               "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                                "cpu_busy_pct": 1.0, "max_cpu_busy_pct": 90,
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
@@ -2606,7 +2606,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "ttd", "credits", "dashboard_stamp")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
-                              "usage": "unknown", "cooldown": False, "sessions": 0,
+                              "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                               "cpu_busy_pct": 42.6, "max_cpu_busy_pct": 90,
                               "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="95.04"):
@@ -2631,7 +2631,7 @@ class ServeTest(unittest.TestCase):
         out.pop("dashboard_stamp")
         self.assertEqual((code, out), (200, {"free_ram_pct": None, "swap_pct": None, "free_disk_gb": None,
                                              "min_free_ram_pct": 20, "max_swap_pct": 25, "min_free_disk_gb": 10,
-                                             "verdict": None, "usage": "unknown", "cooldown": False, "sessions": 0,
+                                             "verdict": None, "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                                              "cpu_busy_pct": None, "max_cpu_busy_pct": 90,
                                              "cpu_load_pct": None, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []}))
         self.assertEqual(set(disk), {ROOT / "skills" / "trevskills-scrum"}, "disk is read on serve.py's own volume")
@@ -2839,7 +2839,7 @@ class ServeTest(unittest.TestCase):
                     break
                 time.sleep(0.01)
         self.assertEqual((code, [{k: v for k, v in e.items() if k != "history"} for e in out["shop"]]),
-                         (200, [{**e, "cooldown": False} for e in cached]))
+                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": []} for e in cached]))
         self.assertEqual((run.called, refresh.call_count), (False, 1), "the refresh runs on its own thread")
 
     def history_state(self):
@@ -2873,6 +2873,7 @@ class ServeTest(unittest.TestCase):
             out = self.req("GET", "/api/machine")[1]
         self.assertEqual(out["history"], {"free_ram_pct": [34.6], "cpu_load_pct": [12.0]})
         self.assertEqual(out["shop"], [{**cached[0], "cooldown": False,  # job 1185: shopmac's own flag is off
+                                        "eta_at": None, "restart_waiting": [],  # job 1994: no ETA, no shop job running
                                         "history": {"free_ram_pct": [41.0], "cpu_load_pct": [150.0]}}])
         self.assertNotIn("history", s.SHOP_STATS["value"][0], "the cached shop read is never changed")
 
@@ -15387,6 +15388,91 @@ class RestartBlockersTest(unittest.TestCase):
     def test_machine_status_lists_them(self):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "618-a", "stage": "check"}]}))
         self.assertEqual(self.serve.machine_status()["restart_waiting"], ["proj/618"])
+
+    def test_machine_status_eta_fields(self):
+        """Job 1994: machine_status carries "eta_at" for this Mac and each shop entry from COOLDOWN_ETA (the watchdog's
+        cooldown_eta_tick cache) and each shop entry's "restart_waiting": its worker's stage-cloud shop jobs not parked
+        for cool down (no worker field: shop.ALIAS). The request computes no ETA, and cached_machine_status overlays the
+        live cache on a reading taken before it changed."""
+        s, b = self.serve, self.serve.board
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "620-run", "stage": "build"}, {"id": "621-shop", "stage": "cloud", "shop": "4242"},
+            {"id": "622-mac2", "stage": "cloud", "shop": "5151", "worker": "mac2"},
+            {"id": "623-parked", "stage": "cloud", "shop": "6161", "worker": "mac2", "reason": b.COOLDOWN_PARK},
+            {"id": "624-api", "stage": "cloud", "runner": "api"}]}))
+        stats = [{"name": n, "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "at": 1000.0}
+                 for n in ("shopmac", "mac2")]
+        with mock.patch.object(s, "shop_stats", return_value=stats), \
+                mock.patch.dict(s.COOLDOWN_ETA, {None: 12345.0, "mac2": 23456.0}, clear=True), \
+                mock.patch.object(b, "stage_medians", side_effect=AssertionError("stage medians read in the request")), \
+                mock.patch.object(b, "cooldown_eta", side_effect=AssertionError("an ETA computed in the request")):
+            out = s.machine_status()
+        self.assertEqual((out["eta_at"], out["restart_waiting"]), (12345.0, ["proj/620"]))
+        self.assertEqual([(e["name"], e["eta_at"], e["restart_waiting"]) for e in out["shop"]],
+                         [("shopmac", None, ["proj/621"]), ("mac2", 23456.0, ["proj/622"])])
+        with mock.patch.dict(s.MACHINE_CACHE, {"at": time.monotonic(), "value": out}, clear=True), \
+                mock.patch.dict(s.COOLDOWN_ETA, {None: 99.0, "shopmac": 77.0}, clear=True):
+            got = s.cached_machine_status()
+        self.assertEqual((got["eta_at"], [e["eta_at"] for e in got["shop"]]), (99.0, [77.0, None]))
+
+    def test_cooldown_eta_tick_fills_cache(self):
+        """Job 1994: cooldown_eta_tick computes an ETA only for a Mac whose flag exists: this Mac's from its restart-
+        blocking jobs, each cooled worker's from its unparked stage-cloud shop jobs walked from jobs/<id>/shop-at.txt,
+        each with the project's board.stage_medians (read once per ETA_MEDIANS_EVERY). A step with no median, a shop
+        job with no shop-at.txt or a full E2E run in flight makes that Mac's ETA None; a Mac with nothing running has
+        None; a Mac whose flag is gone has no entry. set_cooldown(True) starts one tick, so the ETA shows at once."""
+        s, b = self.serve, self.serve.board
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        flag = Path(self.tmp.name) / "flags" / "cooldown"
+        flag.parent.mkdir()
+        flag.touch()
+        flag.with_name("cooldown-shopmac").touch()
+        jobs = [{"id": "630-build", "stage": "build", "lane": "standard", "updatedAt": iso(9700)},
+                {"id": "631-check", "stage": "check", "lane": "fast", "updatedAt": iso(9950)},
+                {"id": "632-parked", "stage": "build", "lane": "odd", "stalled": True, "reason": b.STALL + b.COOLDOWN_PARK,
+                 "updatedAt": iso(9999)},
+                {"id": "633-shop", "stage": "cloud", "lane": "standard", "shop": "4242"},
+                {"id": "634-mac2", "stage": "cloud", "lane": "standard", "shop": "5151", "worker": "mac2"},
+                {"id": "635-shop-parked", "stage": "cloud", "lane": "odd", "shop": "6161", "reason": b.COOLDOWN_PARK}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job_id, at in (("633-shop", "9800"), ("634-mac2", "9800"), ("635-shop-parked", "9000")):
+            (self.root / "jobs" / job_id).mkdir(parents=True)
+            (self.root / "jobs" / job_id / "shop-at.txt").write_text(at + "\n")
+        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
+               ("standard", "review"): 100, ("fast", "check"): 100}
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(s.shop, "workers", return_value=[mock.Mock(alias="shopmac"), mock.Mock(alias="mac2")]), \
+                mock.patch.object(b, "stage_medians", return_value=med) as medians, \
+                mock.patch.dict(s.COOLDOWN_ETA, clear=True), mock.patch.dict(s.ETA_MEDIANS, clear=True):
+            s.COOLDOWN_ETA["mac2"] = 1.0  # an entry left from before mac2's flag went
+            s.cooldown_eta_tick(10000.0)
+            # this Mac: 630 ends 9700 + 600, 631 at 9950 + 100; shopmac: 633 walks 9800 + 200 (not past now) + 600
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: 10300.0, "shopmac": 10600.0})
+            jobs.append({"id": "636-plan", "stage": "plan", "lane": "standard", "updatedAt": iso(9990)})
+            (self.root / "jobs" / "633-shop" / "shop-at.txt").unlink()
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: None, "shopmac": None}, "a step with no median, no shop-at.txt")
+            self.assertEqual([c.args for c in medians.call_args_list], [(self.root,)], "medians read once per window")
+            jobs[:] = [j for j in jobs if j["stage"] != "plan"]
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            s.E2E_FULL["running"] = "proj"
+            s.cooldown_eta_tick(10000.0)
+            self.assertIsNone(s.COOLDOWN_ETA[None], "a full E2E run has no median")
+            s.E2E_FULL["running"] = None
+            (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+            flag.with_name("cooldown-shopmac").unlink()
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: None}, "nothing running; shopmac's flag is gone")
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs[:1]}))
+            flag.unlink()
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {})
+            self.assertEqual(s.set_cooldown(True), (200, {"cooldown": True}))
+            deadline = time.monotonic() + 30
+            while s.COOLDOWN_ETA.get(None) is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreater(s.COOLDOWN_ETA.get(None) or 0, time.time(), "the click's own tick: 630 is past, now + 60")
 
 
 class E2eFullTest(unittest.TestCase):
