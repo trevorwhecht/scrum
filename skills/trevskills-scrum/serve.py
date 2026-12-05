@@ -3224,6 +3224,13 @@ def shop_closed(tail):
     return board.clean(f"{m.group(1).lower()}: {m.group(2).rstrip(' *_')}", 300)
 
 
+def shop_parked(job) -> bool:
+    """Job 1994: True for a shop job whose ended session is not cloud_tick's to judge: shop_park_ended marked it
+    reason=board.COOLDOWN_PARK, or its worker (`worker`, else shop.ALIAS) cools down now (board.cooling_down(alias):
+    its session parks itself at its next column on the shop Mac)."""
+    return job.get("reason") == board.COOLDOWN_PARK or board.cooling_down(job.get("worker") or shop.ALIAS)
+
+
 def cloud_tick(project, root, jobs, now=None):
     """While a job is in stage cloud or awaits its artifacts branch (artifactsPending), run board.py cloud-sync (plain
     Python, no LLM) at most every CLOUD_EVERY seconds, then start a headless `/trevskills-scrum cloud-home <id>` for
@@ -3243,6 +3250,8 @@ def cloud_tick(project, root, jobs, now=None):
     stage cloud after the sync (no PR and no branch) is aborted with SHOP_ENDED (requeued unless a BigBoy child), or,
     when its log tail shows it closed the job on purpose (shop_closed: obsolete, looks already fixed, or moved to
     another project's backlog; job 1844), aborted with that reason and no requeue; once either abort took effect, shop_pr_close closes the job's open unlabelled PR, so the rerun opens no duplicate.
+    A job shop_parked names (its worker cools down, or shop_park_ended marked it COOLDOWN_PARK) is never probed, so its
+    ended session is no HOME move, no abort and no requeue (job 1994): shop_park_ended and shop_resume_parked own it.
     A `moved to <folder> backlog` abort also gets board.cloud_pending_mark (job 1504), so a later tick that finds its
     scrum-artifacts/<id> branch spawns cloud-home, which files the move's followups/add-<n>.md at home.
     A no-git project (board.no_git, job 1362) is skipped: none of its jobs goes to the cloud or the shop.
@@ -3263,7 +3272,8 @@ def cloud_tick(project, root, jobs, now=None):
         if probe:
             ended = {j["id"]: shop.ended(Path(root).parent.name, j["id"], int(j["shop"]),
                                          alias=j.get("worker") or shop.ALIAS)
-                     for j in jobs if j.get("stage") == "cloud" and j.get("shop")}  # read before the sync, so a PR wins
+                     for j in jobs if j.get("stage") == "cloud" and j.get("shop")
+                     and not shop_parked(j)}  # read before the sync, so a PR wins
             api_gone = [j["id"] for j in jobs if j.get("stage") == "cloud" and j.get("runner") == "api"
                         and not j.get("shop") and "apiCost" in j
                         and not board.artifacts_pushed(Path(root).parent, j["id"])]
@@ -3810,10 +3820,12 @@ def shop_tick_bg(shops) -> bool:
     slot the thread calls write_shop_room; a pass that fails prints `watchdog: <project>: shop: <e>` and the next project
     still gets its pass. Once a pass ends, after its last board mark, the job it took (SHOP_SENDING["job"]) goes into
     SHOP_SENT, so a watchdog tick whose board snapshot was read before that mark never starts it here (shop_may_send).
-    shop_tick and write_shop_room are the ones in place at the call. True when it started the thread."""
+    The thread first runs shop_cool_sync, then for each project shop_park_ended and shop_resume_parked (job 1994), each
+    in its own guard, before that project's shop_tick.
+    shop_tick, write_shop_room and those three are the ones in place at the call. True when it started the thread."""
     if not shops or not SHOP_TICK_LOCK.acquire(blocking=False):
         return False
-    tick, room, sync = shop_tick, write_shop_room, shop_cool_sync
+    tick, room, sync, park, resume = shop_tick, write_shop_room, shop_cool_sync, shop_park_ended, shop_resume_parked
 
     def run():
         try:
@@ -3822,6 +3834,11 @@ def shop_tick_bg(shops) -> bool:
             except (Exception, SystemExit) as e:
                 print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
             for project, repo, root in shops:
+                for name, step in (("shop park", park), ("shop resume", resume)):  # job 1994: each in its own guard
+                    try:
+                        step(project, repo, root)
+                    except (Exception, SystemExit) as e:
+                        print(f"watchdog: {project}: {name}: {e}", file=sys.stderr, flush=True)
                 with SHOP_SENT_LOCK:
                     SHOP_SENDING.update(project=project, job=None)
                 try:
@@ -7893,6 +7910,70 @@ def shop_cool_sync(alias=None) -> None:
             print(f"shop: {w.alias}: cool-down flag not mirrored ({why}); retrying each shop pass", file=sys.stderr,
                   flush=True)
         SHOP_COOL_SYNCED[w.alias] = None
+
+
+def shop_park_ended(project, repo, root) -> int:
+    """Job 1994: while a worker's own flag exists (board.cooling_down(alias); no `worker` field: shop.ALIAS), ask
+    shop.ended about each of the project's stage-cloud shop jobs on it not yet marked; an ended session (the shop's
+    board.py parked it at its next column) gets reason=board.COOLDOWN_PARK, stage cloud and its shop pid kept, so
+    cloud_tick leaves it (shop_parked) and shop_resume_parked restarts it once the flag is gone. The mark re-checks,
+    under the board lock, that the job is still in stage cloud with the same shop pid and not yet marked. Runs on
+    shop_tick_bg's thread, so it also runs while this Mac cools down. Prints one `parked` line per mark; returns the
+    jobs marked. A worker not cooled costs no ssh."""
+    pending = [j for j in board.read_board(root)["jobs"] if j.get("stage") == "cloud" and j.get("shop")
+               and j.get("reason") != board.COOLDOWN_PARK and board.cooling_down(j.get("worker") or shop.ALIAS)]
+    marked = 0
+    for job in pending:
+        alias = job.get("worker") or shop.ALIAS
+        if not isinstance(shop.ended(Path(repo).name, job["id"], int(job["shop"]), alias=alias), str):
+            continue  # still running there, or the shop Mac did not answer
+        with board.locked_board(root) as b:
+            live = board.find(b, job["id"])
+            ok = live is not None and live.get("stage") == "cloud" and live.get("shop") == job["shop"] \
+                and live.get("reason") != board.COOLDOWN_PARK
+            if ok:
+                live.update(reason=board.COOLDOWN_PARK, updatedAt=board.now())
+        if ok:
+            marked += 1
+            print(f"shop: {project}: {job['id']}: parked on {alias} for cool down", flush=True)
+    return marked
+
+
+def shop_resume_parked(project, repo, root) -> int:
+    """Job 1994: restart each of the project's stage-cloud jobs marked reason=board.COOLDOWN_PARK (shop_park_ended) on
+    its own worker once that worker's flag is gone here (board.cooling_down(alias) false) and shop_cool_sync has removed
+    the shop Mac's own copy (SHOP_COOL_SYNCED[alias] is False), with shop.start, the prompt `/trevskills-scrum resume
+    <id>`, the job's account (none: the first board.accounts()) and board.orchestrator_model. The new pid is stored as
+    `shop` and the reason cleared under the board lock, which re-checks stage cloud, the old pid and the mark; a job that
+    changed meanwhile keeps its board entry and the new session is stopped (`kill <pid>`). A start that returns None
+    leaves the mark for the next pass and prints one `resume failed` line. Returns the sessions restarted."""
+    restarted = 0
+    for job in board.read_board(root)["jobs"]:
+        alias = job.get("worker") or shop.ALIAS
+        if job.get("stage") != "cloud" or not job.get("shop") or job.get("reason") != board.COOLDOWN_PARK \
+                or board.cooling_down(alias) or SHOP_COOL_SYNCED.get(alias) is not False:
+            continue
+        job_id = job["id"]
+        pid = shop.start(Path(repo).name, job_id, f"/trevskills-scrum resume {job_id}",
+                         job.get("account") or board.accounts()[0].name, model=board.orchestrator_model(root, job_id),
+                         alias=alias)
+        if pid is None:
+            print(f"shop: {project}: {job_id}: resume failed on {alias}", file=sys.stderr, flush=True)
+            continue
+        try:
+            with board.locked_board(root) as b:
+                live = board.find(b, job_id)
+                if live is None or live.get("stage") != "cloud" or live.get("shop") != job["shop"] \
+                        or live.get("reason") != board.COOLDOWN_PARK:
+                    raise SystemExit(f"it is now {(live or {}).get('stage') or 'gone'}")
+                live.update(shop=str(pid), reason=None, updatedAt=board.now())
+        except SystemExit as e:
+            shop.run(f"kill {pid}", shop.STEP_TIMEOUT, alias=alias)
+            print(f"shop: {project}: {job_id}: not resumed ({e}); stopped shop pid {pid}", file=sys.stderr, flush=True)
+            continue
+        restarted += 1
+        print(f"shop: {project}: {job_id}: resumed on {alias} (pid {pid})", flush=True)
+    return restarted
 
 
 CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
