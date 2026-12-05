@@ -1,0 +1,1 @@
+tests/test_dashboard_batch_edits.py cannot be imported: ModuleNotFoundError: No module named test_dashboard_ai_focus (seen 2026-12-05 on main c961f13c, before any change). Restore or drop the import so the test runs again.
