@@ -5796,6 +5796,17 @@ class BoardTest(unittest.TestCase):
                                  "a.js": ("load()\n", "load(); reloadIfStale();\n")}, ["code"])
         self.assertEqual(text, "- 200-bug ← origin unknown: no scrum job in blame\n")
 
+    def test_digest_start_escapes_appended_statement_after_boundary_not_blamed(self):
+        """Bug 1925: a statement appended after a `;` or a `{` is not blamed."""
+        text = self.escape_pair({"a.js": ("load();\n", "load(); reloadIfStale();\n"),
+                                 "b.js": ("if (a) {\n", "if (a) { reloadIfStale();\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← origin unknown: no scrum job in blame\n")
+
+    def test_digest_start_escapes_changed_expression_ending_in_semicolon_still_blamed(self):
+        """Bug 1925: `return cached` to `return cached || reload();` is an edit of the origin's line, not an append."""
+        text = self.escape_pair({"a.js": ("a\nreturn cached\n", "a\nreturn cached || reload();\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n".replace("app.py", "a.js"))
+
     def test_digest_start_escapes_wrapping_call_still_blamed(self):
         """Bug escapes: wrapping an origin expression in a new call is an edit and keeps blaming the origin."""
         text = self.escape_pair({"app.py": ("a\ntotal = price * qty\n", "a\ntotal = round_cents(price * qty)\n")}, ["code"])
