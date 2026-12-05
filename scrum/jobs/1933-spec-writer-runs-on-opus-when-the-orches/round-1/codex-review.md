@@ -1,0 +1,1 @@
+The change reuses the existing spec-model gate and preserves fail-open behavior while leaving explicit model selections untouched. No actionable regressions were identified; tests were inspected but not run, as instructed.
