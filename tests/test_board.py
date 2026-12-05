@@ -10723,6 +10723,13 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertIn("ui", out["spawn"])
         self.assertIn("ux", out["spawn"])
 
+    def test_review_plan_renamed_pages_router_file_keeps_ui_ux(self):
+        self.project("*.tsx")
+        self.move("src/pages/old.tsx", "src/pages/new.tsx", self.MOVED.replace("'./", "'../"))
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ui", out["spawn"])
+        self.assertIn("ux", out["spawn"])
+
     # --- job 681: Check gate visual diff ---
     VISUAL_SKIP = ("VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical and the "
                    "spec says no visual change.\n")

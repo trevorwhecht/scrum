@@ -4709,7 +4709,7 @@ def _renames(wt, base):
 def _no_markup_change(wt, base, files):
     """True when every file of `files` (UI-glob runtime paths) is a `*.baseline.json` (a guard's path-keyed counts,
     never rendered) or a script file (ts/tsx/js/jsx) whose added and removed lines in base...HEAD match none of
-    MARKUP_LINE_RE: a logic-only change. A renamed file that is not an app route file is diffed against its old path,
+    MARKUP_LINE_RE: a logic-only change. A renamed file that is not a route file (an app route file name, or a Pages Router `pages/` directory segment in either path) is diffed against its old path,
     so a move with import-only edits counts as no markup change. Any other extension, an unreadable diff or an empty
     `files` is False, so the reviewers run."""
     if not files:
@@ -4725,7 +4725,8 @@ def _no_markup_change(wt, base, files):
             if renames is None:
                 return False
         old = renames.get(f)
-        paths = [old, f] if old and not APP_ROUTE_FILE_RE.search(f) and not APP_ROUTE_FILE_RE.search(old) else [f]
+        routed = old and any(APP_ROUTE_FILE_RE.search(x) or PAGES_ROUTE_DIR_RE.search(x) for x in (old, f))
+        paths = [old, f] if old and not routed else [f]
         try:
             out = _git(wt, "-c", "core.quotePath=false", "diff", "-M", "-U0", "--no-color", f"{base}...HEAD", "--",
                        *paths).decode()
@@ -4804,6 +4805,7 @@ E2E_FULL_DEFAULT = ["src/app/layout.tsx", "app/layout.tsx", "src/app/globals.css
                     "src/middleware.ts", "middleware.ts", "src/proxy.ts", "proxy.ts", "playwright.config.ts",
                     "playwright.config.js"]
 APP_ROUTE_FILE_RE = re.compile(r"(^|/)(page|layout|template|loading|error|not-found|default)\.[^/]*$")
+PAGES_ROUTE_DIR_RE = re.compile(r"(^|/)pages/")
 SOURCE_RE = re.compile(r"\.([cm]?[jt]sx?|vue|svelte|astro)$")
 IMPORT_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]""")
 # One shell word: quoted runs, a $( ... ) with one level of nested parens, or plain characters.
