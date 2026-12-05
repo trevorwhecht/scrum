@@ -126,6 +126,20 @@ class PortSweepTest(unittest.TestCase):
         self.assertEqual(items[1]["text"], f"Port owa job 2603 (Fix the users thing, PR #13): cherry-pick squash commit "
                                            f"{self.shas[2]}" + TAIL)
 
+    def test_concurrent_sweep_winning_the_add_still_gives_a_later_overlap_its_needs(self):
+        a = self.commit_file("Touch shared (#21)", "shared.ts")
+        b = self.commit_file("Touch shared again (#22)", "shared.ts")
+        real = board.cmd_backlog_add
+        def racing(root, items, *args, **kw):  # another sweep files the first item just before this one's add
+            if a in items[0]:
+                real(root, items)
+            return real(root, items, *args, **kw)
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=racing):
+            board.cmd_port_sweep()
+        first = next(i for i in self.open_items() if a in i["text"])
+        second = next(i for i in self.open_items() if b in i["text"])
+        self.assertEqual(second["needs"], ["s37g", first["id"]])
+
     def test_target_commit_naming_short_sha_covers_and_no_job_uses_pr(self):
         sha4 = commit(self.src, "Hand merge with no job (#14)")
         git(self.tgt, "commit", "-q", "--allow-empty", "-m", f"Port 'Fix the users thing'\n\nCherry-picks {self.shas[2][:9]}.")

@@ -1714,11 +1714,14 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
         shared = [n for n, f in earlier if f & files and n not in base_needs]
         needs = f" {{needs {' '.join('#' + n for n in [*base_needs, *shared])}}}" if base_needs or shared else ""
         # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
-        if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item):
+        added = cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)
+        if added:
             filed.append(item)
-            new_id = next((i["id"] for i in read_backlog(target / "scrum")[1] if i["text"] == clean(item, ITEM_MAX) and i["id"]), None)
-            if new_id:
-                earlier.append((new_id, files))
+        # the item's id, whether this sweep filed it or a concurrent one won the add: a later overlapping item still needs it
+        new_id = next((i["id"] for i in read_backlog(target / "scrum")[1]
+                       if i["id"] and not i["done"] and (i["text"] == clean(item, ITEM_MAX) if added else item in i["text"])), None)
+        if new_id:
+            earlier.append((new_id, files))
     if estimate:
         spawn_estimates(target / "scrum", filed)
     return head, filed
