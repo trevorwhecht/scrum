@@ -3264,18 +3264,21 @@ def offload_held(project, root, jobs):
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
     spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
-    (board.stored_runs_on) and naming no board.main_only_terms() term. None when none qualifies."""
+    (board.stored_runs_on), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
     jobs_dir = Path(root) / "jobs"
     terms, busy = board.main_only_terms(), None
     for job in sorted(held_work(project, jobs), key=lambda j: (int(j["id"].split("-")[0]), j["id"])):
         launch = job.get("queued_launch") or {}
         if launch.get("action") != "start" or job.get("stage") != "spec" or job.get("paused") or job.get("setup") == "pending" \
-                or job.get("cloudClaim") or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
+                or job.get("cloudClaim") or shop_may_send(project, job) \
+                or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
             continue
-        spec = jobs_dir / job["id"] / "spec.md"
+        spec, feature = jobs_dir / job["id"] / "spec.md", jobs_dir / job["id"] / "feature.md"
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
+        ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         files = board.likely_files(text)
-        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(text, terms):
+        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms):
             continue
         if busy is None:
             busy = busy_files(project, root, jobs) + [board.child_files(jobs_dir, j["id"]) for j in jobs
@@ -3287,7 +3290,8 @@ def offload_held(project, root, jobs):
 
 def offload_take(project, root, job_id):
     """Claim held launch `job_id` for offload_tick under the board lock: it is still a queued `start` launch in stage
-    spec, not running, with no cloudClaim. Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
+    spec, not running, with no cloudClaim, and no shop pass may be sending it (shop_may_send, re-checked here: a pass
+    that began after offload_held's pick holds it in memory). Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
     and drops the queued launch (so shop_tick's held_work and play_queue_tick never take it too). Returns (the launch
     fields dropped, the feature.md text without its spec section), or None when it changed meanwhile."""
     keys = ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
@@ -3295,7 +3299,7 @@ def offload_take(project, root, job_id):
         live = board.find(b, job_id)
         launch = live.get("queued_launch") or {}
         if live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
-                or live.get("cloudClaim") or live.get("paused") or running(project, job_id):
+                or live.get("cloudClaim") or live.get("paused") or running(project, job_id) or shop_may_send(project, live):
             return None
         dropped = {k: live.pop(k) for k in keys if k in live}
         live["cloudClaim"] = True

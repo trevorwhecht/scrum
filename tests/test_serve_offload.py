@@ -698,6 +698,28 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertNotIn("cloudClaim", job)
         self.assertIn("- [ ] Fix the widget", self.backlog())
 
+    def test_launch_a_running_shop_pass_may_send_stays_held(self):
+        """Round 1: shop_tick_bg's thread may hold this launch in memory mid-ssh (SHOP_SENDING); offload never takes it."""
+        root = self.setup_project([("1-a", "swap", {})], items=())
+        self.serve.SHOP_SENDING.update(project="mm", job=None)
+        self.addCleanup(self.serve.SHOP_SENDING.update, project=None, job=None)
+        self.tick()
+        self.assertEqual(self.stages(), {"1-a": "spec"})
+        self.assertEqual(self.client.prompts, [])
+        self.assertIsNone(self.serve.offload_take("mm", root, "1-a"), "a pass that began after the pick")
+        job, = self.jobs()
+        self.assertEqual(job["queued_launch"], {"stage": "spec", "action": "start"})
+        self.assertNotIn("cloudClaim", job)
+
+    def test_main_only_term_in_feature_md_only_stays_held(self):
+        """Round 1: as shop_tick's fits, the main-only check reads feature.md as well as spec.md."""
+        root = self.setup_project([("1-a", "swap", {})], items=())
+        (root / "jobs" / "1-a" / "feature.md").write_text("Held thing that needs the Xcode simulator\n")
+        with mock.patch.object(self.board, "main_only_terms", return_value=["xcode simulator"]):
+            self.tick()
+        self.assertEqual(self.stages(), {"1-a": "spec"})
+        self.assertEqual(self.client.prompts, [])
+
     def test_shop_tick_never_sees_a_taken_launch(self):
         self.setup_project([("1-a", "swap", {})])
         self.tick()
