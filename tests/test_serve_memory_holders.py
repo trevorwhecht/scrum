@@ -161,6 +161,7 @@ class StuckAlertMemoryTest(unittest.TestCase):
     NOW, MEM, PS, HEAD = (test_serve.StuckAlertTest.NOW, test_serve.StuckAlertTest.MEM, test_serve.StuckAlertTest.PS,
                           test_serve.StuckAlertTest.HEAD)
     alert = test_serve.StuckAlertTest.alert
+    UID = test_serve.StuckAlertTest.UID
     TOP3 = ("PID    MEM    COMMAND\n812    13.9G  Google Chrome\n900    4608M  claude\n"
             "960    2G     com.apple.Virtua\n970    1G     WindowServer\n")
 
