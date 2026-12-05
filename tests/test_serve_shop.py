@@ -2147,6 +2147,37 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((job["stage"], job["runs_on"], job["worker"]), ("cloud", "any", "shopmac"))
         self.assertIn("shop_first_since", job)
 
+    def test_shop_failed_claim_not_started_here_during_cooldown(self):
+        """Job 1994 bug 1b (messageManager job 222): shop_tick claims a backlog line for the shop, the clone there fails,
+        and fail() leaves it a queued `start` launch (hold_start). While this Mac cools down launch_queued skips it and
+        it stays queued; once the flag is gone it starts here. Trevor's own queued launch still starts while cooling."""
+        os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] Fix the quote picker\n")
+        self.sh.clone.return_value = (False, "local edits")
+        self.assertIs(self.tick()[0], False)
+        job_id = next(j["id"] for j in self.board.read_board(root)["jobs"])
+        job = self.job(root, job_id)
+        self.assertEqual((job["stage"], job["started_by"], job["queued_launch"]["action"]), ("spec", "shop", "start"))
+        flag = self.base / "cooldown"
+        flag.write_text("")
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn:
+            jobs = self.board.read_board(root)["jobs"]
+            self.assertEqual(self.serve.launch_queued("mm", root, self.job(root, job_id), jobs), "skip")
+            self.assertIs(self.serve.play_queue_tick("mm", root, jobs), False)
+            self.assertEqual(spawn.call_args_list, [], "no session starts on this Mac while it cools down")
+            self.assertEqual(self.job(root, job_id)["queued_launch"]["action"], "start", "it stays queued")
+            for extra in ({"play_queued_manual": True}, {"started_by": "hand"}):  # Trevor queued it: his bypass
+                with self.subTest(extra=extra):
+                    live = {**self.job(root, job_id), **extra}
+                    self.assertEqual(self.serve.launch_queued("mm", root, live, jobs), "started")
+            self.assertEqual([c.args[2] for c in spawn.call_args_list], [job_id, job_id])
+            spawn.reset_mock()
+            flag.unlink()
+            self.assertIs(self.serve.play_queue_tick("mm", root, self.board.read_board(root)["jobs"]), True)
+            self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(job_id, "start")], "flag gone: it starts")
+
     def test_queued_start_of_shop_job_stays_queued_locally(self):
         os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
         shop_job = self.queued("050-q", feature="Runs on: shop\n\nFix the widget\n")
