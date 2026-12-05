@@ -957,7 +957,8 @@ def release_launch(root, job_id):
 def launch_queued(project, root, job, jobs) -> str:
     """Re-run a launch spawn's gate queued (queued_launch) through spawn as it was: "dropped" (unqueued: its job is
     running or left that stage; or launch_taken, job 1928: offload_take claimed it since the snapshot), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
-    running shop pass may be sending or a pass took this tick, shop_may_send: it stays queued for shop_tick), "stop" (take_room refused: the resume budget is spent or solo_only holds it; mark_ram_hold ran),
+    running shop pass may be sending or a pass took this tick, shop_may_send: it stays queued for shop_tick; or, job 1994, a
+    `start` that is neither play_queued_manual nor board.hand_queued while this Mac cools down: it stays queued), "stop" (take_room refused: the resume budget is spent or solo_only holds it; mark_ram_hold ran),
     "capped" ("waits" whose only current gate is heavy_cap, job 1668), "waits" (spawn held it again: the room goes back, and when the job is still queued (re-read; LiveSession unqueues
     it) the hold is noted queued_launch:<id> (note_hold) for pulse_tick) or "started". One held past RAM_HOLD_SECS
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
@@ -972,6 +973,8 @@ def launch_queued(project, root, job, jobs) -> str:
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
     if shop_may_send(project, job):
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
+    if launch["action"] == "start" and not manual and not board.hand_queued(root, job) and board.cooling_down():
+        return "skip"  # job 1994: a start Trevor did not queue (a failed shop claim's hold_start) is new work: it waits
     if not reserve_launch(root, job["id"]):
         return "dropped"  # job 1928: offload_take sent it to the API runner after this tick's snapshot, or it was unqueued
     try:
