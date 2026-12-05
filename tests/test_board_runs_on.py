@@ -315,7 +315,8 @@ class RunsOnTest(unittest.TestCase):
     def held_job(self, job_id, gates="vm_pressure\ncpu_load(804%)\n", feature="Fix the widget\n", fit=False, held=None,
                  **job):
         """A job folder with feature.md, queue-gates.txt holding `gates` unless it is None, and current-gates.json from
-        `held`: a {gate head: held secs} dict, or a str written as is; the board entry."""
+        `held`: a {gate head: held secs, or a full record dict (job 1926: with spans)} dict, or a str written as is;
+        the board entry."""
         d = self.root / "jobs" / job_id
         d.mkdir()
         (d / "feature.md").write_text(feature)
@@ -324,7 +325,8 @@ class RunsOnTest(unittest.TestCase):
         if fit:
             (d / "lilguy-fit.json").write_text('{"fit": true}')
         if isinstance(held, dict):
-            held = json.dumps({g: {"at": time.time(), "text": g, "held": s} for g, s in held.items()})
+            held = json.dumps({g: s if isinstance(s, dict) else {"at": time.time(), "text": g, "held": s}
+                               for g, s in held.items()})
         if held is not None:
             (d / "current-gates.json").write_text(held)
         return {"id": job_id, **job}
@@ -333,6 +335,8 @@ class RunsOnTest(unittest.TestCase):
         """Job 1246: a lilguy job this Mac's gates held over 2 h may go to the shop; job 1518: over 30 min when the
         hold is swap or vm_pressure, counted from current-gates.json held seconds, never play_queued or updatedAt."""
         three_h, now = self.ago(3 * 3600), self.ago(0)
+        t = time.time()
+        rec = lambda held, spans: {"at": t, "text": "x", "held": held, "spans": spans}  # job 1926: wall-clock spans
         released = {
             "board lane, vm_pressure 31 min": self.held_job("010-a", lane="lilguy", held={"vm_pressure": 1860}),
             "Lane: lilguy in feature.md": self.held_job("011-b", feature="Fix it\n\n## Notes\nLane: lilguy\n",
@@ -352,6 +356,15 @@ class RunsOnTest(unittest.TestCase):
                 "019-j", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 260 for i in range(29)}),
             "split: swap 16 min + vm_pressure 16 min": self.held_job(
                 "019-k", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 960, "vm_pressure": 960}),
+            "memory hold split by a gap over 600 s": self.held_job(
+                "019-l", lane="lilguy", held={"vm_pressure": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
+            "swap hold split by a gap over 600 s": self.held_job(
+                "019-m", gates="swap\n", lane="lilguy", held={"swap": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
+            "earliest start across heads: swap 40 min ago, vm_pressure 10 min ago": self.held_job(
+                "019-n", gates="swap\nvm_pressure\n", lane="lilguy",
+                held={"swap": rec(100, [[t - 2400, t - 2300]]), "vm_pressure": rec(100, [[t - 600, t - 500]])}),
+            "malformed spans, held 31 min": self.held_job(
+                "019-o", lane="lilguy", held={"vm_pressure": rec(1860, "[[1, 2]]")}),
         }
         parent = {"id": PAR, "lane": "runall"}
         for why, job in released.items():
@@ -399,6 +412,22 @@ class RunsOnTest(unittest.TestCase):
                 "061-b", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 840, "vm_pressure": 840}),
             "split: memory heads 20 min, not named in queue-gates.txt": self.held_job(
                 "062-c", gates="cpu_load(804%)\n", lane="lilguy", held={"swap": 600, "vm_pressure": 600, "cpu_load": 600}),
+            "memory hold 25 min wall time, split": self.held_job(
+                "063-d", lane="lilguy", held={"vm_pressure": rec(300, [[t - 1500, t - 1400], [t - 300, t - 200]])}),
+            "swap hold 25 min wall time, split": self.held_job(
+                "064-e", gates="swap\n", lane="lilguy", held={"swap": rec(300, [[t - 1500, t - 1400], [t - 300, t - 200]])}),
+            "vm_pressure span 1 h 30 min old, queue-gates.txt names only cpu_load": self.held_job(
+                "065-f", gates="cpu_load(804%)\n", lane="lilguy", held={"vm_pressure": rec(300, [[t - 5400, t - 5000]])}),
+            "malformed spans, held 300": self.held_job(
+                "066-g", lane="lilguy", held={"vm_pressure": rec(300, "[[0, 1]]")}),
+            "malformed spans: pairs of strings, held 300": self.held_job(
+                "067-h", lane="lilguy", held={"vm_pressure": rec(300, [[str(t - 5400), str(t - 5000)]])}),
+            "malformed spans: a three-item pair, held 300": self.held_job(
+                "068-i", lane="lilguy", held={"vm_pressure": rec(300, [[t - 5400, t - 5000, t]])}),
+            "malformed spans: zero start, held 300": self.held_job(
+                "069-j", lane="lilguy", held={"vm_pressure": rec(300, [[0, t - 5000]])}),
+            "malformed spans: bool start, held 300": self.held_job(
+                "070-k", lane="lilguy", held={"vm_pressure": rec(300, [[True, t - 5000]])}),
         }
         for why, job in kept.items():
             with self.subTest(why):
