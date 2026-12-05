@@ -35,7 +35,8 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+import urllib.error, urllib.request  # noqa: E401
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -4874,6 +4875,171 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
                       added=added)
 
 
+
+REPLY_EVERY = 1800  # job 1922: seconds between one project's reply_tick Gmail checks, a failed one included
+REPLY_AT: dict[str, float] = {}  # project -> when reply_tick last checked its mail; memory only, a restart checks at once
+REPLY_KEYS = ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+
+
+def reply_fetch(url, data=None, token=None) -> dict:
+    """GET url (POST the form `data` when given) with `token` as its Bearer token; the JSON object it answers. Raises
+    on a network or HTTP error, a 30 s timeout or a non-object answer (reply_tick's default fetch)."""
+    req = urllib.request.Request(url, data=data.encode() if data is not None else None,
+                                 headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        out = json.loads(r.read().decode())
+    if not isinstance(out, dict):
+        raise ValueError("answer is not a JSON object")
+    return out
+
+
+def env_keys(path, keys) -> dict:
+    """The values of `keys` set in the dotenv file at path (`KEY=value`, `export KEY=value`, quotes stripped); a key
+    unset or empty is left out. Raises OSError when the file cannot be read. Values are never printed."""
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if m and m.group(1) in keys:
+            v = m.group(2)
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            if v:
+                out[m.group(1)] = v
+    return out
+
+
+def _reply_why(e) -> str:
+    """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
+    a URL or body holding a token)."""
+    code = getattr(e, "code", None)
+    return f"{type(e).__name__}" + (f" {code}" if isinstance(code, int) else "")
+
+
+def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
+    """Job 1922: for each open manual check with a dated {reply: <domain> <YYYY-MM-DD>} marker (board.reply_marker),
+    ask Gmail for mail from that domain after that UTC day, Trash and Spam included, using repo/.env.local's
+    GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN (refresh token -> access token first). At most once per
+    REPLY_EVERY per project, counted from every attempt. On a hit: the item's text (marker removed) goes first in
+    backlog.md (cmd_backlog_add top=True, unless_open), the check is ticked [x] (re-found by its text under the board
+    lock), and {item, domain, subject, from, at} is appended to root/reply-hits.json (board_with_activity's
+    replyAlerts). No .env.local, a missing key, or a failed token or Gmail call prints one `watchdog: reply: <project>:
+    <reason>` stderr line without any value and changes nothing; the next try is REPLY_EVERY later. An undated marker
+    (hand-written; manual-add stamps one) is skipped. `fetch(url, data=None, token=None) -> dict` is the HTTP seam
+    (reply_fetch). True when it checked mail."""
+    now = time.time() if now is None else now
+    fetch = fetch or reply_fetch
+    root = Path(root)
+    watch = [i for i in board.manual_items(root) if not i["done"] and (i.get("reply") or {}).get("since")]
+    if not watch or now - REPLY_AT.get(project, float("-inf")) < REPLY_EVERY:
+        return False
+    REPLY_AT[project] = now
+
+    def fail(reason):
+        print(f"watchdog: reply: {project}: {reason}", file=sys.stderr, flush=True)
+        return True
+    try:
+        env = env_keys(Path(repo) / ".env.local", REPLY_KEYS)
+    except OSError as e:
+        return fail(f"no readable .env.local ({type(e).__name__})")
+    if missing := [k for k in REPLY_KEYS if k not in env]:
+        return fail(f"{', '.join(missing)} missing from .env.local")
+    try:
+        token = fetch(GMAIL_TOKEN_URL, data=urlencode({
+            "client_id": env["GMAIL_CLIENT_ID"], "client_secret": env["GMAIL_CLIENT_SECRET"],
+            "refresh_token": env["GMAIL_REFRESH_TOKEN"], "grant_type": "refresh_token"})).get("access_token")
+    except Exception as e:
+        return fail(f"token refresh failed ({_reply_why(e)})")
+    if not isinstance(token, str) or not token:
+        return fail("token refresh gave no access token")
+    for item in watch:
+        domain, since = item["reply"]["domain"], item["reply"]["since"]
+        after = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        try:
+            found = fetch(f"{GMAIL_API}?" + urlencode({"q": f"from:{domain} after:{after}", "includeSpamTrash": "true",
+                                                        "maxResults": 1}), token=token).get("messages") or []
+            msg = fetch(f"{GMAIL_API}/{quote(str(found[0].get('id') or ''), safe='')}?" + urlencode(
+                [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]),
+                token=token) if found and isinstance(found[0], dict) else None
+        except Exception as e:
+            return fail(f"gmail search failed ({_reply_why(e)})")
+        if not msg:
+            continue
+        heads = {str(h.get("name")).lower(): str(h.get("value") or "") for h in (msg.get("payload") or {}).get("headers") or []
+                 if isinstance(h, dict)}
+        try:
+            at = datetime.fromtimestamp(int(msg.get("internalDate")) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError):
+            at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not any(not i["done"] and i["text"] == item["text"] for i in board.read_manual(root)[1]):
+            continue  # job 1936: ticked (dashboard) or removed during the Gmail calls: no redundant backlog line, no hit
+        text = board.reply_strip(item["text"])
+        board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
+        with board.locked_board(root):  # re-found by its text: an index read before the lock may have moved
+            lines, live = board.read_manual(root)
+            if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
+                board._manual_tick(root, lines, cur)
+        path = root / "reply-hits.json"
+        try:
+            hits = json.loads(path.read_text())
+            hits = hits if isinstance(hits, list) else []
+        except (OSError, ValueError):
+            hits = []
+        hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
+                     "from": " ".join(heads.get("from", "").split())[:300], "at": at})
+        tmp = root / "reply-hits.json.tmp"
+        tmp.write_text(json.dumps(hits, indent=1) + "\n")
+        os.replace(tmp, path)
+        board.log_process("Vendor replies", "hit", repo=str(repo), domain=domain)
+    return True
+
+
+def reply_alerts(root) -> list[str]:
+    """`<domain> replied: <subject> (<item>)` for each root/reply-hits.json entry whose item is still an open backlog
+    line (claimed or done drops it); [] with no or a bad file (job 1922)."""
+    try:
+        hits = json.loads((Path(root) / "reply-hits.json").read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(hits, list):
+        return []
+    open_texts = {i["text"] for i in board.read_backlog(root)[1] if not i["done"]}
+    return [f"{h.get('domain')} replied: {h.get('subject')} ({h.get('item')})" for h in hits
+            if isinstance(h, dict) and h.get("item") in open_texts]
+
+
+REPLY_TICK_LOCK = threading.Lock()  # held while reply_tick_bg's thread runs its passes; one at a time, every project
+REPLY_TICK_THREADS: list[threading.Thread] = []  # reply_tick_bg's threads still alive at the last start (tests join them)
+
+
+def reply_tick_bg(replies) -> bool:
+    """Run reply_tick(project, repo, root) for each tuple of `replies`, in turn, on one daemon thread, so a slow Gmail
+    call never holds the watchdog thread, as shop_tick_bg does. One thread at a time (REPLY_TICK_LOCK, non-blocking):
+    while the last one runs this returns False and starts nothing. A pass that fails prints
+    `watchdog: <project>: reply: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not replies or not REPLY_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = reply_tick
+
+    def run():
+        try:
+            for project, repo, root in replies:
+                try:
+                    tick(project, repo, root)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: reply: {e}", file=sys.stderr, flush=True)
+        finally:
+            REPLY_TICK_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="reply-tick", daemon=True)
+        t.start()
+    except BaseException:
+        REPLY_TICK_LOCK.release()
+        raise
+    REPLY_TICK_THREADS[:] = [x for x in REPLY_TICK_THREADS if x.is_alive()] + [t]
+    return True
+
 ACTIONS_ALERT_EVERY = 600  # seconds between one repo's actions_alert gh checks (run by the watchdog only)
 ACTIONS_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, alert or None)
 
@@ -6146,6 +6312,8 @@ def watchdog_tick():
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
     after this tick read its board, so the tick first clears SHOP_SENT, and the job each pass takes from then on is
     left to the shop (shop_may_send).
+    Then reply_tick_bg starts one thread that runs each project's reply_tick (Gmail replies to {reply: …} manual
+    checks, at most once per REPLY_EVERY per project; job 1922).
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
     Then idle_cleanup stops leaked dev servers of idle projects and quits Docker Desktop once its projects idle 10 min.
     Then stop_leftovers stops claude sessions still running a test, server or build after their job family finished.
@@ -6294,6 +6462,7 @@ def watchdog_tick():
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
+    replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -6319,6 +6488,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
             shops.append((project, repo, root))  # job 1794: shop_tick(project, repo, root) runs on shop_tick_bg's thread
+            replies.append((project, repo, root))  # job 1922: reply_tick runs on reply_tick_bg's thread
             prune_worktrees(repo, jobs, project, alive)
             try:  # its own guard: a vercel failure must not skip actions_alert or the next project
                 prod_errors_tick(project, repo, root)
@@ -6344,6 +6514,10 @@ def watchdog_tick():
         offload_tick_bg(offloads)  # job 1889: every project's offload_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: offload: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: reply: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
@@ -9304,7 +9478,7 @@ def board_with_activity(root, project):
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
     (job_costs). A needs-human job in lane `edit` with files in its preview.md gets `preview` (edit_preview). The board gets a top-level `checkoutAlert` (checkout_alert: the live checkout
-    cannot go live, or None), `hogAlert` (hog_alert, or None), `digestAlerts` (digest_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
+    cannot go live, or None), `hogAlert` (hog_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
@@ -9371,6 +9545,7 @@ def board_with_activity(root, project):
     data["checkoutAlert"] = checkout_alert(root.parent, data.get("jobs", []))
     data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
     data["digestAlerts"] = digest_alerts(project, root)  # job 1733: digest_ended's error.md lines, from the files
+    data["replyAlerts"] = reply_alerts(root)  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
     rec = e2e_full_record(root)  # the dashboard's "E2E main" header line
     data["e2eFull"] = {k: rec.get(k) for k in ("at", "head", "result", "failed")} if rec else None

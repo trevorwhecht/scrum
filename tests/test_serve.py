@@ -20212,3 +20212,152 @@ class CreditTest(_OwnServer, unittest.TestCase):
             code, out = self.call_json("POST", "/api/credit", {"kind": kind, "usd": 10**400})
             self.assertEqual((code, out), (400, {"error": "Type the dollars left as a number from 0 to 100000."}), kind)
         self.assertFalse(self.dir.exists(), "the 400s wrote no credit file")
+
+
+class ReplyTickTest(unittest.TestCase):
+    """Job 1922: reply_tick watches Gmail for a vendor's reply to a manual check's {reply: <domain> <date>} marker."""
+
+    NOW = 1796000000.0  # 2026-12-08T…Z
+    ITEM = "after SanMar onboarding, do X"
+    MANUAL = f"# Manual checks\n- [ ] {ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n"
+    BACKLOG = "# Backlog\n- [ ] Dark mode\n"
+    ENV = 'GMAIL_CLIENT_ID=cid-1\nexport GMAIL_CLIENT_SECRET="csecret-SECRET"\nGMAIL_REFRESH_TOKEN=rtoken-SECRET\n'
+    MSG = {"id": "m1", "internalDate": "1794931200000",
+           "payload": {"headers": [{"name": "Subject", "value": "Ready for test order"},
+                                   {"name": "From", "value": "SanMar <edi@sanmar.com>"}]}}
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "manual-checks.md").write_text(self.MANUAL)
+        (self.root / "backlog.md").write_text(self.BACKLOG)
+        (self.repo / ".env.local").write_text(self.ENV)
+        serve.REPLY_AT.clear()
+        self.addCleanup(serve.REPLY_AT.clear)
+        self.calls = []
+
+    def fake(self, messages=True, trash_only=False, boom=None):
+        """A fetch(url, data=None, token=None) answering Google's token, list and get calls."""
+        def fetch(url, data=None, token=None):
+            self.calls.append((url, data, token))
+            if boom:
+                raise boom
+            if url == "https://oauth2.googleapis.com/token":
+                return {"access_token": "atoken-SECRET", "expires_in": 3599}
+            parts = urllib.parse.urlsplit(url)
+            if parts.path == "/gmail/v1/users/me/messages":
+                q = urllib.parse.parse_qs(parts.query)
+                hit = messages and (not trash_only or q.get("includeSpamTrash") == ["true"])
+                return {"messages": [{"id": "m1", "threadId": "t1"}]} if hit else {"resultSizeEstimate": 0}
+            if parts.path == "/gmail/v1/users/me/messages/m1":
+                return self.MSG
+            raise AssertionError(f"unexpected url {url}")
+        return fetch
+
+    def tick(self, fetch, now=None):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.reply_tick("owa", self.repo, self.root, now=self.NOW if now is None else now, fetch=fetch)
+        return err.getvalue()
+
+    def test_hit_moves_item(self):
+        err = self.tick(self.fake())
+        self.assertEqual(err, "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(),
+                         f"# Manual checks\n- [x] {self.ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n")
+        backlog = (self.root / "backlog.md").read_text()
+        self.assertRegex(backlog, r"^# Backlog\n- \[ \] after SanMar onboarding, do X \{#[a-z0-9]{4}\} \{p:5\} \{by:t\}\n"
+                                  r"- \[ \] Dark mode\n$")
+        self.assertEqual(json.loads((self.root / "reply-hits.json").read_text()), [
+            {"item": self.ITEM, "domain": "sanmar.com", "subject": "Ready for test order",
+             "from": "SanMar <edi@sanmar.com>", "at": "2026-11-17T16:00:00Z"}])
+        token_call, list_call = self.calls[0], self.calls[1]
+        self.assertEqual(token_call[0], "https://oauth2.googleapis.com/token")
+        self.assertEqual(urllib.parse.parse_qs(token_call[1]), {
+            "client_id": ["cid-1"], "client_secret": ["csecret-SECRET"], "refresh_token": ["rtoken-SECRET"],
+            "grant_type": ["refresh_token"]})
+        parts = urllib.parse.urlsplit(list_call[0])
+        self.assertEqual((parts.scheme, parts.netloc, parts.path), ("https", "gmail.googleapis.com", "/gmail/v1/users/me/messages"))
+        q = urllib.parse.parse_qs(parts.query)
+        self.assertEqual(q["q"], ["from:sanmar.com after:1794268800"])
+        self.assertEqual(q["includeSpamTrash"], ["true"])
+        self.assertEqual(list_call[2], "atoken-SECRET")
+
+    def test_no_mail_changes_nothing(self):
+        self.assertEqual(self.tick(self.fake(messages=False)), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.MANUAL)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+        self.assertEqual(len(self.calls), 2)  # the token and one search, for the one reply item
+
+    def test_trash_counts(self):
+        self.tick(self.fake(trash_only=True))
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+        self.assertIn(f"- [ ] {self.ITEM} {{#", (self.root / "backlog.md").read_text())
+
+    def test_rerun_no_duplicate(self):
+        self.tick(self.fake())
+        backlog = (self.root / "backlog.md").read_text()
+        self.calls.clear()
+        self.tick(self.fake(), now=self.NOW + self.serve.REPLY_EVERY)
+        self.assertEqual(self.calls, [])  # the item is ticked: nothing to watch, no Gmail call
+        self.assertEqual((self.root / "backlog.md").read_text(), backlog)
+        # Trevor re-opens the check by hand while the backlog line is still open: unless_open keeps one backlog line
+        (self.root / "manual-checks.md").write_text(self.MANUAL)
+        self.tick(self.fake(), now=self.NOW + 2 * self.serve.REPLY_EVERY)
+        self.assertEqual((self.root / "backlog.md").read_text(), backlog)
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+
+    def test_ticked_during_gmail_calls_adds_nothing(self):
+        """Job 1936: a dashboard tick that lands during the Gmail calls leaves no backlog line and no hit."""
+        inner = self.fake()
+
+        def fetch(url, data=None, token=None):
+            out = inner(url, data, token)
+            if "/messages/m1" in url:
+                (self.root / "manual-checks.md").write_text(self.MANUAL.replace("- [ ] after", "- [x] after"))
+            return out
+        self.assertEqual(self.tick(fetch), "")
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_degrades_cleanly(self):
+        cases = {
+            "no .env.local": lambda: (self.repo / ".env.local").unlink(),
+            "missing key": lambda: (self.repo / ".env.local").write_text(self.ENV.replace("GMAIL_REFRESH_TOKEN", "OTHER")),
+            "fetch raises": lambda: None,
+        }
+        for name, setup in cases.items():
+            with self.subTest(name):
+                (self.repo / ".env.local").write_text(self.ENV)
+                self.serve.REPLY_AT.clear()
+                setup()
+                boom = urllib.error.HTTPError("https://x?access_token=atoken-SECRET", 401, "rtoken-SECRET bad", None, None)
+                self.calls.clear()
+                err = self.tick(self.fake(boom=boom))
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("watchdog: reply: owa: "), err)
+                for secret in ("SECRET", "cid-1"):
+                    self.assertNotIn(secret, err)
+                self.assertEqual((self.root / "manual-checks.md").read_text(), self.MANUAL)
+                self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+                self.assertFalse((self.root / "reply-hits.json").exists())
+                tried = len(self.calls)
+                self.assertEqual(self.tick(self.fake(boom=boom), now=self.NOW + 60), "")  # not again before REPLY_EVERY
+                self.assertEqual(len(self.calls), tried)
+                self.assertEqual(len(self.tick(self.fake(boom=boom), now=self.NOW + self.serve.REPLY_EVERY).splitlines()), 1)
+        self.assertEqual(self.serve.REPLY_EVERY, 1800)
+
+    def test_alert_while_open(self):
+        self.tick(self.fake())
+        with mock.patch.object(self.serve, "checkout_alert", return_value=None):
+            got = self.serve.board_with_activity(self.root, "owa")["replyAlerts"]
+            self.assertEqual(got, ["sanmar.com replied: Ready for test order (after SanMar onboarding, do X)"])
+            text = (self.root / "backlog.md").read_text()
+            line = next(l for l in text.splitlines() if self.ITEM in l)
+            (self.root / "backlog.md").write_text(text.replace(line, line.replace("- [ ]", "- [x]") + " → 002-after-sanmar"))
+            self.serve.BOARD_CACHE.pop(str(self.root), None)
+            self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
