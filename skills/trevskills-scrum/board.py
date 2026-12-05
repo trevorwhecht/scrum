@@ -3917,7 +3917,7 @@ def _merge_spans(spans):
 def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=()):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
-    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop run (board `worker`/`shop`) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
+    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
     (round 1: the build start, see _build_start) to its own last file, less the queue/machine waits in `waits` (epoch secs) and the needs-human `human` (start, end) spans, shown in Human wait.
     Each dep-waits.txt line (cmd_wait_on: `<epoch> <blocker>`) runs to the job's next run log (_run_starts), else
     spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. Each terminal-opens.txt epoch (serve.py
@@ -3948,7 +3948,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     except (OSError, ValueError):
         claimed = None
     cloud = shop_at = None
-    if job.get("worker") or job.get("shop"):  # a shop run: spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
+    if job.get("worker") or job.get("shop") or job.get("runner") == "api":  # a shop or API run (job 1964): spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
         try:
             cloud = shop_at = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
         except (OSError, ValueError):
