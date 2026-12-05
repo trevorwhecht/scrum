@@ -13179,18 +13179,19 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
     def test_held_launch_stays_queued_without_room(self):
         old = self.ago(2 * 3600)
-        for name, why, queued_at in (("cooling", self.board.COOLING, old), ("young", None, self.ago(600)),
-                                     ("malformed", None, "not a time")):
+        # job 1938: a wait held past WAIT_CLAIM_SECS is not a wait, so the tick returns False; a fresh one still True
+        for name, why, queued_at, want in (("cooling", self.board.COOLING, old, False), ("young", None, self.ago(600), True),
+                                           ("malformed", None, "not a time", True)):
             with self.subTest(name):
                 self.write(queued_at)
-                self.assertEqual(self.tick(machine_ok=why), (True, []))
+                self.assertEqual(self.tick(machine_ok=why), (want, []))
                 job = self.job()
                 self.assertEqual((job["queued_launch"]["action"], job["play_queued"]), ("start", queued_at))
                 self.assertIn("ram_room", (self.root / "jobs" / self.JOB / "queue-gates.txt").read_text())
 
     def test_held_over_launch_keeps_cpu_gate(self):
         self.write(self.ago(2 * 3600))
-        self.assertEqual(self.tick(cpu="501"), (True, []), "non-manual over the launch limit: held")
+        self.assertEqual(self.tick(cpu="501"), (False, []), "non-manual over the launch limit: held")
         self.assertEqual(self.job()["queued_launch"]["action"], "start")
         self.assertIn("cpu_load(501%)", (self.root / "jobs" / self.JOB / "queue-gates.txt").read_text())
         self.write(self.ago(2 * 3600), manual=True)
@@ -13203,7 +13204,7 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
     def test_held_launch_noted_in_pulse(self):
         self.write(self.ago(2 * 3600))
-        self.assertEqual(self.tick(machine_ok=self.board.COOLING), (True, []))
+        self.assertEqual(self.tick(machine_ok=self.board.COOLING), (False, []))
         self.assertIn(f"held:queued_launch:{self.JOB}", self.pulse_gates())
 
     def test_live_session_refusal_notes_no_hold(self):
@@ -13211,7 +13212,7 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
         def live(*a, **kw):
             raise self.board.LiveSession(f"{self.JOB} has a live session")
-        self.assertEqual(self.tick(spawn=live), (True, [self.JOB]))
+        self.assertEqual(self.tick(spawn=live), (False, [self.JOB]))
         self.assertNotIn("queued_launch", self.job())
         self.assertEqual(self.pulse_gates(), [])
 
