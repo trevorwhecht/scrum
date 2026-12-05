@@ -53,7 +53,7 @@
   board.py backlog-add --job <id> [--project <folder>] [flags] "<item>"...
                                    write each item, with its flags and target project folder, as a "Backlog: add" file
                                    jobs/<id>/followups/add-<n>.md instead (the job folder syncs home; the home backlog-spec
-                                   files it); on a shop or cloud worker (SCRUM_SHOP set, CLAUDE_CODE_REMOTE=true) backlog-add
+                                   files it); on a shop or cloud worker (SCRUM_SHOP set, CLAUDE_CODE_REMOTE=true, SCRUM_API_WORKER=1) backlog-add
                                    without --job is refused, as that worker's backlog.md never syncs home
   board.py rank-backlog [--all]    Jev rates each open backlog item with no {p:N} marker, or every open item with --all
                                    (jev-gate.py rank, plus critical for an agent "Critical:" item, logged to jev.log), writes

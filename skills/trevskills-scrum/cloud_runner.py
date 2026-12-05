@@ -250,10 +250,15 @@ def mounts(repo_slug: str, token: str) -> tuple[list[dict], str, str]:
     return [repo(SCRUM_SLUG, TOOLING_MOUNT), repo(repo_slug, project)], TOOLING_MOUNT, project
 
 
+WORKER_MARK = ("for f in ~/.bashrc ~/.profile ~/.zshenv; do "
+               "grep -qxF 'export SCRUM_API_WORKER=1' $f 2>/dev/null || echo 'export SCRUM_API_WORKER=1' >> $f; done; "
+               "export SCRUM_API_WORKER=1")
+
+
 def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
     """A Managed Agents session's first message: link the mounted skill and agents into ~/.claude, read SKILL.md and
     lanes/cloud.md by path, and run that file's Cloud job step with its API job deltas for job_id in the project
-    mount, ending with the feature text. It names no token and no slash command: the session has neither."""
+    mount, ending with the feature text. It carries WORKER_MARK, so board.py's on_worker() is true there. It names no token and no slash command: the session has neither."""
     skill = f"{tooling}/skills/trevskills-scrum"
     where = (f"The scrum repo, which is also this job's project, is mounted at {project}" if tooling == project else
              f"The scrum tooling repo is mounted at {tooling} and the project repo at {project}")
@@ -261,9 +266,8 @@ def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
             f"(the project's main checkout; its scrum/ folder is this job's throwaway board). First run: "
             f"mkdir -p ~/.claude/skills && ln -sfn {skill} ~/.claude/skills/trevskills-scrum && "
             f"ln -sfn {tooling}/agents ~/.claude/agents && "
-            "for f in ~/.bashrc ~/.profile ~/.zshenv; do echo 'export SCRUM_API_WORKER=1' >> $f; done; "
-            "export SCRUM_API_WORKER=1 (each later Bash call is a new shell: start it with that export if "
-            f"board.py's on_worker() is false). Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
+            f"{WORKER_MARK}. Start every later Bash call that runs board.py with export SCRUM_API_WORKER=1 "
+            f"(it may be a new shell). Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
             "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
             f"job step with its API job deltas for job {job_id}, from {project}. The job's feature text follows.\n\n"
             + feature)
