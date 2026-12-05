@@ -2756,12 +2756,24 @@ def ui_sweep_tick(project, repo, root) -> None:
 E2E_FULL_BLOCKER = "E2E full run"  # restart_blockers' entry for a project whose full run is in flight
 
 
-def restart_blockers(only=None) -> list[str]:
+def restart_blocking(j, worker=None) -> bool:
+    """True when job `j` keeps a restart of this Mac unsafe: in a WATCHED stage or plan, not paused, not stalled
+    (cool-down parks included) and not held for a usage-limit reset. With `worker` (job 1994), instead whether it keeps
+    that shop Mac's restart unsafe: a stage-cloud shop job on it (no `worker` field: shop.ALIAS) not parked for cool
+    down (shop_park_ended's board.COOLDOWN_PARK mark)."""
+    if worker is not None:
+        return j.get("stage") == "cloud" and bool(j.get("shop")) and (j.get("worker") or shop.ALIAS) == worker \
+            and j.get("reason") != board.COOLDOWN_PARK
+    return j.get("stage") in (*board.WATCHED, "plan") and not j.get("paused") and not board.stalled(j) \
+        and not j.get("limitResetAt")
+
+
+def restart_blockers(only=None, worker=None) -> list[str]:
     """`<project>/<n>` (n: the id's leading number, else the full id) for each job on every registered board (or only
-    that project's) that keeps a restart unsafe: in a WATCHED stage or plan, not paused, not stalled (cool-down parks
-    included) and not held for a usage-limit reset; plus `<project>/E2E full run` while its full E2E run is in flight.
-    Waiting, needs-human, cloud and running (BigBoy parent: its children count) jobs never block. An unreadable board
-    adds nothing."""
+    that project's) that keeps a restart unsafe (restart_blocking); plus `<project>/E2E full run` while its full E2E run
+    is in flight. Waiting, needs-human, cloud and running (BigBoy parent: its children count) jobs never block. With
+    `worker` (job 1994: each /api/machine shop entry's restart_waiting), the jobs running on that shop Mac and no E2E
+    entry. An unreadable board adds nothing."""
     out = []
     for project, repo in board.projects().items():
         if only is not None and project != only:
@@ -2771,11 +2783,10 @@ def restart_blockers(only=None) -> list[str]:
         except (OSError, ValueError, AttributeError):
             jobs = []
         for j in jobs:
-            if j.get("stage") in (*board.WATCHED, "plan") and not j.get("paused") and not board.stalled(j) \
-                    and not j.get("limitResetAt"):
+            if restart_blocking(j, worker):
                 m = re.match(r"\d+", str(j.get("id")))
                 out.append(f"{project}/{m[0] if m else j.get('id')}")
-        if E2E_FULL["running"] == project:
+        if worker is None and E2E_FULL["running"] == project:
             out.append(f"{project}/{E2E_FULL_BLOCKER}")
     return out
 
@@ -6472,7 +6483,7 @@ def watchdog_tick():
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
-    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
+    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
@@ -6495,6 +6506,10 @@ def watchdog_tick():
         cooldown_boot_end()
     except (Exception, SystemExit) as e:
         print(f"watchdog: cool down boot end: {e}", file=sys.stderr, flush=True)
+    try:  # job 1994: the cached cool-down ETA /api/machine serves
+        cooldown_eta_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: cool down eta: {e}", file=sys.stderr, flush=True)
     try:
         e2e_lock_reap(time.time())  # frees e2e.lock (dead, out-of-check, orphaned holder), stops orphaned E2E dev servers
     except Exception as e:
@@ -7832,7 +7847,8 @@ def set_cooldown(on, worker=None):
     tab can't flip it the wrong way. With "worker" (job 1185), that shop Mac's own flag (board.cooldown_path(worker))
     instead; a worker that is not a current shop.workers() alias is refused, so no path is built from request text.
     Takes no MACHINE_LOCK and clears no cache (job 1994: a slow machine_status read held the lock and the click hung):
-    cached_machine_status overlays every flag on each return."""
+    cached_machine_status overlays every flag on each return. Turning a flag on starts one cooldown_eta_tick on a
+    thread (cooldown_eta_kick), so the ETA shows without waiting for the watchdog."""
     global COOLDOWN_CHIMED
     if type(on) is not bool:
         return 400, {"error": "on must be true or false"}
@@ -7842,6 +7858,7 @@ def set_cooldown(on, worker=None):
     if on:
         flag.parent.mkdir(parents=True, exist_ok=True)
         flag.touch()
+        threading.Thread(target=cooldown_eta_kick, daemon=True).start()
     else:
         flag.unlink(missing_ok=True)
         if worker is None:
@@ -7877,6 +7894,67 @@ def cooldown_boot_end() -> list[str]:
     for name in ended:
         print(f"cooldown: ended {name}'s cool down: its flag is older than the last boot", flush=True)
     return ended
+
+
+COOLDOWN_ETA: dict = {}  # job 1994: None (this Mac) or a shop alias -> cooldown_eta_tick's eta_at, only while its flag exists
+COOLDOWN_ETA_LOCK = threading.Lock()
+ETA_MEDIANS: dict = {}  # scrum root -> (time.monotonic() of the read, board.stage_medians(root))
+ETA_MEDIANS_EVERY = 600  # seconds one project's stage medians are reused: the read stats every done job's files
+
+
+def eta_medians(root):
+    """board.stage_medians(root), read again once ETA_MEDIANS_EVERY seconds old."""
+    hit = ETA_MEDIANS.get(root)
+    if hit is None or time.monotonic() - hit[0] >= ETA_MEDIANS_EVERY:
+        hit = ETA_MEDIANS[root] = (time.monotonic(), board.stage_medians(root))
+    return hit[1]
+
+
+def shop_dispatched_at(root, job_id):
+    """The dispatch epoch shop_tick wrote to jobs/<id>/shop-at.txt, None when it is missing or not a number."""
+    try:
+        return float((Path(root) / "jobs" / job_id / "shop-at.txt").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cooldown_eta_tick(now=None) -> None:
+    """Fill COOLDOWN_ETA, the "eta_at" machine_status reads (job 1994: the watchdog tick and a Cool down click run it,
+    never the /api/machine request): for this Mac while board.cooling_down(), board.cooldown_eta over each project's
+    restart_blocking jobs; for each shop.workers() alias whose own flag exists, over its restart_blocking(worker) jobs
+    with "shop_at" from shop-at.txt. Each project uses its own stage medians (eta_medians). A Mac's ETA is the latest
+    project's; None when any project's is None (a step with no median or start) or, here, a full E2E run is in
+    flight, and None with nothing running. A Mac whose flag is gone has no entry."""
+    now = time.time() if now is None else now
+    macs = ([None] if board.cooling_down() else []) + [w.alias for w in shop.workers() if board.cooling_down(w.alias)]
+    eta = {}
+    for mac in macs:
+        ends, unknown = [], mac is None and E2E_FULL["running"] is not None
+        for repo in board.projects().values():
+            root = repo / "scrum"
+            try:
+                jobs = [j for j in cached_board(root).get("jobs", []) if restart_blocking(j, mac)]
+            except (OSError, ValueError, AttributeError):
+                continue
+            if not jobs:
+                continue
+            if mac is not None:
+                jobs = [{**j, "shop_at": shop_dispatched_at(root, str(j.get("id")))} for j in jobs]
+            end = board.cooldown_eta(jobs, eta_medians(root), now)
+            unknown = unknown or end is None
+            ends.append(end)
+        eta[mac] = None if unknown or not ends else max(ends)
+    with COOLDOWN_ETA_LOCK:
+        COOLDOWN_ETA.clear()
+        COOLDOWN_ETA.update(eta)
+
+
+def cooldown_eta_kick():
+    """set_cooldown's one cooldown_eta_tick on its own thread, so a Cool down click shows its ETA on the next poll."""
+    try:
+        cooldown_eta_tick()
+    except (Exception, SystemExit) as e:
+        print(f"cooldown: eta: {e}", file=sys.stderr, flush=True)
 
 
 SHOP_COOL_SYNCED: dict[str, bool | None] = {}  # worker alias -> its shop-side flag as the last ssh left it (None: failed)
@@ -8410,14 +8488,15 @@ MACHINE_LOCK = threading.Lock()
 def cached_machine_status():
     """GET /api/machine: machine_status(), reused while younger than MACHINE_TTL, since memory_pressure and sysctl fork
     on every read. The claim and resume gates call board.machine_ok directly, uncached. Every return overlays
-    "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994), on a copy, so a Cool
-    down click shows on the next poll even from a reading taken before it."""
+    "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and "eta_at" from
+    COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading taken before it."""
     with MACHINE_LOCK:  # held while reading, so concurrent tabs share one set of forks
         if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
         value = MACHINE_CACHE["value"]
-    return {**value, "cooldown": board.cooling_down(),
-            "shop": [{**e, "cooldown": board.cooling_down(e["name"])} for e in value.get("shop") or []]}
+    return {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
+            "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
+                     for e in value.get("shop") or []]}
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
@@ -8498,7 +8577,9 @@ def machine_status():
     file's volume (the dashboard spans every project, and they share one disk). machine_ok re-reads each value (a few
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
-    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one.
+    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one. "eta_at", here and on each
+    shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
+    "restart_waiting" is restart_blockers(worker=<its alias>).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
     list (top runs in the background, never on this poll); "credits" is credit_status()."""
     r = lambda v: None if v is None else round(v, 1)
@@ -8507,11 +8588,12 @@ def machine_status():
             "free_disk_gb": r(board.free_disk_gb(HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
             "verdict": board.machine_ok(HERE, claim=True), "usage": machine_usage(now), "cooldown": board.cooling_down(),
-            "sessions": board.live_sessions(), "cpu_busy_pct": r(board.cpu_busy_pct()),
+            "eta_at": COOLDOWN_ETA.get(None), "sessions": board.live_sessions(), "cpu_busy_pct": r(board.cpu_busy_pct()),
             "max_cpu_busy_pct": board.MAX_CPU_BUSY_PCT, "cpu_load_pct": cpu,
             "cpu_cores": os.cpu_count(), "max_cpu_load_pct": board.MAX_CPU_LOAD_PCT,
             "restart_waiting": restart_blockers(), "history": machine_history("mac", ram, cpu, now),
-            "shop": [{**s, "cooldown": board.cooling_down(s["name"]),
+            "shop": [{**s, "cooldown": board.cooling_down(s["name"]), "eta_at": COOLDOWN_ETA.get(s["name"]),
+                      "restart_waiting": restart_blockers(worker=s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
                      for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),

@@ -223,7 +223,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, string, subprocess, sys, tempfile, time
+import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -2249,8 +2249,8 @@ PROCESSES = (
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
-    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "shop_cool_sync",
-               "shop_resume_parked"), ()),
+    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+               "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
@@ -7690,6 +7690,89 @@ def cooldown_stale(worker=None, boot=None):
     if boot is None and worker is None:
         boot = boot_time()
     return boot is not None and at < boot
+
+
+STAGE_MEDIAN_JOBS = 50  # job 1994: each lane's newest done jobs whose stage spans stage_medians reads
+SHOP_ETA_WALK = ("spec", "build", "check", "review")  # job 1994: the columns a shop job runs before it comes home
+
+
+def _stage_spans(root, job_id, job):
+    """[(stage, secs)] of one done local job from its file times, as _timing_row reads them (job 1994): spec from
+    claimed-at.txt (when between feature.md and spec.md) else feature.md to spec.md; build from the latest of the last
+    mark, the build start log (_build_start) and the previous round's newest file to build.md (build.md is the last
+    round's); check to the last round's check.md; review to that round's newest review-*.md; approve to decision.md;
+    merging to the board's updatedAt. A missing file skips its stage, so the next one runs from the last mark; a
+    negative span is dropped and moves nothing."""
+    folder = Path(root) / "jobs" / job_id
+    spec_at = _mtime(folder / "spec.md")
+    created = _mtime(folder / "feature.md") or spec_at
+    try:  # cmd_ready's claim, sane only between feature.md and spec.md
+        claimed = float((folder / "claimed-at.txt").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        claimed = None
+    prev = claimed if claimed and created and created <= claimed <= (spec_at or claimed) else created
+    rounds = sorted((int(p.name[6:]), p) for p in folder.glob("round-*") if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+    last = rounds[-1][1] if rounds else None
+    before = max((t for q in rounds[-2][1].iterdir() if (t := _mtime(q))), default=None) if len(rounds) > 1 else None
+    out = []
+    for stage, end, starts in (("spec", spec_at, ()), ("build", _mtime(folder / "build.md"), (before, _build_start(root, job_id))),
+                               ("check", _mtime(last / "check.md") if last else None, ()),
+                               ("review", max((t for q in last.glob("review-*.md") if (t := _mtime(q))), default=None) if last else None, ()),
+                               ("approve", _mtime(folder / "decision.md"), ()), ("merging", _epoch(job.get("updatedAt")), ())):
+        start = max((t for t in (prev, *starts) if t is not None), default=None)
+        if start is None or end is None or end < start:
+            continue
+        out.append((stage, end - start))
+        prev = end
+    return out
+
+
+def stage_medians(root):
+    """{(lane, stage): median seconds} over each lane's STAGE_MEDIAN_JOBS newest done jobs (by updatedAt) on root's
+    board, from _stage_spans (job 1994: the history cooldown_eta reads). Shop and API runs (board `worker`, `shop` or
+    `runner` api) are skipped: their files are stamped when they come home, as _timing_row says. No lane is standard;
+    an unreadable board gives {}."""
+    try:
+        jobs = [j for j in read_board(root)["jobs"] if isinstance(j, dict)]
+    except (OSError, SystemExit, KeyError, TypeError):
+        return {}
+    picked = {}
+    for j in sorted(jobs, key=lambda j: _epoch(j.get("updatedAt")) or 0, reverse=True):
+        if j.get("stage") == "done" and isinstance(j.get("id"), str) and not (j.get("worker") or j.get("shop") or j.get("runner") == "api"):
+            lane = picked.setdefault(j.get("lane") or "standard", [])
+            if len(lane) < STAGE_MEDIAN_JOBS:
+                lane.append(j)
+    spans = {}
+    for lane, done in picked.items():
+        for j in done:
+            for stage, secs in _stage_spans(root, j["id"], j):
+                spans.setdefault((lane, stage), []).append(secs)
+    return {k: statistics.median(v) for k, v in spans.items()}
+
+
+def cooldown_eta(jobs, medians, now):
+    """Epoch seconds when the last of `jobs` (the running steps) should end (job 1994): each step's start (updatedAt)
+    plus medians[(lane, stage)] (stage_medians; no lane: standard), or now + 60 for a step already past it. A stage-cloud
+    shop job, whose column is not known here, walks SHOP_ETA_WALK's medians from its "shop_at" (the dispatch epoch in
+    jobs/<id>/shop-at.txt) to the first end after now, else now + 60. None when nothing runs, or any step has no start
+    or lacks a median it needs."""
+    ends = []
+    for j in jobs:
+        lane = j.get("lane") or "standard"
+        if j.get("stage") == "cloud":
+            end, walk = (j["shop_at"] if is_num(j.get("shop_at")) else None), SHOP_ETA_WALK
+        else:
+            end, walk = _epoch(j.get("updatedAt")), (j.get("stage"),)
+        if end is None:
+            return None
+        for stage in walk:
+            if (m := medians.get((lane, stage))) is None:
+                return None
+            end += m
+            if end > now:
+                break
+        ends.append(end if end > now else now + 60)
+    return max(ends, default=None)
 
 
 def shop_jobs_by_worker():
