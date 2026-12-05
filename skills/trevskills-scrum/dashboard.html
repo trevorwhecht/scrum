@@ -57,9 +57,10 @@ main{display:grid;gap:12px;padding:0 16px 16px;overflow-x:auto}
 .col.human h2{color:var(--human)}
 .card{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
-#closedChats{flex:1 1 100%;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0}
+#closedChats{flex:1 1 100%;min-width:0;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0}
 #closedChats .head{display:flex;align-items:center;gap:8px;margin:0 0 8px}
-#closedChats .card{cursor:default}#closedChats .chat{display:flex;align-items:center;gap:8px;padding:2px 2px 2px 12px}  /* one row per chat: a 32px .btn plus 2px padding and the 2px border is about 40px */
+#closedChats .card{cursor:default}#closedChats .btn{min-height:32px}  /* the small .btn, not header .btn's 44px; phones get 44px below */
+#closedChats .chat{display:flex;align-items:center;gap:8px;padding:2px 2px 2px 12px}  /* one row per chat: a 32px .btn plus 2px padding and the 2px border is about 40px */
 #closedChats .chat .what{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#closedChats .acts{flex:none;display:flex;gap:6px}
 .card:hover,.card:focus-visible{border-color:var(--accent);outline:none}
 .card.human{border:2px solid var(--human);box-shadow:0 0 0 3px color-mix(in srgb,var(--human) 15%,transparent)}
@@ -276,7 +277,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   #blProject{min-width:0;flex:1 1 0}#backlog .tabs .close{min-height:44px;min-width:44px}#blRunAllAskme{order:1;flex-basis:100%}
   #blRunAllMatchLabel{order:1;flex-basis:100%}#blRunAllMatch{font-size:16px}
   #blAdd button[type=submit]{min-height:44px;min-width:44px}.pts{min-height:44px;font-size:16px}
-  #closedChats .acts .btn,#closedResumeAll{min-height:44px;min-width:44px}}
+  #closedChats .acts .btn,#closedChats .head .btn{min-height:44px;min-width:44px}}
 </style>
 </head>
 <body>

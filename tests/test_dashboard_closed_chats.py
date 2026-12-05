@@ -47,13 +47,13 @@ class ClosedChatsMarkup(unittest.TestCase):
     def test_44px_buttons_only_on_phones(self):
         text = DASHBOARD.read_text()
         style = text[:text.index("</style>")]
-        rule = "#closedChats .acts .btn,#closedResumeAll{min-height:44px;min-width:44px}"
+        rule = "#closedChats .acts .btn,#closedChats .head .btn{min-height:44px;min-width:44px}"
         self.assertEqual(style.count(rule), 1)
         start = style.rindex("@media (max-width:640px){", 0, style.index(rule))
         between = style[start:style.index(rule)]
         self.assertGreater(between.count("{") - between.count("}"), 0, "the 44px rule sits inside the 640px block")
         self.assertEqual(len(re.findall(r"#closedChats[^{}]*\{[^}]*min-height:44px", style)), 1)
-        for want in ("#closedChats .chat{display:flex;align-items:center", "#closedChats .chat .what{flex:1 1 auto;min-width:0;"
+        for want in ("#closedChats{flex:1 1 100%;min-width:0;", "#closedChats .btn{min-height:32px}", "#closedChats .chat{display:flex;align-items:center", "#closedChats .chat .what{flex:1 1 auto;min-width:0;"
                      "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"):
             self.assertIn(want, style)
 
