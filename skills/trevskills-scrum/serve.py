@@ -6338,14 +6338,14 @@ def api_merge_tick(project, root):
     """Job 1957: a needs-human job whose reason is exactly board.API_READY, with a `pr` and no live session
     (board.session_alive_fn), gets one `approve --model sonnet` through board.spawn, so Cloud-home's refused spawn never
     leaves a ready API job waiting. At most once per job: `apiMergeTried` is stamped under the board lock (re-checked
-    there) before the spawn. A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor."""
+    there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor."""
     root = Path(root)
     try:
         jobs = board.read_board(root)["jobs"]
     except (SystemExit, OSError):
         return
     cand = [j for j in jobs if j.get("stage") == "needs-human" and j.get("reason") == board.API_READY
-            and j.get("pr") and not j.get("apiMergeTried")]
+            and j.get("pr") and not j.get("apiMergeTried") and not j.get("paused")]
     if not cand:
         return
     alive = board.session_alive_fn()
@@ -6355,7 +6355,7 @@ def api_merge_tick(project, root):
         with board.locked_board(root) as b:  # re-read under the lock: another tick may have stamped it
             live = next((j for j in b["jobs"] if j.get("id") == job["id"]), None)
             if not live or live.get("stage") != "needs-human" or live.get("reason") != board.API_READY \
-                    or not live.get("pr") or live.get("apiMergeTried"):
+                    or not live.get("pr") or live.get("apiMergeTried") or live.get("paused"):
                 continue
             live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:

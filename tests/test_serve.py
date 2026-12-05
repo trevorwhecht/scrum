@@ -20475,7 +20475,7 @@ class ApiMergeTickTest(unittest.TestCase):
 
     def test_skips_wrong_reason_no_pr_live_session(self):
         for kw, alive in (({"reason": "something else"}, False), ({"pr": None}, False), ({}, True),
-                          ({"stage": "ready"}, False)):
+                          ({"stage": "ready"}, False), ({"paused": True}, False)):
             self.job(**kw)
             spawn = self.tick(alive=alive)
             spawn.assert_not_called()
