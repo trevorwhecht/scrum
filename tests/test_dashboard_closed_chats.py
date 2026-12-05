@@ -53,6 +53,12 @@ class ClosedChatsMarkup(unittest.TestCase):
         between = style[start:style.index(rule)]
         self.assertGreater(between.count("{") - between.count("}"), 0, "the 44px rule sits inside the 640px block")
         self.assertEqual(len(re.findall(r"#closedChats[^{}]*\{[^}]*min-height:44px", style)), 1)
+        # phones: the row wraps so the first ask shows in full above the buttons (the title tooltip is out of touch's reach)
+        wrap = "#closedChats .chat{flex-wrap:wrap}#closedChats .chat .what{flex-basis:100%;white-space:normal;overflow-wrap:anywhere}#closedChats .acts{margin-left:auto}"
+        self.assertEqual(style.count(wrap), 1)
+        start = style.rindex("@media (max-width:640px){", 0, style.index(wrap))
+        between = style[start:style.index(wrap)]
+        self.assertGreater(between.count("{") - between.count("}"), 0, "the wrap rule sits inside the 640px block")
         for want in ("#closedChats{flex:1 1 100%;min-width:0;", "#closedChats .btn{min-height:32px}", "#closedChats .chat{display:flex;align-items:center", "#closedChats .chat .what{flex:1 1 auto;min-width:0;"
                      "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"):
             self.assertIn(want, style)
