@@ -1519,7 +1519,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text; other options ignore it.
-    raise_window: Trevor's own click brings the job's Terminal tab to the front; watchdog opens stay in the background.
+    raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
@@ -1544,16 +1544,14 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if option_command(opt.get("command"))[0] == "datafix":  # opens the window only: no pick is recorded, so approve still finishes the job
         if not (text := datafix_text(root, job_id)):
             return 409, {"error": "runs.md has no `- datafix:` text to run"}
-        return run_terminal([(osa_job_window(root.parent, job_id, *terminal_env(), CLAUDE,
-                                             f"/trevskills-datafix {text}", raise_window=raise_window), "Opened in a Terminal window.")])
+        return open_job_window(root.parent, job_id, *terminal_env(), CLAUDE, f"/trevskills-datafix {text}", raise_window=raise_window)
     picked = board.cmd_answer(root, job_id, key, **typed)
     parsed = option_command(picked.get("command"))
     if not parsed:
         return 409, {"error": f"unknown option command: {picked.get('command')}"}
     verb, arg = parsed
     if verb == "lilguy":  # Trevor approves each .claude/ edit in the window; a failed launch leaves the question open
-        out = run_terminal([(osa_job_window(root.parent, job_id, *terminal_env(), CLAUDE,
-                                            f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window), "Opened in a Terminal window.")])
+        out = open_job_window(root.parent, job_id, *terminal_env(), CLAUDE, f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window)
         if out and out[0] == 200:
             note_terminal_open(root, job_id)
         return out
@@ -7954,19 +7952,55 @@ def take_closed_chat(session):
         return hit
 
 
-def resume_closed_chat(session) -> tuple[int, dict]:
-    """POST /api/closed-chats/resume: reopen the chat in a new Terminal window (claude --resume), then drop the entry.
-    CLAUDE_CONFIG_DIR is passed only for a chat that ran on a second account."""
-    hit = next((r for r in read_closed_chats() if r["session"] == session), None) if isinstance(session, str) else None
-    if not hit:
-        return 404, {"error": "no such closed chat"}
+def closed_chat_line(hit):
+    """The shell line a grid pane types for a closed chat: cd to its folder, then claude --resume, each word
+    shell-quoted. CLAUDE_CONFIG_DIR is passed only for a chat that ran on a second account."""
     env = ("env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV)
     if hit["configDir"] != str(Path.home() / ".claude"):
         env += (f"CLAUDE_CONFIG_DIR={hit['configDir']}",)
-    code, obj = run_terminal([(osa_new_window(hit["cwd"], *env, CLAUDE, "--resume", session), "Chat reopened in a new Terminal window.")])
-    if code == 200:
-        take_closed_chat(session)
-    return code, obj
+    return f"cd -- {shlex.quote(hit['cwd'])} && " + " ".join(shlex.quote(w) for w in (*env, CLAUDE, "--resume", hit["session"]))
+
+
+def resume_chats(rows, message):
+    """Open rows 4 at a time, one 2x2 Ghostty grid window each (osa_grid). An entry is dropped only when its pane
+    printed `ok <n>`; a failed window or pane leaves it listed. (code, obj): 200 with message(chats, windows) when
+    every chat opened, else 500 with how many stayed (run_terminal's own error when the only window failed)."""
+    opened = windows = 0
+    failed = None
+    for i in range(0, len(rows), 4):
+        chunk = rows[i:i + 4]
+        res = run_terminal([(osa_grid([(r["cwd"], closed_chat_line(r)) for r in chunk]), "")])
+        if not res or res[0] != 200:
+            failed = res
+            continue
+        windows += 1
+        oks = {int(n) for n in re.findall(r"(?m)^ok (\d)$", res[1].get("out", ""))}
+        opened += sum(1 for n, r in enumerate(chunk, 1) if n in oks and take_closed_chat(r["session"]))
+    if opened == len(rows):
+        return 200, {"message": message(opened, windows)}
+    if failed and len(rows) <= 4:
+        return failed
+    if len(rows) == 1:
+        return 500, {"error": "The chat didn't open; it stays listed."}
+    return 500, {"error": f"{len(rows) - opened} of {len(rows)} chats didn't open; they stay listed."}
+
+
+def resume_closed_chat(session) -> tuple[int, dict]:
+    """POST /api/closed-chats/resume: reopen the chat (claude --resume) in the top-left pane of a new 2x2 Ghostty
+    window, then drop the entry (resume_chats)."""
+    hit = next((r for r in read_closed_chats() if r["session"] == session), None) if isinstance(session, str) else None
+    if not hit:
+        return 404, {"error": "no such closed chat"}
+    return resume_chats([hit], lambda n, w: "Chat reopened in a new Ghostty window.")
+
+
+def resume_all_closed_chats() -> tuple[int, dict]:
+    """POST /api/closed-chats/resume-all: every listed chat, newest first, 4 to a 2x2 Ghostty window (resume_chats)."""
+    rows = read_closed_chats()
+    if not rows:
+        return 404, {"error": "no closed chats"}
+    plural = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
+    return resume_chats(rows, lambda n, w: f"{plural(n, 'chat')} reopened in {plural(w, 'Ghostty window')}.")
 
 
 def dismiss_closed_chat(session) -> tuple[int, dict]:
@@ -9879,16 +9913,21 @@ def drain_all_spools() -> None:
 
 
 NEW_WINDOW_SCRIPT = """on run argv
-  set cmd to "cd " & quoted form of item 1 of argv
+  set cmd to "cd -- " & quoted form of item 1 of argv
   set sep to " && "
   repeat with a in rest of argv
     set cmd to cmd & sep & quoted form of (a as text)
     set sep to " "
   end repeat
-  tell application "Terminal"
-    do script cmd
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set initial working directory of cfg to item 1 of argv
+    set initial input of cfg to cmd & linefeed
+    new window with configuration cfg
   end tell
-end run"""  # argv: a directory, then the command's words; each is shell-quoted, so nothing in them runs as shell
+  return ""
+end run"""  # argv: a directory, then the command's words; each is shell-quoted, so nothing in them runs as shell. A new
+# Ghostty window types the line into Trevor's login shell; it never activates Ghostty (2026-11-10).
 
 
 def server_error(message, detail):
@@ -9902,16 +9941,66 @@ def osa_new_window(cwd, *words):
 
 
 JOB_WINDOW = Path(__file__).with_name("job-window.applescript")
+GRID_SCRIPT = Path(__file__).with_name("ghostty-grid.applescript")
+TERMINAL_IDS_LOCK = threading.Lock()
+TERMINAL_IDS_MAX = 200  # newest job windows kept; an older id is long stale
+
+
+def terminal_ids_path():
+    return closed_chats_path().with_name("ghostty-terminals.json")
+
+
+def terminal_ids():
+    """{"<cwd>::<job id>": Ghostty terminal id} of the job windows opened ({} when missing or malformed). Ghostty tab
+    names are read only and it has no busy flag, so a job window is found again by the terminal id stored here."""
+    try:
+        data = json.loads(terminal_ids_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+def remember_terminal(cwd, job_id, terminal):
+    """Store the Ghostty terminal id of job_id's window, re-read under the lock; the newest TERMINAL_IDS_MAX are kept."""
+    key = f"{cwd}::{job_id}"
+    with TERMINAL_IDS_LOCK:
+        ids = {k: v for k, v in terminal_ids().items() if k != key}
+        ids[key] = terminal
+        path = terminal_ids_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(dict(list(ids.items())[-TERMINAL_IDS_MAX:])))
+        os.replace(tmp, path)
 
 
 def osa_job_window(cwd, job_id, *words, raise_window=False):
-    """Find the Terminal tab titled `scrum <job_id>` (raised and activated only when raise_window), or run the words in it or a new window (job-window.applescript)."""
-    return ["osascript", str(JOB_WINDOW), str(cwd), job_id, "raise" if raise_window else "keep", *words]
+    """Focus job_id's Ghostty terminal while it still runs (raised and activated only when raise_window), else run the
+    words in a new window (job-window.applescript). The stored terminal id ("" for none) goes in as argv item 4."""
+    return ["osascript", str(JOB_WINDOW), str(cwd), job_id, "raise" if raise_window else "keep",
+            terminal_ids().get(f"{cwd}::{job_id}", ""), *words]
+
+
+def open_job_window(cwd, job_id, *words, raise_window=False):
+    """run_terminal on osa_job_window; the terminal id the script prints ("focused <id>" or "opened <id>") is stored
+    under the job, so the next open finds that window. The script's output never reaches the client."""
+    out = run_terminal([(osa_job_window(cwd, job_id, *words, raise_window=raise_window), "Opened in a Ghostty window.")])
+    if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|opened) (\S+)", out[1].pop("out", ""))):
+        remember_terminal(cwd, job_id, m.group(1))
+    return out
+
+
+def osa_grid(groups):
+    """The ghostty-grid.applescript argv for up to 4 (cwd, shell-quoted command line) panes, top-left, top-right,
+    bottom-left, bottom-right; the panes left over are login shells in ~/Developer/home."""
+    groups = list(groups)[:4]
+    groups += [(Path.home() / "Developer" / "home", "")] * (4 - len(groups))
+    return ["osascript", str(GRID_SCRIPT), *(str(w) for g in groups for w in g)]
 
 
 def run_terminal(tries):
-    """Try each (cmd, message) in turn; a tab script that finds no tab ("missing") falls through to the next."""
-    if "unittest" in sys.modules:  # a test that reaches here would open a real Terminal window
+    """Try each (cmd, message) in turn; a tab script that finds no tab ("missing") falls through to the next. The
+    script's own output, when it printed any, comes back as obj["out"] (a job window's terminal id, a grid's ok lines)."""
+    if "unittest" in sys.modules:  # a test that reaches here would open a real Ghostty window
         raise RuntimeError("run_terminal refused under unittest; mock it")
     for cmd, message in tries:
         try:
@@ -9920,8 +10009,8 @@ def run_terminal(tries):
             return server_error("couldn't open the terminal", e)
         if out.returncode:
             return server_error("couldn't open the terminal", out.stderr.strip())
-        if out.stdout.strip() != "missing":
-            return 200, {"message": message}
+        if (said := out.stdout.strip()) != "missing":
+            return 200, {"message": message, **({"out": said} if said else {})}
     return None
 
 
@@ -11627,6 +11716,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = add_closed_chat(body)
             elif path == "/api/closed-chats/resume":
                 code, obj = resume_closed_chat(body.get("session"))
+            elif path == "/api/closed-chats/resume-all":
+                code, obj = resume_all_closed_chats()
             elif path == "/api/closed-chats/dismiss":
                 code, obj = dismiss_closed_chat(body.get("session"))
             elif path == "/api/volume":
@@ -11719,7 +11810,7 @@ class Handler(BaseHTTPRequestHandler):
             if askme:  # interactive, like discuss: questions first, then the same session runs the job
                 code, obj = run_terminal([(osa_new_window(root.parent, *terminal_env(), CLAUDE,
                                                           f"/trevskills-scrum start {out['id']} askme {askme}"),
-                                           "Askme opened in a new Terminal window.")])
+                                           "Askme opened in a new Ghostty window.")])
                 return code, {"id": out["id"], **obj} if code == 200 else obj
             spawn(project, root, out["id"], "start", f"/trevskills-scrum start {out['id']}", manual=True)
             return 202, out
@@ -11734,10 +11825,10 @@ class Handler(BaseHTTPRequestHandler):
                 return 409, {"error": "backlog is empty"}
             if match and not any(board.match_words(i["text"], match) for i in items):
                 return 409, {"error": "no open item matches"}
-            # ponytail: Terminal.app only, like discuss and askme. With askme the session asks for every child before any starts.
+            # ponytail: Ghostty only, like discuss and askme. With askme the session asks for every child before any starts.
             cmd = "/trevskills-scrum run-all" + (f" askme {askme}" if askme else "") + (f" match {match}" if match else "")
             return run_terminal([(osa_new_window(root.parent, *terminal_env(), CLAUDE, cmd),
-                                  "Run all opened in a new Terminal window.")])
+                                  "Run all opened in a new Ghostty window.")])
         if rest == "/digest":
             return digest_now(project, root)
         if rest.startswith("/digests/"):
@@ -11814,14 +11905,13 @@ class Handler(BaseHTTPRequestHandler):
             return 409, {"error": "job isn't waiting on you, or is already running"}
         if action == "approve":
             started = approve_job(project, root, job_id, bool(body.get("migrated")))
-        elif action == "discuss":  # interactive, in its own Terminal window; it records its tty, so it isn't in RUNS
+        elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS
             note = board.clean(body.get("feedback") or "", board.ITEM_MAX)
             board.log_note(root, job_id, "discuss", note)  # blank logs nothing
             prompt = f"/trevskills-scrum discuss {job_id}" + (f" {json.dumps(note)}" if note else "")
-            # ponytail: Terminal.app only; add iTerm/Ghostty if a discuss ever needs to open there
             clicked = time.time()
             code, obj = run_terminal([(osa_new_window(root.parent, *terminal_env(), CLAUDE, prompt),
-                                       "Discussion opened in a new Terminal window.")])
+                                       "Discussion opened in a new Ghostty window.")])
             if code == 200:
                 with RUNS_LOCK:
                     DISCUSSES[f"{project}/{job_id}"] = clicked

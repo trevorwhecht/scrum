@@ -57,8 +57,10 @@ main{display:grid;gap:12px;padding:0 16px 16px;overflow-x:auto}
 .col.human h2{color:var(--human)}
 .card{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
-#closedChats{flex:1 1 100%;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0 0 8px}
-#closedChats .card{cursor:default;overflow-wrap:anywhere}#closedChats .card p{margin:4px 0}#closedChats .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#closedChats .acts .btn{min-height:44px;min-width:44px}
+#closedChats{flex:1 1 100%;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0}
+#closedChats .head{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+#closedChats .card{cursor:default}#closedChats .chat{display:flex;align-items:center;gap:8px;padding:2px 2px 2px 12px}  /* one row per chat: a 32px .btn plus 2px padding and the 2px border is about 40px */
+#closedChats .chat .what{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#closedChats .acts{flex:none;display:flex;gap:6px}
 .card:hover,.card:focus-visible{border-color:var(--accent);outline:none}
 .card.human{border:2px solid var(--human);box-shadow:0 0 0 3px color-mix(in srgb,var(--human) 15%,transparent)}
 .card.human.approve{--muted:color-mix(in srgb,var(--ink) 75%,var(--card));--line:color-mix(in srgb,var(--pass) 40%,var(--card));border-color:var(--pass);background:color-mix(in srgb,var(--pass) 18%,var(--card));box-shadow:0 0 0 4px color-mix(in srgb,var(--pass) 35%,transparent)}
@@ -273,7 +275,8 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 @media (max-width:640px){main{grid-template-columns:minmax(0,1fr)!important}#blList li{flex-wrap:wrap}#blList li textarea{flex-basis:100%;order:-1}#blList .grip{display:none}#blAdd textarea,#blList li textarea,#actions textarea{font-size:16px}#blList li .needs{flex-basis:100%;max-width:none;order:-1}#backlog .tabs select,#blAdd .pts,#blAdd .urg,#filter,#laneFilter{font-size:16px}
   #blProject{min-width:0;flex:1 1 0}#backlog .tabs .close{min-height:44px;min-width:44px}#blRunAllAskme{order:1;flex-basis:100%}
   #blRunAllMatchLabel{order:1;flex-basis:100%}#blRunAllMatch{font-size:16px}
-  #blAdd button[type=submit]{min-height:44px;min-width:44px}.pts{min-height:44px;font-size:16px}}
+  #blAdd button[type=submit]{min-height:44px;min-width:44px}.pts{min-height:44px;font-size:16px}
+  #closedChats .acts .btn,#closedResumeAll{min-height:44px;min-width:44px}}
 </style>
 </head>
 <body>
@@ -291,7 +294,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <button class="btn" id="backlogBtn" type="button">Backlog</button>
   <button class="btn" id="digestBtn" type="button">Digest</button>
   <button class="btn" id="agentsBtn" type="button">Pipelines</button>
-  <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. Resume opens the chat again in a new Terminal window (claude --resume) and removes it; Dismiss removes it and lists it in continue-done.txt so /trevskills-unfinished skips it."></section>
+  <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. One row per chat: status, idle since and the first ask (the full ask and the chat&#39;s end in the row&#39;s tooltip). Resume opens the chat again (claude --resume, in its own folder and account) in the top-left pane of a new Ghostty window split 2x2, the other panes plain shells in ~/Developer/home, and removes it; Resume all opens every chat, 4 to a window, and removes each that opened; Dismiss removes it and lists it in continue-done.txt so /trevskills-unfinished skips it."></section>
 </header>
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
@@ -2471,13 +2474,15 @@ function renderAiUsage(m) {
 }
 // Closed chats (serve.py /api/closed-chats): the header block spans every project. Re-rendered only when its markup
 // changed, so a focused button keeps focus; the buttons act through one delegated click, and a failed click shows its error.
+// closedBusy holds the clicks in flight ("resume-all", "<session>:<act>"), so a poll's re-render keeps their button disabled.
 let closedHtml = "", closedErr = "";
+const closedBusy = new Set();
 function closedChatsHtml(list) {
   if (!list.length) return "";
-  const cards = list.map(c => `<div class="card human" data-session="${esc(c.session)}"><p><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())}</p>
-<p>${esc(c.first)}</p><p class="meta">${esc(c.end)}</p>
-<div class="acts"><button class="btn primary" type="button" data-act="resume">Resume</button><button class="btn" type="button" data-act="dismiss">Dismiss</button></div></div>`).join("");
-  return `<h2 id="closedChatsTitle">Closed chats · ${list.length}</h2>${closedErr ? `<p class="error" role="alert">${esc(closedErr)}</p>` : ""}${cards}`;
+  const off = key => closedBusy.has(key) ? " disabled" : "";
+  const btn = (c, act, label, cls) => `<button class="${cls}" type="button" data-act="${act}"${off(`${c.session}:${act}`)}>${label}</button>`;
+  const cards = list.map(c => `<div class="card human chat" data-session="${esc(c.session)}" title="${esc(`${c.first}\n\n${c.end}`)}"><span class="what"><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())} · ${esc(c.first)}</span><div class="acts">${btn(c, "resume", "Resume", "btn primary")}${btn(c, "dismiss", "Dismiss", "btn")}</div></div>`).join("");
+  return `<div class="head"><h2 id="closedChatsTitle">Closed chats · ${list.length}</h2><button class="btn" id="closedResumeAll" type="button" data-act="resume-all"${off("resume-all")}>Resume all</button></div>${closedErr ? `<p class="error" role="alert">${esc(closedErr)}</p>` : ""}${cards}`;
 }
 function renderClosedChats(list) {
   const el = $("closedChats");
@@ -2491,14 +2496,17 @@ function renderClosedChats(list) {
   if (key && act) [...el.querySelectorAll("[data-session]")].find(c => c.dataset.session === key)?.querySelector(`[data-act="${act}"]`)?.focus({preventScroll: true});
 }
 $("closedChats")?.addEventListener("click", async e => {
-  const b = e.target.closest?.("[data-act]"), card = b?.closest("[data-session]");
-  if (!b || !card || b.disabled) return;
+  const b = e.target.closest?.("[data-act]"), card = b?.closest("[data-session]"), all = b?.dataset.act === "resume-all";
+  if (!b || (!card && !all) || b.disabled) return;
+  const key = all ? "resume-all" : `${card.dataset.session}:${b.dataset.act}`;
+  if (closedBusy.has(key)) return;
+  closedBusy.add(key);
   b.disabled = true;
   try {
-    await post(`api/closed-chats/${b.dataset.act}`, {session: card.dataset.session});
+    await post(`api/closed-chats/${b.dataset.act}`, all ? {} : {session: card.dataset.session});
     closedErr = "";
-  } catch (err) { closedErr = err.status === 404 ? "That chat is already gone." : err.message; }
-  finally { b.disabled = false; }
+  } catch (err) { closedErr = err.status === 404 ? (all ? "No closed chats to resume." : "That chat is already gone.") : err.message; }
+  finally { closedBusy.delete(key); b.disabled = false; }
   renderClosedChats(await getJson("api/closed-chats", []));
 });
 async function loadRouting() {
