@@ -9599,6 +9599,22 @@ def _api_prs(root: Path, repo: Path, jobs: list, prs: list) -> bool:
     return acted
 
 
+def _guard_options(root, job_id, reason):
+    """A Merge guard ask (is_guard_ask) that reached needs-human through cloud sync carries only its reason line, so
+    the card had no button and serve.py's guard auto retry (needs a resume option) never fired: give it its options."""
+    if not is_guard_ask(reason):
+        return
+    head = reason.startswith("Uncommitted change in")
+    title = "UNCOMMITTED_CHANGES" if head else "MERGE_BLOCKED" if reason.startswith("Unpushed") else "WRONG_BRANCH"
+    with locked_board(root) as board:
+        job = live(board, job_id)
+        if job["stage"] != "needs-human" or job.get("options"):
+            return
+        job.update(options=[{"key": "a", "label": "Keep my changes and carry on" if head else "Carry on", "command": f"resume {job_id}"},
+                            {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
+                   stopTitle=title, recommend={"key": "a", "why": "the main copy is fixed by hand, then the merge goes on"})
+
+
 def cmd_cloud_sync(root: Path, ended=()) -> dict:
     """Move every stage-`cloud` job whose PR finished: MERGED -> done, CLOSED -> aborted and requeued, open with the
     scrum:needs-human label -> needs-human with the comment's reason and a local worktree, or, for a requeue:,
@@ -9648,6 +9664,7 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 else:  # with no worktree, New job step 4 would branch afresh from BASE and lose the shop commits
                     state, reason = "NEEDS-HUMAN", pairs[-1][len("reason="):]
                     cmd_set(root, job_id, pairs, expect="cloud", internal=True)
+                    _guard_options(root, job_id, reason)
             elif abort:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
                 if reason.startswith("obsolete: needs Trevor"):  # newjob 3b's manual-add, lost on the cloud's own board
@@ -9675,6 +9692,8 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                         job = live(board, job_id)
                         if job["branch"] != head:
                             job["branch"] = head
+                if state == "NEEDS-HUMAN":
+                    _guard_options(root, job_id, reason)
         except SystemExit as e:  # aborted or moved meanwhile, or the done guard refused: it stays where it is
             print(f"cloud-sync: {job_id}: {e}", file=sys.stderr)
             if worktree:  # added for a move that did not happen: leave no orphan behind

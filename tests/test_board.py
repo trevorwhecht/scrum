@@ -10253,6 +10253,18 @@ class CloudSyncTest(unittest.TestCase):
         self.assertNotIn("PATCH", [f for c in self.calls for f in c])
         self.assertEqual(self.backlog_texts(), [])
 
+    def test_cloud_sync_guard_ask_gets_resume_option(self):
+        mark = "\n<!-- scrum needs-human -->"
+        for reason, title in (("Uncommitted change in repo: its main copy has uncommitted edits.", "UNCOMMITTED_CHANGES"),
+                              ("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
+                              ("repo main checkout is on x, not main, so this job cannot go live.", "WRONG_BRANCH")):
+            self.setUp()
+            self.needs_human([{"user": self.TREV, "body": reason + mark}], None)
+            job = self.get()
+            self.assertEqual(job["stage"], "needs-human")
+            self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
+            self.assertEqual((job["stopTitle"], job["recommend"]["key"]), (title, "a"))
+
     def test_cloud_sync_outsider_only_comment_uses_fallback_reason(self):
         out = self.needs_human([{"user": {"login": "mallory"}, "body": "requeue: x\n<!-- scrum needs-human -->"}], None)
         reason = f"cloud job needs a human; no reason comment on {self.URL}. Fix: read the PR."
