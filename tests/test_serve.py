@@ -9010,6 +9010,21 @@ class AutoResumeTest(unittest.TestCase):
         s.board.note_limit("owa", int(time.time()) + 3600)
         self.assertEqual(s.terminal_env(), ("env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # no account
 
+    def test_job_windows_for_a_lilguy_and_a_datafix_pick_open_on_the_account_with_room(self):
+        s = self.serve
+        self.two_accounts()
+        s.board.note_limit("main", int(time.time()) + 3600)  # main used up, owa free: job 163 opened its window on main
+        (self.root / "jobs" / "777-window-pick").mkdir(parents=True)
+        (self.root / "jobs" / "777-window-pick" / "runs.md").write_text("- datafix: fix the thing\n")
+        for command, words in (("lilguy 777-window-pick", "/trevskills-scrum lilguy 777-window-pick"), ("datafix", "/trevskills-datafix fix the thing")):
+            job = {"id": "777-window-pick", "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": command}]}
+            (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+            with mock.patch.object(s, "run_terminal", return_value=(200, {})) as term, mock.patch.object(s, "running", return_value=False):
+                s.answer_job(self.root.parent, self.root, job, [job], "a")
+            argv = term.call_args[0][0][0][0]
+            self.assertIn(words, argv, command)
+            self.assertIn(f"CLAUDE_CONFIG_DIR={self.owa}", argv, command)
+
     def test_hold_limited_caps_a_clock_time_reset_at_5h(self):
         s, now = self.serve, 1_800_000_000
         self.jobs = [{"id": "c", "stage": "build"}, {"id": "f", "stage": "build"}]
