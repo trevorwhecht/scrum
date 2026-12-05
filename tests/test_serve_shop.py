@@ -386,6 +386,56 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual([e["cooldown"] for e in s.cached_machine_status()["shop"]], [False])
         self.assertEqual(stale["shop"][0]["cooldown"], False, "the cached dict itself is never edited")
 
+    def test_shop_cool_sync_mirrors_flag(self):
+        """Job 1994: shop_cool_sync makes each shop Mac's own ~/.claude/trevskills-scrum/cooldown match this Mac's
+        board.cooldown_path(alias): one ssh per worker whose state changed or is unknown (after a restart), none when in
+        sync; a failed or raising ssh is never raised and is retried on the next call. The background shop pass
+        (shop_tick_bg's thread) runs it first, also while this Mac itself cools down."""
+        s = self.serve
+        self.workers("shopmac 2 owa,main\nmac2 1 main\n")
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        on, off = ("mkdir -p ~/.claude/trevskills-scrum && touch ~/.claude/trevskills-scrum/cooldown",
+                   "rm -f ~/.claude/trevskills-scrum/cooldown")
+        ran = lambda: [(c.args[0], c.kwargs.get("alias")) for c in self.sh.run.call_args_list]
+        flag = self.base / "cooldown"
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            (self.base / "cooldown-shopmac").write_text("")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(s.shop_cool_sync())
+                self.assertEqual(ran(), [(on, "shopmac"), (off, "mac2")])
+                self.assertEqual(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": False})
+                self.sh.run.reset_mock()
+                s.shop_cool_sync()
+                self.assertEqual(ran(), [], "in sync: no ssh")
+                (self.base / "cooldown-shopmac").unlink()
+                (self.base / "cooldown-mac2").write_text("")
+                s.shop_cool_sync("shopmac")
+                self.assertEqual(ran(), [(off, "shopmac")], "alias=: that worker only")
+                self.sh.run.reset_mock()
+                self.sh.run.return_value = subprocess.CompletedProcess(["ssh"], 255, "", "down")
+                s.shop_cool_sync()
+                self.assertEqual(ran(), [(on, "mac2")])
+                self.assertIsNone(s.SHOP_COOL_SYNCED.get("mac2"), "a failed ssh leaves the state unknown")
+                self.sh.run.side_effect = OSError("boom")
+                s.shop_cool_sync()  # never raised
+                self.sh.run.side_effect = None
+                self.sh.run.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
+                self.sh.run.reset_mock()
+                s.shop_cool_sync()
+                self.assertEqual(ran(), [(on, "mac2")], "retried on the next pass")
+                self.assertEqual(s.SHOP_COOL_SYNCED, {"shopmac": False, "mac2": True})
+            flag.write_text("")  # this Mac cools down too: the background pass still mirrors
+            order = []
+            with mock.patch.object(s, "shop_cool_sync", side_effect=lambda: order.append("sync")), \
+                    mock.patch.object(s, "shop_park_ended", return_value=0, create=True), \
+                    mock.patch.object(s, "shop_resume_parked", return_value=0, create=True), \
+                    mock.patch.object(s, "shop_tick", side_effect=lambda *a: order.append("tick") and False):
+                self.assertTrue(s.shop_tick_bg([("mm", "r", "root")]))
+                self.join_shop_ticks()
+            self.assertEqual(order, ["sync", "tick"])
+
     def test_shop_stats_parse_boot_at_and_disk(self):
         """Job 1994: SHOP_STATS_CMD reads kern.boottime in its first sysctl call and df stays its last line, so each
         entry carries boot_at (kern.boottime's seconds; null when that line does not parse) beside the same load, cores,

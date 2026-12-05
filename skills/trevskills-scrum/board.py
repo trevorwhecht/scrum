@@ -7656,6 +7656,41 @@ def cooling_down(worker=None):
     return cooldown_path(worker).exists()
 
 
+BOOTTIME_RE = re.compile(r"\bsec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)")  # `sysctl -n kern.boottime`: { sec = N, usec = N } ...
+
+
+def parse_boottime(text):
+    """The boot time in epoch seconds from `sysctl -n kern.boottime` output (`{ sec = 1794958309, usec = 184855 } Tue
+    Nov 17 15:31:49 2026`), found anywhere in `text` (serve.py's shop stats command prints it among other lines); None
+    when no such line is there."""
+    m = BOOTTIME_RE.search(text or "")
+    return int(m[1]) + int(m[2]) / 1e6 if m else None
+
+
+def boot_time():
+    """This Mac's last boot in epoch seconds (`sysctl -n kern.boottime`, parse_boottime), or None when sysctl fails or
+    its line does not parse."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_boottime(out)
+
+
+def cooldown_stale(worker=None, boot=None):
+    """True when the cool-down flag (worker's, else this Mac's) exists and its mtime is older than `boot`, the Mac's
+    last boot in epoch seconds (job 1994: a restart ends the cool down, serve.py cooldown_boot_end). With no boot, this
+    Mac's flag reads boot_time() (only once the flag exists, so no sysctl runs without one); a worker's flag never takes
+    this Mac's boot. No flag, no boot time or a flag at or after the boot is never stale."""
+    try:
+        at = cooldown_path(worker).stat().st_mtime
+    except OSError:
+        return False
+    if boot is None and worker is None:
+        boot = boot_time()
+    return boot is not None and at < boot
+
+
 def shop_jobs_by_worker():
     """Counter of the jobs in flight on the shop Macs per worker alias: every registered board's jobs in stage cloud
     with a `shop` field (no `worker` field: shopmac, the alias jobs ran under before workers.txt)."""
