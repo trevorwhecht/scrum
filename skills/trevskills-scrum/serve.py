@@ -4371,6 +4371,29 @@ def claim_off_gate(cause) -> str:
     return f"claim_off:{cause}" if cause else "claim_off"
 
 
+def claim_off_overheld(root, parent_id) -> bool:
+    """True when a ready waiting child of `parent_id` has summed "held" seconds over its fresh claim_off and claim_off:<id>
+    heads in current-gates.json above WAIT_CLAIM_SECS: other projects' launches took turns keeping claims off (job 1961)."""
+    now = time.time()
+    for job_id in ready_waiting(root, parent_id):
+        try:
+            seen = json.loads((Path(root) / "jobs" / str(job_id) / board.CURRENT_GATES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(seen, dict):
+            continue
+        total = 0
+        for head, rec in seen.items():
+            if head != "claim_off" and not head.startswith("claim_off:") or not isinstance(rec, dict):
+                continue
+            at, held = rec.get("at"), rec.get("held")
+            if type(at) in (int, float) and now - at <= GATE_FRESH_SECS and type(held) in (int, float) and held > 0:
+                total += held
+        if total > WAIT_CLAIM_SECS:
+            return True
+    return False
+
+
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """A Run-all/BigBoy run only moves when a child's session runs its chaining step. For each running runall/bigboy
     parent: respawn its orphaned children (respawn_orphans) unless a chaining session holds the lock. Then, with no
@@ -4382,7 +4405,10 @@ def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     tick resumed or Played a job) skips both start_ready calls; everything else still runs. First, on every tick, a
     runall or bigboy parent whose reason starts with board.MACHINE_WAIT notes held_gate(reason less that prefix) on its ready waiting
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
+    A claim=False tick counts as claim=True for a runall parent once one of its ready waiting children has been held over
+    WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638)."""
+    claim_all = claim
     alive = alive or once(lambda: board.session_alive_fn())
     by_id = {j["id"]: j for j in jobs}
     for p in jobs:
@@ -4390,6 +4416,7 @@ def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
                 or p.get("paused"):
             continue
         kids = [by_id[k] for k in p["children"] if k in by_id]
+        claim = claim_all or (p["lane"] == "runall" and claim_off_overheld(root, p["id"]))  # job 1961
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
         if machine_wait:  # the stored reason only changes when start_ready runs (never on a claim=False tick), so re-check the gate (job 1685)
