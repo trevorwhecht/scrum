@@ -25,7 +25,7 @@ import serve  # noqa: E402
 board = serve.board
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-TAIL = " from owa main onto main; keep this repo's side where it deleted or moved a file and name the commit in the PR body."
+TAIL = " from owa main onto main; a file this repo deleted stays deleted; where this repo moved or split a file, apply the change at its new place by hand, never drop it; the PR body names the commit and every file applied by hand."
 
 
 def git(repo, *args):
@@ -112,7 +112,7 @@ class PortSweepTest(unittest.TestCase):
         out = board.cmd_port_sweep(dry_run=True)
         self.assertEqual(len(out), 2)  # PR #13 stays open: the other project's line does not cover it
         self.assertEqual(out[1], f"Port owa commit {a[:9]} (Push straight to main): cherry-pick commit {a} from owa main "
-                                 "onto main; keep this repo's side where it deleted or moved a file and name the commit in the PR body.")
+                                 "onto main; a file this repo deleted stays deleted; where this repo moved or split a file, apply the change at its new place by hand, never drop it; the PR body names the commit and every file applied by hand.")
         git(self.tgt, "commit", "-q", "--allow-empty", "-m", f"Port\n\nCherry-picks {a[:9]}.")
         self.assertEqual(len(board.cmd_port_sweep(dry_run=True)), 1)
 
