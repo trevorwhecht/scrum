@@ -19848,6 +19848,18 @@ class MachineHoldTest(unittest.TestCase):
         spawn.assert_not_called()
         self.assertNotIn("machine_hold", self.job("001-edit"))
 
+    def test_launch_queued_stop_on_spent_budget_notes_ram_room_gate(self):
+        """Job 1942: a stop on a spent resume budget (no machine refusal, no solo_only hold) names ram_room, no machine_hold."""
+        job = self.approve()
+        self.put(job)
+        self.serve.RESUME_ROOM, self.serve.MACHINE_WHY = 0, None
+        with mock.patch.object(self.serve, "spawn", return_value="log"), \
+                mock.patch.object(self.serve.board, "ram_room_reason", return_value="ram_room(free=9%)"), \
+                mock.patch.object(self.serve.board, "note_queue_gate") as note:
+            self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
+            note.assert_called_once_with(self.root, "001-edit", "ram_room(free=9%)")
+        self.assertNotIn("machine_hold", self.job("001-edit"))
+
     def test_machine_hold_cleared_on_start_and_unqueue(self):
         held = self.approve(machine_hold=self.CPU)
         moved = dict(self.queued("002-moved", "approve", "needs-human", machine_hold=self.CPU), stage="build")
