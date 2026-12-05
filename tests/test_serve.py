@@ -19813,6 +19813,15 @@ class MachineHoldTest(unittest.TestCase):
         self.assertEqual(live["queued_launch"]["action"], "approve")
         self.assertEqual(live["play_queued"], "2026-11-24T22:50:00+00:00")
 
+    def test_launch_queued_stop_notes_queue_gate(self):
+        job = self.approve()
+        self.put(job)
+        self.serve.RESUME_ROOM, self.serve.MACHINE_WHY = 0, self.CPU
+        with mock.patch.object(self.serve, "spawn", return_value="log"), \
+                mock.patch.object(self.serve.board, "note_queue_gate") as note:
+            self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
+        note.assert_called_once_with(self.root, "001-edit", self.serve.held_gate(self.CPU), reason=self.CPU)
+
     def test_launch_queued_stop_without_machine_refusal_writes_none(self):
         job = self.approve()
         self.put(job)
