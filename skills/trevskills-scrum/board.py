@@ -9610,7 +9610,7 @@ def _guard_options(root, job_id, reason):
         job = live(board, job_id)
         if job["stage"] != "needs-human" or job.get("options"):
             return
-        job.update(options=[{"key": "a", "label": "Keep my changes and carry on" if head else "Carry on", "command": f"resume {job_id}"},
+        job.update(question=reason, options=[{"key": "a", "label": "Keep my changes and carry on" if head else "Carry on", "command": f"resume {job_id}"},
                             {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
                    stopTitle=title, recommend={"key": "a", "why": "the main copy is fixed by hand, then the merge goes on"})
 
@@ -9664,7 +9664,6 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 else:  # with no worktree, New job step 4 would branch afresh from BASE and lose the shop commits
                     state, reason = "NEEDS-HUMAN", pairs[-1][len("reason="):]
                     cmd_set(root, job_id, pairs, expect="cloud", internal=True)
-                    _guard_options(root, job_id, reason)
             elif abort:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
                 if reason.startswith("obsolete: needs Trevor"):  # newjob 3b's manual-add, lost on the cloud's own board
