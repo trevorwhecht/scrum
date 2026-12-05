@@ -28,6 +28,7 @@ API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a
 API_MIN_CAP_USD = 3  # ... and starts a session only when at least this is left for its cap
 LANE_CAP_USD = {"fast": 8, "standard": 20}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
+MAX_THREADS = 25  # a Managed Agents session's child thread cap, idle threads included
 CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
 CLOUD_PER_JOB_USD = 5
 CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
@@ -269,7 +270,9 @@ def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
             f"{WORKER_MARK}. Start every later Bash call that runs board.py with export SCRUM_API_WORKER=1 "
             f"(it may be a new shell). Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
             "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
-            f"job step with its API job deltas for job {job_id}, from {project}. The job's feature text follows.\n\n"
+            f"job step with its API job deltas for job {job_id}, from {project}. A session holds at most {MAX_THREADS} "
+            "threads: reuse one thread per role across rounds, never start a new thread for a role that has one. "
+            "The job's feature text follows.\n\n"
             + feature)
 
 

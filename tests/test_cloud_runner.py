@@ -207,6 +207,12 @@ class ApiRouteTest(Base):
         self.assertIn("~/.bashrc", prompt)
         self.assertTrue(prompt.endswith("\n\nFix it\nmore"), prompt[-40:])
 
+    def test_api_prompt_reuses_one_thread_per_role(self):
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "/workspace/scrum", "/workspace/scrum")
+        self.assertIn("at most 25 threads", prompt)
+        self.assertIn("reuse one thread per role across rounds", prompt)
+        self.assertLess(prompt.index("reuse one thread"), prompt.index("\n\nFix it"))
+
     def test_api_prompt_exports_worker_marker(self):
         for tooling, project in (("/workspace/scrum-tooling", "/workspace/mm"), ("/workspace/scrum", "/workspace/scrum")):
             prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", tooling, project)
