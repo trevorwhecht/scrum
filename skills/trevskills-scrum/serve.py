@@ -3424,8 +3424,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     """Overload offload (job 1889, lanes/cloud.md step 4). Under unittest with SCRUM_CLOUD_RUNNER_ENV unset it returns
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
     cloud-runner.env holds every key, cloud_runner.settle writes ended sessions' costs to api-credit.json's spent_usd.
-    Then it claims and offloads at most one backlog item, only when all hold: an `- Auto continue:` line, no
-    cool-down, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
+    Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
+    2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
     RAM or CPU (its held_gate in OFFLOAD_GATES): a disk, session-cap or soft cool-down refusal never offloads. A RAM or
     CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
@@ -3455,13 +3455,13 @@ def offload_tick(project, repo, root, jobs, now=None):
             cloud_runner.settle(cloud_runner.HttpClient(env), root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
-    if auto_continue(root) is None or board.cooling_down() or board.shop_project_excluded(root) \
+    if auto_continue(root) is None or board.shop_project_excluded(root) \
             or now < OFFLOAD_RETRY_AT.get(project, 0):
         return
     held_job = offload_held(project, root, jobs)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return
-    why = board.machine_ok(root, claim=True)
+    why = board.machine_ok(root, claim=True, cool=False)
     if why and held_gate(why) not in OFFLOAD_GATES:
         return
     worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)

@@ -1030,7 +1030,7 @@ def cmd_cloud_claim(root, n, skip=None) -> dict:
     anything, so it blocks every item."""
     if n < 1:
         raise SystemExit("N must be at least 1")
-    if cooling_down() or soft_cap_reason():  # cool-down (and soft cool down at its cap): no new backlog claim
+    if soft_cap_reason():  # soft cool down at its cap: no new claim. Cool down never holds the cloud (Trevor 2026-12-05)
         return {"claimed": []}
     with locked_board(root) as board:
         lines, items = read_backlog(root)
@@ -7649,9 +7649,9 @@ COOLING_CLAIM = f"{COOLING}: no new backlog claim. Fix: click Resume work in the
 
 def cooldown_path(worker=None):
     """Trevor's cool-down flag (the dashboard's Cool down button): while it exists no new work starts on its own (backlog
-    claims, Run-all and BigBoy child claims, wake-waiting, auto-continue, cloud-claim, the next roadmap step, the
-    bad-window digest); work already started finishes, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) is not held: it still claims and
-    launches work while cool-down is on. worker= (a shop.workers() alias) names that worker's own flag beside it,
+    claims, Run-all and BigBoy child claims, wake-waiting, auto-continue, the next roadmap step, the
+    bad-window digest); work already started finishes, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) and the
+    cloud (cloud-claim, serve.offload_tick; Trevor 2026-12-05) are not held: they still claim and launch work while cool-down is on. worker= (a shop.workers() alias) names that worker's own flag beside it,
     cooldown-<alias> (its Cool down button in the meter): while it exists serve.shop_worker sends that worker no new work."""
     path = Path(os.environ.get("SCRUM_COOLDOWN") or Path.home() / ".claude" / "trevskills-scrum" / "cooldown")
     return path.with_name(f"cooldown-{worker}") if worker else path
@@ -7778,16 +7778,17 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
-    not-yet-started work, claim=True, and skipped for Trevor's manual clicks), then free RAM, then the kernel memory
+    not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
+    claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
     then the session ceiling.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
-    if claim and not manual and cooling_down():
+    if claim and not manual and cool and cooling_down():
         return COOLING
     if claim and not manual and (soft := soft_cap_reason()):
         return soft
