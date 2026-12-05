@@ -1807,7 +1807,7 @@ class ServeTest(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[:2], ["osascript", "-e"])
         self.assertEqual(os.path.realpath(argv[3]), os.path.realpath(self.root.parent))
-        self.assertEqual(argv[4:], ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, f"/trevskills-scrum start {job_id} askme 3"])
+        self.assertEqual(argv[4:], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, f"/trevskills-scrum start {job_id} askme 3"])
         spawn.assert_not_called()
         self.assertTrue(self.serve.board.backlog_items(self.root)[i]["done"])
 
@@ -1856,7 +1856,7 @@ class ServeTest(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[:2], ["osascript", "-e"])
         self.assertEqual(os.path.realpath(argv[3]), os.path.realpath(self.root.parent))
-        self.assertEqual(argv[4:], ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, "/trevskills-scrum run-all"])
+        self.assertEqual(argv[4:], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, "/trevskills-scrum run-all"])
         self.assertEqual((self.root / "backlog.md").read_text(), before)  # claims nothing; the session does
         code, _, run = self.run_all({"Origin": "https://evil.example"})
         self.assertEqual(code, 403)
@@ -1867,7 +1867,7 @@ class ServeTest(unittest.TestCase):
         code, out, run = self.run_all(body={"askme": 3})
         self.assertEqual((code, out), (200, {"message": "Run all opened in a new Terminal window."}))
         argv = run.call_args.args[0]
-        self.assertEqual(argv[4:], ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, "/trevskills-scrum run-all askme 3"])
+        self.assertEqual(argv[4:], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, "/trevskills-scrum run-all askme 3"])
         for off in ({}, {"askme": None}):
             code, out, run = self.run_all(body=off)
             self.assertEqual(code, 200, off)
@@ -1879,7 +1879,7 @@ class ServeTest(unittest.TestCase):
         before = path.read_text()
         self.addCleanup(path.write_text, before)
         path.write_text("# Backlog\n- [ ] Lead item one\n- [ ] Other thing\n")
-        env = ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE]
+        env = ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE]
         code, out, run = self.run_all(body={"match": "lead"})
         self.assertEqual((code, out), (200, {"message": "Run all opened in a new Terminal window."}))
         self.assertEqual(run.call_args.args[0][4:], env + ["/trevskills-scrum run-all match lead"])
@@ -2189,8 +2189,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual((code, out), (200, {"message": "Opened in a Terminal window."}))
         m["answer"].assert_called_once_with(self.root.resolve(), job_id, "a")
         script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
-        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise", "env",
-                                    "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, f"/trevskills-scrum lilguy {job_id}"],
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise",
+                                    *self.serve.terminal_env(), self.serve.CLAUDE, f"/trevskills-scrum lilguy {job_id}"],
                                    "Opened in a Terminal window.")]])
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
@@ -2228,8 +2228,8 @@ class ServeTest(unittest.TestCase):
             code, out, m = self.answer(job_id, {"key": "a"})
         self.assertEqual((code, out), (200, {"message": "Opened in a Terminal window."}))
         script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
-        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise", "env",
-                                    "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE,
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise",
+                                    *self.serve.terminal_env(), self.serve.CLAUDE,
                                     "/trevskills-datafix fix the tee framing on dev, then prod"], "Opened in a Terminal window.")]])
         self.assert_nothing_ran(m)
         self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
@@ -4138,7 +4138,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(argv[:2], ["osascript", "-e"])
         self.assertIn("quoted form of", argv[2])
         self.assertEqual(os.path.realpath(argv[3]), os.path.realpath(self.root.parent))
-        self.assertEqual(argv[4:], ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, f'/trevskills-scrum discuss {job_id} "it\'s\'; rm -rf ~"'])
+        self.assertEqual(argv[4:], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE, f'/trevskills-scrum discuss {job_id} "it\'s\'; rm -rf ~"'])
         popen.assert_not_called()
         self.assertFalse(self.serve.running("repo", job_id))
 
@@ -4341,7 +4341,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(len(argvs), 3)
         for argv in argvs:
             self.assertEqual(argv[:2], ["osascript", "-e"])
-            self.assertEqual(argv[4:9], ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE])
+            self.assertEqual(argv[4:9], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE])
             self.assertEqual(len(argv), 10)
 
     def activity_of(self, job_id):
@@ -9004,11 +9004,11 @@ class AutoResumeTest(unittest.TestCase):
     def test_terminal_env_adds_config_dir_only_for_a_non_first_account(self):
         s = self.serve
         self.two_accounts()
-        self.assertEqual(s.terminal_env(), ("env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # main free
+        self.assertEqual(s.terminal_env(), ("env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # main free
         s.board.note_limit("main", int(time.time()) + 3600)
         self.assertEqual(s.terminal_env(), ("env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", f"CLAUDE_CONFIG_DIR={self.owa}"))
         s.board.note_limit("owa", int(time.time()) + 3600)
-        self.assertEqual(s.terminal_env(), ("env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # no account
+        self.assertEqual(s.terminal_env(), ("env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # no account
 
     def test_job_windows_for_a_lilguy_and_a_datafix_pick_open_on_the_account_with_room(self):
         s = self.serve
@@ -9016,11 +9016,12 @@ class AutoResumeTest(unittest.TestCase):
         s.board.note_limit("main", int(time.time()) + 3600)  # main used up, owa free: job 163 opened its window on main
         (self.root / "jobs" / "777-window-pick").mkdir(parents=True)
         (self.root / "jobs" / "777-window-pick" / "runs.md").write_text("- datafix: fix the thing\n")
-        for command, words in (("lilguy 777-window-pick", "/trevskills-scrum lilguy 777-window-pick"), ("datafix", "/trevskills-datafix fix the thing")):
+        for command, words in (("lilguy 777-window-pick", "/trevskills-scrum lilguy 777-window-pick"), ("datafix 777-window-pick", "/trevskills-datafix fix the thing")):
             job = {"id": "777-window-pick", "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": command}]}
             (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
             with mock.patch.object(s, "run_terminal", return_value=(200, {})) as term, mock.patch.object(s, "running", return_value=False):
-                s.answer_job(self.root.parent, self.root, job, [job], "a")
+                out = s.answer_job(self.root.parent, self.root, job, [job], "a")
+            self.assertIsNotNone(term.call_args, out)
             argv = term.call_args[0][0][0][0]
             self.assertIn(words, argv, command)
             self.assertIn(f"CLAUDE_CONFIG_DIR={self.owa}", argv, command)

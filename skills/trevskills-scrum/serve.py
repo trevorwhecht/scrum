@@ -1544,7 +1544,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if option_command(opt.get("command"))[0] == "datafix":  # opens the window only: no pick is recorded, so approve still finishes the job
         if not (text := datafix_text(root, job_id)):
             return 409, {"error": "runs.md has no `- datafix:` text to run"}
-        return run_terminal([(osa_job_window(root.parent, job_id, "env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, CLAUDE,
+        return run_terminal([(osa_job_window(root.parent, job_id, *terminal_env(), CLAUDE,
                                              f"/trevskills-datafix {text}", raise_window=raise_window), "Opened in a Terminal window.")])
     picked = board.cmd_answer(root, job_id, key, **typed)
     parsed = option_command(picked.get("command"))
@@ -1552,7 +1552,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 409, {"error": f"unknown option command: {picked.get('command')}"}
     verb, arg = parsed
     if verb == "lilguy":  # Trevor approves each .claude/ edit in the window; a failed launch leaves the question open
-        out = run_terminal([(osa_job_window(root.parent, job_id, "env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, CLAUDE,
+        out = run_terminal([(osa_job_window(root.parent, job_id, *terminal_env(), CLAUDE,
                                             f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window), "Opened in a Terminal window.")])
         if out and out[0] == 200:
             note_terminal_open(root, job_id)
@@ -1612,11 +1612,14 @@ TERMINAL_COLOR_ENV = ("FORCE_COLOR=2", "COLORTERM=")
 
 def terminal_env():
     """The `env` words for a Terminal launch: notifier off, plus CLAUDE_CONFIG_DIR when board.pick_account names a
-    non-first account (picked once per launch, as board.spawn does)."""
+    non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`."""
     name = board.pick_account(time.time())[0]
     acc = next((a for a in board.accounts() if a.name == name), None)
     first = board.accounts()[0]
-    return ("env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV) + ((f"CLAUDE_CONFIG_DIR={acc.dir}",) if acc and acc != first else ())
+    # The first account (main) reads ~/.claude.json, which CLAUDE_CONFIG_DIR=~/.claude would swap for ~/.claude/.claude.json
+    # (a fresh install), so it gets `-u` instead: a launching process that carries the variable can't land on another account.
+    config = (f"CLAUDE_CONFIG_DIR={acc.dir}",) if acc and acc != first else ()
+    return ("env", *(() if config else ("-u", "CLAUDE_CONFIG_DIR")), "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, *config)
 
 
 def run_log_tail(root, job):
