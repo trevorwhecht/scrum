@@ -84,6 +84,36 @@ class PortSweepTest(unittest.TestCase):
         self.assertEqual(board.cmd_port_sweep(), [])
         self.assertEqual(self.backlog.read_text(), before)
 
+    def commit_file(self, subject, name):
+        (self.src / name).write_text(subject)
+        git(self.src, "add", name)
+        return commit(self.src, subject)
+
+    def test_second_commit_sharing_a_file_needs_the_first_item(self):
+        a = self.commit_file("Touch shared (#21)", "shared.ts")
+        b = self.commit_file("Touch shared again (#22)", "shared.ts")
+        board.cmd_port_sweep()
+        by_sha = {next(s for s in (a, b) if s in i["text"]): i for i in self.open_items() if a in i["text"] or b in i["text"]}
+        self.assertEqual(by_sha[a]["needs"], ["s37g"])
+        self.assertEqual(by_sha[b]["needs"], ["s37g", by_sha[a]["id"]])
+
+    def test_commits_with_no_shared_file_get_no_extra_needs(self):
+        a = self.commit_file("Touch one (#21)", "one.ts")
+        b = self.commit_file("Touch two (#22)", "two.ts")
+        board.cmd_port_sweep()
+        items = {s: i for s in (a, b) for i in self.open_items() if s in i["text"]}
+        self.assertEqual(items[a]["needs"], ["s37g"])
+        self.assertEqual(items[b]["needs"], ["s37g"])
+
+    def test_later_commit_needs_an_open_item_already_in_the_target_backlog(self):
+        a = self.commit_file("Touch shared (#21)", "shared.ts")
+        with self.backlog.open("a") as f:
+            f.write(f"- [ ] Port owa job 2700 (x, PR #21): cherry-pick squash commit {a} from owa main onto main {{#zz99}}\n")
+        b = self.commit_file("Touch shared again (#22)", "shared.ts")
+        board.cmd_port_sweep()
+        item = next(i for i in self.open_items() if b in i["text"])
+        self.assertEqual(item["needs"], ["s37g", "zz99"])
+
     def test_concurrent_sweep_filing_first_leaves_one_line(self):
         real = board.cmd_backlog_add
         def racing(root, items, *a, **kw):  # another sweep files the same item after this one's coverage read

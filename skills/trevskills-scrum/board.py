@@ -1627,6 +1627,15 @@ def default_head(repo):
     raise ValueError(f"no default branch in {repo}")
 
 
+def commit_files(repo, sha):
+    """The set of paths commit sha changes in repo (`git show --name-only`); empty when git cannot read it."""
+    try:
+        out = _git(repo, "show", "--name-only", "--format=", sha, "--").decode(errors="replace")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return set()
+    return {f for f in out.splitlines() if f}
+
+
 def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
     without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
@@ -1638,7 +1647,9 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     backlog line holds that sha as a whole word or the target commit check above names it. Only backlog lines holding
     `Port <repo name>` count, so two source projects can share one target backlog. dry_run writes nothing; estimate spawns backlog-add's
     estimate for each item filed. Local git and files only, no gh. Returns the item texts filed (dry_run: those it
-    would file), without PORT_NEEDS' {needs} marker."""
+    would file), without any {needs} marker. A filed item's {needs} lists PORT_NEEDS' id and the id of every earlier port
+    item (filed in this sweep, or open or in flight in the target backlog, its commit sha in its text) whose commit
+    shares a changed file with its own, so the later cherry-pick waits for the earlier merge."""
     repo = Path(repo)
     try:
         text = (repo / "scrum" / "project.md").read_text(encoding="utf-8", errors="replace")
@@ -1687,9 +1698,27 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
         todo = [(sha, item) for sha, item in todo if sha[:9] not in named]
     if dry_run:
         return head, [item for _, item in todo]
-    needs = f" {{needs #{PORT_NEEDS[target.name]}}}" if target.name in PORT_NEEDS else ""
-    # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
-    filed = [item for _, item in todo if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)]
+    base_needs = [PORT_NEEDS[target.name]] if target.name in PORT_NEEDS else []
+    try:
+        stage = {j.get("id"): j.get("stage") for j in read_board(target / "scrum").get("jobs") or []}
+    except (OSError, ValueError, AttributeError, SystemExit):
+        stage = {}
+    earlier = []  # (id, files) of port items still open or in flight in the target
+    for i in read_backlog(target / "scrum")[1]:
+        if f"Port {repo.name}" in i["text"] and i["id"] and (not i["done"] or (i["job"] in stage and stage[i["job"]] not in ("done", "aborted"))):
+            if m := re.search(r"\b[0-9a-f]{40}\b", i["text"]):
+                earlier.append((i["id"], commit_files(repo, m[0])))
+    filed = []
+    for sha, item in todo:
+        files = commit_files(repo, sha)
+        shared = [n for n, f in earlier if f & files and n not in base_needs]
+        needs = f" {{needs {' '.join('#' + n for n in [*base_needs, *shared])}}}" if base_needs or shared else ""
+        # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
+        if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item):
+            filed.append(item)
+            new_id = next((i["id"] for i in read_backlog(target / "scrum")[1] if i["text"] == clean(item, ITEM_MAX) and i["id"]), None)
+            if new_id:
+                earlier.append((new_id, files))
     if estimate:
         spawn_estimates(target / "scrum", filed)
     return head, filed
