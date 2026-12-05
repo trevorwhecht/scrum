@@ -975,6 +975,8 @@ def launch_queued(project, root, job, jobs) -> str:
         mark_ram_hold(project, root, jobs)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
             note_machine_hold(root, job["id"], MACHINE_WHY)
+            board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
+                                  reason=MACHINE_WHY)
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
