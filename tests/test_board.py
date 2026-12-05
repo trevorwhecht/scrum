@@ -3548,7 +3548,8 @@ class BoardTest(unittest.TestCase):
 
     def park_set(self, job_id, pairs, caller=4242, cli=True, internal=False):
         """`board.py set <id> <pairs>` (cli) or serve.py's in-process cmd_set, from a mocked headless caller pid
-        (job 1994). Returns (the job after it, the board as the SIGTERM saw it or None when none was sent)."""
+        (job 1994); internal: cmd_set(internal=True, park=True), the only way to reach stage needs-human with the park
+        on. Returns (the job after it, the board as the SIGTERM saw it or None when none was sent)."""
         seen = []
         kill = mock.patch.object(board.os, "kill", side_effect=lambda pid, sig: seen.append(
             (pid, sig, dict(board.find(board.read_board(self.root), job_id)))))
@@ -3557,7 +3558,7 @@ class BoardTest(unittest.TestCase):
                 r = run_board("--dir", str(self.root), "set", job_id, *pairs)
                 self.assertEqual(r.returncode, 0, r.stderr)
             else:
-                board.cmd_set(self.root, job_id, list(pairs), internal=internal)
+                board.cmd_set(self.root, job_id, list(pairs), internal=internal, park=internal)  # internal: the CLI's park
         return self.by_id()[job_id], (seen[0] if seen else None)
 
     def test_set_parks_at_next_column_while_cooling(self):

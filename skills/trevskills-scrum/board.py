@@ -8684,13 +8684,15 @@ def merge_refusal(job: dict) -> str | None:
     return f"not done: could not confirm PR {pr} is merged: {why}"
 
 
-def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None):
+def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
     while the job is still in that stage (checked under the lock), else raise SystemExit and write nothing.
     stage=needs-human is refused (a stop is a closed question: `ask`) unless internal, which only cmd_cloud_sync passes.
     Entering stage=merging is refused for a fast or standard job with no round-N/review-code.md, decision.md or
-    human-approval.md."""
+    human-approval.md. park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
+    headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
+    write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -8698,6 +8700,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     files, div = job_files(d), diverged(d)
     given = dict(pair.partition("=")[::2] for pair in pairs)
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
+    park_pid = feature_at = None
+    if park and "stage" in given and cooling_down():
+        park_pid = headless_caller_pid()  # ps before the lock, never under it
+        try:
+            feature_at = (d / "feature.md").stat().st_mtime
+        except OSError:
+            pass
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -8723,6 +8732,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
+        parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None else False
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -8750,8 +8760,15 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job.pop("stalled", None)  # so does a stall in that stage
             job.pop("soloRun", None)  # and a solo run's reservation (job 1361)
             job.pop("soloAt", None)
+        if parks:  # job 1994: parked at its next column; auto_resume restarts it here once cool down ends
+            job["stalled"], job["reason"] = True, STALL + COOLDOWN_PARK
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
+    if parks:
+        try:
+            os.kill(park_pid, signal.SIGTERM)  # after the lock: the session ends having written its new column
+        except OSError:
+            pass
     if job["stage"] != was and job["stage"] in ("done", "needs-human"):
         play(sound(job["stage"]))
 
@@ -9758,6 +9775,21 @@ def caller_headless() -> bool:
     return not toks or "-p" in toks or "--print" in toks
 
 
+def headless_caller_pid():
+    """The nearest claude ancestor's pid when its argv holds `-p`/`--print` (a headless lane session), else None: an
+    interactive chat, no claude ancestor, or a failed ps (job 1994: cmd_set's cool-down park never stops a session on a
+    guess, unlike caller_headless, which fails closed)."""
+    pid = caller_claude_pid()
+    if pid is None:
+        return None
+    try:
+        toks = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=2).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return pid if "-p" in toks or "--print" in toks else None
+
+
 def cmd_claude_paths(root, job_id: str) -> dict:
     """{"paths", "headless"}: spec.md's `## Likely files` backticked paths under `.claude/` (not `.claude/worktrees/` or `.claude/skills/`),
     in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
@@ -10190,6 +10222,23 @@ LEGACY_STALL_RE = re.compile(rf"^{STALLED}(\w+): (.*)$", re.S)
 # --- cool down drains fast: lock waiters are served by progress, and far-off jobs park at their next checkpoint ---
 COOLDOWN_PARK = "parked for cool down; resumes when cool down ends"  # serve.py auto_resume resumes it after cool down
 PARK_STAGES = ("spec", "build")  # a job that has not reached its first Check gate (board round 0)
+
+
+def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
+    """True when cmd_set must park this job at new_stage for cool down (job 1994): the flag is on, the caller is a
+    headless session (caller_pid, from headless_caller_pid) and the job's own (its recorded `pid` is unset or that pid),
+    and the job moves from one WATCHED stage to another. Skipped: Trevor's Play / Run now (`manual_run`), a job he started
+    by hand after the flag went on (`started_by` hand, feature.md's mtime feature_at newer than the flag), and lane
+    lilguy (one short step). No I/O beyond the flag's stat."""
+    if caller_pid is None or new_stage not in WATCHED or job.get("stage") not in WATCHED or new_stage == job["stage"]:
+        return False
+    if job.get("manual_run") or job.get("lane") == "lilguy" or job.get("pid") not in (None, caller_pid):
+        return False
+    try:
+        flag_at = cooldown_path().stat().st_mtime
+    except OSError:
+        return False  # not cooling down
+    return not (job.get("started_by") == "hand" and feature_at is not None and feature_at > flag_at)
 
 
 def lock_rank(cwd) -> int:
@@ -11107,7 +11156,7 @@ def main(argv=None):
     if a.cmd == "new":
         print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
     elif a.cmd == "set":
-        cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause)
+        cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
         print(json.dumps(cmd_sync(a.dir, a.id)))
     elif a.cmd == "ask":
