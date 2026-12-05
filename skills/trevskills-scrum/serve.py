@@ -35,7 +35,8 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlparse
+import urllib.error, urllib.request  # noqa: E401
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -248,6 +249,7 @@ def note_ram_hold(root, job_id):
 
 
 RAM_HOLD_SECS = 3600  # a launch the RAM gate holds longer than this names the reading on the job (ram_hold)
+WAIT_CLAIM_SECS = board.WAIT_CLAIM_SECS  # job 1938: a queued launch waiting on spawn's gate longer than this stops keeping claims off
 
 
 def ram_hold_text():
@@ -961,7 +963,7 @@ def launch_queued(project, root, job, jobs) -> str:
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
     1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
-    take_room passes, machine_hold is dropped (job 1540)."""
+    take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes ram_room (job 1942)."""
     launch, manual = job["queued_launch"], bool(job.get("play_queued_manual"))
     if running(project, job["id"]) or job["stage"] != launch["stage"]:
         unqueue(root, job)
@@ -986,6 +988,8 @@ def launch_reserved(project, root, job, jobs, launch, manual) -> str:
             note_machine_hold(root, job["id"], MACHINE_WHY)
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=MACHINE_WHY)
+        elif MACHINE_WHY is None and RESUME_ROOM is not None and not solo_only(root, job["id"]):
+            board.note_queue_gate(root, job["id"], board.ram_room_reason(board.light_job(root, job)))  # job 1942: the spent budget, as spawn's RAM hold names it; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
@@ -1013,7 +1017,8 @@ def hand_queue_tick() -> set[str]:
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
     (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
-    ("started"), waits on spawn's gate ("waits") or was left queued by a "stop", so watchdog_tick claims nothing new. A
+    ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
+    queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
     global RESUME_ROOM
     found = []
@@ -1039,7 +1044,9 @@ def hand_queue_tick() -> set[str]:
                                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             break
         result = launch_queued(project, root, job, jobs)
-        if result in ("started", "waits", "stop"):
+        if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
+            pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
+        elif result in ("started", "waits", "stop"):
             pending.add(project)
             claim_cause(job_id)  # job 1640: the first one names this tick's claim_off
         if result == "stop":
@@ -1057,7 +1064,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     hold waits and the next one is tried; a Runs on shop `start` is skipped and stays queued for shop_tick). A click
     Trevor made (play_queued_manual) is gated as his click: no CPU gate. A hand-queued start (board.hand_queued) is
     skipped and stays queued: hand_queue_tick launches it (job 1454). True when it
-    started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668). While RESUME_ONLY names a queued solo holder, every other job is skipped and
+    started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668; a wait past
+    WAIT_CLAIM_SECS since play_queued is not one either: job 1938). While RESUME_ONLY names a queued solo holder, every other job is skipped and
     stays queued (solo_only, job 1375)."""
     started = waits = False
     # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
@@ -1069,6 +1077,8 @@ def play_queue_tick(project, root, jobs) -> bool:
         manual = bool(job.get("play_queued_manual"))
         if job.get("queued_launch"):
             result = launch_queued(project, root, job, jobs)
+            if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
+                continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
             if result in ("stop", "waits", "started"):
                 claim_cause(job["id"])
             if result == "stop":
@@ -1117,14 +1127,25 @@ IDLE_CLAIM_SECS = 0  # idle_claim: a free slot with held work this long starts o
 IDLE_SINCE: dict[str, float] = {}  # project -> when its free slot with held work began (epoch s); a restart drops it
 
 
-def busy_files(project, root, jobs) -> list[set]:
-    """The Likely files (board.child_files) of each running leaf job: a live_ids run, a WATCHED job whose session is
-    alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session)."""
+def busy_jobs(project, root, jobs) -> list[tuple]:
+    """(job id, Likely files via board.child_files) of each running leaf job: a live_ids run, a WATCHED job whose session
+    is alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session)."""
     live, jobs_dir = live_ids(project), Path(root) / "jobs"
     watched = [j for j in jobs if not j.get("children") and j["id"] not in live and j.get("stage") in board.WATCHED]
     alive = board.session_alive_fn() if watched else None  # ps only when needed
-    return [board.child_files(jobs_dir, j["id"]) for j in jobs
+    return [(j["id"], board.child_files(jobs_dir, j["id"])) for j in jobs
             if not j.get("children") and (j["id"] in live or j.get("stage") == "cloud" or j in watched and alive(j))]
+
+
+def busy_files(project, root, jobs) -> list[set]:
+    """The file set of each busy_jobs entry."""
+    return [files for _, files in busy_jobs(project, root, jobs)]
+
+
+def busy_blocker(files, busy):
+    """The id of the first busy_jobs entry that makes clear_of_busy(files, [its files]) False (a shared path, or an
+    empty file set of its own), else None."""
+    return next((i for i, b in busy if not clear_of_busy(files, [b])), None)
 
 
 def clear_of_busy(files, busy) -> bool:
@@ -1659,8 +1680,8 @@ def limit_in(tail: str, written: datetime) -> tuple[bool, float | None, bool]:
     return True, at.timestamp(), bool(mon)
 
 
-E2E_WAIT = "waiting on the E2E queue"  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
-CHECK_WAIT = "waiting on the Check queue"  # the same park for a Test/Typecheck/Lint wait on check.lock
+E2E_WAIT = board.E2E_WAIT_REASON  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
+CHECK_WAIT = board.CHECK_WAIT_REASON  # the same park for a Test/Typecheck/Lint wait on check.lock
 
 
 # TODO[4]: per-slot dev DBs (parallel E2E slots) if the E2E queue is still long
@@ -3311,7 +3332,7 @@ def offload_boards():
 
 
 def offload_held(project, root, jobs):
-    """The oldest (lowest numeric id) held `start` launch offload_tick may send to the API runner instead of a new backlog
+    """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
     spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
@@ -3321,7 +3342,9 @@ def offload_held(project, root, jobs):
     terms, busy = board.main_only_terms(), None
     for job in sorted(held_work(project, jobs), key=lambda j: (int(j["id"].split("-")[0]), j["id"])):
         launch = job.get("queued_launch") or {}
-        if launch.get("action") != "start" or job.get("stage") != "spec" or job.get("paused") or job.get("setup") == "pending" \
+        child = job.get("stage") == "waiting"  # held_work's other kind (job 1947): a Run-all child, no queued launch
+        if not child and (launch.get("action") != "start" or job.get("stage") != "spec") or job.get("paused") \
+                or job.get("setup") == "pending" \
                 or job.get("cloudClaim") or shop_may_send(project, job) \
                 or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
             continue
@@ -3342,7 +3365,10 @@ def offload_held(project, root, jobs):
 def offload_take(project, root, job_id):
     """Claim held launch `job_id` for offload_tick under the board lock: it is still a queued `start` launch in stage
     spec, not running, with no cloudClaim, and no shop pass may be sending it (shop_may_send, re-checked here: a pass
-    that began after offload_held's pick holds it in memory). Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
+    that began after offload_held's pick holds it in memory). Job 1947: it may instead be a waiting child that held_work
+    still lists on the live board (its running, unpaused Run-all parent, no wake, depends_on done, setup not pending):
+    it moves to stage spec as cmd_ready's claim does (claimed-at.txt, overlap_hold dropped, a machine-wait reason of
+    the parent cleared) and `dropped` holds {"stage": "waiting"} for offload_untake. Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
     and drops the queued launch (so shop_tick's held_work and play_queue_tick never take it too). Returns (the launch
     fields dropped, the feature.md text without its spec section), or None when it changed meanwhile."""
     keys = ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
@@ -3351,11 +3377,27 @@ def offload_take(project, root, job_id):
             return None
         live = board.find(b, job_id)
         launch = live.get("queued_launch") or {}
-        if live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
+        if live.get("stage") == "waiting":
+            if live.get("cloudClaim") or live.get("paused") or live.get("setup") == "pending" or running(project, job_id) \
+                    or shop_may_send(project, live) or job_id not in [j["id"] for j in held_work(project, b["jobs"])]:
+                return None
+            dropped = {"stage": "waiting"}
+            live.update(stage="spec", updatedAt=board.now(), cloudClaim=True)
+            live.pop("overlap_hold", None)
+            parent = board.find(b, live["parent"])
+            if str(parent.get("reason") or "").startswith(board.MACHINE_WAIT):
+                parent.update(reason=None, updatedAt=board.now())
+            try:  # the claim time, written once, for timing.md's Spec start (as cmd_ready)
+                with (Path(root) / "jobs" / job_id / "claimed-at.txt").open("x", encoding="utf-8") as f:
+                    f.write(f"{int(time.time())}\n")
+            except OSError:
+                pass
+        elif live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
                 or live.get("cloudClaim") or live.get("paused") or running(project, job_id) or shop_may_send(project, live):
             return None
-        dropped = {k: live.pop(k) for k in keys if k in live}
-        live["cloudClaim"] = True
+        else:
+            dropped = {k: live.pop(k) for k in keys if k in live}
+            live["cloudClaim"] = True
     try:
         feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -3365,7 +3407,7 @@ def offload_take(project, root, job_id):
 
 def offload_untake(root, job_id, dropped):
     """Undo offload_take after a failed start while the job is still in stage spec: cloudClaim off, the dropped queued
-    launch fields back, so the launch stays held work."""
+    launch fields back (a child: stage waiting again), so it stays held work."""
     try:
         with board.locked_board(root) as b:
             live = board.find(b, job_id)
@@ -3447,7 +3489,18 @@ def offload_tick(project, repo, root, jobs, now=None):
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
-                    or board.names_main_only(item["text"] + "\n" + text, terms))
+                    or board.names_main_only(item["text"] + "\n" + text, terms)
+                    or lilguy_home(item, text))
+
+    def lilguy_home(item, spec):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
+        if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._lilguy_verdict's order (job 1971)
+            return False
+        if pinned := board.header_in(board.feature_text(item["text"]), "Lane", board.LANES):
+            return pinned == "lilguy"
+        request = board._request_text(item["text"])
+        files, lines = board.lilguy_estimate(request, root.parent)
+        return (item["points"] in (1, 2) and not board.LILGUY_HARD_STOP_RE.search(request)
+                and lines <= board.LILGUY_MAX_LINES and files <= board.LILGUY_MAX_FILES)
 
     dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
     if held_job and not (route == "api" and missing) and (took := offload_take(project, root, held_job["id"])):  # held work first
@@ -3481,7 +3534,7 @@ def offload_tick(project, repo, root, jobs, now=None):
             cap = cloud_runner.session_cap(spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else "",
                                            credits["api"]["left"], held)
             cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug, token=env["GH_TOKEN"],
-                                   cap_usd=cap)
+                                   cap_usd=cap, vault_ids=[env["MANAGED_VAULT_ID"]] if env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:
             raise RuntimeError("no Cloud environment line in project.md")
@@ -3863,9 +3916,14 @@ def shop_tick(project, repo, root) -> bool:
     if not pool and not new:
         return False
     if not all(map(is_child, pool)):  # a launch overlapping a running or cloud job waits; cmd_ready checks a child
-        busy = busy_files(project, root, jobs)
-        kept = [j for j in pool if is_child(j) or clear_of_busy(board.child_files(jobs_dir, j["id"]), busy)]
-        passed_over(root, [j for j in pool if j not in kept], ["shop_busy_files"])  # job 1593: held on a running job's files
+        busy = busy_jobs(project, root, jobs)
+        kept = []
+        for j in pool:
+            blocker = None if is_child(j) else busy_blocker(board.child_files(jobs_dir, j["id"]), busy)
+            if blocker is None:
+                kept.append(j)
+            else:  # job 1593: held on a running job's files; job 1958: the gate names that job
+                passed_over(root, [j], [f"shop_busy_files:{blocker}"])
         pool = kept
         if not pool:
             return False
@@ -4324,6 +4382,38 @@ def claim_off_gate(cause) -> str:
     return f"claim_off:{cause}" if cause else "claim_off"
 
 
+def claim_off_overheld(root, parent_id) -> bool:
+    """True when a ready waiting child of `parent_id` has been held over WAIT_CLAIM_SECS by its fresh claim_off and
+    claim_off:<id> heads in current-gates.json: other projects' launches took turns keeping claims off (job 1961).
+    Job 1974: the hold is the wall-clock seconds since the earliest fresh span start, as in board.shop_excluded, because
+    summed "held" undercounts spans that interleave with other heads; with no span start it falls back to the sum."""
+    now = time.time()
+    for job_id in ready_waiting(root, parent_id):
+        try:
+            seen = json.loads((Path(root) / "jobs" / str(job_id) / board.CURRENT_GATES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(seen, dict):
+            continue
+        total = 0
+        starts = []
+        for head, rec in seen.items():
+            if head != "claim_off" and not head.startswith("claim_off:") or not isinstance(rec, dict):
+                continue
+            at, held = rec.get("at"), rec.get("held")
+            if type(at) in (int, float) and now - at <= GATE_FRESH_SECS and type(held) in (int, float) and held > 0:
+                total += held
+                spans = rec.get("spans")
+                if isinstance(spans, list):
+                    starts += [sp[0] for sp in spans if isinstance(sp, list) and len(sp) == 2
+                               and all(type(v) in (int, float) for v in sp) and sp[0] > 0]
+        if starts:
+            total = now - min(starts)
+        if total > WAIT_CLAIM_SECS:
+            return True
+    return False
+
+
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """A Run-all/BigBoy run only moves when a child's session runs its chaining step. For each running runall/bigboy
     parent: respawn its orphaned children (respawn_orphans) unless a chaining session holds the lock. Then, with no
@@ -4335,7 +4425,10 @@ def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     tick resumed or Played a job) skips both start_ready calls; everything else still runs. First, on every tick, a
     runall or bigboy parent whose reason starts with board.MACHINE_WAIT notes held_gate(reason less that prefix) on its ready waiting
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
+    A claim=False tick counts as claim=True for a runall parent once one of its ready waiting children has been held over
+    WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638)."""
+    claim_all = claim
     alive = alive or once(lambda: board.session_alive_fn())
     by_id = {j["id"]: j for j in jobs}
     for p in jobs:
@@ -4343,6 +4436,7 @@ def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
                 or p.get("paused"):
             continue
         kids = [by_id[k] for k in p["children"] if k in by_id]
+        claim = claim_all or (p["lane"] == "runall" and claim_off_overheld(root, p["id"]))  # job 1961
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
         if machine_wait:  # the stored reason only changes when start_ready runs (never on a claim=False tick), so re-check the gate (job 1685)
@@ -4873,6 +4967,171 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
     board.log_process("Prod error sweep", "error" if rows is None else "pass", repo=str(repo), signatures=len(groups),
                       added=added)
 
+
+
+REPLY_EVERY = 1800  # job 1922: seconds between one project's reply_tick Gmail checks, a failed one included
+REPLY_AT: dict[str, float] = {}  # project -> when reply_tick last checked its mail; memory only, a restart checks at once
+REPLY_KEYS = ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+
+
+def reply_fetch(url, data=None, token=None) -> dict:
+    """GET url (POST the form `data` when given) with `token` as its Bearer token; the JSON object it answers. Raises
+    on a network or HTTP error, a 30 s timeout or a non-object answer (reply_tick's default fetch)."""
+    req = urllib.request.Request(url, data=data.encode() if data is not None else None,
+                                 headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        out = json.loads(r.read().decode())
+    if not isinstance(out, dict):
+        raise ValueError("answer is not a JSON object")
+    return out
+
+
+def env_keys(path, keys) -> dict:
+    """The values of `keys` set in the dotenv file at path (`KEY=value`, `export KEY=value`, quotes stripped); a key
+    unset or empty is left out. Raises OSError when the file cannot be read. Values are never printed."""
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if m and m.group(1) in keys:
+            v = m.group(2)
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            if v:
+                out[m.group(1)] = v
+    return out
+
+
+def _reply_why(e) -> str:
+    """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
+    a URL or body holding a token)."""
+    code = getattr(e, "code", None)
+    return f"{type(e).__name__}" + (f" {code}" if isinstance(code, int) else "")
+
+
+def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
+    """Job 1922: for each open manual check with a dated {reply: <domain> <YYYY-MM-DD>} marker (board.reply_marker),
+    ask Gmail for mail from that domain after that UTC day, Trash and Spam included, using repo/.env.local's
+    GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN (refresh token -> access token first). At most once per
+    REPLY_EVERY per project, counted from every attempt. On a hit: the item's text (marker removed) goes first in
+    backlog.md (cmd_backlog_add top=True, unless_open), the check is ticked [x] (re-found by its text under the board
+    lock), and {item, domain, subject, from, at} is appended to root/reply-hits.json (board_with_activity's
+    replyAlerts). No .env.local, a missing key, or a failed token or Gmail call prints one `watchdog: reply: <project>:
+    <reason>` stderr line without any value and changes nothing; the next try is REPLY_EVERY later. An undated marker
+    (hand-written; manual-add stamps one) is skipped. `fetch(url, data=None, token=None) -> dict` is the HTTP seam
+    (reply_fetch). True when it checked mail."""
+    now = time.time() if now is None else now
+    fetch = fetch or reply_fetch
+    root = Path(root)
+    watch = [i for i in board.manual_items(root) if not i["done"] and (i.get("reply") or {}).get("since")]
+    if not watch or now - REPLY_AT.get(project, float("-inf")) < REPLY_EVERY:
+        return False
+    REPLY_AT[project] = now
+
+    def fail(reason):
+        print(f"watchdog: reply: {project}: {reason}", file=sys.stderr, flush=True)
+        return True
+    try:
+        env = env_keys(Path(repo) / ".env.local", REPLY_KEYS)
+    except OSError as e:
+        return fail(f"no readable .env.local ({type(e).__name__})")
+    if missing := [k for k in REPLY_KEYS if k not in env]:
+        return fail(f"{', '.join(missing)} missing from .env.local")
+    try:
+        token = fetch(GMAIL_TOKEN_URL, data=urlencode({
+            "client_id": env["GMAIL_CLIENT_ID"], "client_secret": env["GMAIL_CLIENT_SECRET"],
+            "refresh_token": env["GMAIL_REFRESH_TOKEN"], "grant_type": "refresh_token"})).get("access_token")
+    except Exception as e:
+        return fail(f"token refresh failed ({_reply_why(e)})")
+    if not isinstance(token, str) or not token:
+        return fail("token refresh gave no access token")
+    for item in watch:
+        domain, since = item["reply"]["domain"], item["reply"]["since"]
+        after = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        try:
+            found = fetch(f"{GMAIL_API}?" + urlencode({"q": f"from:{domain} after:{after}", "includeSpamTrash": "true",
+                                                        "maxResults": 1}), token=token).get("messages") or []
+            msg = fetch(f"{GMAIL_API}/{quote(str(found[0].get('id') or ''), safe='')}?" + urlencode(
+                [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]),
+                token=token) if found and isinstance(found[0], dict) else None
+        except Exception as e:
+            return fail(f"gmail search failed ({_reply_why(e)})")
+        if not msg:
+            continue
+        heads = {str(h.get("name")).lower(): str(h.get("value") or "") for h in (msg.get("payload") or {}).get("headers") or []
+                 if isinstance(h, dict)}
+        try:
+            at = datetime.fromtimestamp(int(msg.get("internalDate")) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError):
+            at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not any(not i["done"] and i["text"] == item["text"] for i in board.read_manual(root)[1]):
+            continue  # job 1936: ticked (dashboard) or removed during the Gmail calls: no redundant backlog line, no hit
+        text = board.reply_strip(item["text"])
+        board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
+        with board.locked_board(root):  # re-found by its text: an index read before the lock may have moved
+            lines, live = board.read_manual(root)
+            if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
+                board._manual_tick(root, lines, cur)
+        path = root / "reply-hits.json"
+        try:
+            hits = json.loads(path.read_text())
+            hits = hits if isinstance(hits, list) else []
+        except (OSError, ValueError):
+            hits = []
+        hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
+                     "from": " ".join(heads.get("from", "").split())[:300], "at": at})
+        tmp = root / "reply-hits.json.tmp"
+        tmp.write_text(json.dumps(hits, indent=1) + "\n")
+        os.replace(tmp, path)
+        board.log_process("Vendor replies", "hit", repo=str(repo), domain=domain)
+    return True
+
+
+def reply_alerts(root) -> list[str]:
+    """`<domain> replied: <subject> (<item>)` for each root/reply-hits.json entry whose item is still an open backlog
+    line (claimed or done drops it); [] with no or a bad file (job 1922)."""
+    try:
+        hits = json.loads((Path(root) / "reply-hits.json").read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(hits, list):
+        return []
+    open_texts = {i["text"] for i in board.read_backlog(root)[1] if not i["done"]}
+    return [f"{h.get('domain')} replied: {h.get('subject')} ({h.get('item')})" for h in hits
+            if isinstance(h, dict) and h.get("item") in open_texts]
+
+
+REPLY_TICK_LOCK = threading.Lock()  # held while reply_tick_bg's thread runs its passes; one at a time, every project
+REPLY_TICK_THREADS: list[threading.Thread] = []  # reply_tick_bg's threads still alive at the last start (tests join them)
+
+
+def reply_tick_bg(replies) -> bool:
+    """Run reply_tick(project, repo, root) for each tuple of `replies`, in turn, on one daemon thread, so a slow Gmail
+    call never holds the watchdog thread, as shop_tick_bg does. One thread at a time (REPLY_TICK_LOCK, non-blocking):
+    while the last one runs this returns False and starts nothing. A pass that fails prints
+    `watchdog: <project>: reply: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not replies or not REPLY_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = reply_tick
+
+    def run():
+        try:
+            for project, repo, root in replies:
+                try:
+                    tick(project, repo, root)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: reply: {e}", file=sys.stderr, flush=True)
+        finally:
+            REPLY_TICK_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="reply-tick", daemon=True)
+        t.start()
+    except BaseException:
+        REPLY_TICK_LOCK.release()
+        raise
+    REPLY_TICK_THREADS[:] = [x for x in REPLY_TICK_THREADS if x.is_alive()] + [t]
+    return True
 
 ACTIONS_ALERT_EVERY = 600  # seconds between one repo's actions_alert gh checks (run by the watchdog only)
 ACTIONS_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, alert or None)
@@ -6122,6 +6381,36 @@ def pulse_loop():
         time.sleep(60)
 
 
+def api_merge_tick(project, root):
+    """Job 1957: a needs-human job whose reason is exactly board.API_READY, with a `pr` and no live session
+    (board.session_alive_fn), gets one `approve --model sonnet` through board.spawn, so Cloud-home's refused spawn never
+    leaves a ready API job waiting. At most once per job: `apiMergeTried` is stamped under the board lock (re-checked
+    there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor."""
+    root = Path(root)
+    try:
+        jobs = board.read_board(root)["jobs"]
+    except (SystemExit, OSError):
+        return
+    cand = [j for j in jobs if j.get("stage") == "needs-human" and j.get("reason") == board.API_READY
+            and j.get("pr") and not j.get("apiMergeTried") and not j.get("paused")]
+    if not cand:
+        return
+    alive = board.session_alive_fn()
+    for job in cand:
+        if alive(job):
+            continue
+        with board.locked_board(root) as b:  # re-read under the lock: another tick may have stamped it
+            live = next((j for j in b["jobs"] if j.get("id") == job["id"]), None)
+            if not live or live.get("stage") != "needs-human" or live.get("reason") != board.API_READY \
+                    or not live.get("pr") or live.get("apiMergeTried") or live.get("paused"):
+                continue
+            live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            board.spawn(root, job["id"], "approve", model="sonnet")
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)
+
+
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
@@ -6146,6 +6435,8 @@ def watchdog_tick():
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
     after this tick read its board, so the tick first clears SHOP_SENT, and the job each pass takes from then on is
     left to the shop (shop_may_send).
+    Then reply_tick_bg starts one thread that runs each project's reply_tick (Gmail replies to {reply: …} manual
+    checks, at most once per REPLY_EVERY per project; job 1922).
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
     Then idle_cleanup stops leaked dev servers of idle projects and quits Docker Desktop once its projects idle 10 min.
     Then stop_leftovers stops claude sessions still running a test, server or build after their job family finished.
@@ -6294,6 +6585,7 @@ def watchdog_tick():
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
+    replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -6313,12 +6605,17 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
             cloud_tick(project, root, jobs)
+            try:  # its own guard: a merge-spawn failure must not skip the offload or shop ticks
+                api_merge_tick(project, root)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: api merge: {e}", file=sys.stderr, flush=True)
             offloads.append((project, repo, root, jobs))  # job 1889: offload_tick runs on offload_tick_bg's thread
             try:  # its own guard: a project note failure must not skip shop_tick
                 project_notes_tick(project, root, jobs)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
             shops.append((project, repo, root))  # job 1794: shop_tick(project, repo, root) runs on shop_tick_bg's thread
+            replies.append((project, repo, root))  # job 1922: reply_tick runs on reply_tick_bg's thread
             prune_worktrees(repo, jobs, project, alive)
             try:  # its own guard: a vercel failure must not skip actions_alert or the next project
                 prod_errors_tick(project, repo, root)
@@ -6344,6 +6641,10 @@ def watchdog_tick():
         offload_tick_bg(offloads)  # job 1889: every project's offload_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: offload: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: reply: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
@@ -6520,7 +6821,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     guard.
     started: spawn's PULSE_STARTS since the last tick (copied and cleared in one step under PULSE_STARTS_LOCK; [] when
     serve.py started nothing). A project whose board.json is unreadable is left out. Unknown readings are null. When the first line is
-    older than board.PULSE_KEEP_SECS plus a day (or unreadable), the file is first rewritten (tmp + os.replace)
+    older than board.PULSE_KEEP_SECS plus a day (or unreadable), board._append_log first rewrites the file
     to the last PULSE_KEEP_SECS. The watchdog is the one writer, so no lock. Under unittest the real default
     ~/.claude/trevskills-scrum/pulse.log is never written (a silent return)."""
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
@@ -6593,23 +6894,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             "gates": gates, "guard": guard}
     with PULSE_STARTS_LOCK:
         line["started"], PULSE_STARTS[:] = list(PULSE_STARTS), []
-    path = board.pulse_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            first = json.loads(f.readline() or "{}")
-    except OSError:
-        first = {}  # no file yet: nothing to rotate
-    except ValueError:
-        first = {"t": None}  # a malformed first line never ages out by itself: rotate it away
-    if first and not (isinstance(first, dict) and board.is_num(first.get("t"))
-                      and first["t"] >= now - board.PULSE_KEEP_SECS - 86400):
-        keep = [l for l in board._json_lines(path) if board.is_num(l.get("t")) and l["t"] >= now - board.PULSE_KEEP_SECS]
-        tmp = path.with_name("pulse.log.tmp")
-        tmp.write_text("".join(json.dumps(l) + "\n" for l in keep))
-        os.replace(tmp, path)
-    with open(path, "a") as f:
-        f.write(json.dumps(line) + "\n")
+    board._append_log(board.pulse_path(), line, "watchdog: pulse")
 
 
 STUCK_ALERT_PULSES = 2  # stuck_alert: held pulses in a row with 0 sessions before it texts (about 5 minutes)
@@ -9147,6 +9432,47 @@ def hog_alert(today: str | None = None) -> str | None:
     return f"{top['name']} is using {top['pct']}% of one core while {', '.join(held[:3])}{more} wait for the CPU. Quit it."
 
 
+MEM_CAUGHT: set[tuple[str, str]] = set()  # (holder name, local date) pairs mem_alert already logged: one mem-hog catch per holder per day
+MEM_ALERT_GB = 3.0  # mem_alert's floor: the largest non-scrum memory holder must hold this much
+
+
+def mem_alert(today: str | None = None) -> str | None:
+    """hog_alert's memory twin: while a job on any board is held on swap, vm_pressure or ram_room (gate_held) and the
+    largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
+    program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
+    else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids); never
+    signalled. It reads the cached list only, so a poll never runs top."""
+    holders = []
+    for h in memory_holders_cached():
+        if h.get("name") == "scrum sessions":
+            continue
+        name, gb = h["name"], h["gb"]
+        found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
+        if name == "other" and found:
+            name, gb = found.group(1), float(found.group(2))
+        holders.append((gb, name))
+    if not holders:
+        return None
+    gb, name = max(holders)
+    if gb < MEM_ALERT_GB:
+        return None
+    held = []
+    for repo in board.projects().values():
+        root = repo / "scrum"
+        try:
+            held += [j["id"] for j in cached_board(root).get("jobs", []) if gate_held(root, j, {"swap", "vm_pressure", "ram_room"})]
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not held:
+        return None
+    today = today or time.strftime("%Y-%m-%d")
+    if (name, today) not in MEM_CAUGHT:
+        MEM_CAUGHT.add((name, today))
+        board.log_waste("mem-hog", project=None, jobs=held, pids=[], cpu_min=0, name=name, gb=gb, caught=True)
+    more = f" and {len(held) - 3} more" if len(held) > 3 else ""
+    return f"{name} holds {gb:.1f} GB while {', '.join(held[:3])}{more} wait for memory. Quit it."
+
+
 JOB_COST_TTL = 300  # seconds one board.transcript_tokens read serves every project's job costs
 JOB_COST_CACHE = {}  # "at" -> time.monotonic() of the read; "costs" -> {project: {job: (tokens, usd)}}; "last" -> {(project, job): ts of its newest transcript row}
 JOB_COST_LOCK = threading.Lock()  # guards JOB_COST_CACHE and JOB_COST_BUSY only, never held across the read
@@ -9304,7 +9630,7 @@ def board_with_activity(root, project):
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
     (job_costs). A needs-human job in lane `edit` with files in its preview.md gets `preview` (edit_preview). The board gets a top-level `checkoutAlert` (checkout_alert: the live checkout
-    cannot go live, or None), `hogAlert` (hog_alert, or None), `digestAlerts` (digest_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
+    cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
@@ -9369,8 +9695,10 @@ def board_with_activity(root, project):
         if job.get("liveCheck") and (info := live_check_info(root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = checkout_alert(root.parent, data.get("jobs", []))
+    data["memAlert"] = mem_alert()  # memory twin of hogAlert, machine-wide too
     data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
     data["digestAlerts"] = digest_alerts(project, root)  # job 1733: digest_ended's error.md lines, from the files
+    data["replyAlerts"] = reply_alerts(root)  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
     rec = e2e_full_record(root)  # the dashboard's "E2E main" header line
     data["e2eFull"] = {k: rec.get(k) for k in ("at", "head", "result", "failed")} if rec else None

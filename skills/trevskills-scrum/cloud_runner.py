@@ -35,12 +35,15 @@ CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
 CLOUD_START_TIMEOUT = 300  # seconds `claude --cloud` may take to print its session URL
 PROVE_WAIT = 600  # seconds prove waits for its session to end
 PROVE_POLL = 5
+SETTLE_POLLS = 6  # most reads settled_session makes of an ended session while its cost is still rising
+SETTLE_GAP_S = 5  # seconds between those reads
 PROVE_PROMPT = "Reply with one word: ok"
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
 MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
 WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
 ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
-                 "raw.githubusercontent.com")
+                 "raw.githubusercontent.com", "api.typesafe.ai")  # api.typesafe.ai: the container's Jev questions (job 1946)
+JEV_SECRET = "TYPESAFE_API_KEY"  # a cloud-runner.env name (optional) and the vault credential's env var in the container
 TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
           "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
 # The coordinator picks whom to spawn from each roster entry's name and description (managed-agents-multiagent.md).
@@ -157,6 +160,15 @@ def environment_body() -> dict:
     return {"name": "scrum-cloud-runner",
             "config": {"type": "cloud", "networking": {"type": "limited", "allow_package_managers": True,
                                                        "allowed_hosts": list(ALLOWED_HOSTS)}}}
+
+
+def jev_credential_body(value: str) -> dict:
+    """POST /v1/vaults/<id>/credentials body: the Jev key as an environment_variable credential. The container sees a
+    placeholder in $TYPESAFE_API_KEY; the key replaces it at egress, in request headers to api.typesafe.ai only."""
+    return {"display_name": "TypeSafe Jev key",
+            "auth": {"type": "environment_variable", "secret_name": JEV_SECRET, "secret_value": value,
+                     "networking": {"type": "limited", "allowed_hosts": ["api.typesafe.ai"]},
+                     "injection_location": {"header": True}}}
 
 
 def redact(text: str, env: dict) -> str:
@@ -303,6 +315,24 @@ def write_feature(root, job_id: str, feature: str) -> str:
     return text
 
 
+def settled_session(read, sleep=time.sleep, polls=SETTLE_POLLS, gap=SETTLE_GAP_S) -> dict:
+    """read() -> the session info dict. A read that is not ended returns at once. An ended read is re-read (sleep(gap)
+    between reads, `polls` reads in all) until two consecutive reads have equal cost_usd, since the session.usage event
+    lands after the idle status; returns the last read with ended True. A read error propagates."""
+    info = read()
+    if not (isinstance(info, dict) and info.get("ended") is True):
+        return info
+    for _ in range(max(polls, 2) - 1):
+        sleep(gap)
+        nxt = read()
+        if not isinstance(nxt, dict):
+            return info
+        info, prev = {**nxt, "ended": True}, info
+        if prev.get("cost_usd") == info.get("cost_usd"):
+            break
+    return info
+
+
 class HttpClient:
     """The Managed Agents API over urllib (shapes from the claude-api skill's docs, unmeasured until the Human setup's
     live run). Never constructed under unittest: tests pass a fake with create_agent / create_environment(body) -> id,
@@ -347,12 +377,26 @@ class HttpClient:
         """POST /v1/environments; the new environment's id."""
         return self._create("/v1/environments", body)
 
-    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
-        """POST /v1/sessions with the repos to mount (`resources`) and a hard spend cap of budget_cents (a whole number
+    def create_vault(self, body) -> str:
+        """POST /v1/vaults; the new vault's id."""
+        return self._create("/v1/vaults", body)
+
+    def create_credential(self, vault_id, body) -> str:
+        """POST /v1/vaults/<id>/credentials; the new credential's id."""
+        return self._create(f"/v1/vaults/{urllib.parse.quote(vault_id, safe='')}/credentials", body)
+
+    def update_environment(self, environment_id, body) -> None:
+        """POST /v1/environments/<id>: new containers only; running sessions keep their config."""
+        self._call("POST", f"/v1/environments/{urllib.parse.quote(environment_id, safe='')}", body)
+
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None, vault_ids=()):
+        """POST /v1/sessions with the repos to mount (`resources`), the vaults to attach (`vault_ids`) and a hard spend cap of budget_cents (a whole number
         of cents above 0, sent as the integer string the API takes), then the prompt as the first user.message."""
         body = {"agent": self.agent, "environment_id": self.environment}
         if resources:
             body["resources"] = list(resources)
+        if vault_ids:
+            body["vault_ids"] = list(vault_ids)
         if budget_cents is not None:
             if type(budget_cents) is not int or budget_cents < 1:
                 raise RuntimeError("a session budget is a whole number of cents above 0")
@@ -368,6 +412,10 @@ class HttpClient:
         return {"id": sid, "url": self.CONSOLE + sid}
 
     def session(self, session_id):
+        """settled_session over _session: ended is True only once cost_usd stopped changing (or the bound ran out)."""
+        return settled_session(lambda: self._session(session_id), sleep=lambda gap: time.sleep(gap))
+
+    def _session(self, session_id):
         """{"ended", "model", "usage", "runtime_s", "cost_usd"}: cost_usd is the session's usage.list_cost (cents as
         an integer string, USD) in dollars, else None."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
@@ -393,11 +441,13 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
         job.pop("outcome", None)
 
 
-def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float) -> str:
+def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float,
+              vault_ids=()) -> str:
     """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
     budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
     apiSession=<id> and apiCap=<the cap in dollars>. token (GH_TOKEN) goes only into the resources' authorization_token,
-    never the prompt, feature.md or the board. The mark is written as soon as the session exists, before the prompt is
+    never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
+    client.start only when non-empty. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
     Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
     client fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
@@ -418,8 +468,9 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
             marked.append(url)
         return url
 
+    extra = {"vault_ids": list(vault_ids)} if vault_ids else {}
     return mark(client.start(api_prompt(job_id, text, tooling, project), on_session=mark, resources=resources,
-                             budget_cents=cents))
+                             budget_cents=cents, **extra))
 
 
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
@@ -571,6 +622,36 @@ def setup(client=None) -> int:
     return 0
 
 
+def setup_jev(client=None) -> int:
+    """`jev`: give API sessions a working Jev (job 1946). Needs ANTHROPIC_API_KEY, MANAGED_ENVIRONMENT_ID and
+    TYPESAFE_API_KEY in cloud-runner.env (exit 1 naming the missing names). Updates the live environment to
+    environment_body()'s config (api.typesafe.ai reachable), then creates the vault (MANAGED_VAULT_ID, written at once;
+    a stored one is reused) and the TYPESAFE_API_KEY credential in it. Prints names only, never a value. Run it once:
+    a second run adds the credential again, which the API refuses as a duplicate."""
+    env, _ = read_env()
+    need = [k for k in ("ANTHROPIC_API_KEY", "MANAGED_ENVIRONMENT_ID", JEV_SECRET) if not env.get(k)]
+    if need:
+        print(f"{env_path()} lacks: {', '.join(need)}", file=sys.stderr)
+        return 1
+    made = {}
+    try:
+        client = client or HttpClient(env)
+        client.update_environment(env["MANAGED_ENVIRONMENT_ID"], {"config": environment_body()["config"]})
+        print("updated the environment's allowed hosts")
+        vault = env.get("MANAGED_VAULT_ID")
+        if not vault:
+            vault = client.create_vault({"display_name": "scrum-cloud-runner"})
+            write_env({"MANAGED_VAULT_ID": vault}, env_path())
+            made["MANAGED_VAULT_ID"] = vault
+            print("wrote MANAGED_VAULT_ID")
+        client.create_credential(vault, jev_credential_body(env[JEV_SECRET]))
+        print(f"added the {JEV_SECRET} credential")
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
+        print(f"jev setup failed: {redact(str(e), {**env, **made})}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None, client=None) -> int:
     """`setup`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
     session with PROVE_PROMPT under a PROVE_CAP_CENTS budget, wait up to PROVE_WAIT s for it to end, and print the
@@ -578,8 +659,10 @@ def main(argv=None, client=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["setup"]:
         return setup(client)
+    if argv == ["jev"]:
+        return setup_jev(client)
     if argv != ["prove"]:
-        print("usage: cloud_runner.py setup|prove", file=sys.stderr)
+        print("usage: cloud_runner.py setup|jev|prove", file=sys.stderr)
         return 2
     env, missing = read_env()
     missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1

@@ -37,9 +37,10 @@ class FakeClient:
         self.envs.append(env)
         return self
 
-    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None, vault_ids=None):
         self.prompts.append(prompt)
-        self.starts.append({"resources": resources, "budget_cents": budget_cents})
+        self.starts.append({"resources": resources, "budget_cents": budget_cents,
+                            **({"vault_ids": list(vault_ids)} if vault_ids else {})})
         if self.fail:
             raise self.fail
         info = {"id": f"sesn_{len(self.prompts)}", "url": URL}
@@ -156,6 +157,15 @@ class OffloadTriggerTest(OffloadBase):
             self.tick("swap")
             self.assert_offloaded("swap")
 
+    def test_vault_attaches_only_when_set(self):  # job 1946
+        self.project("a")
+        self.tick("a")
+        self.assertNotIn("vault_ids", self.client.starts[-1])
+        self.envfile.write_text(ENV_TEXT + "MANAGED_VAULT_ID=vlt_9\n")
+        self.project("b")
+        self.tick("b")
+        self.assertEqual(self.client.starts[-1]["vault_ids"], ["vlt_9"])
+
     def test_machine_room_offloads_too(self):  # job 1917 flipped test_machine_room_does_not_offload: a worker now
         self.project()
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
@@ -228,6 +238,63 @@ class OffloadClaimTest(OffloadBase):
         job = self.assert_offloaded()
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] Runs on: main. Fix the printer\n- [ ] Apply digests/012/proposals.json p1\n", self.backlog())
+
+    def lilguy_items(self, *items, name="mm", likely="src/f.py"):
+        """project() with each item's spec written under its text without the `[n] ` points marker."""
+        root = self.project(name, items=items)
+        for text in items:
+            self.board.spec_path(root, self.board.read_backlog(root)[1][items.index(text)]["text"]).write_text(
+                f"# Spec\n\n## Likely files\n- `{likely}`\n")
+        return root
+
+    def assert_home(self, cases):
+        """Each (item, likely file, offloaded?) in its own project: offloaded items are claimed, the rest stay open."""
+        for n, (item, likely, offloaded) in enumerate(cases):
+            with self.subTest(item=item, likely=likely):
+                self.lilguy_items(item, name=f"h{n}", likely=likely)
+                self.tick(f"h{n}")
+                if offloaded:
+                    self.assert_offloaded(f"h{n}")
+                else:
+                    self.assertEqual(self.jobs(f"h{n}"), [])  # client.prompts holds earlier subTests' offloads
+                    self.assertIn(f"- [ ] {item}\n", self.backlog(f"h{n}"))
+                del self.projects[f"h{n}"]  # off the registry, so its cloud job leaves the cap
+
+    def test_skip_takes_items_naming_claude_path(self):  # job 1971: _lilguy_verdict refuses a repo .claude/ path
+        self.assert_home((("[1] Fix .claude/skills/x/SKILL.md", "src/f.py", True),
+                          ("[2] Fix the doohickey", ".claude/agents/a.md", True),
+                          ("[1] Fix ~/.claude/scrum-map.md wording", "src/f.py", False),
+                          ("[1] Fix $HOME/.claude/scrum-map.md wording", "src/f.py", False),
+                          ("[1] Fix .claude/agents/a.md. Lane: lilguy.", "src/f.py", True)))
+
+    def test_skip_honours_lane_pin(self):  # job 1971: a feature.md Lane: pin decides before points and estimate
+        self.assert_home((("[1] Fix the gadget. Lane: fast.", "src/f.py", True),
+                          ("[2] Fix the sprocket. Lane: bigboy.", "src/f.py", True),
+                          ("[3] Fix the widget. Lane: lilguy.", "src/f.py", False),
+                          ("Fix the gizmo. Lane: lilguy.", "src/f.py", False),
+                          ("[1] Fix the gadget, quoting `Lane: fast`", "src/f.py", False),
+                          ("[1] Fix the gadget. Lane: lilguy or fast", "src/f.py", False)))
+
+    def test_skip_leaves_lilguy_items_home(self):
+        self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Fix the gadget\n- [ ] [2] Fix the gizmo\n", self.backlog())
+
+    def test_skip_takes_pointed_items_with_hard_stop_word(self):
+        self.lilguy_items("[1] Fix the checkout total")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the checkout total")
+
+    def test_skip_takes_items_over_lilguy_estimate(self):
+        names = " ".join(f"src/m{i}.py" for i in range(11))
+        root = self.lilguy_items(f"[2] Fix {names}")
+        for i in range(11):
+            (root.parent / "src").mkdir(exist_ok=True)
+            (root.parent / "src" / f"m{i}.py").write_text("x\n")
+        self.tick()
+        self.assertEqual(len(self.jobs()), 1)
 
 
 class OffloadSetupTest(OffloadBase):
@@ -686,6 +753,61 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.tick()
         self.assertEqual(self.stages()["1-a"], "spec")
         self.assertEqual(self.client.prompts, [])
+
+    def waiting_child(self, files="- `src/held.py`", gate="swap", parent_extra=None, **extra):
+        """A Run-all parent with one waiting child held on `gate` (no queued launch)."""
+        shutil.rmtree(self.base / "mm", True)  # a fresh project each call
+        root = self.setup_project([("1-a", gate, {})])
+        board = json.loads((root / "board.json").read_text())
+        child = dict(board["jobs"][0], stage="waiting", parent="100-p", **extra)
+        for k in ("queued_launch", "play_queued"):
+            child.pop(k)
+        parent = dict({"id": "100-p", "title": "p", "stage": "running", "lane": "runall", "reason": None,
+                       "children": ["1-a"]}, **(parent_extra or {}))
+        board["jobs"] = [parent, child]
+        (root / "board.json").write_text(json.dumps(board))
+        (root / "jobs" / "1-a" / "spec.md").write_text(f"# Spec\n\n## Likely files\n{files}\n")
+        return root
+
+    def test_held_waiting_child_goes_to_the_api_runner(self):
+        for gate in ("swap", "vm_pressure", "cpu_load", "shop_full:alpha"):
+            self.client.prompts.clear()
+            root = self.waiting_child(gate=gate)
+            self.tick()
+            kid = [j for j in self.jobs() if j["id"] == "1-a"][0]
+            self.assertEqual((kid["stage"], kid["runner"], kid["parent"]), ("cloud", "api", "100-p"), gate)
+            self.assertEqual(len(self.client.prompts), 1)
+            self.assertTrue((root / "jobs" / "1-a" / "claimed-at.txt").is_file())
+
+    def test_waiting_child_with_busy_files_or_open_parent_gate_stays_home(self):
+        root = self.waiting_child()
+        board = json.loads((root / "board.json").read_text())
+        board["jobs"].append({"id": "2-run", "stage": "cloud", "reason": None})
+        (root / "board.json").write_text(json.dumps(board))
+        (root / "jobs" / "2-run").mkdir()
+        (root / "jobs" / "2-run" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        self.tick()
+        self.assertEqual(self.client.prompts, [])
+        self.assertEqual(self.stages()["1-a"], "waiting")
+        for extra in ({"paused": True}, {"stage": "needs-human"}):  # a paused or stopped parent holds its children
+            root = self.waiting_child(parent_extra=extra)
+            self.tick()
+            self.assertEqual(self.client.prompts, [])
+            self.assertEqual(self.stages()["1-a"], "waiting")
+
+    def test_waiting_child_failed_start_goes_back_to_waiting(self):
+        self.waiting_child()
+        self.client.fail = RuntimeError("boom")
+        self.tick()
+        kid = [j for j in self.jobs() if j["id"] == "1-a"][0]
+        self.assertEqual(kid["stage"], "waiting")
+        self.assertNotIn("cloudClaim", kid)
+
+    def test_take_refuses_a_child_that_moved_on(self):
+        root = self.waiting_child(parent_extra={"paused": True})
+        self.assertIsNone(self.serve.offload_take("mm", root, "1-a"))
+        root = self.waiting_child(setup="pending")
+        self.assertIsNone(self.serve.offload_take("mm", root, "1-a"))
 
     def test_failed_start_puts_the_launch_back_held(self):
         self.setup_project([("1-a", "swap", {})], items=("Fix the widget",))

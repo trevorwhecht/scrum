@@ -1443,6 +1443,28 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
 # --- manual-checks.md: "- [ ] text" follow-ups only a human can do; Trevor ticks them on the dashboard ---
 MANUAL_HEADER = "# Manual checks"
 MANUAL_RE = re.compile(r"^- \[( |x)\] (.*?)\s*$")
+# job 1922: a manual check's trailing {reply: <sender domain> [<YYYY-MM-DD>]} marker; serve.py reply_tick watches Gmail for it
+REPLY_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+REPLY_RE = re.compile(r"\s*\{reply:\s*(" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
+
+
+def reply_marker(text):
+    """(domain, date) of text's trailing {reply: <domain>} or {reply: <domain> <YYYY-MM-DD>} marker (date None when it
+    has none; domain lower-cased), else None, also for a bad domain or a date that is no calendar day."""
+    m = REPLY_RE.search(text or "")
+    if not m:
+        return None
+    if m.group(2):
+        try:
+            datetime.strptime(m.group(2), "%Y-%m-%d")
+        except ValueError:
+            return None
+    return m.group(1).lower(), m.group(2)
+
+
+def reply_strip(text):
+    """text without its trailing {reply: …} marker (text itself when it has none)."""
+    return REPLY_RE.sub("", text) if reply_marker(text) else text
 
 
 def read_manual(root):
@@ -1457,18 +1479,29 @@ def read_manual(root):
 
 
 def manual_items(root):
-    return [{k: v for k, v in item.items() if k != "line"} for item in read_manual(root)[1]]
+    """The manual checks without their line numbers; one with a {reply: …} marker also gets
+    `reply` {"domain", "since"} (since: the marker's date, or None)."""
+    out = []
+    for item in read_manual(root)[1]:
+        item = {k: v for k, v in item.items() if k != "line"}
+        if mark := reply_marker(item["text"]):
+            item["reply"] = {"domain": mark[0], "since": mark[1]}
+        out.append(item)
+    return out
 
 
 def _append_manual(root, texts):
-    """Append "- [ ] <text>" for each text that is non-empty and not already open. Caller holds the board lock.
+    """Append "- [ ] <text>" for each text that is non-empty and not already open (compared without any {reply: …}
+    marker). A {reply: <domain>} marker with no date gets today's UTC date (job 1922). Caller holds the board lock.
     Returns the texts as stored."""
     lines, items = read_manual(root)
-    open_texts, added = {i["text"] for i in items if not i["done"]}, []
+    open_texts, added = {reply_strip(i["text"]) for i in items if not i["done"]}, []
     for t in texts:
         t = clean(t, ITEM_MAX)
-        if t and t not in open_texts:
-            open_texts.add(t)
+        if (mark := reply_marker(t)) and not mark[1]:
+            t = f"{reply_strip(t)} {{reply: {mark[0]} {now()[:10]}}}"
+        if t and reply_strip(t) not in open_texts:
+            open_texts.add(reply_strip(t))
             added.append(t)
             lines.append(f"- [ ] {t}")
     if added:
@@ -1482,14 +1515,19 @@ def cmd_manual_add(root, items):
         return _append_manual(root, items)
 
 
+def _manual_tick(root, lines, item):
+    """Write manual-checks.md with read_manual's `item` marked [x] in its `lines`. Caller holds the board lock."""
+    lines[item["line"]] = f"- [x] {item['text']}"
+    (Path(root) / "manual-checks.md").write_text("\n".join(lines) + "\n")
+
+
 def manual_tick(root, index):
     """Mark one manual check [x] under the board lock. Returns the new item list."""
     with locked_board(root):
         lines, items = read_manual(root)
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(items):
             raise SystemExit(f"no manual check {index!r}")
-        lines[items[index]["line"]] = f"- [x] {items[index]['text']}"
-        (Path(root) / "manual-checks.md").write_text("\n".join(lines) + "\n")
+        _manual_tick(root, lines, items[index])
     return manual_items(root)
 
 
@@ -1589,6 +1627,25 @@ def default_head(repo):
     raise ValueError(f"no default branch in {repo}")
 
 
+def commit_files(repo, sha):
+    """The set of paths commit sha changes in repo (`git show --name-only`); empty when git cannot read it."""
+    try:
+        out = _git(repo, "show", "--name-only", "--format=", sha, "--").decode(errors="replace")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return set()
+    return {f for f in out.splitlines() if f}
+
+
+def commit_precedes(repo, older, newer):
+    """True when commit `older` is an ancestor of `newer` in repo (so cherry-picking it first keeps history's order);
+    False when it is not, or when git cannot tell."""
+    try:
+        _git(repo, "merge-base", "--is-ancestor", older, newer)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
     without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
@@ -1600,7 +1657,9 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     backlog line holds that sha as a whole word or the target commit check above names it. Only backlog lines holding
     `Port <repo name>` count, so two source projects can share one target backlog. dry_run writes nothing; estimate spawns backlog-add's
     estimate for each item filed. Local git and files only, no gh. Returns the item texts filed (dry_run: those it
-    would file), without PORT_NEEDS' {needs} marker."""
+    would file), without any {needs} marker. A filed item's {needs} lists PORT_NEEDS' id and the id of every earlier port
+    item (filed in this sweep, or open or in flight in the target backlog, its commit sha in its text) whose commit
+    is an ancestor of its own and shares a changed file with it, so the later cherry-pick waits for the earlier merge."""
     repo = Path(repo)
     try:
         text = (repo / "scrum" / "project.md").read_text(encoding="utf-8", errors="replace")
@@ -1649,9 +1708,30 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
         todo = [(sha, item) for sha, item in todo if sha[:9] not in named]
     if dry_run:
         return head, [item for _, item in todo]
-    needs = f" {{needs #{PORT_NEEDS[target.name]}}}" if target.name in PORT_NEEDS else ""
-    # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
-    filed = [item for _, item in todo if cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)]
+    base_needs = [PORT_NEEDS[target.name]] if target.name in PORT_NEEDS else []
+    try:
+        stage = {j.get("id"): j.get("stage") for j in read_board(target / "scrum").get("jobs") or []}
+    except (OSError, ValueError, AttributeError, SystemExit):
+        stage = {}
+    earlier = []  # (id, files) of port items still open or in flight in the target
+    for i in read_backlog(target / "scrum")[1]:
+        if f"Port {repo.name}" in i["text"] and i["id"] and (not i["done"] or (i["job"] in stage and stage[i["job"]] not in ("done", "aborted"))):
+            if m := re.search(r"\b[0-9a-f]{40}\b", i["text"]):
+                earlier.append((i["id"], commit_files(repo, m[0]), m[0]))
+    filed = []
+    for sha, item in todo:
+        files = commit_files(repo, sha)
+        shared = [n for n, f, old in earlier if f & files and n not in base_needs and commit_precedes(repo, old, sha)]
+        needs = f" {{needs {' '.join('#' + n for n in [*base_needs, *shared])}}}" if base_needs or shared else ""
+        # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
+        added = cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)
+        if added:
+            filed.append(item)
+        # the item's id, whether this sweep filed it or a concurrent one won the add: a later overlapping item still needs it
+        new_id = next((i["id"] for i in read_backlog(target / "scrum")[1]
+                       if i["id"] and not i["done"] and (i["text"] == clean(item, ITEM_MAX) if added else item in i["text"])), None)
+        if new_id:
+            earlier.append((new_id, files, sha))
     if estimate:
         spawn_estimates(target / "scrum", filed)
     return head, filed
@@ -2170,7 +2250,7 @@ PROCESSES = (
     ("Digest retry", ("digest_retry_tick",), ()),
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
-    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "shop_tick", "shop_tick_bg", "write_shop_room",
+    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime"), ()),
@@ -2180,6 +2260,7 @@ PROCESSES = (
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
     ("Backlog ranking", ("cmd_rank_backlog",), ("jev.log",)),
     ("Held items", (), ("held.md",)),
+    ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
 
@@ -2192,7 +2273,7 @@ def processes_path():
 def _append_log(path: Path, record: dict, label: str) -> None:
     """Append record as one JSON line to path (log_process, log_waste). When the first line is older than
     PULSE_KEEP_SECS plus a day (or unreadable, or has no numeric t), the file is first rewritten (<name>.tmp +
-    os.replace) to the last PULSE_KEEP_SECS, like serve.pulse_tick does pulse.log; no lock, so a line appended during a
+    os.replace) to the last PULSE_KEEP_SECS, which serve.pulse_tick uses for pulse.log; no lock, so a line appended during a
     rotation may be lost. Never raises: an OSError prints one `<label>: ` stderr line. Under unittest the real default
     ~/.claude/trevskills-scrum/<name> is never written (a silent return)."""
     if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / path.name:
@@ -2231,7 +2312,7 @@ def log_process(process: str, result: str, **fields) -> None:
     _append_log(processes_path(), {"t": int(time.time()), "process": process, "result": result, **fields}, "processes")
 
 
-WASTE_KINDS = ("two-sessions", "same-tests", "leftover", "cpu-hog", "orphan")  # log_waste: the wasted-work catches (BigBoy 1165)
+WASTE_KINDS = ("two-sessions", "same-tests", "leftover", "cpu-hog", "orphan", "mem-hog")  # log_waste: the wasted-work catches (BigBoy 1165)
 
 
 def waste_path():
@@ -3849,7 +3930,7 @@ def _merge_spans(spans):
 def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=()):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
-    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop run (board `worker`/`shop`) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
+    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
     (round 1: the build start, see _build_start) to its own last file, less the queue/machine waits in `waits` (epoch secs) and the needs-human `human` (start, end) spans, shown in Human wait.
     Each dep-waits.txt line (cmd_wait_on: `<epoch> <blocker>`) runs to the job's next run log (_run_starts), else
     spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. Each terminal-opens.txt epoch (serve.py
@@ -3879,10 +3960,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         claimed = float((folder / "claimed-at.txt").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         claimed = None
-    cloud = None
-    if job.get("worker") or job.get("shop"):  # a shop run: spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
+    cloud = shop_at = None
+    if job.get("worker") or job.get("shop") or job.get("runner") == "api":  # a shop or API run (job 1964): spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
         try:
-            cloud = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
+            cloud = shop_at = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
         except (OSError, ValueError):
             cloud = claimed or created  # jobs dispatched before shop-at.txt: the claim wrote feature.md within minutes of it
         spec_at = cloud
@@ -3941,7 +4022,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     waits = sum(len(E2E_LOCK_RE.findall(t)) for t in _round_text(folder, "check.md")) + len(queued)
     spec = spec_at - created if spec_at and created else None
     # cmd_ready's claim: a BigBoy child's dependency wait counts as Queue, not Spec; with no claim (a hand start) the first run log before spec.md stands in
-    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), None)
+    # a shop run with no claim and no local run log before shop-at.txt was held in the queue, and its spec writer ran on the worker (Cloud): shop-at.txt is the claim (job 1953)
+    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), shop_at)
     spec_from = created
     dep_pieces = []  # the dependency waits moved from Spec to Queue
     if claim and spec_at and created and created <= claim <= spec_at:
@@ -5987,7 +6069,7 @@ def shop_room(root) -> bool:
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
 SHOP_LILGUY_HELD_SECS = 7200  # seconds this Mac's gates hold a lilguy job before the shop may take it (job 1246)
-SHOP_LILGUY_MEM_HELD_SECS = 1800  # the same for a swap or vm_pressure hold (job 1518)
+SHOP_LILGUY_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
 SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_LILGUY_MEM_HELD_SECS applies to
 
 
@@ -6323,7 +6405,9 @@ def cmd_triage_apply(root, triage_id):
                     reason = clean(e["reason"])
                     lines[got[0]["line"]] = gone(got[0]["text"]) + f" <!-- manual check: {reason} -->"
                     dropped.add(got[0]["id"])
-                    manual.append(got[0]["text"])
+                    reply = e.get("reply") if isinstance(e.get("reply"), str) else ""
+                    mark = reply_marker(f"x {{reply: {reply.strip()}}}") if reply.strip() else None
+                    manual.append(got[0]["text"] + (f" {{reply: {mark[0]}}}" if mark and not mark[1] else ""))
                     report["Manual"].append(f"- {got[0]['text']} — {reason}\n")
                 else:
                     got[0].update(points=pts, why=why)
@@ -9979,6 +10063,7 @@ def queue_waiting(job: dict) -> bool:
         and str(job.get("reason") or "").startswith((E2E_QUEUE_WAIT, CHECK_QUEUE_WAIT, BUILD_QUEUE_WAIT))
 
 
+WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since play_queued) no longer holds finish_first
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
 
 
@@ -10045,7 +10130,7 @@ def finish_first(root=None, jobs=None) -> str | None:
     """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
     project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
     caller's locked copy) and every registered project's: a job held on the E2E, Check or Build queue (queue_waiting, or
-    stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454),
+    stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454; not one queued over WAIT_CLAIM_SECS, job 1939),
     else a stalled job auto_resume restarts (resume_waits) that waits
     on the machine gate: spawn's gate queued its resume (queued_launch), or resume_gate refuses it. Paused and
     needs-human jobs never hold it (job 751); Trevor's clicks (Play, Resume, Run now) never ask it. Before those checks, a
@@ -10067,7 +10152,8 @@ def finish_first(root=None, jobs=None) -> str | None:
                 queue = "E2E" if reason.startswith((E2E_QUEUE_WAIT, STALL + E2E_WAIT_REASON)) \
                     else "Build" if reason.startswith(BUILD_QUEUE_WAIT) else "Check"
                 return f"{FINISH_FIRST}: {name}/{j.get('id')} waits on the {queue} queue"
-            if hand is None and hand_queued(scrum, j):
+            if hand is None and hand_queued(scrum, j) \
+                    and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
             if resume_waits(j, by_id):
                 waiting.append((scrum, name, j))
@@ -10824,7 +10910,8 @@ def lilguy_prompt(root, job) -> str:
     merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
     headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
     boardpy = Path(__file__).resolve()
-    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
+    root = os.path.abspath(root)  # job 1944: the session runs in root.parent, so a relative --dir must not reach $F (abspath keeps symlinks)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
     return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
             f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "

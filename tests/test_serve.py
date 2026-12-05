@@ -1511,7 +1511,8 @@ class ServeTest(unittest.TestCase):
     def test_play_queue_tick_ram_hold_after_refused_spawn(self):
         first = self.queued_launch_job("Refused first", 3)
         later = self.queued_launch_job("Waits behind", 2)
-        self.assertTrue(self.tick_ram([first, later])[0])  # job 1428: spawn rules on each launch in turn
+        # job 1428: spawn rules on each launch in turn; job 1938: both waited past WAIT_CLAIM_SECS, so neither keeps claims off
+        self.assertFalse(self.tick_ram([first, later])[0])
         for job_id in (first, later):  # each refused launch marks the others it stops beside
             self.assertEqual(self.stage_of(job_id)["ram_hold"], "14 sessions running, 12% RAM free")
 
@@ -1548,7 +1549,7 @@ class ServeTest(unittest.TestCase):
 
     def test_play_queue_tick_capped_launch_does_not_set_pending(self):
         s = self.serve
-        job_id = self.queued_launch_job("Capped play", 1)
+        job_id = self.queued_launch_job("Capped play", 0.1)  # job 1938: a fresh wait, under WAIT_CLAIM_SECS
         job = self.stage_of(job_id)
         for result, want in (("capped", False), ("waits", True)):
             with self.subTest(result=result), mock.patch.object(s, "CLAIM_OFF_BY", []), \
@@ -1567,6 +1568,34 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(left.get("play_queued"))
         self.assertTrue(left.get("queued_launch"))
         self.assertEqual(s.gate_heads(self.root, left), {"heavy_cap"})
+
+    def test_play_queue_tick_long_wait_frees_claims(self):
+        """Job 1938: a queued launch waiting on spawn's gate keeps claims off for 15 minutes, then stops holding them."""
+        s = self.serve
+        for minutes, want, cause in ((5, True, True), (16, False, False)):
+            job_id = self.queued_launch_job(f"Waits {minutes}m", minutes / 60)
+            job = self.stage_of(job_id)
+            with self.subTest(minutes=minutes), mock.patch.object(s, "CLAIM_OFF_BY", []), \
+                    mock.patch.object(s, "launch_queued", return_value="waits"), \
+                    mock.patch.object(s, "solo_only", return_value=False), mock.patch.object(s.board, "hand_queued", return_value=False):
+                self.assertIs(s.play_queue_tick("repo", self.root, [job]), want)
+                self.assertEqual(s.CLAIM_OFF_BY, [job_id] if cause else [])
+
+    def test_hand_queue_tick_long_wait_frees_claims(self):
+        """Job 1938: a hand-queued start waiting on spawn's gate over 15 minutes leaves its project out of the claim-off set."""
+        s = self.serve
+        for minutes, want in ((5, {"repo"}), (16, set())):
+            job_id = self.queued_launch_job(f"Hand waits {minutes}m", minutes / 60)
+            job = self.stage_of(job_id)
+            with self.subTest(minutes=minutes), mock.patch.object(s, "CLAIM_OFF_BY", []), \
+                    mock.patch.object(s.board, "projects", return_value={"repo": self.root.parent}), \
+                    mock.patch.object(s.board, "read_board", return_value={"jobs": [job]}), \
+                    mock.patch.object(s.board, "hand_queued", return_value=True), \
+                    mock.patch.object(s.board, "machine_ok", return_value=None), \
+                    mock.patch.object(s, "solo_only", return_value=False), \
+                    mock.patch.object(s, "launch_queued", return_value="waits"):
+                self.assertEqual(s.hand_queue_tick(), want)
+                self.assertEqual(s.CLAIM_OFF_BY, [job_id] if want else [])
 
     def test_play_queue_tick_ram_hold_machine_wait(self):
         ids = []
@@ -3305,7 +3334,10 @@ class ServeTest(unittest.TestCase):
             first = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
             parses = sum(1 for c in loads.call_args_list if c.args and c.args[0] == text)
             first[live]["title"] = "mutated by a caller"
-            (self.root / "jobs" / live / "decision.md").write_text("APPROVE\n")
+            decision = self.root / "jobs" / live / "decision.md"
+            decision.write_text("APPROVE\n")
+            later = time.time() + 60  # a coarse mtime can trail the job's updatedAt, so the newest event is set, not raced
+            os.utime(decision, (later, later))
             second = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
         self.assertEqual(parses, 1, "edit_job just rewrote board.json")
         self.assertEqual(sum(1 for c in loads.call_args_list if c.args and c.args[0] == text), parses,
@@ -8435,6 +8467,8 @@ class AutoResumeTest(unittest.TestCase):
     def test_auto_resume_notes_stall_holds(self):
         """Job 927: each hold that passes a stalled job over writes one token to stall-holds.txt; a resumed job none."""
         s, b = self.serve, self.serve.board
+        self.assertIs(s.E2E_WAIT, b.E2E_WAIT_REASON)  # job 1965: one string, not a copy
+        self.assertIs(s.CHECK_WAIT, b.CHECK_WAIT_REASON)
         plain = "stalled: no board update for 30 min and no live session"
         blocker = s.Refusal("can't resume yet")
         blocker.blocker = mock.Mock(ids=["005-a", "006-b"])
@@ -10758,6 +10792,55 @@ class SweepParentsHeldTest(unittest.TestCase):
         ready.assert_called_once()
         self.assertEqual(self.gates("002-kid"), {})
 
+    def seed_held(self, heads):
+        """Write 002-kid's current-gates.json: {head: held secs}, each hit just now."""
+        now = time.time()
+        (self.root / "jobs" / "002-kid" / "current-gates.json").write_text(json.dumps(
+            {h: {"at": now, "text": h, "held": secs, "spans": []} for h, secs in heads.items()}))
+
+    def claim_off_sweep(self):
+        self.set_reason(None)
+        with mock.patch.object(self.serve, "start_ready") as ready, \
+                mock.patch.object(self.serve, "respawn_orphans", return_value=False):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=False)
+        return ready
+
+    def test_child_held_ten_minutes_by_claim_off_stays_held_job_1961(self):
+        self.seed_held({"claim_off": 600})
+        self.claim_off_sweep().assert_not_called()
+
+    def test_child_held_sixteen_minutes_over_three_causes_starts_job_1961(self):
+        self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+
+    def seed_spans(self, heads):
+        """Write 002-kid's current-gates.json: {head: (held, [[start, end], ...])}, each hit just now."""
+        now = time.time()
+        (self.root / "jobs" / "002-kid" / "current-gates.json").write_text(json.dumps(
+            {h: {"at": now, "text": h, "held": held, "spans": spans} for h, (held, spans) in heads.items()}))
+
+    def test_interleaved_claim_off_spans_count_wall_clock_job_1974(self):
+        """Heads interleaved with other heads sum to 300 s of held, but the earliest span began 2 h ago."""
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 7200, now - 7100]]),
+                         "claim_off:2001-a": (100, [[now - 3600, now - 3500]]),
+                         "claim_off:2002-b": (100, [[now - 60, now]])})
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+
+    def test_recent_interleaved_claim_off_spans_stay_held_job_1974(self):
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 300, now - 200]]), "claim_off:2001-a": (100, [[now - 100, now]])})
+        self.claim_off_sweep().assert_not_called()
+
+    def test_claim_off_wall_clock_ignores_other_heads_spans_job_1974(self):
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 60, now]]), "swap": (50, [[now - 7200, now - 7150]])})
+        self.claim_off_sweep().assert_not_called()
+
+    def test_other_gate_held_does_not_count_toward_claim_off_job_1961(self):
+        self.seed_held({"claim_off": 300, "swap": 2000})
+        self.claim_off_sweep().assert_not_called()
+
 
 class ExitedRunSweepTest(unittest.TestCase):
     """watchdog_tick's safety net for a dashboard-started `claude -p` start/resume run that exited mid-stage."""
@@ -11636,7 +11719,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
     def test_watchdog_tick_heavy_cap_only_wait_keeps_claim(self):
         """Job 1668: a heavy start held only on heavy_cap leaves the tick's claim on; a second start waiting on RAM turns it off."""
         s = self.serve
-        hand = lambda i: {"id": i, "stage": "spec", "started_by": "hand", "play_queued": "2026-11-24T22:50:00+00:00",
+        fresh = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")  # job 1938: under WAIT_CLAIM_SECS
+        hand = lambda i: {"id": i, "stage": "spec", "started_by": "hand", "play_queued": fresh,
                           "queued_launch": {"action": "start", "prompt": f"/trevskills-scrum start {i}", "stage": "spec"}}
         for results, want in ((["capped"], True), (["capped", "waits"], False)):
             with self.subTest(results=results):
@@ -11649,6 +11733,24 @@ class WatchdogIdleParentTest(unittest.TestCase):
                         mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
                     s.watchdog_tick()
                 self.assertEqual(wake.called, want)
+
+    def test_watchdog_tick_long_wait_lets_run_all_top_up(self):
+        """Job 1938: a hand start waiting on spawn's gate keeps sweep_parents' claim off for 15 minutes, then lets it run."""
+        s = self.serve
+        for minutes, want in ((5, False), (16, True)):
+            queued = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+            with self.subTest(minutes=minutes):
+                self.claimable_board({"stage": "needs-human", "reason": "x"},
+                                     {"id": "010-h", "stage": "spec", "started_by": "hand", "play_queued": queued,
+                                      "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 010-h", "stage": "spec"}})
+                with mock.patch.object(self.board, "projects", return_value={"idle": self.repo}), \
+                        mock.patch.object(self.board, "cmd_watchdog", return_value=[]), \
+                        mock.patch.object(self.board, "machine_ok", return_value=None), \
+                        mock.patch.object(s, "launch_queued", return_value="waits"), \
+                        mock.patch.object(s, "wake_waiting"), mock.patch.object(s, "sweep_parents") as sweep, \
+                        mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
+                    s.watchdog_tick()
+                self.assertIs(sweep.call_args.kwargs["claim"], want)
 
     def test_watchdog_tick_auto_plays_oldest_paused_when_idle(self):
         self.two_paused()
@@ -13131,18 +13233,19 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
     def test_held_launch_stays_queued_without_room(self):
         old = self.ago(2 * 3600)
-        for name, why, queued_at in (("cooling", self.board.COOLING, old), ("young", None, self.ago(600)),
-                                     ("malformed", None, "not a time")):
+        # job 1938: a wait held past WAIT_CLAIM_SECS is not a wait, so the tick returns False; a fresh one still True
+        for name, why, queued_at, want in (("cooling", self.board.COOLING, old, False), ("young", None, self.ago(600), True),
+                                           ("malformed", None, "not a time", True)):
             with self.subTest(name):
                 self.write(queued_at)
-                self.assertEqual(self.tick(machine_ok=why), (True, []))
+                self.assertEqual(self.tick(machine_ok=why), (want, []))
                 job = self.job()
                 self.assertEqual((job["queued_launch"]["action"], job["play_queued"]), ("start", queued_at))
                 self.assertIn("ram_room", (self.root / "jobs" / self.JOB / "queue-gates.txt").read_text())
 
     def test_held_over_launch_keeps_cpu_gate(self):
         self.write(self.ago(2 * 3600))
-        self.assertEqual(self.tick(cpu="501"), (True, []), "non-manual over the launch limit: held")
+        self.assertEqual(self.tick(cpu="501"), (False, []), "non-manual over the launch limit: held")
         self.assertEqual(self.job()["queued_launch"]["action"], "start")
         self.assertIn("cpu_load(501%)", (self.root / "jobs" / self.JOB / "queue-gates.txt").read_text())
         self.write(self.ago(2 * 3600), manual=True)
@@ -13155,7 +13258,7 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
     def test_held_launch_noted_in_pulse(self):
         self.write(self.ago(2 * 3600))
-        self.assertEqual(self.tick(machine_ok=self.board.COOLING), (True, []))
+        self.assertEqual(self.tick(machine_ok=self.board.COOLING), (False, []))
         self.assertIn(f"held:queued_launch:{self.JOB}", self.pulse_gates())
 
     def test_live_session_refusal_notes_no_hold(self):
@@ -13163,7 +13266,7 @@ class QueuedLaunchHoldTest(unittest.TestCase):
 
         def live(*a, **kw):
             raise self.board.LiveSession(f"{self.JOB} has a live session")
-        self.assertEqual(self.tick(spawn=live), (True, [self.JOB]))
+        self.assertEqual(self.tick(spawn=live), (False, [self.JOB]))
         self.assertNotIn("queued_launch", self.job())
         self.assertEqual(self.pulse_gates(), [])
 
@@ -13638,6 +13741,57 @@ class HogAlertTest(unittest.TestCase):
             self.serve.hog_alert(day)
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["kind"], c["jobs"], c["pids"]) for c in log], [("cpu-hog", ["1-a"], [93334])] * 2)
+
+
+class MemAlertTest(HogAlertTest):
+    """serve.mem_alert: names the largest non-scrum memory holder (3 GB or more) while jobs are held on swap, vm_pressure or
+    ram_room; one mem-hog catch per holder per day."""
+
+    HOLDERS = [{"name": "scrum sessions", "gb": 9.0}, {"name": "Chrome", "gb": 5.24}, {"name": "Docker VM", "gb": 2.0}]
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(self.serve, "memory_holders_cached", side_effect=lambda: list(self.holders))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.holders = list(self.HOLDERS)
+        mock.patch.object(self.serve, "MEM_CAUGHT", set()).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_held_names_holder_and_jobs(self):
+        self.put(("1-a", "swap(40%)"), ("2-b", "vm_pressure"), ("3-c", "ram_room"), ("4-d", "cpu_load"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.2 GB while 1-a, 2-b, 3-c wait for memory. Quit it.")
+        self.assertIn("1-a", self.serve.board_with_activity(self.root, "p")["memAlert"])
+        self.put(*[(f"{n}-x", "swap") for n in range(1, 6)])
+        self.assertIn("1-x, 2-x, 3-x and 2 more wait", self.serve.mem_alert("2026-11-22"))
+
+    def test_other_group_names_its_top_program(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB"}, {"name": "Chrome", "gb": 3.5}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
+
+    def test_other_top_program_swapped_before_largest_pick(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 2.0 GB"}, {"name": "Chrome", "gb": 5.0}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.0 GB while 1-a wait for memory. Quit it.")
+
+    def test_not_held_is_none(self):
+        self.put(("1-a", "cpu_load"), ("2-b", "manual"))
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+
+    def test_under_3_gb_is_none(self):
+        self.holders = [{"name": "scrum sessions", "gb": 12.0}, {"name": "Chrome", "gb": 2.9}]
+        self.put(("1-a", "swap"))
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+        self.holders = []
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+
+    def test_one_catch_per_holder_per_day(self):
+        self.put(("1-a", "swap"))
+        for day in ("2026-11-22", "2026-11-22", "2026-11-23"):
+            self.serve.mem_alert(day)
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["kind"], c["jobs"], c["name"]) for c in log], [("mem-hog", ["1-a"], "Chrome")] * 2)
 
 
 class CheckoutAlertTest(unittest.TestCase):
@@ -17476,12 +17630,18 @@ class PulseTest(unittest.TestCase):
                          [(1_700_000_000 - 1_209_600, 4), (1_699_999_940, 5), (1_700_000_000, None)])
         self.assertFalse((self.base / "pulse.log.tmp").exists())
 
+    def test_pulse_tick_appends_through_board_append_log(self):
+        src = inspect.getsource(self.serve.pulse_tick)
+        self.assertIn("board._append_log(", src)
+        self.assertNotIn("os.replace", src)
+
 
 class StuckAlertTest(unittest.TestCase):
     """Job 1413: stuck_alert texts Trevor once when machine_ok holds every start on this Mac with 0 sessions on two
     pulses in a row. ps is faked (subprocess.run answers only `ps`), HOME holds a fake imsg-send.sh, and every send
     goes through an injected sender."""
     NOW = 1_700_000_000
+    UID = 700  # a fixed non-system uid: a container runs as root (uid 0), which stuck_process calls a system process
     MEM = "memory pressure warn (kernel level 2)"
     PS = ("    1     0     0    20000   0.5 /sbin/launchd\n"
           " 4617     1 {uid} 27262976   3.0 next-server (v15.1.0)\n"
@@ -17504,7 +17664,7 @@ class StuckAlertTest(unittest.TestCase):
         (self.base / "app" / "scrum").mkdir(parents=True)
         (self.base / "app" / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
         (self.base / "projects.json").write_text(json.dumps([str(self.base / "app")]))
-        self.ps_rows, self.ps_calls, self.sent, self.top_out = self.PS.format(uid=os.getuid()), [], [], ""
+        self.ps_rows, self.ps_calls, self.sent, self.top_out = self.PS.format(uid=self.UID), [], [], ""
         real_run = subprocess.run
 
         def run(argv, *a, **kw):
@@ -17516,7 +17676,8 @@ class StuckAlertTest(unittest.TestCase):
             return real_run(argv, *a, **kw)
         for p in (mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log"), HOME=str(self.base / "home"),
                                   SCRUM_REGISTRY=str(self.base / "projects.json")),
-                  mock.patch.object(serve.subprocess, "run", run)):
+                  mock.patch.object(serve.subprocess, "run", run),
+                  mock.patch.object(serve.os, "getuid", return_value=self.UID)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -17739,7 +17900,7 @@ class StuckAlertTest(unittest.TestCase):
         self.assertNotRegex(self.sent[0][2], r"^\S+:")
 
     def test_protected_biggest_process_is_named_without_kill(self):
-        me, uid = os.getpid(), os.getuid()
+        me, uid = os.getpid(), self.UID
         other = 601 if uid == 600 else 600
         small = f"   10     1 {uid}     1024   0.0 /bin/zsh -l\n"
         for row, clause in (
@@ -17762,8 +17923,8 @@ class StuckAlertTest(unittest.TestCase):
 
     def test_memory_reason_names_top_mem_pid_with_its_gb(self):
         """Job 1667: ps RSS leaves out compressed memory, so the biggest-by-RSS pid was a 0.4 GB claude session."""
-        small = f"  8851     1 {os.getuid()}   400000   0.5 /Users/x/.local/bin/claude -p x\n"
-        self.ps_rows = small + self.PS.format(uid=os.getuid())
+        small = f"  8851     1 {self.UID}   400000   0.5 /Users/x/.local/bin/claude -p x\n"
+        self.ps_rows = small + self.PS.format(uid=self.UID)
         self.top_out = "Processes: 1\nPID    MEM \n4403   12G+\n8851   400M\n"
         self.alert(0)
         text = self.alert(150)
@@ -19501,10 +19662,13 @@ class RaiseFdLimitTest(unittest.TestCase):
         self.assertEqual(r.stderr, "")
 
     def test_survives_infinite_hard_limit(self):
-        r = self.run_child("resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.RLIM_INFINITY)); "
-                           "print(serve.raise_fd_limit(), resource.getrlimit(resource.RLIMIT_NOFILE)[0])")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.split(), ["10240", "10240"])
+        """Mocked, not a child that sets an infinite hard limit: a container's hard limit is fixed and refuses that."""
+        import resource
+        import serve
+        with mock.patch("resource.getrlimit", return_value=(256, resource.RLIM_INFINITY)), \
+                mock.patch("resource.setrlimit") as setrlimit:
+            self.assertEqual(serve.raise_fd_limit(), 10240)
+        setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, resource.RLIM_INFINITY))
 
     def test_stays_within_a_low_hard_limit(self):
         r = self.run_child("resource.setrlimit(resource.RLIMIT_NOFILE, (128, 512)); "
@@ -19690,7 +19854,8 @@ class MachineHoldTest(unittest.TestCase):
     def test_hand_queue_tick_keeps_cause_job(self):
         """Job 1640: a started, waiting or stopped hand launch is the tick's claim_off cause; skipped or refused is not."""
         s = self.serve
-        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand",  # job 1938: a fresh wait
+                             play_queued=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")))
         for result, want in (("started", ["001-hand"]), ("waits", ["001-hand"]), ("stop", ["001-hand"]), ("skipped", [])):
             with mock.patch.object(s, "CLAIM_OFF_BY", []), mock.patch.object(s, "launch_queued", return_value=result), \
                     mock.patch.object(s.board, "machine_ok", return_value=None):
@@ -19712,7 +19877,8 @@ class MachineHoldTest(unittest.TestCase):
 
     def test_hand_queue_tick_capped_launch_not_pending(self):
         s = self.serve
-        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand",  # job 1938: a fresh wait
+                             play_queued=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")))
         for result, want in (("capped", set()), ("waits", {"repo"}), ("started", {"repo"})):
             with self.subTest(result=result), mock.patch.object(s, "CLAIM_OFF_BY", []), \
                     mock.patch.object(s, "launch_queued", return_value=result), \
@@ -19796,6 +19962,18 @@ class MachineHoldTest(unittest.TestCase):
             self.serve.RESUME_ONLY = (str(self.root.resolve()), "009-solo")
             self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
         spawn.assert_not_called()
+        self.assertNotIn("machine_hold", self.job("001-edit"))
+
+    def test_launch_queued_stop_on_spent_budget_notes_ram_room_gate(self):
+        """Job 1942: a stop on a spent resume budget (no machine refusal, no solo_only hold) names ram_room, no machine_hold."""
+        job = self.approve()
+        self.put(job)
+        self.serve.RESUME_ROOM, self.serve.MACHINE_WHY = 0, None
+        with mock.patch.object(self.serve, "spawn", return_value="log"), \
+                mock.patch.object(self.serve.board, "ram_room_reason", return_value="ram_room(free=9%)"), \
+                mock.patch.object(self.serve.board, "note_queue_gate") as note:
+            self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
+            note.assert_called_once_with(self.root, "001-edit", "ram_room(free=9%)")
         self.assertNotIn("machine_hold", self.job("001-edit"))
 
     def test_machine_hold_cleared_on_start_and_unqueue(self):
@@ -20212,3 +20390,206 @@ class CreditTest(_OwnServer, unittest.TestCase):
             code, out = self.call_json("POST", "/api/credit", {"kind": kind, "usd": 10**400})
             self.assertEqual((code, out), (400, {"error": "Type the dollars left as a number from 0 to 100000."}), kind)
         self.assertFalse(self.dir.exists(), "the 400s wrote no credit file")
+
+
+class ReplyTickTest(unittest.TestCase):
+    """Job 1922: reply_tick watches Gmail for a vendor's reply to a manual check's {reply: <domain> <date>} marker."""
+
+    NOW = 1796000000.0  # 2026-12-08T…Z
+    ITEM = "after SanMar onboarding, do X"
+    MANUAL = f"# Manual checks\n- [ ] {ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n"
+    BACKLOG = "# Backlog\n- [ ] Dark mode\n"
+    ENV = 'GMAIL_CLIENT_ID=cid-1\nexport GMAIL_CLIENT_SECRET="csecret-SECRET"\nGMAIL_REFRESH_TOKEN=rtoken-SECRET\n'
+    MSG = {"id": "m1", "internalDate": "1794931200000",
+           "payload": {"headers": [{"name": "Subject", "value": "Ready for test order"},
+                                   {"name": "From", "value": "SanMar <edi@sanmar.com>"}]}}
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "manual-checks.md").write_text(self.MANUAL)
+        (self.root / "backlog.md").write_text(self.BACKLOG)
+        (self.repo / ".env.local").write_text(self.ENV)
+        serve.REPLY_AT.clear()
+        self.addCleanup(serve.REPLY_AT.clear)
+        self.calls = []
+
+    def fake(self, messages=True, trash_only=False, boom=None):
+        """A fetch(url, data=None, token=None) answering Google's token, list and get calls."""
+        def fetch(url, data=None, token=None):
+            self.calls.append((url, data, token))
+            if boom:
+                raise boom
+            if url == "https://oauth2.googleapis.com/token":
+                return {"access_token": "atoken-SECRET", "expires_in": 3599}
+            parts = urllib.parse.urlsplit(url)
+            if parts.path == "/gmail/v1/users/me/messages":
+                q = urllib.parse.parse_qs(parts.query)
+                hit = messages and (not trash_only or q.get("includeSpamTrash") == ["true"])
+                return {"messages": [{"id": "m1", "threadId": "t1"}]} if hit else {"resultSizeEstimate": 0}
+            if parts.path == "/gmail/v1/users/me/messages/m1":
+                return self.MSG
+            raise AssertionError(f"unexpected url {url}")
+        return fetch
+
+    def tick(self, fetch, now=None):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.reply_tick("owa", self.repo, self.root, now=self.NOW if now is None else now, fetch=fetch)
+        return err.getvalue()
+
+    def test_hit_moves_item(self):
+        err = self.tick(self.fake())
+        self.assertEqual(err, "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(),
+                         f"# Manual checks\n- [x] {self.ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n")
+        backlog = (self.root / "backlog.md").read_text()
+        self.assertRegex(backlog, r"^# Backlog\n- \[ \] after SanMar onboarding, do X \{#[a-z0-9]{4}\} \{p:5\} \{by:t\}\n"
+                                  r"- \[ \] Dark mode\n$")
+        self.assertEqual(json.loads((self.root / "reply-hits.json").read_text()), [
+            {"item": self.ITEM, "domain": "sanmar.com", "subject": "Ready for test order",
+             "from": "SanMar <edi@sanmar.com>", "at": "2026-11-17T16:00:00Z"}])
+        token_call, list_call = self.calls[0], self.calls[1]
+        self.assertEqual(token_call[0], "https://oauth2.googleapis.com/token")
+        self.assertEqual(urllib.parse.parse_qs(token_call[1]), {
+            "client_id": ["cid-1"], "client_secret": ["csecret-SECRET"], "refresh_token": ["rtoken-SECRET"],
+            "grant_type": ["refresh_token"]})
+        parts = urllib.parse.urlsplit(list_call[0])
+        self.assertEqual((parts.scheme, parts.netloc, parts.path), ("https", "gmail.googleapis.com", "/gmail/v1/users/me/messages"))
+        q = urllib.parse.parse_qs(parts.query)
+        self.assertEqual(q["q"], ["from:sanmar.com after:1794268800"])
+        self.assertEqual(q["includeSpamTrash"], ["true"])
+        self.assertEqual(list_call[2], "atoken-SECRET")
+
+    def test_no_mail_changes_nothing(self):
+        self.assertEqual(self.tick(self.fake(messages=False)), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.MANUAL)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+        self.assertEqual(len(self.calls), 2)  # the token and one search, for the one reply item
+
+    def test_trash_counts(self):
+        self.tick(self.fake(trash_only=True))
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+        self.assertIn(f"- [ ] {self.ITEM} {{#", (self.root / "backlog.md").read_text())
+
+    def test_rerun_no_duplicate(self):
+        self.tick(self.fake())
+        backlog = (self.root / "backlog.md").read_text()
+        self.calls.clear()
+        self.tick(self.fake(), now=self.NOW + self.serve.REPLY_EVERY)
+        self.assertEqual(self.calls, [])  # the item is ticked: nothing to watch, no Gmail call
+        self.assertEqual((self.root / "backlog.md").read_text(), backlog)
+        # Trevor re-opens the check by hand while the backlog line is still open: unless_open keeps one backlog line
+        (self.root / "manual-checks.md").write_text(self.MANUAL)
+        self.tick(self.fake(), now=self.NOW + 2 * self.serve.REPLY_EVERY)
+        self.assertEqual((self.root / "backlog.md").read_text(), backlog)
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+
+    def test_ticked_during_gmail_calls_adds_nothing(self):
+        """Job 1936: a dashboard tick that lands during the Gmail calls leaves no backlog line and no hit."""
+        inner = self.fake()
+
+        def fetch(url, data=None, token=None):
+            out = inner(url, data, token)
+            if "/messages/m1" in url:
+                (self.root / "manual-checks.md").write_text(self.MANUAL.replace("- [ ] after", "- [x] after"))
+            return out
+        self.assertEqual(self.tick(fetch), "")
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_degrades_cleanly(self):
+        cases = {
+            "no .env.local": lambda: (self.repo / ".env.local").unlink(),
+            "missing key": lambda: (self.repo / ".env.local").write_text(self.ENV.replace("GMAIL_REFRESH_TOKEN", "OTHER")),
+            "fetch raises": lambda: None,
+        }
+        for name, setup in cases.items():
+            with self.subTest(name):
+                (self.repo / ".env.local").write_text(self.ENV)
+                self.serve.REPLY_AT.clear()
+                setup()
+                boom = urllib.error.HTTPError("https://x?access_token=atoken-SECRET", 401, "rtoken-SECRET bad", None, None)
+                self.calls.clear()
+                err = self.tick(self.fake(boom=boom))
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("watchdog: reply: owa: "), err)
+                for secret in ("SECRET", "cid-1"):
+                    self.assertNotIn(secret, err)
+                self.assertEqual((self.root / "manual-checks.md").read_text(), self.MANUAL)
+                self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+                self.assertFalse((self.root / "reply-hits.json").exists())
+                tried = len(self.calls)
+                self.assertEqual(self.tick(self.fake(boom=boom), now=self.NOW + 60), "")  # not again before REPLY_EVERY
+                self.assertEqual(len(self.calls), tried)
+                self.assertEqual(len(self.tick(self.fake(boom=boom), now=self.NOW + self.serve.REPLY_EVERY).splitlines()), 1)
+        self.assertEqual(self.serve.REPLY_EVERY, 1800)
+
+    def test_alert_while_open(self):
+        self.tick(self.fake())
+        with mock.patch.object(self.serve, "checkout_alert", return_value=None):
+            got = self.serve.board_with_activity(self.root, "owa")["replyAlerts"]
+            self.assertEqual(got, ["sanmar.com replied: Ready for test order (after SanMar onboarding, do X)"])
+            text = (self.root / "backlog.md").read_text()
+            line = next(l for l in text.splitlines() if self.ITEM in l)
+            (self.root / "backlog.md").write_text(text.replace(line, line.replace("- [ ]", "- [x]") + " → 002-after-sanmar"))
+            self.serve.BOARD_CACHE.pop(str(self.root), None)
+            self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
+
+
+class ApiMergeTickTest(unittest.TestCase):
+    """Job 1957: api_merge_tick starts `approve --model sonnet` once for a needs-human API_READY job with a pr."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir(parents=True)
+
+    def job(self, **kw):
+        j = {"id": "7-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12}
+        j.update(kw)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [j]}))
+
+    def tick(self, alive=False, spawn=None):
+        spawn = spawn or mock.Mock(return_value=(mock.Mock(pid=1), "runs/x.log"))
+        with mock.patch.object(self.serve.board, "spawn", spawn), \
+                mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda j: alive):
+            self.serve.api_merge_tick("p", self.root)
+        return spawn
+
+    def stamped(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"][0].get("apiMergeTried")
+
+    def test_spawns_approve_once(self):
+        self.job()
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("7-x", "approve"))
+        self.assertEqual(spawn.call_args.kwargs.get("model"), "sonnet")
+        self.assertTrue(self.stamped())
+        self.tick(spawn=spawn)
+        spawn.assert_called_once()
+
+    def test_skips_wrong_reason_no_pr_live_session(self):
+        for kw, alive in (({"reason": "something else"}, False), ({"pr": None}, False), ({}, True),
+                          ({"stage": "ready"}, False), ({"paused": True}, False)):
+            self.job(**kw)
+            spawn = self.tick(alive=alive)
+            spawn.assert_not_called()
+            self.assertFalse(self.stamped())
+
+    def test_refusal_logged_with_pid_and_left(self):
+        self.job()
+        err = io.StringIO()
+        refuse = mock.Mock(side_effect=self.serve.board.LiveSession("job 7-x already has a live session (pid 4242)"))
+        with mock.patch("sys.stderr", err):
+            self.tick(spawn=refuse)
+            self.tick(spawn=refuse)
+        self.assertEqual(refuse.call_count, 1)
+        self.assertIn("4242", err.getvalue())
+        self.assertTrue(self.stamped())
