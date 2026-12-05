@@ -386,6 +386,33 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual([e["cooldown"] for e in s.cached_machine_status()["shop"]], [False])
         self.assertEqual(stale["shop"][0]["cooldown"], False, "the cached dict itself is never edited")
 
+    def test_shop_stats_parse_boot_at_and_disk(self):
+        """Job 1994: SHOP_STATS_CMD reads kern.boottime in its first sysctl call and df stays its last line, so each
+        entry carries boot_at (kern.boottime's seconds; null when that line does not parse) beside the same load, cores,
+        free RAM and free_disk_gb readings as before."""
+        s = self.serve
+        self.workers("shopmac 2 owa,main\nmac2 1 main\n")
+        saved = dict(s.SHOP_STATS)
+        self.addCleanup(lambda: (s.SHOP_STATS.clear(), s.SHOP_STATS.update(saved)))
+        s.SHOP_STATS.update(at=None, busy=False, value=[])
+        df = ("Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n"
+              "/dev/disk1s5   488245288 470000000  12207031    98%  500000 4882452720    0%   /System/Volumes/Data\n")
+        ram = "System-wide memory free percentage: 41%\n"
+        outs = {"shopmac": "{ 6.00 5.00 4.00 }\n4\n{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026\n" + ram + df,
+                "mac2": "{ 6.00 5.00 4.00 }\n4\nkern.boottime: garbled\n" + ram + df}
+        self.sh.run.side_effect = lambda cmd, timeout, alias: subprocess.CompletedProcess([], 0, outs[alias], "")
+        s.refresh_shop_stats()
+        cmd = self.sh.run.call_args_list[0].args[0]
+        self.assertEqual(cmd.split(";")[0].split()[:2], ["sysctl", "-n"], cmd)
+        self.assertIn("kern.boottime", cmd.split(";")[0].split(), "the first sysctl call reads kern.boottime")
+        self.assertEqual(cmd.split(";")[-1].strip(), 'df -k "$HOME"', "df stays the last line")
+        got = {e["name"]: e for e in s.SHOP_STATS["value"]}
+        self.assertAlmostEqual(got["shopmac"]["boot_at"], 1794958309.184855, places=5)
+        self.assertIsNone(got["mac2"]["boot_at"])
+        for name in ("shopmac", "mac2"):
+            self.assertEqual([got[name][k] for k in ("free_disk_gb", "cpu_load_pct", "cpu_cores", "free_ram_pct")],
+                             [12.5, 150.0, 4, 41.0], name)
+
     def test_fast_job_goes_before_older_standard_job(self):
         root = self.project("mm", self.runall({"id": "043-a", "lane": "standard"}, {"id": "090-b", "lane": "fast"}))
         flag = self.base / "cooldown"

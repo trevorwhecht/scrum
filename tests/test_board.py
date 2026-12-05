@@ -3626,6 +3626,60 @@ class BoardTest(unittest.TestCase):
                     mock.patch.object(board, "caller_claude_pid", return_value=pid):
                 self.assertEqual(board.headless_caller_pid(), want)
 
+    def test_parse_boottime(self):
+        """Job 1994: `sysctl -n kern.boottime` seconds from its `{ sec = N, usec = N }` line, anywhere in a longer
+        output (the shop's stats command); None when no such line is there."""
+        line = "{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026"
+        cases = ((line, 1794958309.184855), (line + "\n", 1794958309.184855),
+                 ("{ 6.00 5.00 4.00 }\n4\n" + line + "\nSystem-wide memory free percentage: 41%\n", 1794958309.184855),
+                 ("{ sec = 1794958309, usec = 0 }", 1794958309.0), ("", None), (None, None), ("Tue Nov 17 15:31:49", None),
+                 ("{ usec = 184855 }", None), ("{ sec = abc, usec = 1 }", None))
+        for text, want in cases:
+            with self.subTest(text=text):
+                got = board.parse_boottime(text)
+                if want is None:
+                    self.assertIsNone(got)
+                else:
+                    self.assertAlmostEqual(got, want, places=5)
+
+    def test_cooldown_stale(self):
+        """Job 1994: a flag is stale only when its mtime is older than the boot; a fresh flag, no flag, no boot time
+        and an unparsable kern.boottime line are never stale. A worker's flag takes its boot from the caller (the shop
+        stats' boot_at) and never this Mac's."""
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        os.utime(flag, (5000, 5000))
+        worker = flag.with_name("cooldown-shopmac")
+        worker.write_text("")
+        os.utime(worker, (5000, 5000))
+
+        def sysctl(out):
+            return mock.patch.object(board.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, ""))
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            self.assertTrue(board.cooldown_stale(boot=6000.0))
+            self.assertFalse(board.cooldown_stale(boot=4000.0), "flag newer than the boot")
+            self.assertFalse(board.cooldown_stale(boot=5000.0), "same second: not older")
+            with sysctl("{ sec = 6000, usec = 5 } Tue Nov 17 15:31:49 2026\n") as run:
+                self.assertTrue(board.cooldown_stale())
+            self.assertEqual(run.call_args.args[0], ["sysctl", "-n", "kern.boottime"])
+            with sysctl("{ sec = 4000, usec = 5 } Tue Nov 17 15:31:49 2026\n"):
+                self.assertFalse(board.cooldown_stale())
+            with sysctl("kern.boottime: unknown oid\n"):
+                self.assertFalse(board.cooldown_stale(), "unparsable kern.boottime line")
+            with mock.patch.object(board.subprocess, "run", side_effect=OSError("no sysctl")):
+                self.assertFalse(board.cooldown_stale(), "no boot time")
+            with mock.patch.object(board, "boot_time", return_value=None):
+                self.assertFalse(board.cooldown_stale())
+            with mock.patch.object(board, "boot_time", return_value=9000.0) as boot:
+                self.assertTrue(board.cooldown_stale("shopmac", 6000.0))
+                self.assertFalse(board.cooldown_stale("shopmac", 4000.0))
+                self.assertFalse(board.cooldown_stale("shopmac"), "a worker never takes this Mac's boot")
+                self.assertFalse(board.cooldown_stale("mac2", 6000.0), "no flag")
+            boot.assert_not_called()
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag.with_name("absent"))), \
+                mock.patch.object(board.subprocess, "run", side_effect=AssertionError("sysctl with no flag")):
+            self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
+
     @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # heavy starts count 2 young: keep 2 per batch
     def test_ready_cooling_down_claims_nothing(self):
         parent, (a, b) = self.runall(2)

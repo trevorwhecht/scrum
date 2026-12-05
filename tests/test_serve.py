@@ -3031,6 +3031,63 @@ class ServeTest(unittest.TestCase):
             self.serve.cooldown_start()  # nothing left to remove: no error
         self.assertIn("cooldown_start()", inspect.getsource(self.serve.main))
 
+    def stale_flags(self):
+        """This Mac's flag and shopmac's and mac2's, each touched at epoch 5000, in a fresh temp dir."""
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        flags = [flag, flag.with_name("cooldown-shopmac"), flag.with_name("cooldown-mac2")]
+        for f in flags:
+            f.write_text("")
+            os.utime(f, (5000, 5000))
+        return flags
+
+    def test_cooldown_boot_end_removes_stale_flag(self):
+        """Job 1994: a flag older than its Mac's last boot ends by itself, each logged: this Mac's (board.boot_time,
+        sysctl kern.boottime) and each shop Mac's (its SHOP_STATS boot_at). A shop Mac's ended flag drops its mirror
+        state, so the next background shop_cool_sync removes the shop's own copy. Startup and each watchdog tick run it."""
+        s = self.serve
+        flags = self.stale_flags()
+        self.shop_stats_state(value=[{"name": "shopmac", "boot_at": 6000.0}, {"name": "mac2", "boot_at": 4000.0}])
+        out = io.StringIO()
+        workers = [s.shop.Worker("shopmac", 2, ("owa", "main")), s.shop.Worker("mac2", 1, ("main",))]
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flags[0])), \
+                mock.patch.dict(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True}, clear=True), \
+                mock.patch.object(s.board, "boot_time", return_value=6000.0, create=True), \
+                mock.patch.object(s.shop, "workers", return_value=workers), contextlib.redirect_stdout(out):
+            self.assertEqual(s.cooldown_boot_end(), ["this Mac", "shopmac"])
+            self.assertEqual([f.exists() for f in flags], [False, False, True], "mac2's flag is newer than its boot")
+            self.assertEqual(out.getvalue().splitlines(), [
+                "cooldown: ended this Mac's cool down: its flag is older than the last boot",
+                "cooldown: ended shopmac's cool down: its flag is older than the last boot"])
+            self.assertEqual(s.cooldown_boot_end(), [], "nothing left to end")
+            with mock.patch.object(s.shop, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                s.shop_cool_sync()  # the background shop pass: shopmac's mirrored flag goes; mac2 is in sync already
+            self.assertEqual([(c.args[0], c.kwargs["alias"]) for c in run.call_args_list],
+                             [("rm -f ~/.claude/trevskills-scrum/cooldown", "shopmac")])
+            flags[0].write_text("")
+            os.utime(flags[0], (5000, 5000))
+            s.cooldown_start()  # startup runs it too
+            self.assertFalse(flags[0].exists())
+        self.assertIn("cooldown_boot_end()", inspect.getsource(s.watchdog_tick))
+
+    def test_cooldown_boot_end_keeps_fresh_flag(self):
+        """Job 1994: a flag newer than the boot, no boot time (sysctl failed or its kern.boottime line did not parse:
+        board.boot_time None) and a shop entry with no or a null boot_at end nothing and log nothing."""
+        s = self.serve
+        flags = self.stale_flags()
+        out = io.StringIO()
+        for boot, entries in ((4000.0, [{"name": "shopmac", "boot_at": 4000.0}, {"name": "mac2", "boot_at": 5000.0}]),
+                              (None, [{"name": "shopmac", "boot_at": None}, {"name": "mac2"}])):
+            with self.subTest(boot=boot):
+                self.shop_stats_state(value=entries)
+                with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flags[0])), \
+                        mock.patch.dict(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True}, clear=True), \
+                        mock.patch.object(s.board, "boot_time", return_value=boot, create=True), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(s.cooldown_boot_end(), [])
+                    self.assertEqual(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True})
+                self.assertEqual([f.exists() for f in flags], [True, True, True])
+        self.assertEqual(out.getvalue(), "")
+
     def test_cooldown_allows_automatic_resume_post(self):
         """Job 421: continue.py POSTs {} to Resume; cool-down holds only new work, so a stalled or paused job resumes."""
         stalled = self.serve.board.cmd_new(self.root, "Cool stalled")
