@@ -1,6 +1,6 @@
 """Job 1429: watchdog_tick times its steps (a slow one is named on stderr), and pulse_tick runs from pulse_loop's own
 60 s timer instead of inside the tick, so a blocked tick step never delays stuck_alert."""
-import io, sys, threading, unittest
+import io, sys, threading, time, unittest
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_PS, SCRUM_FREE_RAM, ...) apply first
