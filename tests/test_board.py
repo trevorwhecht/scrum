@@ -10253,6 +10253,41 @@ class CloudSyncTest(unittest.TestCase):
         self.assertNotIn("PATCH", [f for c in self.calls for f in c])
         self.assertEqual(self.backlog_texts(), [])
 
+    MARK = "\n<!-- scrum needs-human -->"
+
+    def test_cloud_sync_guard_ask_gets_resume_option(self):
+        import serve
+        reason = "Uncommitted change in repo: its main copy has uncommitted edits."
+        self.needs_human([{"user": self.TREV, "body": reason + self.MARK}], None)
+        job = self.get()
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertEqual([(o["key"], o["command"]) for o in job["options"]],
+                         [("a", f"resume {self.job}"), ("b", f"abort {self.job} --cascade")])
+        self.assertEqual((job["stopTitle"], job["recommend"]["key"], job["question"]), ("UNCOMMITTED_CHANGES", "a", reason))
+        self.assertEqual(job["options"][0]["label"], "Keep my changes and carry on")
+        self.assertTrue(board.is_guard_ask(job["reason"]))
+        first = next(o for o in job["options"] if serve.option_command(o["command"])[0] == "resume")
+        self.assertEqual(first["key"], "a")
+        on_disk = next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == self.job)
+        self.assertEqual((on_disk["stage"], len(on_disk["options"])), ("needs-human", 2))
+
+    def test_cloud_sync_guard_ask_titles(self):
+        for reason, title in (("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
+                              ("repo main checkout is on dev, not main, so this job cannot go live.", "WRONG_BRANCH")):
+            self.setUp()
+            self.needs_human([{"user": self.TREV, "body": reason + self.MARK}], None)
+            job = self.get()
+            self.assertEqual(job["stage"], "needs-human")
+            self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
+            self.assertEqual((job["stopTitle"], job["recommend"]["key"], job["options"][0]["label"]), (title, "a", "Carry on"))
+
+    def test_cloud_sync_other_needs_human_unchanged(self):
+        self.needs_human([{"user": self.TREV, "body": "Build check could not run" + self.MARK}], None)
+        job = self.get()
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertFalse(job.get("options"))
+        self.assertFalse(job.get("stopTitle"))
+
     def test_cloud_sync_outsider_only_comment_uses_fallback_reason(self):
         out = self.needs_human([{"user": {"login": "mallory"}, "body": "requeue: x\n<!-- scrum needs-human -->"}], None)
         reason = f"cloud job needs a human; no reason comment on {self.URL}. Fix: read the PR."
