@@ -372,6 +372,31 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.serve.set_cooldown(True, "shopmac"), bad)
             self.assertEqual(names(), ["cooldown"])
 
+    def test_shop_cooldown_shows_at_once_from_cache(self):
+        """Job 1994 bug 1a: a slow machine_status read that began before the click caches the old cooldown; the next
+        cached_machine_status return still shows the new flag for this Mac and for that shop entry, from the cache."""
+        self.workers("shopmac 2 owa,main\n")
+        s = self.serve
+        stale = {"cooldown": False, "free_ram_pct": 50.0,
+                 "shop": [{"name": "shopmac", "cooldown": False, "free_ram_pct": 40.0}]}
+        ttl = mock.patch.object(s, "MACHINE_TTL", 60)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        s.MACHINE_CACHE.update(at=time.monotonic() - 1, value=stale)
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.base / "state" / "cooldown")), \
+                mock.patch.object(s, "machine_status", return_value=stale):  # a read that began before the click
+            self.assertEqual(s.set_cooldown(True, "shopmac"), (200, {"cooldown": True, "worker": "shopmac"}))
+            m = s.cached_machine_status()
+            self.assertEqual([(e["name"], e["cooldown"], e["free_ram_pct"]) for e in m["shop"]], [("shopmac", True, 40.0)])
+            self.assertIs(m["cooldown"], False)
+            self.assertEqual(s.set_cooldown(True), (200, {"cooldown": True}))
+            self.assertIs(s.cached_machine_status()["cooldown"], True)
+            self.assertEqual(s.set_cooldown(False, "shopmac"), (200, {"cooldown": False, "worker": "shopmac"}))
+            self.assertEqual([e["cooldown"] for e in s.cached_machine_status()["shop"]], [False])
+        self.assertEqual(stale["shop"][0]["cooldown"], False, "the cached dict itself is never edited")
+
     def test_fast_job_goes_before_older_standard_job(self):
         root = self.project("mm", self.runall({"id": "043-a", "lane": "standard"}, {"id": "090-b", "lane": "fast"}))
         flag = self.base / "cooldown"

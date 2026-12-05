@@ -3481,6 +3481,47 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 12.0)
             self.assertEqual(self.raw_post("/api/cooldown", {"on": False}), (200, {"cooldown": False}))
 
+    def test_set_cooldown_answers_while_machine_read_is_slow(self):
+        """Job 1994 bug 1a: a slow machine_status() holds MACHINE_LOCK; set_cooldown still answers within 1 s, writes
+        the flag, and the next cached_machine_status shows the new cooldown even from a reading older than the click."""
+        s = self.serve
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        ttl = mock.patch.object(s, "MACHINE_TTL", 60)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        s.MACHINE_CACHE.update(at=time.monotonic() - 1, value={
+            "cooldown": False, "free_ram_pct": 50.0, "shop": [{"name": "shopmac", "cooldown": False}]})
+        held, release = threading.Event(), threading.Event()
+
+        def slow_read():
+            with s.MACHINE_LOCK:
+                held.set()
+                release.wait(30)
+
+        reader = threading.Thread(target=slow_read, daemon=True)
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(s.shop, "workers", return_value=[s.shop.Worker("shopmac", 2, ("main",))]):
+            reader.start()
+            self.assertTrue(held.wait(30))
+            try:
+                for worker in (None, "shopmac"):
+                    got = []
+                    click = threading.Thread(target=lambda: got.append(s.set_cooldown(True, worker)), daemon=True)
+                    click.start()
+                    click.join(1)
+                    self.assertEqual(len(got), 1, f"set_cooldown(True, {worker!r}) answered within 1 s")
+            finally:
+                release.set()
+                reader.join(30)
+            self.assertTrue(flag.exists())
+            self.assertTrue(flag.with_name("cooldown-shopmac").exists())
+            m = s.cached_machine_status()
+        self.assertIs(m["cooldown"], True)
+        self.assertEqual([(e["name"], e["cooldown"]) for e in m["shop"]], [("shopmac", True)])
+        self.assertEqual(m["free_ram_pct"], 50.0, "the cached reading is reused, not read again")
+
     def test_board_json_refusal_only_for_resumable_jobs(self):
         b = self.serve.board
         paused, stalled, plain, busy = (b.cmd_new(self.root, t) for t in ("Paused one", "Stalled one", "Plain one", "Busy one"))
