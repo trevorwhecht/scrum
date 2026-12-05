@@ -701,6 +701,13 @@ class JevVaultTest(Base):
         self.assertEqual(calls[1][1], "vlt_old")
         self.assertNotIn(self.JEV, out)
 
+    def test_env_returns_vault_id_and_redact_hides_jev_key(self):
+        path = self.base / "cloud-runner.env"
+        path.write_text(ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\nMANAGED_VAULT_ID=vlt_7\n")
+        env, _ = cloud_runner.read_env(path)
+        self.assertEqual(env["MANAGED_VAULT_ID"], "vlt_7")
+        self.assertEqual(cloud_runner.redact(f"x {self.JEV} y", env), "x *** y")
+
     def test_jev_setup_names_missing_keys(self):
         c, calls = self.client()
         code, out, _ = self.run_jev(ENV_TEXT, c)
