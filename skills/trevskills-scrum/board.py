@@ -10020,6 +10020,7 @@ def queue_waiting(job: dict) -> bool:
         and str(job.get("reason") or "").startswith((E2E_QUEUE_WAIT, CHECK_QUEUE_WAIT, BUILD_QUEUE_WAIT))
 
 
+WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since play_queued) no longer holds finish_first
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
 
 
@@ -10086,7 +10087,7 @@ def finish_first(root=None, jobs=None) -> str | None:
     """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
     project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
     caller's locked copy) and every registered project's: a job held on the E2E, Check or Build queue (queue_waiting, or
-    stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454),
+    stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454; not one queued over WAIT_CLAIM_SECS, job 1939),
     else a stalled job auto_resume restarts (resume_waits) that waits
     on the machine gate: spawn's gate queued its resume (queued_launch), or resume_gate refuses it. Paused and
     needs-human jobs never hold it (job 751); Trevor's clicks (Play, Resume, Run now) never ask it. Before those checks, a
@@ -10108,7 +10109,8 @@ def finish_first(root=None, jobs=None) -> str | None:
                 queue = "E2E" if reason.startswith((E2E_QUEUE_WAIT, STALL + E2E_WAIT_REASON)) \
                     else "Build" if reason.startswith(BUILD_QUEUE_WAIT) else "Check"
                 return f"{FINISH_FIRST}: {name}/{j.get('id')} waits on the {queue} queue"
-            if hand is None and hand_queued(scrum, j):
+            if hand is None and hand_queued(scrum, j) \
+                    and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
             if resume_waits(j, by_id):
                 waiting.append((scrum, name, j))
