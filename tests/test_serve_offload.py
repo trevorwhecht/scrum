@@ -239,6 +239,35 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] Runs on: main. Fix the printer\n- [ ] Apply digests/012/proposals.json p1\n", self.backlog())
 
+    def lilguy_items(self, *items):
+        """project() with each item's spec written under its text without the `[n] ` points marker."""
+        root = self.project(items=items)
+        for text in items:
+            self.board.spec_path(root, self.board.read_backlog(root)[1][items.index(text)]["text"]).write_text(
+                "# Spec\n\n## Likely files\n- `src/f.py`\n")
+        return root
+
+    def test_skip_leaves_lilguy_items_home(self):
+        root = self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Fix the gadget\n- [ ] [2] Fix the gizmo\n", self.backlog())
+
+    def test_skip_takes_pointed_items_with_hard_stop_word(self):
+        self.lilguy_items("[1] Fix the checkout total")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the checkout total")
+
+    def test_skip_takes_items_over_lilguy_estimate(self):
+        names = " ".join(f"src/m{i}.py" for i in range(11))
+        root = self.lilguy_items(f"[2] Fix {names}")
+        for i in range(11):
+            (root.parent / "src").mkdir(exist_ok=True)
+            (root.parent / "src" / f"m{i}.py").write_text("x\n")
+        self.tick()
+        self.assertEqual(len(self.jobs()), 1)
+
 
 class OffloadSetupTest(OffloadBase):
     def asked(self, name="mm"):

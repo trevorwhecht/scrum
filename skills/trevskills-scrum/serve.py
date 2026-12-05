@@ -3489,7 +3489,14 @@ def offload_tick(project, repo, root, jobs, now=None):
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
-                    or board.names_main_only(item["text"] + "\n" + text, terms))
+                    or board.names_main_only(item["text"] + "\n" + text, terms)
+                    or lilguy_home(item))
+
+    def lilguy_home(item):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
+        request = board._request_text(item["text"])
+        files, lines = board.lilguy_estimate(request, root.parent)
+        return (item["points"] in (1, 2) and not board.LILGUY_HARD_STOP_RE.search(request)
+                and lines <= board.LILGUY_MAX_LINES and files <= board.LILGUY_MAX_FILES)
 
     dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
     if held_job and not (route == "api" and missing) and (took := offload_take(project, root, held_job["id"])):  # held work first
