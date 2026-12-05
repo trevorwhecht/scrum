@@ -9982,6 +9982,15 @@ def remember_terminal(cwd, job_id, terminal):
         os.replace(tmp, path)
 
 
+def remember_terminal_cli(scrum_dir, job_id, terminal):
+    """--remember-terminal: store the terminal id a lane's osascript printed under the key open_job_window uses (the
+    project dir, scrum_dir's parent). True when stored; a TERMINAL that is not one non-blank word stores nothing."""
+    if not re.fullmatch(r"\S+", terminal or ""):
+        return False
+    remember_terminal(Path(scrum_dir).resolve().parent, job_id, terminal)
+    return True
+
+
 def osa_job_window(cwd, job_id, *words, raise_window=False):
     """Focus job_id's Ghostty terminal while it still runs (raised and activated only when raise_window), else run the
     words in a new window (job-window.applescript). The stored terminal id ("" for none) goes in as argv item 4."""
@@ -11984,12 +11993,17 @@ def main():
     p.add_argument("--weekly-ask", metavar="NNN", help="park one needs-human job per pending proposal of this weekly digest, print JSON and exit")
     p.add_argument("--digest-skill-check", nargs=2, metavar=("NNN", "PID"),
                    help="re-check a queued skill proposal before creating it, print JSON, exit 1 when it no longer holds")
+    p.add_argument("--remember-terminal", nargs=2, metavar=("ID", "TERMINAL"),
+                   help="store the Ghostty terminal id job-window.applescript printed for job ID and exit (exit 1 when TERMINAL is not one word)")
     p.add_argument("--tailnet-host", default="", help="also accept this tailnet hostname in Host/Origin (else SCRUM_TAILNET_HOST, else detected)")
     p.add_argument("--dir", type=Path, default=Path("scrum"),
-                   help="the project's scrum/ folder, for --estimate, --digest-auto and --digest-skill-check")
+                   help="the project's scrum/ folder, for --estimate, --digest-auto, --digest-skill-check and --remember-terminal")
     a = p.parse_args()
     if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None or a.data_run is not None:
         board.require_scrum_dir(a.dir)
+    if a.remember_terminal is not None:
+        board.require_scrum_dir(a.dir)
+        sys.exit(0 if remember_terminal_cli(a.dir, *a.remember_terminal) else 1)
     if a.digest_skill_check is not None:
         res = digest_skill_check(a.dir.resolve(), *a.digest_skill_check)
         print(json.dumps(res))
