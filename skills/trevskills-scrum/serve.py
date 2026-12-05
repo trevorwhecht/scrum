@@ -3259,6 +3259,66 @@ def offload_boards():
     return out
 
 
+def offload_held(project, root, jobs):
+    """The oldest (lowest numeric id) held `start` launch offload_tick may send to the API runner instead of a new backlog
+    item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
+    pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
+    spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
+    (board.stored_runs_on) and naming no board.main_only_terms() term. None when none qualifies."""
+    jobs_dir = Path(root) / "jobs"
+    terms, busy = board.main_only_terms(), None
+    for job in sorted(held_work(project, jobs), key=lambda j: (int(j["id"].split("-")[0]), j["id"])):
+        launch = job.get("queued_launch") or {}
+        if launch.get("action") != "start" or job.get("stage") != "spec" or job.get("paused") or job.get("setup") == "pending" \
+                or job.get("cloudClaim") or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
+            continue
+        spec = jobs_dir / job["id"] / "spec.md"
+        text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
+        files = board.likely_files(text)
+        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(text, terms):
+            continue
+        if busy is None:
+            busy = busy_files(project, root, jobs) + [board.child_files(jobs_dir, j["id"]) for j in jobs
+                                                      if j.get("stage") == "spec" and j.get("cloudClaim")]
+        if clear_of_busy(files, busy):
+            return job
+    return None
+
+
+def offload_take(project, root, job_id):
+    """Claim held launch `job_id` for offload_tick under the board lock: it is still a queued `start` launch in stage
+    spec, not running, with no cloudClaim. Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
+    and drops the queued launch (so shop_tick's held_work and play_queue_tick never take it too). Returns (the launch
+    fields dropped, the feature.md text without its spec section), or None when it changed meanwhile."""
+    keys = ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
+    with board.locked_board(root) as b:
+        live = board.find(b, job_id)
+        launch = live.get("queued_launch") or {}
+        if live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
+                or live.get("cloudClaim") or live.get("paused") or running(project, job_id):
+            return None
+        dropped = {k: live.pop(k) for k in keys if k in live}
+        live["cloudClaim"] = True
+    try:
+        feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        feature = ""
+    return dropped, feature.split("\n## Pre-written spec", 1)[0].strip()
+
+
+def offload_untake(root, job_id, dropped):
+    """Undo offload_take after a failed start while the job is still in stage spec: cloudClaim off, the dropped queued
+    launch fields back, so the launch stays held work."""
+    try:
+        with board.locked_board(root) as b:
+            live = board.find(b, job_id)
+            if live.get("stage") == "spec":
+                live.pop("cloudClaim", None)
+                live.update(dropped)
+    except (OSError, ValueError, SystemExit):
+        pass
+
+
 def offload_tick(project, repo, root, jobs, now=None):
     """Overload offload (job 1889, lanes/cloud.md step 4). Under unittest with SCRUM_CLOUD_RUNNER_ENV unset it returns
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
@@ -3273,7 +3333,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     while any board has a needs-human CLOUD_SETUP stop or cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop
     key. cloud_runner.pick_route picks the credit (api, then cloud, else wait) after cloud_runner.held_usd of every
     board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
-    reason. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
+    reason. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
+    Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
     proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
     cloud-runner.env incomplete or unproven, the claimed job becomes a CLOUD_SETUP stop naming the missing keys.
     Otherwise cloud_runner.start_api (a Managed Agents session mounting the scrum and project repos with GH_TOKEN, its
@@ -3294,7 +3355,10 @@ def offload_tick(project, repo, root, jobs, now=None):
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
     if auto_continue(root) is None or board.cooling_down() or board.shop_project_excluded(root) \
-            or now < OFFLOAD_RETRY_AT.get(project, 0) or not claimable(root):
+            or now < OFFLOAD_RETRY_AT.get(project, 0):
+        return
+    held_job = offload_held(project, root, jobs)  # held work needs no backlog line: claimable gates only new work
+    if not held_job and not claimable(root):
         return
     why = board.machine_ok(root, claim=True)
     if why and held_gate(why) not in OFFLOAD_GATES:
@@ -3328,7 +3392,11 @@ def offload_tick(project, repo, root, jobs, now=None):
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
                     or board.names_main_only(item["text"] + "\n" + text, terms))
 
-    claimed = board.cmd_cloud_claim(root, 1, skip=skip)["claimed"]
+    dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
+    if held_job and not (route == "api" and missing) and (took := offload_take(project, root, held_job["id"])):  # held work first
+        dropped, claimed = took[0], [{"id": held_job["id"], "feature": took[1]}]
+    else:
+        claimed = board.cmd_cloud_claim(root, 1, skip=skip)["claimed"]
     if not claimed:
         return
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
@@ -3369,6 +3437,10 @@ def offload_tick(project, repo, root, jobs, now=None):
             stage = None
         if stage != "spec":  # it reached stage cloud (its session runs) or moved on: a requeue would run it twice
             print(f"offload: {project}: {job_id}: error after the start, left in {stage}: {why}", file=sys.stderr, flush=True)
+            return
+        if dropped is not None:  # a held launch: back to held work, nothing requeued
+            offload_untake(root, job_id, dropped)
+            print(f"offload: {project}: {job_id}: held launch did not start: {why}", file=sys.stderr, flush=True)
             return
         (root / "jobs" / job_id / "feature.md").unlink(missing_ok=True)  # the claimed line reopens in place, spec kept
         try:

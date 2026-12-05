@@ -612,3 +612,95 @@ class ApiEndedTest(OffloadBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OffloadHeldLaunchTest(OffloadBase):
+    """Job 1928: a launch held on this Mac's RAM or CPU gate, or a full shop Mac, goes to the API runner before new work."""
+    def held(self, root, jid, gate="swap", spec="- `src/held.py`", **extra):
+        d = root / "jobs" / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "spec.md").write_text(f"# Spec\n\n## Likely files\n{spec}\n")
+        (d / "feature.md").write_text("Held thing\n")
+        (d / "current-gates.json").write_text(json.dumps({gate: {"at": time.time(), "text": gate}}))
+        return dict({"id": jid, "title": "held", "stage": "spec", "play_queued": True,
+                     "queued_launch": {"stage": "spec", "action": "start"}}, **extra)
+
+    def setup_project(self, specs, items=()):
+        root = self.project(items=items)
+        board = json.loads((root / "board.json").read_text())
+        board["jobs"] = [dict({"reason": None}, **self.held(root, jid, gate, **extra)) for jid, gate, extra in specs]
+        (root / "board.json").write_text(json.dumps(board))
+        return root
+
+    def stages(self):
+        return {j["id"]: j["stage"] for j in self.jobs()}
+
+    def test_held_on_each_gate_goes_before_new_work(self):
+        for n, gate in enumerate(("swap", "vm_pressure", "cpu_load", "cpu_busy", "shop_full:alpha")):
+            self.client.prompts.clear()
+            self.project(f"p{n}", items=("Fix the widget",))
+            root = self.projects[f"p{n}"] / "scrum"
+            (root / "board.json").write_text(json.dumps({"jobs": [dict({"reason": None}, **self.held(root, "1903-held", gate))]}))
+            self.tick(f"p{n}")
+            job, = self.jobs(f"p{n}")
+            self.assertEqual((job["stage"], job["runner"], job["id"]), ("cloud", "api", "1903-held"), gate)
+            self.assertNotIn("queued_launch", job)
+            self.assertNotIn("- [x]", self.backlog(f"p{n}"))
+            self.assertEqual(len(self.client.prompts), 1)
+            del self.projects[f"p{n}"]  # four in flight would hold the next
+
+    def test_oldest_numeric_id_first_and_second_never_taken(self):
+        self.setup_project([("1000-b", "swap", {}), ("999-a", "swap", {"queued_launch": {"stage": "spec", "action": "start"}})])
+        root = self.projects["mm"] / "scrum"
+        (root / "jobs" / "1000-b" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/other.py`\n")
+        self.tick()
+        self.assertEqual(self.stages(), {"1000-b": "spec", "999-a": "cloud"})
+
+    def test_other_gate_or_no_likely_files_or_paused_left_held(self):
+        root = self.setup_project([("1-a", "disk", {}), ("2-b", "swap", {}), ("3-c", "swap", {"paused": True}),
+                                   ("4-d", "swap", {"setup": "pending"})])
+        for jid, n in (("1-a", 1), ("3-c", 3), ("4-d", 4)):  # distinct files: only the gate or flag holds each
+            (root / "jobs" / jid / "spec.md").write_text(f"# Spec\n\n## Likely files\n- `src/u{n}.py`\n")
+        (root / "jobs" / "2-b" / "spec.md").write_text("# Spec\n\nno files here\n")
+        self.tick()
+        self.assertEqual(self.client.prompts, [])
+        for jid in ("1-a", "2-b", "3-c", "4-d"):
+            self.assertEqual(self.stages()[jid], "spec")
+
+    def test_busy_likely_file_leaves_it_held(self):
+        self.setup_project([("1-a", "swap", {}), ("2-run", "swap", {"stage": "cloud", "queued_launch": None})])
+        root = self.projects["mm"] / "scrum"
+        (root / "jobs" / "2-run" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        self.tick()
+        self.assertEqual(self.stages()["1-a"], "spec")
+        self.assertIn("queued_launch", [j for j in self.jobs() if j["id"] == "1-a"][0])
+
+    def test_runs_on_main_and_credit_and_cap_checks_keep_it_held(self):
+        root = self.setup_project([("1-a", "swap", {})])
+        (root / "jobs" / "1-a" / "feature.md").write_text("Held thing\nRuns on: main\n")
+        with mock.patch.object(self.board, "stored_runs_on", return_value="main"):
+            self.tick()
+        self.assertEqual(self.stages()["1-a"], "spec")
+        self.assertEqual(self.client.prompts, [])
+        self.api_credit(0)  # no api credit and no cloud credit file: the route waits
+        self.tick()
+        self.assertEqual(self.stages()["1-a"], "spec")
+        self.assertEqual(self.client.prompts, [])
+
+    def test_failed_start_puts_the_launch_back_held(self):
+        self.setup_project([("1-a", "swap", {})], items=("Fix the widget",))
+        self.client.fail = RuntimeError("boom")
+        self.tick()
+        job, = [j for j in self.jobs() if j["id"] == "1-a"]
+        self.assertEqual(job["stage"], "spec")
+        self.assertEqual(job["queued_launch"], {"stage": "spec", "action": "start"})
+        self.assertTrue(job["play_queued"])
+        self.assertNotIn("cloudClaim", job)
+        self.assertIn("- [ ] Fix the widget", self.backlog())
+
+    def test_shop_tick_never_sees_a_taken_launch(self):
+        self.setup_project([("1-a", "swap", {})])
+        self.tick()
+        jobs = self.board.read_board(self.projects["mm"] / "scrum")["jobs"]
+        self.assertEqual(self.serve.held_work("mm", jobs), [])
+        self.assertIsNone(self.serve.offload_take("mm", self.projects["mm"] / "scrum", "1-a"))
