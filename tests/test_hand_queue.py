@@ -2,6 +2,7 @@
 oldest play_queued first across projects (serve.hand_queue_tick), and board.finish_first holds every automatic new
 claim while one is still queued."""
 import io, json, os, sys, tempfile, unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -104,8 +105,9 @@ class HandQueueTickTest(Base):
         self.assertFalse(spawn.call_args.kwargs["manual"], "a chat's start is gated as before")
 
     def test_held_hand_start_keeps_claims_off(self):
-        self.put(self.a, start("001-held", "2026-11-24T22:40:00+00:00", started_by="hand"))
-        self.put(self.b, start("001-next", "2026-11-24T22:45:00+00:00", started_by="hand"))
+        now = datetime.now(timezone.utc)  # job 1938: a wait under serve.WAIT_CLAIM_SECS keeps claims off
+        self.put(self.a, start("001-held", (now - timedelta(minutes=10)).isoformat(timespec="seconds"), started_by="hand"))
+        self.put(self.b, start("001-next", (now - timedelta(minutes=5)).isoformat(timespec="seconds"), started_by="hand"))
         with mock.patch.object(serve, "spawn", side_effect=[None, "log"]) as spawn:
             serve.RESUME_ROOM = 1
             self.assertEqual(serve.hand_queue_tick(), {"a", "b"})

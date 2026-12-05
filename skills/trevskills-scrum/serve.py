@@ -249,6 +249,7 @@ def note_ram_hold(root, job_id):
 
 
 RAM_HOLD_SECS = 3600  # a launch the RAM gate holds longer than this names the reading on the job (ram_hold)
+WAIT_CLAIM_SECS = 900  # job 1938: a queued launch waiting on spawn's gate longer than this stops keeping claims off
 
 
 def ram_hold_text():
@@ -1014,7 +1015,8 @@ def hand_queue_tick() -> set[str]:
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
     (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
-    ("started"), waits on spawn's gate ("waits") or was left queued by a "stop", so watchdog_tick claims nothing new. A
+    ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
+    queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
     global RESUME_ROOM
     found = []
@@ -1040,7 +1042,9 @@ def hand_queue_tick() -> set[str]:
                                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             break
         result = launch_queued(project, root, job, jobs)
-        if result in ("started", "waits", "stop"):
+        if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
+            pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
+        elif result in ("started", "waits", "stop"):
             pending.add(project)
             claim_cause(job_id)  # job 1640: the first one names this tick's claim_off
         if result == "stop":
@@ -1058,7 +1062,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     hold waits and the next one is tried; a Runs on shop `start` is skipped and stays queued for shop_tick). A click
     Trevor made (play_queued_manual) is gated as his click: no CPU gate. A hand-queued start (board.hand_queued) is
     skipped and stays queued: hand_queue_tick launches it (job 1454). True when it
-    started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668). While RESUME_ONLY names a queued solo holder, every other job is skipped and
+    started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668; a wait past
+    WAIT_CLAIM_SECS since play_queued is not one either: job 1938). While RESUME_ONLY names a queued solo holder, every other job is skipped and
     stays queued (solo_only, job 1375)."""
     started = waits = False
     # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
@@ -1070,6 +1075,8 @@ def play_queue_tick(project, root, jobs) -> bool:
         manual = bool(job.get("play_queued_manual"))
         if job.get("queued_launch"):
             result = launch_queued(project, root, job, jobs)
+            if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
+                continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
             if result in ("stop", "waits", "started"):
                 claim_cause(job["id"])
             if result == "stop":

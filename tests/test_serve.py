@@ -1511,7 +1511,8 @@ class ServeTest(unittest.TestCase):
     def test_play_queue_tick_ram_hold_after_refused_spawn(self):
         first = self.queued_launch_job("Refused first", 3)
         later = self.queued_launch_job("Waits behind", 2)
-        self.assertTrue(self.tick_ram([first, later])[0])  # job 1428: spawn rules on each launch in turn
+        # job 1428: spawn rules on each launch in turn; job 1938: both waited past WAIT_CLAIM_SECS, so neither keeps claims off
+        self.assertFalse(self.tick_ram([first, later])[0])
         for job_id in (first, later):  # each refused launch marks the others it stops beside
             self.assertEqual(self.stage_of(job_id)["ram_hold"], "14 sessions running, 12% RAM free")
 
@@ -1548,7 +1549,7 @@ class ServeTest(unittest.TestCase):
 
     def test_play_queue_tick_capped_launch_does_not_set_pending(self):
         s = self.serve
-        job_id = self.queued_launch_job("Capped play", 1)
+        job_id = self.queued_launch_job("Capped play", 0.1)  # job 1938: a fresh wait, under WAIT_CLAIM_SECS
         job = self.stage_of(job_id)
         for result, want in (("capped", False), ("waits", True)):
             with self.subTest(result=result), mock.patch.object(s, "CLAIM_OFF_BY", []), \
@@ -1567,6 +1568,34 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(left.get("play_queued"))
         self.assertTrue(left.get("queued_launch"))
         self.assertEqual(s.gate_heads(self.root, left), {"heavy_cap"})
+
+    def test_play_queue_tick_long_wait_frees_claims(self):
+        """Job 1938: a queued launch waiting on spawn's gate keeps claims off for 15 minutes, then stops holding them."""
+        s = self.serve
+        for minutes, want, cause in ((5, True, True), (16, False, False)):
+            job_id = self.queued_launch_job(f"Waits {minutes}m", minutes / 60)
+            job = self.stage_of(job_id)
+            with self.subTest(minutes=minutes), mock.patch.object(s, "CLAIM_OFF_BY", []), \
+                    mock.patch.object(s, "launch_queued", return_value="waits"), \
+                    mock.patch.object(s, "solo_only", return_value=False), mock.patch.object(s.board, "hand_queued", return_value=False):
+                self.assertIs(s.play_queue_tick("repo", self.root, [job]), want)
+                self.assertEqual(s.CLAIM_OFF_BY, [job_id] if cause else [])
+
+    def test_hand_queue_tick_long_wait_frees_claims(self):
+        """Job 1938: a hand-queued start waiting on spawn's gate over 15 minutes leaves its project out of the claim-off set."""
+        s = self.serve
+        for minutes, want in ((5, {"repo"}), (16, set())):
+            job_id = self.queued_launch_job(f"Hand waits {minutes}m", minutes / 60)
+            job = self.stage_of(job_id)
+            with self.subTest(minutes=minutes), mock.patch.object(s, "CLAIM_OFF_BY", []), \
+                    mock.patch.object(s.board, "projects", return_value={"repo": self.root.parent}), \
+                    mock.patch.object(s.board, "read_board", return_value={"jobs": [job]}), \
+                    mock.patch.object(s.board, "hand_queued", return_value=True), \
+                    mock.patch.object(s.board, "machine_ok", return_value=None), \
+                    mock.patch.object(s, "solo_only", return_value=False), \
+                    mock.patch.object(s, "launch_queued", return_value="waits"):
+                self.assertEqual(s.hand_queue_tick(), want)
+                self.assertEqual(s.CLAIM_OFF_BY, [job_id] if want else [])
 
     def test_play_queue_tick_ram_hold_machine_wait(self):
         ids = []
@@ -11636,7 +11665,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
     def test_watchdog_tick_heavy_cap_only_wait_keeps_claim(self):
         """Job 1668: a heavy start held only on heavy_cap leaves the tick's claim on; a second start waiting on RAM turns it off."""
         s = self.serve
-        hand = lambda i: {"id": i, "stage": "spec", "started_by": "hand", "play_queued": "2026-11-24T22:50:00+00:00",
+        fresh = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")  # job 1938: under WAIT_CLAIM_SECS
+        hand = lambda i: {"id": i, "stage": "spec", "started_by": "hand", "play_queued": fresh,
                           "queued_launch": {"action": "start", "prompt": f"/trevskills-scrum start {i}", "stage": "spec"}}
         for results, want in ((["capped"], True), (["capped", "waits"], False)):
             with self.subTest(results=results):
@@ -11649,6 +11679,24 @@ class WatchdogIdleParentTest(unittest.TestCase):
                         mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
                     s.watchdog_tick()
                 self.assertEqual(wake.called, want)
+
+    def test_watchdog_tick_long_wait_lets_run_all_top_up(self):
+        """Job 1938: a hand start waiting on spawn's gate keeps sweep_parents' claim off for 15 minutes, then lets it run."""
+        s = self.serve
+        for minutes, want in ((5, False), (16, True)):
+            queued = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+            with self.subTest(minutes=minutes):
+                self.claimable_board({"stage": "needs-human", "reason": "x"},
+                                     {"id": "010-h", "stage": "spec", "started_by": "hand", "play_queued": queued,
+                                      "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 010-h", "stage": "spec"}})
+                with mock.patch.object(self.board, "projects", return_value={"idle": self.repo}), \
+                        mock.patch.object(self.board, "cmd_watchdog", return_value=[]), \
+                        mock.patch.object(self.board, "machine_ok", return_value=None), \
+                        mock.patch.object(s, "launch_queued", return_value="waits"), \
+                        mock.patch.object(s, "wake_waiting"), mock.patch.object(s, "sweep_parents") as sweep, \
+                        mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
+                    s.watchdog_tick()
+                self.assertIs(sweep.call_args.kwargs["claim"], want)
 
     def test_watchdog_tick_auto_plays_oldest_paused_when_idle(self):
         self.two_paused()
@@ -19690,7 +19738,8 @@ class MachineHoldTest(unittest.TestCase):
     def test_hand_queue_tick_keeps_cause_job(self):
         """Job 1640: a started, waiting or stopped hand launch is the tick's claim_off cause; skipped or refused is not."""
         s = self.serve
-        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand",  # job 1938: a fresh wait
+                             play_queued=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")))
         for result, want in (("started", ["001-hand"]), ("waits", ["001-hand"]), ("stop", ["001-hand"]), ("skipped", [])):
             with mock.patch.object(s, "CLAIM_OFF_BY", []), mock.patch.object(s, "launch_queued", return_value=result), \
                     mock.patch.object(s.board, "machine_ok", return_value=None):
@@ -19712,7 +19761,8 @@ class MachineHoldTest(unittest.TestCase):
 
     def test_hand_queue_tick_capped_launch_not_pending(self):
         s = self.serve
-        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand",  # job 1938: a fresh wait
+                             play_queued=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")))
         for result, want in (("capped", set()), ("waits", {"repo"}), ("started", {"repo"})):
             with self.subTest(result=result), mock.patch.object(s, "CLAIM_OFF_BY", []), \
                     mock.patch.object(s, "launch_queued", return_value=result), \
