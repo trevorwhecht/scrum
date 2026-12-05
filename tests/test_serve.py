@@ -19054,7 +19054,7 @@ if __name__ == "__main__":
 
 class SpawnCooldownTest(unittest.TestCase):
     """Job 842 refused an automatic start of a serve or runall job while cooling down; since job 1346 cool down never
-    parks a started job, so every start launches."""
+    refuses a started job's own launch, so every direct start launches (job 1994: a queued start nobody clicked waits)."""
 
     def setUp(self):
         import serve
@@ -19120,7 +19120,9 @@ class SpawnCooldownTest(unittest.TestCase):
             self.assertEqual((job["stage"], job.get("stalled")), ("spec", None), by)
             self.assertNotIn("cool down: refused start", err)
 
-    def test_queued_start_launches_in_cool_down(self):
+    def test_queued_start_held_in_cool_down(self):
+        """Job 1994: a queued start Trevor did not queue is new work, so launch_queued holds it while cooling down; it
+        stays queued (it launched here before, job 1346)."""
         job_id = self.job("runall")
         with self.board.locked_board(self.root) as board:
             job = self.board.find(board, job_id)
@@ -19129,13 +19131,11 @@ class SpawnCooldownTest(unittest.TestCase):
         with mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-start.log")) as bspawn, \
                 mock.patch("sys.stderr", new=err):
             self.serve.play_queue_tick("repo", self.root, self.board.read_board(self.root)["jobs"])
-        bspawn.assert_called_once()
-        self.assertEqual(bspawn.call_args.args[1:3], (job_id, "start"))
+        self.assertEqual(bspawn.call_args_list, [], "no session started")
         job = self.get(job_id)
         self.assertFalse(job.get("stalled"))
-        self.assertNotIn("play_queued", job)
-        self.assertNotIn("queued_launch", job)
-        self.assertNotIn("cool down: refused start", err.getvalue())
+        self.assertIn("play_queued", job)
+        self.assertEqual(job["queued_launch"]["action"], "start")
 
     def test_wake_and_hand_start_in_cool_down(self):
         for by in ("wake", "hand"):
