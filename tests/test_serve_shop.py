@@ -1802,9 +1802,18 @@ class ShopTickTest(unittest.TestCase):
         root = self.project("mm", [self.queued("050-q", likely=["src/a.py"]),
                                    self.queued("051-m", likely=["src/a.py"], runs_on="main"), self.holder("cloud")])
         self.assertEqual(self.tick(), (False, "", ""))
-        self.assertEqual((gates(root, "050-q"), gates(root, "051-m")), ("shop_busy_files\n", None))
+        self.assertEqual((gates(root, "050-q"), gates(root, "051-m")), ("shop_busy_files:060-o\n", None))
         self.assertEqual(sorted(json.loads((root / "jobs" / "050-q" / "current-gates.json").read_text())),
-                         ["shop_busy_files"])
+                         ["shop_busy_files:060-o"])
+        with self.subTest("empty-file-set holder names itself"):
+            root = self.project("mm", [self.queued("050-q", likely=["src/a.py"]), self.holder("cloud", None)])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(gates(root, "050-q"), "shop_busy_files:060-o\n")
+        with self.subTest("two overlapping holders: the first is named"):
+            second = {"id": "061-p", "stage": "cloud", "likely": ["src/a.py"]}
+            root = self.project("mm", [self.queued("050-q", likely=["src/a.py"]), self.holder("cloud"), second])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(gates(root, "050-q"), "shop_busy_files:060-o\n")
         with self.subTest("empty pool: nothing is stamped"):
             root = self.project("mm", [self.holder("cloud")])
             self.assertEqual(self.tick(), (False, "", ""))
@@ -1818,11 +1827,11 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(gates(root, "060-h"), "shop_heavy:shopmac\n")
 
     def test_no_launch_no_overlap_work(self):
-        with mock.patch.object(self.serve, "busy_files", side_effect=AssertionError("overlap work")), \
+        with mock.patch.object(self.serve, "busy_jobs", side_effect=AssertionError("overlap work")), \
                 mock.patch.object(self.board, "machine_ok", side_effect=AssertionError("sensor read")):
             self.project("mm", [self.holder("cloud")])
             self.assertEqual(self.tick(), (False, "", ""), "no held job: no sensor read, no overlap work")
-        with mock.patch.object(self.serve, "busy_files", side_effect=AssertionError("overlap work")):
+        with mock.patch.object(self.serve, "busy_jobs", side_effect=AssertionError("overlap work")):
             root = self.project("mm", self.runall({"id": "043-a", "parallel": True, "likely": ["src/b.py"]})
                                 + [self.holder("cloud")])
             self.assertIs(self.tick()[0], True, "a child only: cmd_ready checks it, no busy list")

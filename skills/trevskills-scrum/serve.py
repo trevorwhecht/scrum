@@ -1127,14 +1127,25 @@ IDLE_CLAIM_SECS = 0  # idle_claim: a free slot with held work this long starts o
 IDLE_SINCE: dict[str, float] = {}  # project -> when its free slot with held work began (epoch s); a restart drops it
 
 
-def busy_files(project, root, jobs) -> list[set]:
-    """The Likely files (board.child_files) of each running leaf job: a live_ids run, a WATCHED job whose session is
-    alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session)."""
+def busy_jobs(project, root, jobs) -> list[tuple]:
+    """(job id, Likely files via board.child_files) of each running leaf job: a live_ids run, a WATCHED job whose session
+    is alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session)."""
     live, jobs_dir = live_ids(project), Path(root) / "jobs"
     watched = [j for j in jobs if not j.get("children") and j["id"] not in live and j.get("stage") in board.WATCHED]
     alive = board.session_alive_fn() if watched else None  # ps only when needed
-    return [board.child_files(jobs_dir, j["id"]) for j in jobs
+    return [(j["id"], board.child_files(jobs_dir, j["id"])) for j in jobs
             if not j.get("children") and (j["id"] in live or j.get("stage") == "cloud" or j in watched and alive(j))]
+
+
+def busy_files(project, root, jobs) -> list[set]:
+    """The file set of each busy_jobs entry."""
+    return [files for _, files in busy_jobs(project, root, jobs)]
+
+
+def busy_blocker(files, busy):
+    """The id of the first busy_jobs entry that makes clear_of_busy(files, [its files]) False (a shared path, or an
+    empty file set of its own), else None."""
+    return next((i for i, b in busy if not clear_of_busy(files, [b])), None)
 
 
 def clear_of_busy(files, busy) -> bool:
@@ -3894,9 +3905,14 @@ def shop_tick(project, repo, root) -> bool:
     if not pool and not new:
         return False
     if not all(map(is_child, pool)):  # a launch overlapping a running or cloud job waits; cmd_ready checks a child
-        busy = busy_files(project, root, jobs)
-        kept = [j for j in pool if is_child(j) or clear_of_busy(board.child_files(jobs_dir, j["id"]), busy)]
-        passed_over(root, [j for j in pool if j not in kept], ["shop_busy_files"])  # job 1593: held on a running job's files
+        busy = busy_jobs(project, root, jobs)
+        kept = []
+        for j in pool:
+            blocker = None if is_child(j) else busy_blocker(board.child_files(jobs_dir, j["id"]), busy)
+            if blocker is None:
+                kept.append(j)
+            else:  # job 1593: held on a running job's files; job 1958: the gate names that job
+                passed_over(root, [j], [f"shop_busy_files:{blocker}"])
         pool = kept
         if not pool:
             return False
