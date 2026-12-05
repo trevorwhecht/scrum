@@ -239,13 +239,41 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] Runs on: main. Fix the printer\n- [ ] Apply digests/012/proposals.json p1\n", self.backlog())
 
-    def lilguy_items(self, *items):
+    def lilguy_items(self, *items, name="mm", likely="src/f.py"):
         """project() with each item's spec written under its text without the `[n] ` points marker."""
-        root = self.project(items=items)
+        root = self.project(name, items=items)
         for text in items:
             self.board.spec_path(root, self.board.read_backlog(root)[1][items.index(text)]["text"]).write_text(
-                "# Spec\n\n## Likely files\n- `src/f.py`\n")
+                f"# Spec\n\n## Likely files\n- `{likely}`\n")
         return root
+
+    def assert_home(self, cases):
+        """Each (item, likely file, offloaded?) in its own project: offloaded items are claimed, the rest stay open."""
+        for n, (item, likely, offloaded) in enumerate(cases):
+            with self.subTest(item=item, likely=likely):
+                self.lilguy_items(item, name=f"h{n}", likely=likely)
+                self.tick(f"h{n}")
+                if offloaded:
+                    self.assert_offloaded(f"h{n}")
+                else:
+                    self.assertEqual(self.jobs(f"h{n}"), [])  # client.prompts holds earlier subTests' offloads
+                    self.assertIn(f"- [ ] {item}\n", self.backlog(f"h{n}"))
+                del self.projects[f"h{n}"]  # off the registry, so its cloud job leaves the cap
+
+    def test_skip_takes_items_naming_claude_path(self):  # job 1971: _lilguy_verdict refuses a repo .claude/ path
+        self.assert_home((("[1] Fix .claude/skills/x/SKILL.md", "src/f.py", True),
+                          ("[2] Fix the doohickey", ".claude/agents/a.md", True),
+                          ("[1] Fix ~/.claude/scrum-map.md wording", "src/f.py", False),
+                          ("[1] Fix $HOME/.claude/scrum-map.md wording", "src/f.py", False),
+                          ("[1] Fix .claude/agents/a.md. Lane: lilguy.", "src/f.py", True)))
+
+    def test_skip_honours_lane_pin(self):  # job 1971: a feature.md Lane: pin decides before points and estimate
+        self.assert_home((("[1] Fix the gadget. Lane: fast.", "src/f.py", True),
+                          ("[2] Fix the sprocket. Lane: bigboy.", "src/f.py", True),
+                          ("[3] Fix the widget. Lane: lilguy.", "src/f.py", False),
+                          ("Fix the gizmo. Lane: lilguy.", "src/f.py", False),
+                          ("[1] Fix the gadget, quoting `Lane: fast`", "src/f.py", False),
+                          ("[1] Fix the gadget. Lane: lilguy or fast", "src/f.py", False)))
 
     def test_skip_leaves_lilguy_items_home(self):
         self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")

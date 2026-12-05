@@ -3490,9 +3490,13 @@ def offload_tick(project, repo, root, jobs, now=None):
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
                     or board.names_main_only(item["text"] + "\n" + text, terms)
-                    or lilguy_home(item))
+                    or lilguy_home(item, text))
 
-    def lilguy_home(item):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
+    def lilguy_home(item, spec):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
+        if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._lilguy_verdict's order (job 1971)
+            return False
+        if pinned := board.header_in(board.feature_text(item["text"]), "Lane", board.LANES):
+            return pinned == "lilguy"
         request = board._request_text(item["text"])
         files, lines = board.lilguy_estimate(request, root.parent)
         return (item["points"] in (1, 2) and not board.LILGUY_HARD_STOP_RE.search(request)
