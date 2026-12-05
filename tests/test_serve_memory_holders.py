@@ -66,7 +66,8 @@ class MemoryHoldersTest(unittest.TestCase):
                "971    1.5G   python3\n")
         procs = PROCS + [(971, 1, 1.0, "python3 x.py")]
         self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 4.0},
-                                                       {"name": "other", "gb": 2.2, "top": "python3 1.5 GB"}])
+                                                       {"name": "other", "gb": 2.2, "top": "python3 1.5 GB",
+                                                        "pids": [971], "cmds": ["python3 x.py"]}])
 
     def test_children_of_a_scrum_session_count_as_scrum_sessions(self):
         out = ("PID    MEM    COMMAND\n"
@@ -81,14 +82,16 @@ class MemoryHoldersTest(unittest.TestCase):
                  (40, 1, 1.0, "node other.js"), (41, 900, 1.0, "python3 z.py"),
                  (900, 901, 1.0, "claude --resume x"), (901, 900, 1.0, "loop")]
         self.assertEqual(self.holders(out, procs)[0],
-                         [{"name": "scrum sessions", "gb": 11.0}, {"name": "other", "gb": 5.0, "top": "node 3.0 GB"}])
+                         [{"name": "scrum sessions", "gb": 11.0}, {"name": "other", "gb": 5.0, "top": "node 3.0 GB",
+                                                                              "pids": [40], "cmds": ["node other.js"]}])
 
     def test_children_of_a_codex_session_count_and_ppid_cycles_end(self):
         out = "PID    MEM    COMMAND\n61     2G     node\n62     1G     node\n"
         procs = [(60, 1, 1.0, "node /opt/homebrew/bin/codex exec --json"), (61, 60, 1.0, "node t.js"),
                  (62, 63, 1.0, "node a"), (63, 62, 1.0, "node b")]
         self.assertEqual(self.holders(out, procs)[0], [{"name": "scrum sessions", "gb": 2.0},
-                                                       {"name": "other", "gb": 1.0, "top": "node 1.0 GB"}])
+                                                       {"name": "other", "gb": 1.0, "top": "node 1.0 GB",
+                                                        "pids": [62], "cmds": ["node a"]}])
 
     def test_other_sums_by_program_and_names_the_largest(self):
         out = ("PID    MEM    COMMAND\n"
@@ -100,9 +103,19 @@ class MemoryHoldersTest(unittest.TestCase):
         procs = [(10, 1, 1.0, "node /a/server.js"), (11, 1, 1.0, "/usr/local/bin/node /b/x.js"),
                  (12, 1, 1.0, "python3 y.py"), (13, 1, 1.0, "/System/WindowServer -daemon")]
         got = self.holders(out, procs)[0]
-        self.assertEqual(got[0], {"name": "other", "gb": 15.5, "top": "node 9.0 GB"})
+        self.assertEqual(got[0], {"name": "other", "gb": 15.5, "top": "node 9.0 GB", "pids": [10, 11],
+                                  "cmds": ["node /a/server.js", "/usr/local/bin/node /b/x.js"]})
         self.assertEqual(serve.holder_text(got[0]), "other 15.5 GB (node 9.0 GB)")
         self.assertNotIn("top", got[1])
+
+    def test_other_pids_are_the_top_programs_largest_capped(self):
+        rows = "".join(f"{100 + n}  {n + 1}00M  node\n" for n in range(12)) + "300    9G     python3\n"
+        procs = [(100 + n, 1, 1.0, f"node /wt/job-{n}/next dev") for n in range(12)] + [(300, 1, 1.0, "python3 q.py")]
+        got = self.holders("PID    MEM    COMMAND\n" + rows, procs)[0][0]
+        self.assertEqual(got["top"], "node 7.6 GB")
+        self.assertEqual(got["pids"], [111, 110, 109, 108, 107, 106, 105, 104, 103, 102])
+        self.assertEqual(got["cmds"][0], "node /wt/job-11/next dev")
+        self.assertEqual(len(got["cmds"]), 10)
 
     def test_holder_text_without_top(self):
         self.assertEqual(serve.holder_text({"name": "Chrome", "gb": 13.9}), "Chrome 13.9 GB")

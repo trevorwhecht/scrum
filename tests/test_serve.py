@@ -13837,6 +13837,22 @@ class MemAlertTest(HogAlertTest):
         self.put(("1-a", "swap"))
         self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
 
+    def test_other_top_logs_pids_and_full_commands(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB", "pids": [41, 42],
+                         "cmds": ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"]}]
+        self.put(("1-a", "swap"))
+        self.serve.mem_alert("2026-11-22")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("node", [41, 42], ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"])])
+
+    def test_named_app_holder_logs_no_pids(self):
+        self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]
+        self.put(("1-a", "swap"))
+        self.serve.mem_alert("2026-11-22")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log], [("Chrome", [], [])])
+
     def test_other_top_program_swapped_before_largest_pick(self):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 2.0 GB"}, {"name": "Chrome", "gb": 5.0}]
         self.put(("1-a", "swap"))
