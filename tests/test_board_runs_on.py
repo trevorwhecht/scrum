@@ -332,7 +332,7 @@ class RunsOnTest(unittest.TestCase):
         return {"id": job_id, **job}
 
     def test_shop_excluded_lilguy_held_over_2h(self):
-        """Job 1246: a lilguy job this Mac's gates held over 2 h may go to the shop; job 1518: over 30 min when the
+        """Job 1246: a lilguy job this Mac's gates held over 2 h may go to the shop; job 1518: over 15 min when the
         hold is swap or vm_pressure, counted from current-gates.json held seconds, never play_queued or updatedAt."""
         three_h, now = self.ago(3 * 3600), self.ago(0)
         t = time.time()
@@ -354,8 +354,8 @@ class RunsOnTest(unittest.TestCase):
                                                                    held={"vm_pressure": 60, "cpu_load": 7260}),
             "job 1858: 29 heads, 4 min 20 s each, 2 h 5 min": self.held_job(
                 "019-j", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 260 for i in range(29)}),
-            "split: swap 16 min + vm_pressure 16 min": self.held_job(
-                "019-k", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 960, "vm_pressure": 960}),
+            "split: swap 8 min + vm_pressure 8 min": self.held_job(
+                "019-k", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 480, "vm_pressure": 480}),
             "memory hold split by a gap over 600 s": self.held_job(
                 "019-l", lane="lilguy", held={"vm_pressure": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
             "swap hold split by a gap over 600 s": self.held_job(
@@ -371,11 +371,11 @@ class RunsOnTest(unittest.TestCase):
             with self.subTest(why):
                 self.assertFalse(board.shop_excluded(self.root, job, [parent, job]))
         kept = {
-            "vm_pressure 29 min": self.held_job("020-a", lane="lilguy", held={"vm_pressure": 1740}),
-            "swap 29 min 50 s": self.held_job("026-g", gates="swap\n", lane="lilguy", held={"swap": 1790}),
-            "Lane: lilguy, vm_pressure 29 min": self.held_job("021-b", feature="Lane: lilguy\n\nFix it\n",
-                                                              held={"vm_pressure": 1740}),
-            "fit, vm_pressure 29 min": self.held_job("022-c", fit=True, held={"vm_pressure": 1740}),
+            "vm_pressure 14 min": self.held_job("020-a", lane="lilguy", held={"vm_pressure": 840}),
+            "swap 14 min 50 s": self.held_job("026-g", gates="swap\n", lane="lilguy", held={"swap": 890}),
+            "Lane: lilguy, vm_pressure 14 min": self.held_job("021-b", feature="Lane: lilguy\n\nFix it\n",
+                                                              held={"vm_pressure": 840}),
+            "fit, vm_pressure 14 min": self.held_job("022-c", fit=True, held={"vm_pressure": 840}),
             "cpu_load 1 h 59 min": self.held_job("027-h", gates="cpu_load(804%)\n", lane="lilguy",
                                                  held={"cpu_load": 7140}),
             "memory gate named, cpu_load 1 h": self.held_job("028-i", lane="lilguy",
@@ -408,14 +408,14 @@ class RunsOnTest(unittest.TestCase):
             "fit, no current-gates.json": self.held_job("049-j", fit=True),
             "split: 29 heads, 3 min each, 1 h 27 min": self.held_job(
                 "060-a", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 180 for i in range(29)}),
-            "split: swap 14 min + vm_pressure 14 min": self.held_job(
-                "061-b", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 840, "vm_pressure": 840}),
+            "split: swap 7 min + vm_pressure 7 min": self.held_job(
+                "061-b", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 420, "vm_pressure": 420}),
             "split: memory heads 20 min, not named in queue-gates.txt": self.held_job(
                 "062-c", gates="cpu_load(804%)\n", lane="lilguy", held={"swap": 600, "vm_pressure": 600, "cpu_load": 600}),
-            "memory hold 25 min wall time, split": self.held_job(
-                "063-d", lane="lilguy", held={"vm_pressure": rec(300, [[t - 1500, t - 1400], [t - 300, t - 200]])}),
-            "swap hold 25 min wall time, split": self.held_job(
-                "064-e", gates="swap\n", lane="lilguy", held={"swap": rec(300, [[t - 1500, t - 1400], [t - 300, t - 200]])}),
+            "memory hold 10 min wall time, split": self.held_job(
+                "063-d", lane="lilguy", held={"vm_pressure": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
+            "swap hold 10 min wall time, split": self.held_job(
+                "064-e", gates="swap\n", lane="lilguy", held={"swap": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
             "vm_pressure span 1 h 30 min old, queue-gates.txt names only cpu_load": self.held_job(
                 "065-f", gates="cpu_load(804%)\n", lane="lilguy", held={"vm_pressure": rec(300, [[t - 5400, t - 5000]])}),
             "malformed spans, held 300": self.held_job(
@@ -435,12 +435,12 @@ class RunsOnTest(unittest.TestCase):
         bigboy = self.held_job("050-a", fit=True, parent="049-p", held={"vm_pressure": 60})
         self.assertFalse(board.shop_excluded(self.root, bigboy, [{"id": "049-p", "lane": "bigboy"}, bigboy]),
                          "a fit BigBoy child is not lilguy's, held or not")
-        with self.subTest("with room, cmd_ready leaves a lilguy child held 31 min by vm_pressure to the shop and claims"
-                          " one held 10 min"):
+        with self.subTest("with room, cmd_ready leaves a lilguy child held 16 min by vm_pressure to the shop and claims"
+                          " one held 5 min"):
             (self.root.parent / "src").mkdir()
             self.runall(self.kid("060-a", "a", lane="lilguy", play_queued=now),
                         self.kid("061-b", "b", lane="lilguy", play_queued=three_h))
-            for job_id, secs in (("060-a", 1860), ("061-b", 600)):
+            for job_id, secs in (("060-a", 960), ("061-b", 300)):
                 (self.root / "jobs" / job_id / "queue-gates.txt").write_text("vm_pressure\n")
                 (self.root / "jobs" / job_id / "current-gates.json").write_text(
                     json.dumps({"vm_pressure": {"at": time.time(), "held": secs}}))
@@ -450,7 +450,7 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.job("060-a")["stage"], "waiting")
             self.assertIn("shop_first_since", self.job("060-a"))
         self.assertEqual(board.SHOP_LILGUY_HELD_SECS, 7200)
-        self.assertEqual(board.SHOP_LILGUY_MEM_HELD_SECS, 1800)
+        self.assertEqual(board.SHOP_LILGUY_MEM_HELD_SECS, 900)
 
     def test_ready_claims_after_shop_first_max(self):
         (self.root.parent / "src").mkdir()
