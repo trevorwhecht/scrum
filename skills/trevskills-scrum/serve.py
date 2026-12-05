@@ -1680,8 +1680,8 @@ def limit_in(tail: str, written: datetime) -> tuple[bool, float | None, bool]:
     return True, at.timestamp(), bool(mon)
 
 
-E2E_WAIT = "waiting on the E2E queue"  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
-CHECK_WAIT = "waiting on the Check queue"  # the same park for a Test/Typecheck/Lint wait on check.lock
+E2E_WAIT = board.E2E_WAIT_REASON  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
+CHECK_WAIT = board.CHECK_WAIT_REASON  # the same park for a Test/Typecheck/Lint wait on check.lock
 
 
 # TODO[4]: per-slot dev DBs (parallel E2E slots) if the E2E queue is still long

@@ -8467,6 +8467,8 @@ class AutoResumeTest(unittest.TestCase):
     def test_auto_resume_notes_stall_holds(self):
         """Job 927: each hold that passes a stalled job over writes one token to stall-holds.txt; a resumed job none."""
         s, b = self.serve, self.serve.board
+        self.assertIs(s.E2E_WAIT, b.E2E_WAIT_REASON)  # job 1965: one string, not a copy
+        self.assertIs(s.CHECK_WAIT, b.CHECK_WAIT_REASON)
         plain = "stalled: no board update for 30 min and no live session"
         blocker = s.Refusal("can't resume yet")
         blocker.blocker = mock.Mock(ids=["005-a", "006-b"])
