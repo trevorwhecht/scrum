@@ -6069,7 +6069,7 @@ def shop_room(root) -> bool:
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
 SHOP_LILGUY_HELD_SECS = 7200  # seconds this Mac's gates hold a lilguy job before the shop may take it (job 1246)
-SHOP_LILGUY_MEM_HELD_SECS = 1800  # the same for a swap or vm_pressure hold (job 1518)
+SHOP_LILGUY_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
 SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_LILGUY_MEM_HELD_SECS applies to
 
 
