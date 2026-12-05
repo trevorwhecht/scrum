@@ -5992,7 +5992,9 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
     head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
     that queue-gates.txt names, are over SHOP_LILGUY_MEM_HELD_SECS, or summed over every head are over
-    SHOP_LILGUY_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; play_queued
+    SHOP_LILGUY_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; job 1926: the memory
+    sum is at least the wall-clock seconds since the earliest well-formed "spans" start of those heads, as
+    note_current_gate leaves gaps over GATE_HELD_GAP_SECS out of "held"; play_queued
     and updatedAt never count, as later board writes push them forward; a missing or empty file, or a missing,
     malformed or non-positive held, keeps it excluded). cmd_ready never leaves an excluded job to the shop."""
     folder = Path(root) / "jobs" / job["id"]
@@ -6012,11 +6014,18 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         gates = []
     mem = SHOP_MEM_GATES & {g.split("(", 1)[0] for g in gates}
     total = mem_total = 0
+    starts = []  # job 1926: span starts of the named memory heads, for the wall-clock hold
     for head, rec in _health_file(folder / CURRENT_GATES, dict).items():
         held = rec.get("held") if isinstance(rec, dict) else None
         if type(held) in (int, float) and held > 0:
             total += held
             mem_total += held if head in mem else 0
+        spans = rec.get("spans") if isinstance(rec, dict) and head in mem else None
+        if isinstance(spans, list):
+            starts += [sp[0] for sp in spans if isinstance(sp, list) and len(sp) == 2
+                       and all(type(v) in (int, float) for v in sp) and sp[0] > 0]
+    if starts:
+        mem_total = max(mem_total, time.time() - min(starts))
     if gates and (total > SHOP_LILGUY_HELD_SECS or mem_total > SHOP_LILGUY_MEM_HELD_SECS):
         return False
     return True
