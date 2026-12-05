@@ -4176,6 +4176,8 @@ ESCAPE_SECURITY_RE = re.compile(r"\b(auth[nz]?|authenticat\w*|authori[sz]\w*|inj
 # a job whose feature.md says this is a refactor: _escape_lines re-blames its lines past it with --ignore-rev
 ESCAPE_NEUTRAL_RE = re.compile(r"\b(no|zero) behaviou?r changes?\b", re.I)
 ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: lilguy — bug, cause pinned: ...`
+# a -a,0 hunk whose first non-blank added line starts a new def, function or class only adds code (bug 1891)
+ESCAPE_NEW_DEF_RE = re.compile(r"(def|function|class)\b")
 
 
 def _escape_neutral(root, job) -> bool:
@@ -4187,9 +4189,49 @@ def _escape_neutral(root, job) -> bool:
         return False
 
 
+def _escape_additive(old, new) -> bool:
+    """True when `new` only inserts one run into `old` (old is new's common prefix plus its common suffix, non-overlapping)
+    and that run, stripped, ends with `;` or starts with `,`: an appended element or statement, not an edit (bug 1891)."""
+    if len(new) <= len(old):
+        return False
+    p = 0
+    while p < len(old) and old[p] == new[p]:
+        p += 1
+    s = 0
+    while s < len(old) - p and old[-1 - s] == new[-1 - s]:
+        s += 1
+    if p + s != len(old):
+        return False
+    run = new[p:len(new) - s].strip()
+    return run.endswith(";") or run.startswith(",")
+
+
+def _escape_hunks(diff):
+    """The old line numbers a --unified=0 `diff` touches: every -a,b hunk's lines, or its anchor max(a, 1) for -a,0, less a
+    -a,0 hunk whose first non-blank added line starts ESCAPE_NEW_DEF_RE and, in a hunk with equal - and + counts, each old
+    line its paired new line only adds to (_escape_additive)."""
+    hunk, parts = set(), []
+    for line in diff.splitlines():
+        m = HUNK_RE.match(line)
+        if m:
+            parts.append((int(m[1]), 1 if m[2] is None else int(m[2]), [], []))
+        elif parts and line[:1] in "-+":
+            parts[-1][2 if line[0] == "-" else 3].append(line[1:])
+    for a, b, minus, plus in parts:
+        if not b:
+            first = next((l.lstrip() for l in plus if l.strip()), "")
+            if not ESCAPE_NEW_DEF_RE.match(first):
+                hunk.add(max(a, 1))
+        elif len(minus) == len(plus) == b:
+            hunk |= {a + i for i, (o, n) in enumerate(zip(minus, plus)) if not _escape_additive(o, n)}
+        else:
+            hunk |= set(range(a, a + b))
+    return hunk
+
+
 def _escape_lines(repo, bug, board, root=None):
     """The escapes.md lines for bug job `bug` (_bug_job): its newest HEAD commit naming scrum/jobs/<bug>/, each non-test
-    file's -a,b hunks blamed on <sha>^, and every other board job named in a blamed commit's body, with its last-round PASSes
+    file's -a,b hunk lines (_escape_hunks) blamed on <sha>^, and every other board job named in a blamed commit's body, with its last-round PASSes
     (a PASS whose jobs/<origin>/round-<last>/review-<name>.md under `root` is missing or a skip stub is left out; `ui` and `ux` are left out
     unless a blamed file matches ESCAPE_UI_RE, `security` unless the bug's feature.md title (first line) matches ESCAPE_SECURITY_RE).
     Blame runs with -w -M -C -C, so moved or copied lines go to the commit that wrote them, and is re-run with --ignore-rev
@@ -4206,10 +4248,7 @@ def _escape_lines(repo, bug, board, root=None):
     origins, bodies, neutral = {}, {}, {}
     for f in (f for f in old if f and not ESCAPE_SKIP_RE.search(f)):
         diff = _git(repo, "show", "--format=", "--unified=0", "--no-renames", sha, "--", f).decode(errors="replace")
-        hunk = set()
-        for a, b in HUNK_RE.findall(diff):
-            a, b = int(a), 1 if b == "" else int(b)
-            hunk |= set(range(a, a + b)) if b else {max(a, 1)}
+        hunk = _escape_hunks(diff)
         if not hunk:
             continue
         ignore = set()
