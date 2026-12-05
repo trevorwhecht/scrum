@@ -203,6 +203,8 @@ class ApiRouteTest(Base):
                        "Cloud job step with its API job deltas for job 007-fix-it"):
             self.assertIn(phrase, prompt, phrase)
         self.assertLess(prompt.index("ln -sfn"), prompt.index("SKILL.md"))
+        self.assertIn("export SCRUM_API_WORKER=1", prompt)
+        self.assertIn("~/.bashrc", prompt)
         self.assertTrue(prompt.endswith("\n\nFix it\nmore"), prompt[-40:])
 
     def test_scrum_project_prompt_names_one_mount(self):

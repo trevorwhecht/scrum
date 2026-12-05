@@ -1962,7 +1962,8 @@ class WorkerBacklogTest(unittest.TestCase):
 
     def test_on_worker_env(self):
         for env, want in (({}, False), ({"SCRUM_SHOP": "1"}, True), ({"SCRUM_SHOP": ""}, False),
-                          ({"CLAUDE_CODE_REMOTE": "true"}, True), ({"CLAUDE_CODE_REMOTE": "false"}, False)):
+                          ({"CLAUDE_CODE_REMOTE": "true"}, True), ({"CLAUDE_CODE_REMOTE": "false"}, False),
+                          ({"SCRUM_API_WORKER": "1"}, True), ({"SCRUM_API_WORKER": "0"}, False)):
             with self.subTest(env=env), mock.patch.dict(os.environ, env):
                 self.assertIs(board.on_worker(), want)
 

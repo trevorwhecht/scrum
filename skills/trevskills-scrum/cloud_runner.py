@@ -260,7 +260,10 @@ def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
     return (f"You run one scrum job in a fresh container with no slash commands, no Agent tool and no gh. {where} "
             f"(the project's main checkout; its scrum/ folder is this job's throwaway board). First run: "
             f"mkdir -p ~/.claude/skills && ln -sfn {skill} ~/.claude/skills/trevskills-scrum && "
-            f"ln -sfn {tooling}/agents ~/.claude/agents. Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
+            f"ln -sfn {tooling}/agents ~/.claude/agents && "
+            "for f in ~/.bashrc ~/.profile ~/.zshenv; do echo 'export SCRUM_API_WORKER=1' >> $f; done; "
+            "export SCRUM_API_WORKER=1 (each later Bash call is a new shell: start it with that export if "
+            f"board.py's on_worker() is false). Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
             "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
             f"job step with its API job deltas for job {job_id}, from {project}. The job's feature text follows.\n\n"
             + feature)
