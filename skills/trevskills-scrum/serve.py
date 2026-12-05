@@ -7447,6 +7447,7 @@ def set_soft_cooldown(on):
 
 
 CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
+CLOUD_GRANT_USD = 250  # claude.ai's "$X of $250": credit_status's cloud grant_usd with none on file
 API_CREDIT_EXPIRES = "2026-12-13T23:59:59Z"  # end of the owa API credit grant (UTC); set_credit's expires_at with none on file
 MAX_CREDIT_USD = 100000  # a typo guard: set_credit refuses a typed balance above it
 
@@ -7458,9 +7459,9 @@ def credit_dir() -> Path:
 
 def credit_status(now=None):
     """GET /api/machine "credits": {"cloud": C, "api": A}, each None unless its file in credit_dir() parses with the
-    right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left"} with usd a finite number
+    right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left", "grant_usd"} with usd a finite number
     (not a bool), checked_at a str, dispatched an int and left = usd - 5 * dispatched (the cloud lane's $5 per job
-    dispatched since). A from api-credit.json: {"grant_usd", "spent_usd", "expires_at", "left", "expired"} with finite
+    dispatched since) and grant_usd the file's finite positive grant_usd, else CLOUD_GRANT_USD (the % total). A from api-credit.json: {"grant_usd", "spent_usd", "expires_at", "left", "expired"} with finite
     numeric grant_usd and spent_usd, a parseable ISO expires_at, left = grant_usd - spent_usd and expired true once
     now (an aware datetime, default the current time) is past expires_at. Never raises on a bad file."""
     now = datetime.now(timezone.utc) if now is None else now
@@ -7468,7 +7469,8 @@ def credit_status(now=None):
     cloud = api = None
     if c and cloud_runner._num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
         cloud = {"usd": c["usd"], "checked_at": c["checked_at"], "dispatched": c["dispatched"],
-                 "left": round(c["usd"] - 5 * c["dispatched"], 2)}
+                 "left": round(c["usd"] - 5 * c["dispatched"], 2),
+                 "grant_usd": c["grant_usd"] if cloud_runner._num(c.get("grant_usd")) and c["grant_usd"] > 0 else CLOUD_GRANT_USD}
     if a and cloud_runner._num(a.get("grant_usd")) and cloud_runner._num(a.get("spent_usd")) and (ends := cloud_runner._when(a.get("expires_at"))):
         api = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
                "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
@@ -7477,7 +7479,8 @@ def credit_status(now=None):
 
 def set_credit(kind, usd):
     """POST /api/credit {"kind": "cloud" | "api", "usd": X}: Trevor's typed balance (claude.ai has no API for it).
-    cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC, seconds, Z>, "dispatched": 0}; api
+    cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC, seconds, Z>, "dispatched": 0} and keeps
+    the file's valid grant_usd; api
     overwrites api-credit.json with {"grant_usd": X, "expires_at": <the file's parseable expires_at, else
     API_CREDIT_EXPIRES>, "spent_usd": 0}. X is a finite number (not a bool) from 0 to MAX_CREDIT_USD, else a 400 that
     writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
@@ -7492,6 +7495,9 @@ def set_credit(kind, usd):
         if kind == "cloud":
             path = folder / "cloud-credit.json"
             obj = {"usd": usd, "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "dispatched": 0}
+            grant = board._health_file(path, dict).get("grant_usd")
+            if cloud_runner._num(grant) and grant > 0:
+                obj["grant_usd"] = grant
         else:
             path = folder / "api-credit.json"
             old = board._health_file(path, dict).get("expires_at")
