@@ -5777,6 +5777,41 @@ class BoardTest(unittest.TestCase):
                                     {"app.py": "a\nvalue = price * qty\n"})
         self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
 
+    def test_digest_start_escapes_new_function_below_origin_not_blamed(self):
+        """Bug 1891: a -a,0 hunk that adds a new def below the origin's code leaves its anchor line unblamed."""
+        origin = "def total(price, qty):\n    return price * qty\n"
+        text = self.escape_pair({"app.py": (origin, origin + "\n\ndef reload_if_stale(stamp):\n    return stamp\n")},
+                                ["code"])
+        self.assertEqual(text, "- 200-bug ← origin unknown: no scrum job in blame\n")
+
+    def test_digest_start_escapes_new_class_below_origin_not_blamed(self):
+        """Bug 1891: a -a,0 hunk whose first added line starts `function` or `class` leaves its anchor line unblamed."""
+        text = self.escape_pair({"a.js": ("const a = 1;\n", "const a = 1;\n\nfunction reloadIfStale() {\n  return 1;\n}\n"),
+                                 "b.py": ("A = 1\n", "A = 1\n\n\nclass Stamp:\n    pass\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← origin unknown: no scrum job in blame\n")
+
+    def test_digest_start_escapes_appended_element_not_blamed(self):
+        """Bug 1891: a line that only gains a `, new_key` element or a `; call();` statement is not blamed."""
+        text = self.escape_pair({"app.py": ('KEYS = ["id", "title"]\n', 'KEYS = ["id", "title", "dashboard_stamp"]\n'),
+                                 "a.js": ("load()\n", "load(); reloadIfStale();\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← origin unknown: no scrum job in blame\n")
+
+    def test_digest_start_escapes_wrapping_call_still_blamed(self):
+        """Bug escapes: wrapping an origin expression in a new call is an edit and keeps blaming the origin."""
+        text = self.escape_pair({"app.py": ("a\ntotal = price * qty\n", "a\ntotal = round_cents(price * qty)\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
+    def test_digest_start_escapes_added_plain_line_still_blames_anchor(self):
+        """Bug escapes: a -a,0 hunk whose first added line is not a def, function or class keeps blaming its anchor."""
+        text = self.escape_pair({"app.py": ("a = 0\n", "a = 0\nx = 1\n")}, ["code"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
+    def test_digest_start_escapes_mixed_hunk_blames_only_edited_line(self):
+        """Bug escapes: in an equal-count hunk, the line that only gains `, "b"` is skipped and the edited line is blamed."""
+        text = self.escape_pair({"app.py": ('KEYS = ["a"]\ntotal = price * qty\n',
+                                            'KEYS = ["a", "b"]\ntotal = price * quantity\n')}, ["code"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in app.py · passed by: code\n")
+
     def test_digest_start_escapes_no_behaviour_change_refactor_ignored(self):
         """Bug escapes: a line rewritten by a job whose feature.md says Zero behaviour change is re-blamed past it."""
         text = self.escape_refactor("a\nvalue = price * quantity\nc\n", {"app.py": "a\ntotal = price * quantity\nc\n"},
