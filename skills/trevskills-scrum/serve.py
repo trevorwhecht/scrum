@@ -249,7 +249,7 @@ def note_ram_hold(root, job_id):
 
 
 RAM_HOLD_SECS = 3600  # a launch the RAM gate holds longer than this names the reading on the job (ram_hold)
-WAIT_CLAIM_SECS = 900  # job 1938: a queued launch waiting on spawn's gate longer than this stops keeping claims off
+WAIT_CLAIM_SECS = board.WAIT_CLAIM_SECS  # job 1938: a queued launch waiting on spawn's gate longer than this stops keeping claims off
 
 
 def ram_hold_text():

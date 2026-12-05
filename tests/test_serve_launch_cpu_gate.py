@@ -206,7 +206,7 @@ class LaunchCpuGate(ServeBase):
         hand = b.cmd_new(self.root, "Hand queued start")
         self.addCleanup(lambda: self.edit_job(hand, stage="done"))  # the board root is shared
         stage = self.stage_of(hand)["stage"]
-        self.edit_job(hand, started_by="hand", play_queued="2026-11-24T09:00:00+00:00",
+        self.edit_job(hand, started_by="hand", play_queued=b.now(),
                       queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {hand}", "stage": stage})
         repos = {"kid": base / "kid", "repo": base / "repo"}
         with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1):

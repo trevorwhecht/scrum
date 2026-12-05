@@ -252,7 +252,7 @@ class FinishFirst(unittest.TestCase):
 
     # --- (d) a hand-queued start (job 1454) ---
     def hand_start(self, **extra):
-        return dict({"id": "070-hand", "stage": "spec", "play_queued": "2026-11-24T22:45:00+00:00",
+        return dict({"id": "070-hand", "stage": "spec", "play_queued": board.now(),
                      "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 070-hand", "stage": "spec"}},
                     **extra)
 
@@ -276,6 +276,14 @@ class FinishFirst(unittest.TestCase):
                          "queued_launch": {"action": "resume", "prompt": "p", "stage": "build"}},
                         self.hand_start(started_by="hand"))
         self.assertEqual(board.finish_first(self.root), hold, "before the resume waits")
+
+    def test_hand_start_queued_over_wait_claim_secs_stops_holding(self):
+        old = (datetime.now(timezone.utc) - timedelta(seconds=board.WAIT_CLAIM_SECS + 60)).isoformat()
+        self.other_jobs(self.hand_start(started_by="hand", play_queued=old))
+        self.assertIsNone(board.finish_first(self.root), "16 minutes: claims run under their own gates")
+        fresh = (datetime.now(timezone.utc) - timedelta(seconds=board.WAIT_CLAIM_SECS - 300)).isoformat()
+        self.other_jobs(self.hand_start(started_by="hand", play_queued=fresh))
+        self.assertIn("hand start is queued", board.finish_first(self.root))
 
     def test_wake_queued_start_never_holds(self):
         for by in ("wake", "serve", "runall"):
