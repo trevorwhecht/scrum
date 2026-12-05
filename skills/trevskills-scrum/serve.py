@@ -9432,6 +9432,43 @@ def hog_alert(today: str | None = None) -> str | None:
     return f"{top['name']} is using {top['pct']}% of one core while {', '.join(held[:3])}{more} wait for the CPU. Quit it."
 
 
+MEM_CAUGHT: set[tuple[str, str]] = set()  # (holder name, local date) pairs mem_alert already logged: one mem-hog catch per holder per day
+MEM_ALERT_GB = 3.0  # mem_alert's floor: the largest non-scrum memory holder must hold this much
+
+
+def mem_alert(today: str | None = None) -> str | None:
+    """hog_alert's memory twin: while a job on any board is held on swap, vm_pressure or ram_room (gate_held) and the
+    largest non-scrum group in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
+    program) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
+    else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids); never
+    signalled. It reads the cached list only, so a poll never runs top."""
+    groups = [h for h in memory_holders_cached() if h.get("name") != "scrum sessions"]
+    if not groups:
+        return None
+    top = max(groups, key=lambda h: h["gb"])
+    name, gb = top["name"], top["gb"]
+    found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", top.get("top") or "")
+    if name == "other" and found:
+        name, gb = found.group(1), float(found.group(2))
+    if gb < MEM_ALERT_GB:
+        return None
+    held = []
+    for repo in board.projects().values():
+        root = repo / "scrum"
+        try:
+            held += [j["id"] for j in cached_board(root).get("jobs", []) if gate_held(root, j, {"swap", "vm_pressure", "ram_room"})]
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not held:
+        return None
+    today = today or time.strftime("%Y-%m-%d")
+    if (name, today) not in MEM_CAUGHT:
+        MEM_CAUGHT.add((name, today))
+        board.log_waste("mem-hog", project=None, jobs=held, pids=[], cpu_min=0, name=name, gb=gb, caught=True)
+    more = f" and {len(held) - 3} more" if len(held) > 3 else ""
+    return f"{name} holds {gb:.1f} GB while {', '.join(held[:3])}{more} wait for memory. Quit it."
+
+
 JOB_COST_TTL = 300  # seconds one board.transcript_tokens read serves every project's job costs
 JOB_COST_CACHE = {}  # "at" -> time.monotonic() of the read; "costs" -> {project: {job: (tokens, usd)}}; "last" -> {(project, job): ts of its newest transcript row}
 JOB_COST_LOCK = threading.Lock()  # guards JOB_COST_CACHE and JOB_COST_BUSY only, never held across the read
@@ -9589,7 +9626,7 @@ def board_with_activity(root, project):
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
     (job_costs). A needs-human job in lane `edit` with files in its preview.md gets `preview` (edit_preview). The board gets a top-level `checkoutAlert` (checkout_alert: the live checkout
-    cannot go live, or None), `hogAlert` (hog_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
+    cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
@@ -9654,6 +9691,7 @@ def board_with_activity(root, project):
         if job.get("liveCheck") and (info := live_check_info(root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = checkout_alert(root.parent, data.get("jobs", []))
+    data["memAlert"] = mem_alert()  # memory twin of hogAlert, machine-wide too
     data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
     data["digestAlerts"] = digest_alerts(project, root)  # job 1733: digest_ended's error.md lines, from the files
     data["replyAlerts"] = reply_alerts(root)  # job 1922: a vendor replied to a manual check whose backlog line is open

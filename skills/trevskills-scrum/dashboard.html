@@ -997,8 +997,8 @@ $("meters").addEventListener("keydown", shopNoteToggle);
 function renderCheckoutAlert(boards) {
   const el = $("checkoutAlert");
   if (!el) return;
-  const alerts = boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, b.hogAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : []), ...(Array.isArray(b.replyAlerts) ? b.replyAlerts : [])] : []).filter(Boolean);
-  const html = [...new Set(alerts)].map(esc).join("<br>");  // hogAlert is machine-wide: every board repeats it
+  const alerts = boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, b.hogAlert, b.memAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : []), ...(Array.isArray(b.replyAlerts) ? b.replyAlerts : [])] : []).filter(Boolean);
+  const html = [...new Set(alerts)].map(esc).join("<br>");  // hogAlert and memAlert are machine-wide: every board repeats it
   if (el.innerHTML !== html) el.innerHTML = html;  // unchanged text is not rewritten, so role=alert does not re-announce it
   el.hidden = !alerts.length;
 }

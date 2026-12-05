@@ -2312,7 +2312,7 @@ def log_process(process: str, result: str, **fields) -> None:
     _append_log(processes_path(), {"t": int(time.time()), "process": process, "result": result, **fields}, "processes")
 
 
-WASTE_KINDS = ("two-sessions", "same-tests", "leftover", "cpu-hog", "orphan")  # log_waste: the wasted-work catches (BigBoy 1165)
+WASTE_KINDS = ("two-sessions", "same-tests", "leftover", "cpu-hog", "orphan", "mem-hog")  # log_waste: the wasted-work catches (BigBoy 1165)
 
 
 def waste_path():

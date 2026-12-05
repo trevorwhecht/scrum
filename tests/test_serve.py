@@ -13743,6 +13743,52 @@ class HogAlertTest(unittest.TestCase):
         self.assertEqual([(c["kind"], c["jobs"], c["pids"]) for c in log], [("cpu-hog", ["1-a"], [93334])] * 2)
 
 
+class MemAlertTest(HogAlertTest):
+    """serve.mem_alert: names the largest non-scrum memory holder (3 GB or more) while jobs are held on swap, vm_pressure or
+    ram_room; one mem-hog catch per holder per day."""
+
+    HOLDERS = [{"name": "scrum sessions", "gb": 9.0}, {"name": "Chrome", "gb": 5.24}, {"name": "Docker VM", "gb": 2.0}]
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(self.serve, "memory_holders_cached", side_effect=lambda: list(self.holders))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.holders = list(self.HOLDERS)
+        mock.patch.object(self.serve, "MEM_CAUGHT", set()).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_held_names_holder_and_jobs(self):
+        self.put(("1-a", "swap(40%)"), ("2-b", "vm_pressure"), ("3-c", "ram_room"), ("4-d", "cpu_load"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.2 GB while 1-a, 2-b, 3-c wait for memory. Quit it.")
+        self.assertIn("1-a", self.serve.board_with_activity(self.root, "p")["memAlert"])
+        self.put(*[(f"{n}-x", "swap") for n in range(1, 6)])
+        self.assertIn("1-x, 2-x, 3-x and 2 more wait", self.serve.mem_alert("2026-11-22"))
+
+    def test_other_group_names_its_top_program(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB"}, {"name": "Chrome", "gb": 3.5}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
+
+    def test_not_held_is_none(self):
+        self.put(("1-a", "cpu_load"), ("2-b", "manual"))
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+
+    def test_under_3_gb_is_none(self):
+        self.holders = [{"name": "scrum sessions", "gb": 12.0}, {"name": "Chrome", "gb": 2.9}]
+        self.put(("1-a", "swap"))
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+        self.holders = []
+        self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+
+    def test_one_catch_per_holder_per_day(self):
+        self.put(("1-a", "swap"))
+        for day in ("2026-11-22", "2026-11-22", "2026-11-23"):
+            self.serve.mem_alert(day)
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["kind"], c["jobs"], c["name"]) for c in log], [("mem-hog", ["1-a"], "Chrome")] * 2)
+
+
 class CheckoutAlertTest(unittest.TestCase):
     """board.json's checkoutAlert: the live checkout has commits not on origin/<branch>, else the newest done job is
     `merged, not live: fast-forward failed`; None otherwise."""
