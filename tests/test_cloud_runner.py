@@ -352,7 +352,8 @@ class SpendTest(Base):
         client._call = lambda method, path, body=None: {
             "status": "idle", "model": "claude-opus-5-5", "stats": {"active_seconds": 60},
             "usage": {"input_tokens": 5, "list_cost": {"amount": "1234", "currency": "USD"}}}
-        got = client.session("sesn_1")
+        with mock.patch.object(cloud_runner.time, "sleep"):
+            got = client.session("sesn_1")
         self.assertEqual((got["ended"], got["cost_usd"]), (True, 12.34))
         self.assertEqual(cloud_runner.session_cost(got), 12.34)
 
@@ -436,6 +437,63 @@ class SpendTest(Base):
             cloud_runner.settle(fake, self.root, gone, HeldLock())
         self.assertNotIn("apiCost", self.job(job_id))  # retried once the file is back, never lost
         self.assertEqual(err.getvalue().count("api-credit"), 1)
+
+
+class SettledSessionTest(Base):
+    def reader(self, infos):
+        calls = []
+
+        def read():
+            calls.append(1)
+            return infos[min(len(calls), len(infos)) - 1]
+        return read, calls
+
+    def test_settled_session_waits_for_cost_to_stop_changing(self):
+        read, calls = self.reader([{"ended": True, "cost_usd": c} for c in (0.0, 0.06, 0.06, 0.09)])
+        sleeps = []
+        got = cloud_runner.settled_session(read, sleeps.append, 6, 5)
+        self.assertEqual((got["cost_usd"], len(calls), sleeps), (0.06, 3, [5, 5]))
+
+    def test_settled_session_running_returns_immediately(self):
+        read, calls = self.reader([{"ended": False, "cost_usd": 0.0}])
+        sleeps = []
+        got = cloud_runner.settled_session(read, sleeps.append)
+        self.assertEqual((got["ended"], len(calls), sleeps), (False, 1, []))
+
+    def test_settled_session_bounded(self):
+        read, calls = self.reader([{"ended": True, "cost_usd": c / 100} for c in range(20)])
+        got = cloud_runner.settled_session(read, lambda g: None, 4, 1)
+        self.assertEqual((got["ended"], got["cost_usd"], len(calls)), (True, 0.03, 4))
+
+    def test_settled_session_no_cost(self):
+        read, calls = self.reader([{"ended": True, "cost_usd": None}])
+        got = cloud_runner.settled_session(read, lambda g: None)
+        self.assertEqual((got["ended"], got["cost_usd"], len(calls)), (True, None, 2))
+
+    def test_settled_session_read_error_propagates(self):
+        n = []
+
+        def read():
+            n.append(1)
+            if len(n) == 2:
+                raise RuntimeError("boom")
+            return {"ended": True, "cost_usd": 0.0}
+        with self.assertRaises(RuntimeError):
+            cloud_runner.settled_session(read, lambda g: None)
+
+    def test_settle_records_settled_cost(self):
+        job_id = self.claimed()
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 1.0}))
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        read, _ = self.reader([{"ended": True, "model": "claude-opus-5-5", "cost_usd": c} for c in (0.0, 0.06, 0.06)])
+
+        class Client:
+            def session(self, sid):
+                return cloud_runner.settled_session(read, lambda g: None)
+        self.assertEqual(cloud_runner.settle(Client(), self.root, path, HeldLock()), [(job_id, 0.06)])
+        self.assertEqual(self.job(job_id)["apiCost"], 0.06)
+        self.assertEqual(json.loads(path.read_text())["spent_usd"], 1.06)
 
 
 class CloudRouteTest(Base):
