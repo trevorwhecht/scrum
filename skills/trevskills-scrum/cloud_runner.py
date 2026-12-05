@@ -35,6 +35,8 @@ CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
 CLOUD_START_TIMEOUT = 300  # seconds `claude --cloud` may take to print its session URL
 PROVE_WAIT = 600  # seconds prove waits for its session to end
 PROVE_POLL = 5
+SETTLE_POLLS = 6  # most reads settled_session makes of an ended session while its cost is still rising
+SETTLE_GAP_S = 5  # seconds between those reads
 PROVE_PROMPT = "Reply with one word: ok"
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
 MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
@@ -303,6 +305,24 @@ def write_feature(root, job_id: str, feature: str) -> str:
     return text
 
 
+def settled_session(read, sleep=time.sleep, polls=SETTLE_POLLS, gap=SETTLE_GAP_S) -> dict:
+    """read() -> the session info dict. A read that is not ended returns at once. An ended read is re-read (sleep(gap)
+    between reads, `polls` reads in all) until two consecutive reads have equal cost_usd, since the session.usage event
+    lands after the idle status; returns the last read with ended True. A read error propagates."""
+    info = read()
+    if not (isinstance(info, dict) and info.get("ended") is True):
+        return info
+    for _ in range(max(polls, 2) - 1):
+        sleep(gap)
+        nxt = read()
+        if not isinstance(nxt, dict):
+            return info
+        info, prev = {**nxt, "ended": True}, info
+        if prev.get("cost_usd") == info.get("cost_usd"):
+            break
+    return info
+
+
 class HttpClient:
     """The Managed Agents API over urllib (shapes from the claude-api skill's docs, unmeasured until the Human setup's
     live run). Never constructed under unittest: tests pass a fake with create_agent / create_environment(body) -> id,
@@ -368,6 +388,10 @@ class HttpClient:
         return {"id": sid, "url": self.CONSOLE + sid}
 
     def session(self, session_id):
+        """settled_session over _session: ended is True only once cost_usd stopped changing (or the bound ran out)."""
+        return settled_session(lambda: self._session(session_id), sleep=lambda gap: time.sleep(gap))
+
+    def _session(self, session_id):
         """{"ended", "model", "usage", "runtime_s", "cost_usd"}: cost_usd is the session's usage.list_cost (cents as
         an integer string, USD) in dollars, else None."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
