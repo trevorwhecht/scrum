@@ -963,7 +963,7 @@ def launch_queued(project, root, job, jobs) -> str:
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
     1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
-    take_room passes, machine_hold is dropped (job 1540)."""
+    take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes ram_room (job 1942)."""
     launch, manual = job["queued_launch"], bool(job.get("play_queued_manual"))
     if running(project, job["id"]) or job["stage"] != launch["stage"]:
         unqueue(root, job)
@@ -988,6 +988,8 @@ def launch_reserved(project, root, job, jobs, launch, manual) -> str:
             note_machine_hold(root, job["id"], MACHINE_WHY)
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=MACHINE_WHY)
+        elif MACHINE_WHY is None and RESUME_ROOM is not None and not solo_only(root, job["id"]):
+            board.note_queue_gate(root, job["id"], board.ram_room_reason(board.light_job(root, job)))  # job 1942: the spent budget, as spawn's RAM hold names it; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
