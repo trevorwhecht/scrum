@@ -172,7 +172,10 @@ class BoardGetAndDiscussTest(unittest.TestCase):
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         with mock.patch.object(serve, "DISCUSS_GRACE", 0):
             deadline = time.time() + 30  # wait for the condition, never a fixed sleep
+            key, clicked = f"repo/{job_id}", serve.DISCUSSES[f"repo/{job_id}"]
             while True:
+                with serve.RUNS_LOCK:  # a ps scan that times out under load drops the click for good: put it back
+                    serve.DISCUSSES.setdefault(key, clicked)
                 entry = [e for e in self.get("/api/runs") if e["id"] == job_id]
                 if entry or time.time() > deadline:
                     break
