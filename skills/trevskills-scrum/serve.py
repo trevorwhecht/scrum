@@ -6724,7 +6724,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     guard.
     started: spawn's PULSE_STARTS since the last tick (copied and cleared in one step under PULSE_STARTS_LOCK; [] when
     serve.py started nothing). A project whose board.json is unreadable is left out. Unknown readings are null. When the first line is
-    older than board.PULSE_KEEP_SECS plus a day (or unreadable), the file is first rewritten (tmp + os.replace)
+    older than board.PULSE_KEEP_SECS plus a day (or unreadable), board._append_log first rewrites the file
     to the last PULSE_KEEP_SECS. The watchdog is the one writer, so no lock. Under unittest the real default
     ~/.claude/trevskills-scrum/pulse.log is never written (a silent return)."""
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
@@ -6797,23 +6797,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             "gates": gates, "guard": guard}
     with PULSE_STARTS_LOCK:
         line["started"], PULSE_STARTS[:] = list(PULSE_STARTS), []
-    path = board.pulse_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            first = json.loads(f.readline() or "{}")
-    except OSError:
-        first = {}  # no file yet: nothing to rotate
-    except ValueError:
-        first = {"t": None}  # a malformed first line never ages out by itself: rotate it away
-    if first and not (isinstance(first, dict) and board.is_num(first.get("t"))
-                      and first["t"] >= now - board.PULSE_KEEP_SECS - 86400):
-        keep = [l for l in board._json_lines(path) if board.is_num(l.get("t")) and l["t"] >= now - board.PULSE_KEEP_SECS]
-        tmp = path.with_name("pulse.log.tmp")
-        tmp.write_text("".join(json.dumps(l) + "\n" for l in keep))
-        os.replace(tmp, path)
-    with open(path, "a") as f:
-        f.write(json.dumps(line) + "\n")
+    board._append_log(board.pulse_path(), line, "watchdog: pulse")
 
 
 STUCK_ALERT_PULSES = 2  # stuck_alert: held pulses in a row with 0 sessions before it texts (about 5 minutes)

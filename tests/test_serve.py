@@ -17524,6 +17524,11 @@ class PulseTest(unittest.TestCase):
                          [(1_700_000_000 - 1_209_600, 4), (1_699_999_940, 5), (1_700_000_000, None)])
         self.assertFalse((self.base / "pulse.log.tmp").exists())
 
+    def test_pulse_tick_appends_through_board_append_log(self):
+        src = inspect.getsource(self.serve.pulse_tick)
+        self.assertIn("board._append_log(", src)
+        self.assertNotIn("os.replace", src)
+
 
 class StuckAlertTest(unittest.TestCase):
     """Job 1413: stuck_alert texts Trevor once when machine_ok holds every start on this Mac with 0 sessions on two

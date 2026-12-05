@@ -2231,7 +2231,7 @@ def processes_path():
 def _append_log(path: Path, record: dict, label: str) -> None:
     """Append record as one JSON line to path (log_process, log_waste). When the first line is older than
     PULSE_KEEP_SECS plus a day (or unreadable, or has no numeric t), the file is first rewritten (<name>.tmp +
-    os.replace) to the last PULSE_KEEP_SECS, like serve.pulse_tick does pulse.log; no lock, so a line appended during a
+    os.replace) to the last PULSE_KEEP_SECS, which serve.pulse_tick uses for pulse.log; no lock, so a line appended during a
     rotation may be lost. Never raises: an OSError prints one `<label>: ` stderr line. Under unittest the real default
     ~/.claude/trevskills-scrum/<name> is never written (a silent return)."""
     if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / path.name:
