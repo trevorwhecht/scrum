@@ -6318,6 +6318,36 @@ def pulse_loop():
         time.sleep(60)
 
 
+def api_merge_tick(project, root):
+    """Job 1957: a needs-human job whose reason is exactly board.API_READY, with a `pr` and no live session
+    (board.session_alive_fn), gets one `approve --model sonnet` through board.spawn, so Cloud-home's refused spawn never
+    leaves a ready API job waiting. At most once per job: `apiMergeTried` is stamped under the board lock (re-checked
+    there) before the spawn. A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor."""
+    root = Path(root)
+    try:
+        jobs = board.read_board(root)["jobs"]
+    except (SystemExit, OSError):
+        return
+    cand = [j for j in jobs if j.get("stage") == "needs-human" and j.get("reason") == board.API_READY
+            and j.get("pr") and not j.get("apiMergeTried")]
+    if not cand:
+        return
+    alive = board.session_alive_fn()
+    for job in cand:
+        if alive(job):
+            continue
+        with board.locked_board(root) as b:  # re-read under the lock: another tick may have stamped it
+            live = next((j for j in b["jobs"] if j.get("id") == job["id"]), None)
+            if not live or live.get("stage") != "needs-human" or live.get("reason") != board.API_READY \
+                    or not live.get("pr") or live.get("apiMergeTried"):
+                continue
+            live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            board.spawn(root, job["id"], "approve", model="sonnet")
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)
+
+
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
@@ -6512,6 +6542,10 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
             cloud_tick(project, root, jobs)
+            try:  # its own guard: a merge-spawn failure must not skip the offload or shop ticks
+                api_merge_tick(project, root)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: api merge: {e}", file=sys.stderr, flush=True)
             offloads.append((project, repo, root, jobs))  # job 1889: offload_tick runs on offload_tick_bg's thread
             try:  # its own guard: a project note failure must not skip shop_tick
                 project_notes_tick(project, root, jobs)

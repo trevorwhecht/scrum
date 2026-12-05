@@ -3334,7 +3334,10 @@ class ServeTest(unittest.TestCase):
             first = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
             parses = sum(1 for c in loads.call_args_list if c.args and c.args[0] == text)
             first[live]["title"] = "mutated by a caller"
-            (self.root / "jobs" / live / "decision.md").write_text("APPROVE\n")
+            decision = self.root / "jobs" / live / "decision.md"
+            decision.write_text("APPROVE\n")
+            later = time.time() + 60  # a coarse mtime can trail the job's updatedAt, so the newest event is set, not raced
+            os.utime(decision, (later, later))
             second = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
         self.assertEqual(parses, 1, "edit_job just rewrote board.json")
         self.assertEqual(sum(1 for c in loads.call_args_list if c.args and c.args[0] == text), parses,
@@ -17536,6 +17539,7 @@ class StuckAlertTest(unittest.TestCase):
     pulses in a row. ps is faked (subprocess.run answers only `ps`), HOME holds a fake imsg-send.sh, and every send
     goes through an injected sender."""
     NOW = 1_700_000_000
+    UID = 700  # a fixed non-system uid: a container runs as root (uid 0), which stuck_process calls a system process
     MEM = "memory pressure warn (kernel level 2)"
     PS = ("    1     0     0    20000   0.5 /sbin/launchd\n"
           " 4617     1 {uid} 27262976   3.0 next-server (v15.1.0)\n"
@@ -17558,7 +17562,7 @@ class StuckAlertTest(unittest.TestCase):
         (self.base / "app" / "scrum").mkdir(parents=True)
         (self.base / "app" / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
         (self.base / "projects.json").write_text(json.dumps([str(self.base / "app")]))
-        self.ps_rows, self.ps_calls, self.sent, self.top_out = self.PS.format(uid=os.getuid()), [], [], ""
+        self.ps_rows, self.ps_calls, self.sent, self.top_out = self.PS.format(uid=self.UID), [], [], ""
         real_run = subprocess.run
 
         def run(argv, *a, **kw):
@@ -17570,7 +17574,8 @@ class StuckAlertTest(unittest.TestCase):
             return real_run(argv, *a, **kw)
         for p in (mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log"), HOME=str(self.base / "home"),
                                   SCRUM_REGISTRY=str(self.base / "projects.json")),
-                  mock.patch.object(serve.subprocess, "run", run)):
+                  mock.patch.object(serve.subprocess, "run", run),
+                  mock.patch.object(serve.os, "getuid", return_value=self.UID)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -17793,7 +17798,7 @@ class StuckAlertTest(unittest.TestCase):
         self.assertNotRegex(self.sent[0][2], r"^\S+:")
 
     def test_protected_biggest_process_is_named_without_kill(self):
-        me, uid = os.getpid(), os.getuid()
+        me, uid = os.getpid(), self.UID
         other = 601 if uid == 600 else 600
         small = f"   10     1 {uid}     1024   0.0 /bin/zsh -l\n"
         for row, clause in (
@@ -17816,8 +17821,8 @@ class StuckAlertTest(unittest.TestCase):
 
     def test_memory_reason_names_top_mem_pid_with_its_gb(self):
         """Job 1667: ps RSS leaves out compressed memory, so the biggest-by-RSS pid was a 0.4 GB claude session."""
-        small = f"  8851     1 {os.getuid()}   400000   0.5 /Users/x/.local/bin/claude -p x\n"
-        self.ps_rows = small + self.PS.format(uid=os.getuid())
+        small = f"  8851     1 {self.UID}   400000   0.5 /Users/x/.local/bin/claude -p x\n"
+        self.ps_rows = small + self.PS.format(uid=self.UID)
         self.top_out = "Processes: 1\nPID    MEM \n4403   12G+\n8851   400M\n"
         self.alert(0)
         text = self.alert(150)
@@ -19555,10 +19560,13 @@ class RaiseFdLimitTest(unittest.TestCase):
         self.assertEqual(r.stderr, "")
 
     def test_survives_infinite_hard_limit(self):
-        r = self.run_child("resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.RLIM_INFINITY)); "
-                           "print(serve.raise_fd_limit(), resource.getrlimit(resource.RLIMIT_NOFILE)[0])")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.split(), ["10240", "10240"])
+        """Mocked, not a child that sets an infinite hard limit: a container's hard limit is fixed and refuses that."""
+        import resource
+        import serve
+        with mock.patch("resource.getrlimit", return_value=(256, resource.RLIM_INFINITY)), \
+                mock.patch("resource.setrlimit") as setrlimit:
+            self.assertEqual(serve.raise_fd_limit(), 10240)
+        setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, resource.RLIM_INFINITY))
 
     def test_stays_within_a_low_hard_limit(self):
         r = self.run_child("resource.setrlimit(resource.RLIMIT_NOFILE, (128, 512)); "
@@ -20429,3 +20437,57 @@ class ReplyTickTest(unittest.TestCase):
             (self.root / "backlog.md").write_text(text.replace(line, line.replace("- [ ]", "- [x]") + " → 002-after-sanmar"))
             self.serve.BOARD_CACHE.pop(str(self.root), None)
             self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
+
+
+class ApiMergeTickTest(unittest.TestCase):
+    """Job 1957: api_merge_tick starts `approve --model sonnet` once for a needs-human API_READY job with a pr."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir(parents=True)
+
+    def job(self, **kw):
+        j = {"id": "7-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12}
+        j.update(kw)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [j]}))
+
+    def tick(self, alive=False, spawn=None):
+        spawn = spawn or mock.Mock(return_value=(mock.Mock(pid=1), "runs/x.log"))
+        with mock.patch.object(self.serve.board, "spawn", spawn), \
+                mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda j: alive):
+            self.serve.api_merge_tick("p", self.root)
+        return spawn
+
+    def stamped(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"][0].get("apiMergeTried")
+
+    def test_spawns_approve_once(self):
+        self.job()
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("7-x", "approve"))
+        self.assertEqual(spawn.call_args.kwargs.get("model"), "sonnet")
+        self.assertTrue(self.stamped())
+        self.tick(spawn=spawn)
+        spawn.assert_called_once()
+
+    def test_skips_wrong_reason_no_pr_live_session(self):
+        for kw, alive in (({"reason": "something else"}, False), ({"pr": None}, False), ({}, True),
+                          ({"stage": "ready"}, False)):
+            self.job(**kw)
+            spawn = self.tick(alive=alive)
+            spawn.assert_not_called()
+            self.assertFalse(self.stamped())
+
+    def test_refusal_logged_with_pid_and_left(self):
+        self.job()
+        err = io.StringIO()
+        refuse = mock.Mock(side_effect=self.serve.board.LiveSession("job 7-x already has a live session (pid 4242)"))
+        with mock.patch("sys.stderr", err):
+            self.tick(spawn=refuse)
+            self.tick(spawn=refuse)
+        self.assertEqual(refuse.call_count, 1)
+        self.assertIn("4242", err.getvalue())
+        self.assertTrue(self.stamped())

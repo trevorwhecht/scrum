@@ -2208,7 +2208,7 @@ PROCESSES = (
     ("Digest retry", ("digest_retry_tick",), ()),
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
-    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "shop_tick", "shop_tick_bg", "write_shop_room",
+    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime"), ()),
@@ -3918,10 +3918,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         claimed = float((folder / "claimed-at.txt").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         claimed = None
-    cloud = None
+    cloud = shop_at = None
     if job.get("worker") or job.get("shop"):  # a shop run: spec.md and every round file are stamped when its artifacts came home, so Spec ends at the dispatch
         try:
-            cloud = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
+            cloud = shop_at = float((folder / "shop-at.txt").read_text(encoding="utf-8").strip())  # serve.py shop_tick, at the stage-cloud mark
         except (OSError, ValueError):
             cloud = claimed or created  # jobs dispatched before shop-at.txt: the claim wrote feature.md within minutes of it
         spec_at = cloud
@@ -3980,7 +3980,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     waits = sum(len(E2E_LOCK_RE.findall(t)) for t in _round_text(folder, "check.md")) + len(queued)
     spec = spec_at - created if spec_at and created else None
     # cmd_ready's claim: a BigBoy child's dependency wait counts as Queue, not Spec; with no claim (a hand start) the first run log before spec.md stands in
-    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), None)
+    # a shop run with no claim and no local run log before shop-at.txt was held in the queue, and its spec writer ran on the worker (Cloud): shop-at.txt is the claim (job 1953)
+    claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), shop_at)
     spec_from = created
     dep_pieces = []  # the dependency waits moved from Spec to Queue
     if claim and spec_at and created and created <= claim <= spec_at:
