@@ -1294,32 +1294,6 @@ class ServeTest(unittest.TestCase):
             self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}")
         return job_id, bspawn.call_args.args[3]
 
-    def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
-        """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
-        job_id, prompt = self.slim_prompt_run("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
-        self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
-        self.assertIn(f"/trevskills-scrum start {job_id}", prompt)  # the leftover-session scan still names the job
-        self.assertIn("lanes/lilguy.md", prompt)
-        self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
-        self.assertIn(f"ID={job_id}; ", prompt)
-        self.assertIn("(1) `B lilguy-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
-        self.assertIn("never read SKILL.md", prompt)
-        self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
-        self.assertIn("Schema guard", prompt)
-        self.assertIn("WT, BASE and DEFAULT", prompt)
-        awk = prompt[prompt.index("awk '"):].split("`")[0]
-        out = subprocess.run(["sh", "-c", awk], capture_output=True, text=True).stdout
-        self.assertIn("**Schema guard (deterministic):**", out)
-        self.assertIn("`B set $ID stage=merging`", out)
-        self.assertNotIn("## Migrate", out)
-        self.assertIn("five Bash calls", prompt)
-        self.assertIn("(5) `grep ", prompt)
-        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph lilguy.md step 3 waits on
-        out = subprocess.run(["sh", "-c", grep], capture_output=True, text=True).stdout
-        self.assertTrue(out.startswith("**Headless sessions block.**"), out)
-        self.assertEqual(out.count("\n"), 1)
-        self.assertIn("never ends its turn while an agent or subprocess", out)
-
     def test_cloud_home_gets_the_slim_prompt(self):
         """Job 1900: cloud-home starts on a slim prompt whose three Bash calls print the Cloud-home tail and SKILL.md paragraphs."""
         job_id, prompt = self.slim_prompt_run("Slim cloud home", "# x\nLane: fast\n\nChange README.md\n", action="cloud-home")
@@ -1349,22 +1323,10 @@ class ServeTest(unittest.TestCase):
                              "/trevskills-scrum cloud-home 7-x")
         self.assertEqual(serve.slim_prompt(self.root, {"id": "7-x"}, "cloud-home", "other"), "other")
 
-    def test_start_keeps_the_full_prompt_when_not_slim(self):
-        """Not fit, a non-start action, or a BigBoy child keeps the /trevskills-scrum prompt."""
-        cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", "start", None),
-                 ("Slim approve", "# x\nLane: lilguy\n\nChange README.md\n", "approve", None),
-                 ("Slim child", "# x\nLane: lilguy\n\nChange README.md\n", "start", "900-parent"))
-        for title, feature, action, parent in cases:
-            with self.subTest(title):
-                job_id, prompt = self.slim_prompt_run(title, feature, action, parent)
-                self.assertEqual(prompt, f"/trevskills-scrum {action} {job_id}")
-
-    def test_start_of_an_ops_job_keeps_the_full_prompt(self):
-        """An ops-data or ops-content job is fit by the verdict but runs New job step 1d (Ops route) in the full skill."""
-        for kind in ("ops-data", "ops-content"):
-            with self.subTest(kind):
-                job_id, prompt = self.slim_prompt_run(f"Slim {kind}", f"# x\nKind: {kind}\nLane: lilguy\n\nChange README.md\n")
-                self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
+    def test_a_non_start_action_keeps_the_full_prompt(self):
+        """An approve of a lilguy-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.lilguy_prompt)."""
+        job_id, prompt = self.slim_prompt_run("Slim approve", "# x\nLane: lilguy\n\nChange README.md\n", "approve")
+        self.assertEqual(prompt, f"/trevskills-scrum approve {job_id}")
 
     def test_slim_start_queues_the_original_prompt(self):
         """A held slim start stores the plain /trevskills-scrum prompt, so the queued retry re-decides."""
