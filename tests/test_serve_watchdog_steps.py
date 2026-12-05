@@ -195,33 +195,38 @@ class PulseLockTest(unittest.TestCase):
         publish.assert_called_once_with({})
 
     def test_pulse_snapshot_never_empty(self):
-        """pulse_loop's snapshot, run 20000 times against a thread republishing the same full map, never sees it empty
-        or half built. A tiny switch interval makes the GIL hand over between clear() and update() often."""
+        """pulse_loop's snapshot, taken repeatedly against a thread republishing the same full map, never sees it empty
+        or half built. A tiny switch interval makes the GIL hand over between clear() and update() often. The loop runs
+        until enough snapshots were taken while the publisher kept publishing, or a deadline passes (a loaded machine
+        gives the publisher fewer turns, so a fixed snapshot count could finish before it ran at all)."""
         full = {f"p{i}": bool(i % 2) for i in range(50)}
         serve.publish_busy(full)
         old = sys.getswitchinterval()
         sys.setswitchinterval(1e-6)
         self.addCleanup(sys.setswitchinterval, old)
         stop = threading.Event()
+        publishes = []
 
         def publisher():
             while not stop.is_set():
                 serve.publish_busy(full)
+                publishes.append(1)
         t = threading.Thread(target=publisher, daemon=True)
         t.start()
         self.addCleanup(t.join, 30)
         self.addCleanup(stop.set)
-        snaps, sleeps = [], []
+        snaps = []
+        deadline = time.monotonic() + 60
 
         def sleep(_):
-            sleeps.append(1)
-            if len(sleeps) == 20000:
+            enough = len(snaps) >= 20000 and len(publishes) >= 200
+            if enough or time.monotonic() > deadline:
                 raise StopIteration
         with mock.patch.object(serve, "pulse_tick", side_effect=snaps.append), \
                 mock.patch.object(serve.time, "sleep", side_effect=sleep):
             with self.assertRaises(StopIteration):
                 serve.pulse_loop()
-        self.assertEqual(len(snaps), 20000)
+        self.assertGreaterEqual(len(publishes), 200, "publisher never got enough turns before the deadline")
         bad = [len(s) for s in snaps if s != full]
         self.assertEqual((len(bad), bad[:5]), (0, []))  # count and the first few bad snapshot sizes
 
