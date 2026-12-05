@@ -4383,8 +4383,10 @@ def claim_off_gate(cause) -> str:
 
 
 def claim_off_overheld(root, parent_id) -> bool:
-    """True when a ready waiting child of `parent_id` has summed "held" seconds over its fresh claim_off and claim_off:<id>
-    heads in current-gates.json above WAIT_CLAIM_SECS: other projects' launches took turns keeping claims off (job 1961)."""
+    """True when a ready waiting child of `parent_id` has been held over WAIT_CLAIM_SECS by its fresh claim_off and
+    claim_off:<id> heads in current-gates.json: other projects' launches took turns keeping claims off (job 1961).
+    Job 1974: the hold is the wall-clock seconds since the earliest fresh span start, as in board.shop_excluded, because
+    summed "held" undercounts spans that interleave with other heads; with no span start it falls back to the sum."""
     now = time.time()
     for job_id in ready_waiting(root, parent_id):
         try:
@@ -4394,12 +4396,19 @@ def claim_off_overheld(root, parent_id) -> bool:
         if not isinstance(seen, dict):
             continue
         total = 0
+        starts = []
         for head, rec in seen.items():
             if head != "claim_off" and not head.startswith("claim_off:") or not isinstance(rec, dict):
                 continue
             at, held = rec.get("at"), rec.get("held")
             if type(at) in (int, float) and now - at <= GATE_FRESH_SECS and type(held) in (int, float) and held > 0:
                 total += held
+                spans = rec.get("spans")
+                if isinstance(spans, list):
+                    starts += [sp[0] for sp in spans if isinstance(sp, list) and len(sp) == 2
+                               and all(type(v) in (int, float) for v in sp) and sp[0] > 0]
+        if starts:
+            total = now - min(starts)
         if total > WAIT_CLAIM_SECS:
             return True
     return False

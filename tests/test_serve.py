@@ -10813,6 +10813,30 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
         self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
 
+    def seed_spans(self, heads):
+        """Write 002-kid's current-gates.json: {head: (held, [[start, end], ...])}, each hit just now."""
+        now = time.time()
+        (self.root / "jobs" / "002-kid" / "current-gates.json").write_text(json.dumps(
+            {h: {"at": now, "text": h, "held": held, "spans": spans} for h, (held, spans) in heads.items()}))
+
+    def test_interleaved_claim_off_spans_count_wall_clock_job_1974(self):
+        """Heads interleaved with other heads sum to 300 s of held, but the earliest span began 2 h ago."""
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 7200, now - 7100]]),
+                         "claim_off:2001-a": (100, [[now - 3600, now - 3500]]),
+                         "claim_off:2002-b": (100, [[now - 60, now]])})
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+
+    def test_recent_interleaved_claim_off_spans_stay_held_job_1974(self):
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 300, now - 200]]), "claim_off:2001-a": (100, [[now - 100, now]])})
+        self.claim_off_sweep().assert_not_called()
+
+    def test_claim_off_wall_clock_ignores_other_heads_spans_job_1974(self):
+        now = time.time()
+        self.seed_spans({"claim_off": (100, [[now - 60, now]]), "swap": (50, [[now - 7200, now - 7150]])})
+        self.claim_off_sweep().assert_not_called()
+
     def test_other_gate_held_does_not_count_toward_claim_off_job_1961(self):
         self.seed_held({"claim_off": 300, "swap": 2000})
         self.claim_off_sweep().assert_not_called()
