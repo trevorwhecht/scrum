@@ -10790,6 +10790,31 @@ class SweepParentsHeldTest(unittest.TestCase):
         ready.assert_called_once()
         self.assertEqual(self.gates("002-kid"), {})
 
+    def seed_held(self, heads):
+        """Write 002-kid's current-gates.json: {head: held secs}, each hit just now."""
+        now = time.time()
+        (self.root / "jobs" / "002-kid" / "current-gates.json").write_text(json.dumps(
+            {h: {"at": now, "text": h, "held": secs, "spans": []} for h, secs in heads.items()}))
+
+    def claim_off_sweep(self):
+        self.set_reason(None)
+        with mock.patch.object(self.serve, "start_ready") as ready, \
+                mock.patch.object(self.serve, "respawn_orphans", return_value=False):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=False)
+        return ready
+
+    def test_child_held_ten_minutes_by_claim_off_stays_held_job_1961(self):
+        self.seed_held({"claim_off": 600})
+        self.claim_off_sweep().assert_not_called()
+
+    def test_child_held_sixteen_minutes_over_three_causes_starts_job_1961(self):
+        self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+
+    def test_other_gate_held_does_not_count_toward_claim_off_job_1961(self):
+        self.seed_held({"claim_off": 300, "swap": 2000})
+        self.claim_off_sweep().assert_not_called()
+
 
 class ExitedRunSweepTest(unittest.TestCase):
     """watchdog_tick's safety net for a dashboard-started `claude -p` start/resume run that exited mid-stage."""
