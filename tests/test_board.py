@@ -6431,7 +6431,19 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((cells[1], cells[2], cells[3], cells[11]), ("2h00m", "0m", "0m", "2h00m"))  # no shop-at.txt: feature.md stands in
         (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
         cells = board._timing_row(self.root, "j", job, {})[0]
-        self.assertEqual((cells[1], cells[2], cells[3], cells[11]), ("2h00m", "10m", "0m", "1h50m"))
+        self.assertEqual((cells[1], cells[2], cells[3], cells[11]), ("2h00m", "0m", "10m", "1h50m"))  # a held launch: feature.md to shop-at.txt is Queue, Spec 0 (job 1953)
+        (self.root / "jobs/j/claimed-at.txt").write_text(f"{t0 + 300}\n")  # a claim keeps today's Spec
+        cells = board._timing_row(self.root, "j", job, {})[0]
+        self.assertEqual((cells[2], cells[3]), ("5m", "5m"))
+        (self.root / "jobs/j/claimed-at.txt").unlink()
+        runs = self.root / "runs"
+        runs.mkdir()
+        stamp = datetime.fromtimestamp(t0 + 300, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        (runs / f"{stamp}-start-j.log").write_text("x")  # a local run log before shop-at.txt keeps today's Spec too
+        cells = board._timing_row(self.root, "j", job, {})[0]
+        self.assertEqual((cells[2], cells[3]), ("5m", "5m"))
+        (runs / f"{stamp}-start-j.log").unlink()
+        runs.rmdir()
         cells = board._timing_row(self.root, "j", {"updatedAt": job["updatedAt"]}, {})[0]  # a local job has no Cloud
         self.assertEqual(cells[11], "-")
 
@@ -6448,9 +6460,9 @@ class BoardTest(unittest.TestCase):
         (runs / f"{stamp(t0 + 6000)}-start-j.log").write_text("x")
         job = {"worker": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}
         cells = board._timing_row(self.root, "j", job, {}, (), [(t0 + 3600, t0 + 5400)])[0]
-        self.assertEqual((cells[3], cells[7]), ("10m", "30m"))  # Queue: rework to home build start; the stop-to-rework span is Human wait
+        self.assertEqual((cells[3], cells[7]), ("20m", "30m"))  # Queue: feature.md to the dispatch (10m, job 1953) plus rework to home build start; the stop-to-rework span is Human wait
         cells = board._timing_row(self.root, "j", job, {})[0]  # no needs-human stop: Queue runs from the dispatch as before
-        self.assertEqual((cells[3], cells[7]), ("1h30m", "0m"))
+        self.assertEqual((cells[3], cells[7]), ("1h40m", "0m"))
 
     def test_timing_shop_queue_ends_at_hyphenated_cloud_home_log(self):
         t0 = 1_700_000_000
@@ -6464,9 +6476,9 @@ class BoardTest(unittest.TestCase):
         (runs / f"{stamp(t0 + 1800)}-cloud-home-j.log").write_text("x")  # 20 min after the dispatch
         (runs / f"{stamp(t0 + 1800 + 18000)}-rework-j.log").write_text("x")  # 5 h later
         job = {"worker": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 30000, timezone.utc).isoformat()}
-        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "0m")  # no start log: the shop run is Cloud, not Queue (not 20m, not 5h20m)
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "10m")  # no start log: feature.md to shop-at.txt is Queue (job 1953), the shop run is Cloud (not 20m, not 5h20m)
         (runs / f"{stamp(t0 + 1800)}-start-j.log").write_text("x")
-        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "20m")  # a start log still ends Queue
+        self.assertEqual(board._timing_row(self.root, "j", job, {})[0][3], "30m")  # a start log still ends Queue (10m before the dispatch plus 20m after)
         (runs / f"{stamp(t0 + 1800)}-start-j.log").unlink()
         self.assertEqual(board._run_starts(self.root, "j"), [t0 + 1800, t0 + 19800])
 
