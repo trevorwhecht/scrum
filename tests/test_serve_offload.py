@@ -248,7 +248,7 @@ class OffloadClaimTest(OffloadBase):
         return root
 
     def test_skip_leaves_lilguy_items_home(self):
-        root = self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
+        self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
         self.tick()
         job = self.assert_offloaded()
         self.assertEqual(job["title"], "Fix the widget")
