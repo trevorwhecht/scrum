@@ -20436,3 +20436,57 @@ class ReplyTickTest(unittest.TestCase):
             (self.root / "backlog.md").write_text(text.replace(line, line.replace("- [ ]", "- [x]") + " → 002-after-sanmar"))
             self.serve.BOARD_CACHE.pop(str(self.root), None)
             self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
+
+
+class ApiMergeTickTest(unittest.TestCase):
+    """Job 1957: api_merge_tick starts `approve --model sonnet` once for a needs-human API_READY job with a pr."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir(parents=True)
+
+    def job(self, **kw):
+        j = {"id": "7-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12}
+        j.update(kw)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [j]}))
+
+    def tick(self, alive=False, spawn=None):
+        spawn = spawn or mock.Mock(return_value=(mock.Mock(pid=1), "runs/x.log"))
+        with mock.patch.object(self.serve.board, "spawn", spawn), \
+                mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda j: alive):
+            self.serve.api_merge_tick("p", self.root)
+        return spawn
+
+    def stamped(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"][0].get("apiMergeTried")
+
+    def test_spawns_approve_once(self):
+        self.job()
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("7-x", "approve"))
+        self.assertEqual(spawn.call_args.kwargs.get("model"), "sonnet")
+        self.assertTrue(self.stamped())
+        self.tick(spawn=spawn)
+        spawn.assert_called_once()
+
+    def test_skips_wrong_reason_no_pr_live_session(self):
+        for kw, alive in (({"reason": "something else"}, False), ({"pr": None}, False), ({}, True),
+                          ({"stage": "ready"}, False)):
+            self.job(**kw)
+            spawn = self.tick(alive=alive)
+            spawn.assert_not_called()
+            self.assertFalse(self.stamped())
+
+    def test_refusal_logged_with_pid_and_left(self):
+        self.job()
+        err = io.StringIO()
+        refuse = mock.Mock(side_effect=self.serve.board.LiveSession("job 7-x already has a live session (pid 4242)"))
+        with mock.patch("sys.stderr", err):
+            self.tick(spawn=refuse)
+            self.tick(spawn=refuse)
+        self.assertEqual(refuse.call_count, 1)
+        self.assertIn("4242", err.getvalue())
+        self.assertTrue(self.stamped())
