@@ -4972,6 +4972,8 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
             at = datetime.fromtimestamp(int(msg.get("internalDate")) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         except (TypeError, ValueError):
             at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not any(not i["done"] and i["text"] == item["text"] for i in board.read_manual(root)[1]):
+            continue  # job 1936: ticked (dashboard) or removed during the Gmail calls: no redundant backlog line, no hit
         text = board.reply_strip(item["text"])
         board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
         with board.locked_board(root):  # re-found by its text: an index read before the lock may have moved
