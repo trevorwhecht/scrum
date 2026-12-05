@@ -20311,6 +20311,19 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual((self.root / "backlog.md").read_text(), backlog)
         self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
 
+    def test_ticked_during_gmail_calls_adds_nothing(self):
+        """Job 1936: a dashboard tick that lands during the Gmail calls leaves no backlog line and no hit."""
+        inner = self.fake()
+
+        def fetch(url, data=None, token=None):
+            out = inner(url, data, token)
+            if "/messages/m1" in url:
+                (self.root / "manual-checks.md").write_text(self.MANUAL.replace("- [ ] after", "- [x] after"))
+            return out
+        self.assertEqual(self.tick(fetch), "")
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
     def test_degrades_cleanly(self):
         cases = {
             "no .env.local": lambda: (self.repo / ".env.local").unlink(),
