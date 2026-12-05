@@ -3321,7 +3321,7 @@ def offload_boards():
 
 
 def offload_held(project, root, jobs):
-    """The oldest (lowest numeric id) held `start` launch offload_tick may send to the API runner instead of a new backlog
+    """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
     spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
@@ -3331,7 +3331,9 @@ def offload_held(project, root, jobs):
     terms, busy = board.main_only_terms(), None
     for job in sorted(held_work(project, jobs), key=lambda j: (int(j["id"].split("-")[0]), j["id"])):
         launch = job.get("queued_launch") or {}
-        if launch.get("action") != "start" or job.get("stage") != "spec" or job.get("paused") or job.get("setup") == "pending" \
+        child = job.get("stage") == "waiting"  # held_work's other kind (job 1947): a Run-all child, no queued launch
+        if not child and (launch.get("action") != "start" or job.get("stage") != "spec") or job.get("paused") \
+                or job.get("setup") == "pending" \
                 or job.get("cloudClaim") or shop_may_send(project, job) \
                 or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
             continue
@@ -3352,7 +3354,10 @@ def offload_held(project, root, jobs):
 def offload_take(project, root, job_id):
     """Claim held launch `job_id` for offload_tick under the board lock: it is still a queued `start` launch in stage
     spec, not running, with no cloudClaim, and no shop pass may be sending it (shop_may_send, re-checked here: a pass
-    that began after offload_held's pick holds it in memory). Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
+    that began after offload_held's pick holds it in memory). Job 1947: it may instead be a waiting child that held_work
+    still lists on the live board (its running, unpaused Run-all parent, no wake, depends_on done, setup not pending):
+    it moves to stage spec as cmd_ready's claim does (claimed-at.txt, overlap_hold dropped, a machine-wait reason of
+    the parent cleared) and `dropped` holds {"stage": "waiting"} for offload_untake. Marks it cloudClaim (its files stay reserved, as cmd_cloud_claim's claim does)
     and drops the queued launch (so shop_tick's held_work and play_queue_tick never take it too). Returns (the launch
     fields dropped, the feature.md text without its spec section), or None when it changed meanwhile."""
     keys = ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
@@ -3361,11 +3366,27 @@ def offload_take(project, root, job_id):
             return None
         live = board.find(b, job_id)
         launch = live.get("queued_launch") or {}
-        if live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
+        if live.get("stage") == "waiting":
+            if live.get("cloudClaim") or live.get("paused") or live.get("setup") == "pending" or running(project, job_id) \
+                    or shop_may_send(project, live) or job_id not in [j["id"] for j in held_work(project, b["jobs"])]:
+                return None
+            dropped = {"stage": "waiting"}
+            live.update(stage="spec", updatedAt=board.now(), cloudClaim=True)
+            live.pop("overlap_hold", None)
+            parent = board.find(b, live["parent"])
+            if str(parent.get("reason") or "").startswith(board.MACHINE_WAIT):
+                parent.update(reason=None, updatedAt=board.now())
+            try:  # the claim time, written once, for timing.md's Spec start (as cmd_ready)
+                with (Path(root) / "jobs" / job_id / "claimed-at.txt").open("x", encoding="utf-8") as f:
+                    f.write(f"{int(time.time())}\n")
+            except OSError:
+                pass
+        elif live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
                 or live.get("cloudClaim") or live.get("paused") or running(project, job_id) or shop_may_send(project, live):
             return None
-        dropped = {k: live.pop(k) for k in keys if k in live}
-        live["cloudClaim"] = True
+        else:
+            dropped = {k: live.pop(k) for k in keys if k in live}
+            live["cloudClaim"] = True
     try:
         feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -3375,7 +3396,7 @@ def offload_take(project, root, job_id):
 
 def offload_untake(root, job_id, dropped):
     """Undo offload_take after a failed start while the job is still in stage spec: cloudClaim off, the dropped queued
-    launch fields back, so the launch stays held work."""
+    launch fields back (a child: stage waiting again), so it stays held work."""
     try:
         with board.locked_board(root) as b:
             live = board.find(b, job_id)
