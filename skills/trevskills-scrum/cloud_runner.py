@@ -4,9 +4,15 @@ offload_tick sends one backlog item to the cloud. The owa Console API credit goe
 session (start_api), then main's claude.ai cloud credit through a headless `claude --cloud` (start_cloud). Both come
 home through the cloud lane's own Sync (serve.py cloud_tick, board.py cloud-sync, cloud-home).
 
-`python3 cloud_runner.py prove` starts one short Managed Agents session and prints its cost estimate: the Human setup's
-one-cent proof that the call path bills the API credit. No value from cloud-runner.env is ever printed or logged."""
-import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+Job 1917: the API route is a worker too (serve.py offload_tick claims for it whenever a slot is free), its session
+mounts the scrum and project repos and runs under a spend cap, pushes branches only, and this Mac opens its PR at sync
+(board.api_open_pr) and merges it through cloud-home.
+
+`python3 cloud_runner.py setup` creates the Sonnet worker agent, the coordinator agent and the cloud environment and
+writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
+one-dollar cap and prints its cost: the Human setup's proof that the call path bills the API credit. No value from
+cloud-runner.env is ever printed or logged."""
+import json, math, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,8 +23,11 @@ MAX_IN_FLIGHT = 4  # stage-cloud jobs with no shop key across every board: the c
 SETTLE_EVERY = 300  # seconds between offload_tick's session cost checks per project
 RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
 RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
-API_FLOOR_USD = 10  # the API route runs only while more than this is left ...
-API_HOLD_USD = 5  # ... after holding this much for each API job in flight and not yet costed
+API_FLOOR_USD = 10  # the API route keeps this much of the credit unspent ...
+API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
+API_MIN_CAP_USD = 3  # ... and starts a session only when at least this is left for its cap
+LANE_CAP_USD = {"fast": 8, "standard": 20}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
+PROVE_CAP_CENTS = 100  # prove's session budget
 CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
 CLOUD_PER_JOB_USD = 5
 CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
@@ -27,7 +36,20 @@ PROVE_WAIT = 600  # seconds prove waits for its session to end
 PROVE_POLL = 5
 PROVE_PROMPT = "Reply with one word: ok"
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
-SCRUM_REPO = "https://github.com/trevorwhecht/scrum"
+MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
+WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
+ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+                 "raw.githubusercontent.com")
+TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
+          "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
+# The coordinator picks whom to spawn from each roster entry's name and description (managed-agents-multiagent.md).
+WORKER_DESCRIPTION = ("Runs one scrum role whose agents/<role>.md frontmatter says model: sonnet (review-code, "
+                      "review-e2e, review-ui, review-ux, tracker). Give it that file's text plus the role's inputs.")
+AGENT_DESCRIPTION = ("Runs one scrum job's pipeline steps. A copy runs one scrum role whose agents/<role>.md "
+                     "frontmatter does not say model: sonnet. Give it that file's text plus the role's inputs.")
+ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # an agent, environment or session id the API returns
+SCRUM_SLUG = "trevorwhecht/scrum"  # the scrum tooling repo every API session mounts
+TOOLING_MOUNT = "/workspace/scrum-tooling"
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
 SLUG_RE = re.compile(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
@@ -73,6 +95,69 @@ def read_env(path=None) -> tuple[dict, list[str]]:
     return values, missing + ([] if values.get("PROVEN") == "1" else ["PROVEN"])
 
 
+def write_env(updates: dict, path=None) -> None:
+    """Set each KEY=value of updates in path (default env_path()) through a temp file and os.replace: a line read_env
+    reads as that key is rewritten in place (its `export ` prefix kept), a key with no line is appended, and every
+    other line and the file's mode are kept (0600 for a new file). Raises ValueError for a key that is not a plain
+    name or a value with a line break or quote, so a bad id can never add a line."""
+    path = Path(path or env_path())
+    for key, value in updates.items():
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) or not isinstance(value, str) or re.search(r"[\r\n'\"]", value):
+            raise ValueError(f"cloud-runner.env cannot hold {key if isinstance(key, str) else 'that key'}")
+    try:
+        text = path.read_text(encoding="utf-8")
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        text, mode = "", 0o600
+    lines, done = text.splitlines(keepends=True), set()
+    for i, line in enumerate(lines):
+        bare = line.strip()
+        if not bare or bare.startswith("#"):
+            continue
+        key, sep, _ = bare.removeprefix("export ").partition("=")
+        if sep and key.strip() in updates:
+            prefix = "export " if bare.startswith("export ") else ""
+            lines[i] = f"{prefix}{key.strip()}={updates[key.strip()]}\n"
+            done.add(key.strip())
+    added = [f"{k}={v}\n" for k, v in updates.items() if k not in done]
+    if added and lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += added
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join(lines))
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def worker_body() -> dict:
+    """POST /v1/agents body of the Sonnet worker: the roster agent with no multiagent of its own."""
+    return {"name": "scrum-sonnet-worker", "description": WORKER_DESCRIPTION, "model": WORKER_MODEL, "tools": TOOLS}
+
+
+def agent_body(worker_id: str) -> dict:
+    """POST /v1/agents body of the coordinator: the worker and a copy of itself on its roster, no inline agents and
+    no workflows (each scrum role is one thread)."""
+    return {"name": "scrum-coordinator", "description": AGENT_DESCRIPTION, "model": MODEL, "tools": TOOLS,
+            "multiagent": {"type": "multiagent_20261001",
+                           "subagents": {"type": "enabled", "predefined_agents": [worker_id, {"type": "self"}],
+                                         "inline_agents": {"type": "disabled"}},
+                           "workflows": {"type": "disabled"}}}
+
+
+def environment_body() -> dict:
+    """POST /v1/environments body: a cloud container whose network reaches package registries and ALLOWED_HOSTS only."""
+    return {"name": "scrum-cloud-runner",
+            "config": {"type": "cloud", "networking": {"type": "limited", "allow_package_managers": True,
+                                                       "allowed_hosts": list(ALLOWED_HOSTS)}}}
+
+
 def redact(text: str, env: dict) -> str:
     """text with every non-empty cloud-runner.env value but PROVEN's flag replaced by ***, longest first."""
     for value in sorted((v for k, v in env.items() if k != "PROVEN" and v), key=len, reverse=True):
@@ -95,22 +180,46 @@ def _num(v) -> bool:
     return board.is_num(v) and v == v and abs(v) != float("inf")
 
 
-def pick_route(credits: dict, now: datetime, in_flight_api: int) -> tuple[str | None, str]:
+def held_usd(boards) -> float:
+    """Dollars held for API sessions not yet costed: over every board's jobs (a list of job lists), each job with
+    apiSession and no apiCost holds its apiCap, or API_HOLD_USD when it has no usable one."""
+    held = 0.0
+    for jobs in boards:
+        for job in jobs:
+            if isinstance(job, dict) and job.get("apiSession") and "apiCost" not in job:
+                cap = job.get("apiCap")
+                held += cap if _num(cap) and cap >= 0 else API_HOLD_USD
+    return held
+
+
+def lane_cap(spec_text: str) -> int:
+    """LANE_CAP_USD for the spec's first `Lane:` line (its first word), 20 for any other or missing lane."""
+    m = re.search(r"^Lane:[ \t]*([A-Za-z]+)", spec_text or "", re.M)
+    return LANE_CAP_USD.get(m[1].lower() if m else "", LANE_CAP_USD["standard"])
+
+
+def session_cap(spec_text: str, left_usd: float, held: float) -> float:
+    """A session's spend cap in dollars, whole cents rounded down: min(lane_cap, left - held - API_FLOOR_USD)."""
+    cap = min(lane_cap(spec_text), left_usd - held - API_FLOOR_USD)
+    return math.floor(round(cap * 100, 6)) / 100
+
+
+def pick_route(credits: dict, now: datetime, held_usd: float) -> tuple[str | None, str]:
     """Which credit the next offload spends, from serve.credit_status()'s {"api", "cloud"} (pure): ("api", why) while
-    the api credit parses, has not expired and left - API_HOLD_USD * in_flight_api > API_FLOOR_USD; else ("cloud", why)
-    while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
-    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else (None, why): wait, claim nothing. A missing or
-    malformed credit counts as out."""
+    the api credit parses, has not expired and left - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD (held_usd: the
+    dollars cloud_runner.held_usd() counts); else ("cloud", why) while the cloud credit parses, checked_at is under
+    CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check);
+    else (None, why): wait, claim nothing. A missing or malformed credit counts as out."""
     credits = credits if isinstance(credits, dict) else {}
     a, c = credits.get("api"), credits.get("cloud")
     if not (isinstance(a, dict) and _num(a.get("left")) and type(a.get("expired")) is bool):
         api_why = "api credit unknown"
     elif a["expired"]:
         api_why = "api credit expired"
-    elif a["left"] - API_HOLD_USD * in_flight_api > API_FLOOR_USD:
-        return "api", f"api credit ${a['left']:.2f} left, {in_flight_api} in flight"
+    elif a["left"] - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD:
+        return "api", f"api credit ${a['left']:.2f} left, ${held_usd:.2f} held"
     else:
-        api_why = f"api credit at the ${API_FLOOR_USD} floor"
+        api_why = f"api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${held_usd:.2f} held"
     when = _when(c.get("checked_at")) if isinstance(c, dict) else None
     if not (when and _num(c.get("usd")) and type(c.get("dispatched")) is int):
         cloud_why = "cloud credit unknown: type it on the dashboard"
@@ -128,14 +237,33 @@ def launch_prompt(job_id: str, feature: str) -> str:
     return LAUNCH.replace("$ID", job_id).replace("$FEAT", feature)
 
 
-def api_prompt(job_id: str, feature: str, repo_slug: str) -> str:
-    """A Managed Agents session's first message: clone the scrum repo to ~/scrum when missing and the project repo
-    with $GH_TOKEN (named, never its value), then launch_prompt."""
-    name = repo_slug.split("/")[-1]  # under ~/work, so a project named scrum never clones into the tooling's ~/scrum
-    return (f"You run in a fresh container. When ~/scrum is missing, run: git clone {SCRUM_REPO} ~/scrum. "
-            f"Then run: git clone https://x-access-token:$GH_TOKEN@github.com/{repo_slug}.git ~/work/{name}, cd ~/work/{name}, "
-            "and keep GH_TOKEN exported so gh and git push use it. Then, in that checkout: "
-            + launch_prompt(job_id, feature))
+def mounts(repo_slug: str, token: str) -> tuple[list[dict], str, str]:
+    """(resources, tooling path, project path) for POST /v1/sessions: the scrum repo at TOOLING_MOUNT and the project
+    at /workspace/<repo name>, each a github_repository the session's git proxy authorizes with token (never sent into
+    the container); a project that is the scrum repo itself is mounted once, at /workspace/scrum."""
+    def repo(slug, path):
+        return {"type": "github_repository", "url": f"https://github.com/{slug}", "authorization_token": token,
+                "mount_path": path}
+    if repo_slug.lower() == SCRUM_SLUG.lower():
+        return [repo(SCRUM_SLUG, "/workspace/scrum")], "/workspace/scrum", "/workspace/scrum"
+    project = f"/workspace/{repo_slug.split('/')[-1]}"
+    return [repo(SCRUM_SLUG, TOOLING_MOUNT), repo(repo_slug, project)], TOOLING_MOUNT, project
+
+
+def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
+    """A Managed Agents session's first message: link the mounted skill and agents into ~/.claude, read SKILL.md and
+    lanes/cloud.md by path, and run that file's Cloud job step with its API job deltas for job_id in the project
+    mount, ending with the feature text. It names no token and no slash command: the session has neither."""
+    skill = f"{tooling}/skills/trevskills-scrum"
+    where = (f"The scrum repo, which is also this job's project, is mounted at {project}" if tooling == project else
+             f"The scrum tooling repo is mounted at {tooling} and the project repo at {project}")
+    return (f"You run one scrum job in a fresh container with no slash commands, no Agent tool and no gh. {where} "
+            f"(the project's main checkout; its scrum/ folder is this job's throwaway board). First run: "
+            f"mkdir -p ~/.claude/skills && ln -sfn {skill} ~/.claude/skills/trevskills-scrum && "
+            f"ln -sfn {tooling}/agents ~/.claude/agents. Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
+            "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
+            f"job step with its API job deltas for job {job_id}, from {project}. The job's feature text follows.\n\n"
+            + feature)
 
 
 def repo_slug(url: str) -> str | None:
@@ -166,9 +294,11 @@ def write_feature(root, job_id: str, feature: str) -> str:
 
 
 class HttpClient:
-    """The Managed Agents API over urllib (unverified shapes: the Human setup proof and `## Waiting on setup` fix them
-    against the real API). Never constructed under unittest: tests pass a fake with start(prompt) -> {"id", "url"} and
-    session(id) -> {"ended", "model", "usage", "runtime_s"}. GH_TOKEN is not sent: the Console environment holds it."""
+    """The Managed Agents API over urllib (shapes from the claude-api skill's docs, unmeasured until the Human setup's
+    live run). Never constructed under unittest: tests pass a fake with create_agent / create_environment(body) -> id,
+    start(prompt, on_session, resources=, budget_cents=) -> {"id", "url"} and session(id) -> {"ended", "model", "usage",
+    "runtime_s", "cost_usd"}. GH_TOKEN is sent only as each mounted repo's authorization_token, which the session's
+    git proxy holds outside the container."""
     BASE = "https://api.anthropic.com"
     BETA = "managed-agents-2026-04-01"
     CONSOLE = "https://platform.claude.com/sessions/"
@@ -176,7 +306,8 @@ class HttpClient:
     def __init__(self, env: dict):
         if "unittest" in sys.modules:
             raise RuntimeError("cloud_runner.HttpClient never runs under unittest; pass a fake client")
-        self.key, self.agent, self.environment = env["ANTHROPIC_API_KEY"], env["MANAGED_AGENT_ID"], env["MANAGED_ENVIRONMENT_ID"]
+        self.key = env["ANTHROPIC_API_KEY"]  # setup runs before the two ids exist
+        self.agent, self.environment = env.get("MANAGED_AGENT_ID"), env.get("MANAGED_ENVIRONMENT_ID")
 
     def _call(self, method, path, body=None):
         req = urllib.request.Request(self.BASE + path, method=method,
@@ -191,10 +322,34 @@ class HttpClient:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise RuntimeError(f"Managed Agents {method} {path.split('/')[2]}: {type(e).__name__}") from None
 
-    def start(self, prompt, on_session=None):
-        s = self._call("POST", "/v1/sessions", {"agent": self.agent, "environment_id": self.environment})
+    def _create(self, path, body) -> str:
+        made = self._call("POST", path, body)
+        made_id = made.get("id") if isinstance(made, dict) else None
+        if not isinstance(made_id, str) or not ID_RE.fullmatch(made_id):
+            raise RuntimeError(f"Managed Agents POST {path.split('/')[2]} returned no id")
+        return made_id
+
+    def create_agent(self, body) -> str:
+        """POST /v1/agents; the new agent's id."""
+        return self._create("/v1/agents", body)
+
+    def create_environment(self, body) -> str:
+        """POST /v1/environments; the new environment's id."""
+        return self._create("/v1/environments", body)
+
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
+        """POST /v1/sessions with the repos to mount (`resources`) and a hard spend cap of budget_cents (a whole number
+        of cents above 0, sent as the integer string the API takes), then the prompt as the first user.message."""
+        body = {"agent": self.agent, "environment_id": self.environment}
+        if resources:
+            body["resources"] = list(resources)
+        if budget_cents is not None:
+            if type(budget_cents) is not int or budget_cents < 1:
+                raise RuntimeError("a session budget is a whole number of cents above 0")
+            body["budget"] = {"type": "limit", "max_list_cost": {"amount": str(budget_cents), "currency": "USD"}}
+        s = self._call("POST", "/v1/sessions", body)
         sid = s.get("id") if isinstance(s, dict) else None
-        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        if not isinstance(sid, str) or not ID_RE.fullmatch(sid):
             raise RuntimeError("Managed Agents returned no session id")
         if on_session:  # the caller records the session before the prompt starts it, so a failed send leaves no orphan
             on_session({"id": sid, "url": self.CONSOLE + sid})
@@ -203,12 +358,18 @@ class HttpClient:
         return {"id": sid, "url": self.CONSOLE + sid}
 
     def session(self, session_id):
+        """{"ended", "model", "usage", "runtime_s", "cost_usd"}: cost_usd is the session's usage.list_cost (cents as
+        an integer string, USD) in dollars, else None."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
         s = s if isinstance(s, dict) else {}
         stats = s.get("stats") if isinstance(s.get("stats"), dict) else {}
-        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"),
-                "usage": s.get("usage") if isinstance(s.get("usage"), dict) else {},
-                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0}
+        usage = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+        cost = usage.get("list_cost") if isinstance(usage.get("list_cost"), dict) else {}
+        amount = cost.get("amount")
+        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"), "usage": usage,
+                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0,
+                "cost_usd": int(amount) / 100 if cost.get("currency") == "USD" and isinstance(amount, str)
+                and re.fullmatch(r"[0-9]+", amount) else None}
 
 
 def mark_cloud(root, job_id: str, url: str, **extra) -> None:
@@ -222,13 +383,19 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
         job.pop("outcome", None)
 
 
-def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
-    """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=...) once) and mark it
-    stage cloud with cloud=<session url>, runner "api" and apiSession=<id>. The mark is written as soon as the session
-    exists, before the prompt is sent (on_session), so a failed send leaves the job in stage cloud with its apiSession
-    and never requeues it. Returns the url; raises RuntimeError (the job untouched but its feature.md) when the client
-    fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
+def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float) -> str:
+    """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
+    budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
+    apiSession=<id> and apiCap=<the cap in dollars>. token (GH_TOKEN) goes only into the resources' authorization_token,
+    never the prompt, feature.md or the board. The mark is written as soon as the session exists, before the prompt is
+    sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
+    Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
+    client fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
     no token on this route may bill to Claude Code."""
+    cents = round(cap_usd * 100) if _num(cap_usd) else 0
+    if cents < 1:
+        raise RuntimeError("the session cap is under one cent")
+    resources, tooling, project = mounts(repo_slug, token)
     text = write_feature(root, job_id, feature)
     marked = []
 
@@ -237,11 +404,12 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str) -> str:
         if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
             raise RuntimeError("the Managed Agents reply had no session id or https URL")
         if not marked:
-            mark_cloud(root, job_id, url, runner="api", apiSession=sid)
+            mark_cloud(root, job_id, url, runner="api", apiSession=sid, apiCap=cents / 100)
             marked.append(url)
         return url
 
-    return mark(client.start(api_prompt(job_id, text, repo_slug), on_session=mark))
+    return mark(client.start(api_prompt(job_id, text, tooling, project), on_session=mark, resources=resources,
+                             budget_cents=cents))
 
 
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
@@ -281,9 +449,12 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
 
 
 def session_cost(info: dict) -> float:
-    """USD for one ended session: board.row_cost of its usage (opus prices when the model names no listed family, so
-    spend is never under-counted) plus runtime_s / 3600 * RUNTIME_USD_PER_HOUR."""
+    """USD for one ended session: its reported cost_usd (the API's list cost) when that is a finite number of 0 or
+    more, else an estimate: board.row_cost of its usage (opus prices when the model names no listed family, so spend
+    is never under-counted) plus runtime_s / 3600 * RUNTIME_USD_PER_HOUR."""
     info = info if isinstance(info, dict) else {}
+    if _num(info.get("cost_usd")) and info["cost_usd"] >= 0:
+        return info["cost_usd"]
     model = info.get("model")
     if not (isinstance(model, str) and any(f in model for f in board.PRICES_USD_PER_MTOK)):
         model = "opus"
@@ -354,12 +525,51 @@ def settle(client, root, credit_path: Path, lock) -> list[tuple[str, float]]:
     return out
 
 
+def setup(client=None) -> int:
+    """`setup`: create what a Managed Agents session needs and write each id to cloud-runner.env as soon as its call
+    returns: the Sonnet worker (MANAGED_WORKER_AGENT_ID, reused when stored), the coordinator (MANAGED_AGENT_ID) and the
+    environment (MANAGED_ENVIRONMENT_ID). Both coordinator and environment ids set: nothing called or written, exit 0.
+    No ANTHROPIC_API_KEY: exit 1 naming it, nothing called. Prints key names only, never a value."""
+    env, _ = read_env()
+    if not env.get("ANTHROPIC_API_KEY"):
+        print(f"{env_path()} lacks: ANTHROPIC_API_KEY", file=sys.stderr)
+        return 1
+    if env.get("MANAGED_AGENT_ID") and env.get("MANAGED_ENVIRONMENT_ID"):
+        print("MANAGED_AGENT_ID and MANAGED_ENVIRONMENT_ID are set; nothing to create")
+        return 0
+    path, made = env_path(), {}
+
+    def keep(key, value):
+        write_env({key: value}, path)
+        made[key] = value
+        print(f"wrote {key}")
+
+    try:
+        client = client or HttpClient(env)
+        if not env.get("MANAGED_AGENT_ID"):
+            worker = env.get("MANAGED_WORKER_AGENT_ID")
+            if not worker:
+                keep("MANAGED_WORKER_AGENT_ID", client.create_agent(worker_body()))
+                worker = made["MANAGED_WORKER_AGENT_ID"]
+            keep("MANAGED_AGENT_ID", client.create_agent(agent_body(worker)))
+        if not env.get("MANAGED_ENVIRONMENT_ID"):
+            keep("MANAGED_ENVIRONMENT_ID", client.create_environment(environment_body()))
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
+        print(f"setup failed: {redact(str(e), {**env, **made})}; written: {', '.join(made) or 'nothing'}",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None, client=None) -> int:
-    """`prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one session with PROVE_PROMPT,
-    wait up to PROVE_WAIT s for it to end, and print the session id and its session_cost estimate, never a key."""
+    """`setup`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
+    session with PROVE_PROMPT under a PROVE_CAP_CENTS budget, wait up to PROVE_WAIT s for it to end, and print the
+    session id and its session_cost (the reported list cost, else the estimate), never a key."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["setup"]:
+        return setup(client)
     if argv != ["prove"]:
-        print("usage: cloud_runner.py prove", file=sys.stderr)
+        print("usage: cloud_runner.py setup|prove", file=sys.stderr)
         return 2
     env, missing = read_env()
     missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1
@@ -368,7 +578,7 @@ def main(argv=None, client=None) -> int:
         return 1
     try:
         client = client or HttpClient(env)
-        sid = client.start(PROVE_PROMPT)["id"]
+        sid = client.start(PROVE_PROMPT, budget_cents=PROVE_CAP_CENTS)["id"]
         deadline = time.monotonic() + PROVE_WAIT
         while not (info := client.session(sid)).get("ended"):
             if time.monotonic() > deadline:
@@ -378,8 +588,9 @@ def main(argv=None, client=None) -> int:
     except (RuntimeError, KeyError, TypeError) as e:
         print(f"prove failed: {redact(str(e), env)}", file=sys.stderr)
         return 1
-    print(f"session {sid} ended; estimated cost ${session_cost(info):.4f}. Check the Console billing page's API credit "
-          "(Ultra) balance dropped by about that, then add PROVEN=1 to the env file.")
+    known = _num(info.get("cost_usd")) and info["cost_usd"] >= 0
+    print(f"session {sid} ended; {'reported' if known else 'estimated'} cost ${session_cost(info):.4f}. Check the "
+          "Console billing page's API credit (Ultra) balance dropped by about that, then add PROVEN=1 to the env file.")
     return 0
 
 

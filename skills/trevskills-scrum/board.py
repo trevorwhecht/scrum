@@ -9101,6 +9101,13 @@ CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the clou
 CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
 CLOUD_LANE = re.compile(r"^Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
+# Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
+API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
+API_NO_RESULT = "API job left no readable result. Fix: read its session, then rework or abort the job."
+API_OUTCOMES = ("ready", "needs-human", "abort")
+API_LANES = ("fast", "standard", "debug")
+GH_TITLE_MAX = 256  # GitHub refuses a longer PR title
+GH_BODY_MAX = 65536  # GitHub refuses a longer PR body
 
 
 class GhError(Exception):
@@ -9318,6 +9325,141 @@ def _cloud_home(root: Path, job_id: str, url: str | None, base: str | None, work
         job.pop("shop", None)
 
 
+def _api_file(repo: Path, job_id: str, name: str) -> str | None:
+    """scrum/jobs/<id>/<name> from origin's scrum-artifacts/<id>, fetched into refs/scrum-home/<id> as the Cloud-home
+    tail's Artifacts home does and read only when that commit's subject is exactly `[scrum <id>] artifacts`. None when
+    the fetch, the subject check or the read fails. The ref is dropped after, whatever happened."""
+    job_id = check_id(job_id)  # an id starts with a digit, so no argument below starts with "-"
+    git, ref = ["git", "-C", str(repo)], f"refs/scrum-home/{job_id}"
+    try:
+        if subprocess.run([*git, "fetch", "origin", f"+refs/heads/scrum-artifacts/{job_id}:{ref}"],
+                          capture_output=True, timeout=120).returncode:
+            return None
+        subject = subprocess.run([*git, "log", "-1", "--format=%s", ref, "--"], capture_output=True, text=True,
+                                 timeout=30)
+        if subject.returncode or subject.stdout.rstrip("\n") != f"[scrum {job_id}] artifacts":
+            return None
+        r = subprocess.run([*git, "show", f"{ref}:scrum/jobs/{job_id}/{name}"], capture_output=True, timeout=30)
+        return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    finally:
+        try:
+            subprocess.run([*git, "update-ref", "-d", ref], capture_output=True, timeout=30)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def api_result(repo: Path, job_id: str) -> dict:
+    """The API job's jobs/<id>/api-result.json from its scrum-artifacts/<id> branch (_api_file): {"outcome", "lane",
+    "title", "reason"}, title and reason through clean (the title cut to fit GitHub's limit beside its `[scrum <id>] `
+    tag, the reason to 300 like _cloud_plan's), or {"outcome": "needs-human", "reason": API_NO_RESULT} for a missing
+    file, bad JSON, or an outcome or lane not in API_OUTCOMES or API_LANES."""
+    text = _api_file(repo, job_id, "api-result.json")
+    try:
+        data = json.loads(text) if text is not None else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or data.get("outcome") not in API_OUTCOMES or data.get("lane") not in API_LANES:
+        return {"outcome": "needs-human", "reason": API_NO_RESULT}
+    return {"outcome": data["outcome"], "lane": data["lane"],
+            "title": clean(data.get("title") or "", GH_TITLE_MAX - len(f"[scrum {job_id}] ")),
+            "reason": clean(data.get("reason") or "", 300)}
+
+
+@contextmanager
+def _api_pr_lock(root: Path, job_id: str):
+    """jobs/<id>/.api-pr.lock: the PR list read, the live stage re-check and the PR create, comment and label for one API
+    job run inside it, so two syncs at once never open two PRs."""
+    folder = Path(root) / "jobs" / check_id(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".api-pr.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _pulls(repo: Path) -> list:
+    """The CLOUD_PULLS list. Raises GhError."""
+    prs = gh_api(repo, CLOUD_PULLS)
+    if not isinstance(prs, list):
+        raise GhError(f"gh api {CLOUD_PULLS} did not return a list")
+    return prs
+
+
+def _labelled(pr: dict) -> bool:
+    return CLOUD_LABEL in [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)]
+
+
+def api_open_pr(repo: Path, job_id: str, result: dict, pr: dict | None) -> None:
+    """Open (pr None) or finish (pr, its open trusted PR without the label) an API job's PR, as the cloud session's
+    Needs-human step does: `[scrum <id>] <title>` from scrum/<id> into the repo's default branch, its body the
+    `Scrum lane: <lane>` line (none without a valid lane) then the artifacts branch's pr-body.md; then the comment
+    whose first line is the reason (API_READY for ready, API_NO_RESULT for none) and second line CLOUD_MARK, and last
+    the scrum:needs-human label, so a PR without it is one this Mac has yet to finish. A refused create counts as
+    created when a fresh list holds this job's open trusted PR (GitHub refuses a second PR for one head). Call it under
+    _api_pr_lock. Raises GhError."""
+    job_id = check_id(job_id)
+    if pr is None:
+        meta = gh_api(repo, "repos/{owner}/{repo}")
+        base = meta.get("default_branch") if isinstance(meta, dict) else None
+        if not isinstance(base, str) or not base:
+            raise GhError("gh api repos/{owner}/{repo} named no default branch")
+        lane = result.get("lane")
+        parts = [f"Scrum lane: {lane}"] if lane in API_LANES else []
+        if text := _api_file(repo, job_id, "pr-body.md"):
+            parts.append(text)
+        body = "\n\n".join(parts)
+        if len(body) > GH_BODY_MAX:  # cut with a note, never silently: the whole file comes home with the job folder
+            note = f"\n\n(cut at GitHub's {GH_BODY_MAX}-character limit; the whole body is jobs/{job_id}/pr-body.md)"
+            body = body[:GH_BODY_MAX - len(note)] + note
+        title = f"[scrum {job_id}] {result.get('title') or job_id}"
+        try:
+            pr = gh_api(repo, "repos/{owner}/{repo}/pulls", "-X", "POST", "-f", f"title={title}",
+                        "-f", f"head=scrum/{job_id}", "-f", f"base={base}", "-f", f"body={body}")
+        except GhError:
+            pr = next((p for p in _pulls(repo) if isinstance(p, dict) and _cloud_trusted(p, job_id)), None)
+            if not pr or pr.get("state") != "open" or pr.get("merged_at"):
+                raise
+    number = pr.get("number") if isinstance(pr, dict) else None
+    if not isinstance(number, int):
+        raise GhError(f"the PR for {job_id} has no number")
+    if _labelled(pr):
+        return
+    reason = API_READY if result.get("outcome") == "ready" else result.get("reason") or API_NO_RESULT
+    gh_api(repo, f"repos/{{owner}}/{{repo}}/issues/{number}/comments", "-X", "POST", "-f", f"body={reason}\n{CLOUD_MARK}")
+    gh_api(repo, f"repos/{{owner}}/{{repo}}/issues/{number}/labels", "-X", "POST", "-f", f"labels[]={CLOUD_LABEL}")
+
+
+def _api_prs(root: Path, repo: Path, jobs: list, prs: list) -> bool:
+    """cmd_cloud_sync's PR step for API jobs (runner api, no shop key, stage cloud in jobs): one whose newest trusted PR
+    is missing while its scrum-artifacts/<id> branch is pushed, or is open without the label, gets api_open_pr under
+    _api_pr_lock, after a fresh PR list and a live board re-check made there. A gh failure (or a job that left stage
+    cloud) is printed and leaves that job as it was for the next sync. Returns whether a PR changed, so the caller
+    re-reads the list."""
+    acted = False
+    for job in jobs:
+        job_id = job["id"]
+        pr = next((p for p in prs if isinstance(p, dict) and _cloud_trusted(p, job_id)), None)
+        if pr and (pr.get("merged_at") or pr.get("state") != "open" or _labelled(pr)):
+            continue  # _cloud_plan's to move
+        if not pr and not artifacts_pushed(repo, job_id):
+            continue  # still running
+        try:
+            with _api_pr_lock(root, job_id):
+                if live(read_board(root), job_id)["stage"] != "cloud":
+                    continue
+                pr = next((p for p in _pulls(repo) if isinstance(p, dict) and _cloud_trusted(p, job_id)), None)
+                if not (pr and (pr.get("merged_at") or pr.get("state") != "open" or _labelled(pr))):
+                    result = api_result(repo, job_id)
+                    if not result.get("title"):
+                        result = {**result, "title": clean(job.get("title") or "", GH_TITLE_MAX - len(f"[scrum {job_id}] "))}
+                    api_open_pr(repo, job_id, result, pr)
+                acted = True  # opened here, or by a sync that held the lock first
+        except (GhError, SystemExit) as e:
+            print(f"cloud-sync: {job_id}: API PR not opened: {e}", file=sys.stderr)
+    return acted
+
+
 def cmd_cloud_sync(root: Path, ended=()) -> dict:
     """Move every stage-`cloud` job whose PR finished: MERGED -> done, CLOSED -> aborted and requeued, open with the
     scrum:needs-human label -> needs-human with the comment's reason and a local worktree, or, for a requeue:,
@@ -9330,19 +9472,21 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
     in cloud. Every gh and branch read runs before any write, so a gh failure changes nothing. A job that left stage
     cloud meanwhile is skipped, and a worktree added for it removed. A moved job with no artifacts branch yet gets the
     internal artifactsPending mark (a HOME plan's move never does, nor reads that branch); every run re-checks marked
-    jobs and lists those whose branch arrived.
+    jobs and lists those whose branch arrived. An API job (runner api, job 1917) pushes branches only: before the plans,
+    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules.
     Returns {"moved": [{"id","state","pr","reason","worktree","artifacts"}], "arrived": [ids], "error"}."""
     root = Path(root)
     repo = root.parent
-    cloud = [j["id"] for j in read_board(root)["jobs"] if j.get("stage") == "cloud"]
+    jobs = [j for j in read_board(root)["jobs"] if j.get("stage") == "cloud"]
+    cloud = [j["id"] for j in jobs]
     arrived = _cloud_arrivals(root, repo)
     if not cloud:
         return {"moved": [], "arrived": arrived, "error": None}
     ended = set(ended)
     try:
-        prs = gh_api(repo, CLOUD_PULLS)
-        if not isinstance(prs, list):
-            raise GhError(f"gh api {CLOUD_PULLS} did not return a list")
+        prs = _pulls(repo)
+        if _api_prs(root, repo, [j for j in jobs if j.get("runner") == "api" and not j.get("shop")], prs):
+            prs = _pulls(repo)
         plans = [(job_id, plan) for job_id in cloud if (plan := _cloud_plan(repo, job_id, prs, job_id in ended))]
     except GhError as e:
         return {"moved": [], "arrived": arrived, "error": str(e) or type(e).__name__}
