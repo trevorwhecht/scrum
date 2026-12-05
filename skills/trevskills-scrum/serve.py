@@ -2795,9 +2795,10 @@ def auto_resume(project, root, jobs):
     on the E2E queue also waits, spending no try, while another job sits in check (not paused, not stalled, not
     limit-held: a limit-held check job runs nothing and holds nothing) in this project or in any registered project
     whose project.md has an E2E command: that job takes the machine-wide E2E lock soon. E2E-queue resumes are capped
-    at one per watchdog_tick across all projects (E2E_RESUMED), and one per call outside a tick. A cool-down park
-    left over from before job 1346 (board.COOLDOWN_PARK) is resumed whatever its parent, with no per-stage limit, cool
-    down or not. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
+    at one per watchdog_tick across all projects (E2E_RESUMED), and one per call outside a tick. A job parked at its
+    next column for cool down (board.COOLDOWN_PARK, board.cmd_set) is held while board.cooling_down(), spending no try
+    and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
+    per-stage limit (job 1994). A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
@@ -2914,6 +2915,9 @@ def auto_resume(project, root, jobs):
         if not board.stalled(job) or board.lilguy_in_checkout(job) or board.no_pr_job(job) or running(project, job["id"]):
             continue
         key = f"{project}/{job['id']}"
+        if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
+            note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
+            continue
         if str(job.get("reason") or "").startswith(board.STALL + board.CI_BILLING_WAIT):  # no try spent, never spent
             first, at = CI_BILLING.setdefault(key, (True, now + 60))
             hit = ACTIONS_ALERT.get(str(Path(root).parent))  # the watchdog refreshes it every ACTIONS_ALERT_EVERY
@@ -2962,7 +2966,7 @@ def auto_resume(project, root, jobs):
         if tries >= AUTO_RESUME_MAX:
             park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX)
             continue
-        if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # left over: resumes, cool down or not
+        if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # cool down over: resumes here
             if refused(job) is None and room(job):
                 busy = True
                 AUTO_RESUME[key] = [tries + 1, now]
