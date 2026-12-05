@@ -741,6 +741,40 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertTrue(job["cloudClaim"])
         self.assertNotIn("queued_launch", job)
 
+    def test_offload_take_waits_out_a_local_launch(self):
+        """Job 1932: a launch reserved between launch_taken and spawn is never claimed by offload_take, and is again
+        once released."""
+        launch = {"stage": "spec", "action": "start", "prompt": "/trevskills-scrum start 1-a"}
+        root = self.setup_project([("1-a", "swap", {"queued_launch": launch})], items=())
+        self.assertTrue(self.serve.reserve_launch(root, "1-a"))
+        try:
+            self.assertIsNone(self.serve.offload_take("mm", root, "1-a"))
+            job, = self.jobs()
+            self.assertNotIn("cloudClaim", job)
+        finally:
+            self.serve.release_launch(root, "1-a")
+        self.assertIsNotNone(self.serve.offload_take("mm", root, "1-a"))
+        self.assertFalse(self.serve.reserve_launch(root, "1-a"), "taken by offload_take")
+        self.assertEqual(self.serve.LAUNCHING, set())
+
+    def test_launch_queued_holds_the_reservation_through_spawn(self):
+        launch = {"stage": "spec", "action": "start", "prompt": "/trevskills-scrum start 1-a"}
+        root = self.setup_project([("1-a", "swap", {"queued_launch": launch})], items=())
+        jobs = self.board.read_board(root)["jobs"]
+        seen = []
+
+        def fake_spawn(*a, **k):
+            seen.append(self.serve.offload_take("mm", root, "1-a"))
+            return "runs/x.log"
+        with mock.patch.object(self.serve, "spawn", side_effect=fake_spawn), \
+                mock.patch.object(self.serve, "running", return_value=False), \
+                mock.patch.object(self.serve, "take_room", return_value=True), \
+                mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "stored_runs_on", return_value=None):
+            self.assertEqual(self.serve.launch_queued("mm", root, jobs[0], jobs), "started")
+        self.assertEqual(seen, [None])
+        self.assertEqual(self.serve.LAUNCHING, set())
+
     def test_shop_tick_never_sees_a_taken_launch(self):
         self.setup_project([("1-a", "swap", {})])
         self.tick()
