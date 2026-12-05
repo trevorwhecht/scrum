@@ -992,11 +992,12 @@ $("meters").addEventListener("click", shopNoteToggle);
 $("meters").addEventListener("keydown", shopNoteToggle);
 
 // Every project's board.checkoutAlert (its live checkout cannot go live) and board.actionsAlert (GitHub refused to start
-// runs, or a scheduled workflow failed) and board.hogAlert (an outside app hogs the CPU while jobs wait), one per line, repeats shown once, whatever the project filter.
+// runs, or a scheduled workflow failed) and board.hogAlert (an outside app hogs the CPU while jobs wait), and each of board.replyAlerts
+// (a vendor replied to a {reply: …} manual check whose backlog line is still open), one per line, repeats shown once, whatever the project filter.
 function renderCheckoutAlert(boards) {
   const el = $("checkoutAlert");
   if (!el) return;
-  const alerts = boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, b.hogAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : [])] : []).filter(Boolean);
+  const alerts = boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, b.hogAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : []), ...(Array.isArray(b.replyAlerts) ? b.replyAlerts : [])] : []).filter(Boolean);
   const html = [...new Set(alerts)].map(esc).join("<br>");  // hogAlert is machine-wide: every board repeats it
   if (el.innerHTML !== html) el.innerHTML = html;  // unchanged text is not rewritten, so role=alert does not re-announce it
   el.hidden = !alerts.length;
@@ -1584,10 +1585,12 @@ const blProject = () => $("blProject").value;
 const editingBacklog = () => !!$("blList").querySelector("[data-armed]") || ($("blList").contains(document.activeElement) && /TEXTAREA|SELECT/.test(document.activeElement.tagName)) || !!$("blList").querySelector(".dragging");
 
 // Open manual checks (scrum/manual-checks.md): human-only follow-ups that never run as jobs. Ticking one is final.
+// A check serve.py watches for a vendor's email (it.reply) shows without its trailing {reply: …} marker.
 function renderManual() {
   const open = (manuals[blProject()] || []).filter(i => !i.done);
+  const shown = it => it.reply ? it.text.replace(/\s*\{reply:[^{}]*\}\s*$/, "") : it.text;
   $("blManual").hidden = !open.length;
-  $("blManualList").innerHTML = open.map(it => `<li><label><input type="checkbox" data-i="${it.index}"><span>${esc(it.text)}</span></label></li>`).join("");
+  $("blManualList").innerHTML = open.map(it => `<li><label><input type="checkbox" data-i="${it.index}"><span>${esc(shown(it))}</span></label></li>`).join("");
 }
 
 // "waits on: …" after an item's text: each needs id as that item's text from the project's backlog (open or done), or
