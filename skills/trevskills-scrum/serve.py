@@ -9438,18 +9438,22 @@ MEM_ALERT_GB = 3.0  # mem_alert's floor: the largest non-scrum memory holder mus
 
 def mem_alert(today: str | None = None) -> str | None:
     """hog_alert's memory twin: while a job on any board is held on swap, vm_pressure or ram_room (gate_held) and the
-    largest non-scrum group in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
-    program) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
+    largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
+    program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids); never
     signalled. It reads the cached list only, so a poll never runs top."""
-    groups = [h for h in memory_holders_cached() if h.get("name") != "scrum sessions"]
-    if not groups:
+    holders = []
+    for h in memory_holders_cached():
+        if h.get("name") == "scrum sessions":
+            continue
+        name, gb = h["name"], h["gb"]
+        found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
+        if name == "other" and found:
+            name, gb = found.group(1), float(found.group(2))
+        holders.append((gb, name))
+    if not holders:
         return None
-    top = max(groups, key=lambda h: h["gb"])
-    name, gb = top["name"], top["gb"]
-    found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", top.get("top") or "")
-    if name == "other" and found:
-        name, gb = found.group(1), float(found.group(2))
+    gb, name = max(holders)
     if gb < MEM_ALERT_GB:
         return None
     held = []

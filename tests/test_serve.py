@@ -13770,6 +13770,11 @@ class MemAlertTest(HogAlertTest):
         self.put(("1-a", "swap"))
         self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
 
+    def test_other_top_program_swapped_before_largest_pick(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 2.0 GB"}, {"name": "Chrome", "gb": 5.0}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.0 GB while 1-a wait for memory. Quit it.")
+
     def test_not_held_is_none(self):
         self.put(("1-a", "cpu_load"), ("2-b", "manual"))
         self.assertIsNone(self.serve.mem_alert("2026-11-22"))
