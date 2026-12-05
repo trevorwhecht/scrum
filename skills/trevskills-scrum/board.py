@@ -1636,7 +1636,7 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
             key = f"commit {sha[:9]}"
             what = f"({subject.strip().replace(chr(39), '')}): cherry-pick commit"
         item = (f"Port {repo.name} {key} {what} {sha} from {repo.name} main onto "
-                f"main; keep this repo's side where it deleted or moved a file and name the commit in the PR body.")
+                f"main; a file this repo deleted stays deleted; where this repo moved or split a file, apply the change at its new place by hand, never drop it; the PR body names the commit and every file applied by hand.")
         todo.append((sha, item))
     if todo:
         greps = [f"--grep={sha[:9]}" for sha, _ in todo]
