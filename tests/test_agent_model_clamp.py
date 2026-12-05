@@ -110,6 +110,40 @@ class AgentModelClampTest(unittest.TestCase):
             self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
                 "subagent_type": "scrum-builder", "prompt": prompt}}))
 
+    # Job 1933: a model-less spec-writer call follows its job's spec-model decision.
+    def spec_writer(self, prompt):
+        stdin = json.dumps({"tool_name": "Agent", "tool_input": {"subagent_type": "scrum-spec-writer",
+                                                                 "description": "Spec", "prompt": prompt}})
+        out = self.run_hook(stdin)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        return json.loads(out.stdout)["hookSpecificOutput"]["updatedInput"].get("model") if out.stdout else None
+
+    def test_spec_writer_sonnet_when_last_spec_model_line_says_sonnet(self):
+        d = self.job(log="t\tspec-model\tq\traw\topus\t1\nt\tmodel\tq\traw\topus\t1\nt\tspec-model\tq\traw\tsonnet\t1\n")
+        self.assertEqual(self.spec_writer(f"JOB_DIR={d}\nSpec it."), "sonnet")
+
+    def test_spec_writer_untouched_when_last_spec_model_line_says_opus(self):
+        d = self.job(feature="Complex: no\nx\n", log="t\tspec-model\tq\traw\tsonnet\t1\nt\tspec-model\tq\traw\topus\t1\n")
+        self.assertIsNone(self.spec_writer(f"JOB_DIR={d}"))
+
+    def test_spec_writer_runs_the_gate_without_a_line_and_it_logs(self):
+        d = self.job(feature="Complex: no\nx\n## Goal\n")  # the gate answers sonnet from the header, no Jev call
+        self.assertEqual(self.spec_writer(f"JOB_DIR={d}"), "sonnet")
+        fields = (d / "jev.log").read_text().splitlines()[-1].split("\t")
+        self.assertEqual((fields[1], fields[4]), ("spec-model", "sonnet"))
+
+    def test_spec_writer_untouched_when_gate_says_opus(self):
+        d = self.job(feature="")  # an empty feature.md gives opus without a Jev call
+        self.assertIsNone(self.spec_writer(f"JOB_DIR={d}"))
+
+    def test_spec_writer_with_model_or_bad_job_dir_is_untouched(self):
+        d = self.job(feature="Complex: no\n")
+        self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
+            "subagent_type": "scrum-spec-writer", "model": "opus", "prompt": f"JOB_DIR={d}"}}))
+        for prompt in ("no job dir here", "JOB_DIR=/nonexistent/zzz"):
+            self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
+                "subagent_type": "scrum-spec-writer", "prompt": prompt}}))
+
     def test_non_scrum_agent_is_untouched(self):
         self.assert_untouched(self.event("general-purpose", "opus"))
 
