@@ -1,0 +1,7 @@
+- `_timing_row`'s `unnamed <m>` Queue gate now ends with the longest Queue stretch no gate, depends_on, sleep, setup or human wait covers, as local clock times (`unnamed 2h48m (longest 14:02-15:10)`), so a digest can match it against serve.log.
+- New `_unnamed_clue` helper; test in tests/test_board.py (existing minute tests patch the clue out).
+
+Scrum lane: fast
+Fast lane: check gate + code review. Spec and review: scrum/jobs/1993-unnamed-queue-time-has-no-clue-to-its-ca/
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

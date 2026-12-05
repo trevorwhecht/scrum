@@ -1,0 +1,1 @@
+The change correctly identifies the longest uncovered Queue interval and adds focused coverage for human-wait and sleep exclusions. No actionable regressions were identified; tests were read but not run, as instructed.
