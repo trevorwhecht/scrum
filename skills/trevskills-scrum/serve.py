@@ -3491,7 +3491,7 @@ def offload_tick(project, repo, root, jobs, now=None):
             cap = cloud_runner.session_cap(spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else "",
                                            credits["api"]["left"], held)
             cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug, token=env["GH_TOKEN"],
-                                   cap_usd=cap)
+                                   cap_usd=cap, vault_ids=[env["MANAGED_VAULT_ID"]] if env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:
             raise RuntimeError("no Cloud environment line in project.md")
