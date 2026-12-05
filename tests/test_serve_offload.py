@@ -37,9 +37,10 @@ class FakeClient:
         self.envs.append(env)
         return self
 
-    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None, vault_ids=None):
         self.prompts.append(prompt)
-        self.starts.append({"resources": resources, "budget_cents": budget_cents})
+        self.starts.append({"resources": resources, "budget_cents": budget_cents,
+                            **({"vault_ids": list(vault_ids)} if vault_ids else {})})
         if self.fail:
             raise self.fail
         info = {"id": f"sesn_{len(self.prompts)}", "url": URL}
@@ -155,6 +156,15 @@ class OffloadTriggerTest(OffloadBase):
             self.project("swap")
             self.tick("swap")
             self.assert_offloaded("swap")
+
+    def test_vault_attaches_only_when_set(self):  # job 1946
+        self.project("a")
+        self.tick("a")
+        self.assertNotIn("vault_ids", self.client.starts[-1])
+        self.envfile.write_text(ENV_TEXT + "MANAGED_VAULT_ID=vlt_9\n")
+        self.project("b")
+        self.tick("b")
+        self.assertEqual(self.client.starts[-1]["vault_ids"], ["vlt_9"])
 
     def test_machine_room_offloads_too(self):  # job 1917 flipped test_machine_room_does_not_offload: a worker now
         self.project()

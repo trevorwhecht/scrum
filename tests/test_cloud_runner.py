@@ -43,9 +43,10 @@ class FakeClient:
         self.prompts, self.asked, self.sessions, self.fail = [], [], dict(sessions or {}), fail
         self.starts = []
 
-    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None):
+    def start(self, prompt, on_session=None, *, resources=(), budget_cents=None, vault_ids=()):
         info = {"id": "sesn_1", "url": SESSION_URL}
-        self.starts.append({"resources": resources, "budget_cents": budget_cents})
+        self.starts.append({"resources": resources, "budget_cents": budget_cents,
+                            **({"vault_ids": list(vault_ids)} if vault_ids else {})})
         if on_session:
             on_session(info)
         self.prompts.append(prompt)
@@ -640,6 +641,80 @@ class SecretTest(Base):
                 self.assertNotIn(GH, path.read_text(), path.name)
 
 
+class JevVaultTest(Base):
+    """Job 1946: api.typesafe.ai is reachable and the Jev key rides a vault credential, never the prompt or board."""
+    JEV = "tsk_SECRETJEVKEY"
+
+    def test_start_api_attaches_vault_only_when_given(self):
+        job_id, fake = self.claimed(), FakeClient()
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8,
+                               vault_ids=["vlt_1"])
+        self.assertEqual(fake.starts[0]["vault_ids"], ["vlt_1"])
+        job_id, fake = self.claimed("008-other"), FakeClient()
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertNotIn("vault_ids", fake.starts[0])
+
+    def test_credential_body_is_a_header_only_env_var_for_the_jev_host(self):
+        auth = cloud_runner.jev_credential_body(self.JEV)["auth"]
+        self.assertEqual((auth["type"], auth["secret_name"]), ("environment_variable", "TYPESAFE_API_KEY"))
+        self.assertEqual(auth["networking"], {"type": "limited", "allowed_hosts": ["api.typesafe.ai"]})
+        self.assertEqual(auth["injection_location"], {"header": True})
+        self.assertIn("api.typesafe.ai", cloud_runner.ALLOWED_HOSTS)
+
+    def run_jev(self, text, client):
+        path = self.base / "cloud-runner.env"
+        path.write_text(text)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cloud_runner.main(["jev"], client=client)
+        return code, out.getvalue() + err.getvalue(), path
+
+    def client(self, fail=False):
+        calls = []
+        c = mock.Mock()
+        c.update_environment.side_effect = lambda *a: calls.append(("env", *a))
+        c.create_vault.side_effect = lambda b: calls.append(("vault", b)) or "vlt_new"
+        def cred(v, b):
+            calls.append(("cred", v, b))
+            if fail:
+                raise RuntimeError(f"Managed Agents POST vaults: HTTP 500 {self.JEV}")
+            return "cred_1"
+        c.create_credential.side_effect = cred
+        return c, calls
+
+    def test_jev_setup_updates_environment_then_vault_then_credential(self):
+        c, calls = self.client()
+        code, out, path = self.run_jev(ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\n", c)
+        self.assertEqual(code, 0)
+        self.assertEqual([x[0] for x in calls], ["env", "vault", "cred"])
+        self.assertEqual(calls[0][1:], ("env_01XYZ", {"config": cloud_runner.environment_body()["config"]}))
+        self.assertEqual(calls[2][1], "vlt_new")
+        self.assertEqual(cloud_runner.read_env(path)[0]["MANAGED_VAULT_ID"], "vlt_new")
+        for value in (KEY, GH, self.JEV):
+            self.assertNotIn(value, out)
+
+    def test_jev_setup_reuses_stored_vault_and_redacts_errors(self):
+        c, calls = self.client(fail=True)
+        code, out, _ = self.run_jev(ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\nMANAGED_VAULT_ID=vlt_old\n", c)
+        self.assertEqual(code, 1)
+        self.assertEqual([x[0] for x in calls], ["env", "cred"])
+        self.assertEqual(calls[1][1], "vlt_old")
+        self.assertNotIn(self.JEV, out)
+
+    def test_env_returns_vault_id_and_redact_hides_jev_key(self):
+        path = self.base / "cloud-runner.env"
+        path.write_text(ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\nMANAGED_VAULT_ID=vlt_7\n")
+        env, _ = cloud_runner.read_env(path)
+        self.assertEqual(env["MANAGED_VAULT_ID"], "vlt_7")
+        self.assertEqual(cloud_runner.redact(f"x {self.JEV} y", env), "x *** y")
+
+    def test_jev_setup_names_missing_keys(self):
+        c, calls = self.client()
+        code, out, _ = self.run_jev(ENV_TEXT, c)
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("TYPESAFE_API_KEY", out)
+
+
 TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
           "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
 
@@ -695,7 +770,8 @@ class SetupTest(Base):
                        "config": {"type": "cloud", "networking": {
                            "type": "limited", "allow_package_managers": True,
                            "allowed_hosts": ["github.com", "api.github.com", "codeload.github.com",
-                                             "objects.githubusercontent.com", "raw.githubusercontent.com"]}}}
+                                             "objects.githubusercontent.com", "raw.githubusercontent.com",
+                                             "api.typesafe.ai"]}}}
         self.assertEqual(fake.calls, [("agent", worker), ("agent", coordinator), ("environment", environment)])
         self.assertEqual(path.read_text(), self.HEAD + "PROVEN=0\nMANAGED_WORKER_AGENT_ID=agent_worker1\n"
                          "MANAGED_AGENT_ID=agent_coord1\nMANAGED_ENVIRONMENT_ID=env_new1\n")
