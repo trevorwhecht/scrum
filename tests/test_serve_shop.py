@@ -428,13 +428,17 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(s.SHOP_COOL_SYNCED, {"shopmac": False, "mac2": True})
             flag.write_text("")  # this Mac cools down too: the background pass still mirrors
             order = []
+            boom = lambda name: lambda *a: order.append(name) or (_ for _ in ()).throw(RuntimeError(name))
+            err = io.StringIO()
             with mock.patch.object(s, "shop_cool_sync", side_effect=lambda: order.append("sync")), \
-                    mock.patch.object(s, "shop_park_ended", return_value=0, create=True), \
-                    mock.patch.object(s, "shop_resume_parked", return_value=0, create=True), \
-                    mock.patch.object(s, "shop_tick", side_effect=lambda *a: order.append("tick") and False):
+                    mock.patch.object(s, "shop_park_ended", side_effect=boom("park")), \
+                    mock.patch.object(s, "shop_resume_parked", side_effect=boom("resume")), \
+                    mock.patch.object(s, "shop_tick", side_effect=lambda *a: order.append("tick") and False), \
+                    contextlib.redirect_stderr(err):
                 self.assertTrue(s.shop_tick_bg([("mm", "r", "root")]))
                 self.join_shop_ticks()
-            self.assertEqual(order, ["sync", "tick"])
+            self.assertEqual(order, ["sync", "park", "resume", "tick"], "a raising park or resume skips nothing after it")
+            self.assertEqual(err.getvalue().splitlines(), ["watchdog: mm: shop park: park", "watchdog: mm: shop resume: resume"])
 
     def test_shop_stats_parse_boot_at_and_disk(self):
         """Job 1994: SHOP_STATS_CMD reads kern.boottime in its first sysctl call and df stays its last line, so each
@@ -462,6 +466,159 @@ class ShopTickTest(unittest.TestCase):
         for name in ("shopmac", "mac2"):
             self.assertEqual([got[name][k] for k in ("free_disk_gb", "cpu_load_pct", "cpu_cores", "free_ram_pct")],
                              [12.5, 150.0, 4, 41.0], name)
+
+    PARK = "parked for cool down; resumes when cool down ends"  # board.COOLDOWN_PARK, written out
+
+    def test_cooled_worker_ended_job_parks_not_aborts(self):
+        """Job 1994: while a worker's own flag exists, cloud_tick never probes that worker's stage-cloud shop jobs, so
+        an ended one is no HOME move, no abort and no requeue; shop_park_ended marks an ended one reason=COOLDOWN_PARK
+        (stage cloud and its shop pid kept), leaves one still running there unmarked, and probes no job on a worker that
+        is not cooled. A marked job is not probed again, and cloud_tick skips it once the flag is gone too
+        (shop_resume_parked owns it). The mark re-checks the live job under the lock."""
+        self.assertEqual(self.board.COOLDOWN_PARK, self.PARK)
+        self.workers("shopmac 2 owa,main\nmac2 1 main\n")
+        root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac"},
+                                   {"id": "051-y", "stage": "cloud", "shop": "4343", "account": "main"},  # no worker: shopmac
+                                   {"id": "052-z", "stage": "cloud", "shop": "4444", "account": "main", "worker": "mac2"}])
+        tails = {"050-x": "Parked for cool down\n", "051-y": None, "052-z": None}
+        self.sh.ended.side_effect = lambda project, job_id, pid, alias: tails[job_id]
+        flag = self.base / "cooldown"
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            (self.base / "cooldown-shopmac").write_text("")
+            with mock.patch.object(self.board, "gh_api", return_value=[]):
+                self.assertEqual(self.cloud(), "")
+            self.assertEqual(self.sh.ended.call_args_list, [mock.call("mm", "052-z", 4444, alias="mac2")],
+                             "cloud_tick probes no job on a cooled worker")
+            job = self.job(root, "050-x")
+            self.assertEqual((job["stage"], job["reason"], job["shop"]), ("cloud", None, "4242"))
+            self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+            self.sh.ended.reset_mock()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.serve.shop_park_ended("mm", self.projects["mm"], root), 1)
+            self.assertEqual(self.sh.ended.call_args_list, [mock.call("mm", "050-x", 4242, alias="shopmac"),
+                                                            mock.call("mm", "051-y", 4343, alias="shopmac")])
+            self.assertEqual(out.getvalue(), "shop: mm: 050-x: parked on shopmac for cool down\n")
+            job = self.job(root, "050-x")
+            self.assertEqual((job["stage"], job["reason"], job["shop"], job.get("stalled")),
+                             ("cloud", self.PARK, "4242", None))
+            self.assertEqual([self.job(root, i)["reason"] for i in ("051-y", "052-z")], [None, None])
+            self.sh.ended.reset_mock()
+            self.assertEqual(self.serve.shop_park_ended("mm", self.projects["mm"], root), 0)
+            self.assertEqual(self.sh.ended.call_args_list, [mock.call("mm", "051-y", 4343, alias="shopmac")],
+                             "a marked job is not probed again")
+            (self.base / "cooldown-shopmac").unlink()
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            self.sh.ended.reset_mock()
+            self.sh.ended.side_effect = lambda project, job_id, pid, alias: "Session over\n" if job_id == "050-x" else None
+            with mock.patch.object(self.board, "gh_api", return_value=[]):
+                self.assertEqual(self.cloud(), "")
+            self.assertEqual(self.sh.ended.call_args_list, [mock.call("mm", "051-y", 4343, alias="shopmac"),
+                                                            mock.call("mm", "052-z", 4444, alias="mac2")],
+                             "flag gone: a marked job is still not cloud_tick's")
+            self.assertEqual(self.job(root, "050-x")["stage"], "cloud")
+            self.sh.ended.reset_mock()
+            self.assertEqual(self.serve.shop_park_ended("mm", self.projects["mm"], root), 0)
+            self.assertEqual(self.sh.ended.call_args_list, [], "no cooled worker: no ssh")
+            (self.base / "cooldown-shopmac").write_text("")
+
+            def moved(project, job_id, pid, alias):  # the sync brought it home while the probe ran
+                with self.board.locked_board(root) as b:
+                    self.board.find(b, job_id).update(stage="spec", shop=None)
+                return "Session over\n"
+            self.sh.ended.side_effect = moved
+            self.assertEqual(self.serve.shop_park_ended("mm", self.projects["mm"], root), 0)
+            job = self.job(root, "051-y")
+            self.assertEqual((job["stage"], job["reason"]), ("spec", None), "a job that moved meanwhile is not marked")
+
+    def test_shop_resume_parked_restarts_after_cooldown(self):
+        """Job 1994: shop_resume_parked restarts each stage-cloud job marked COOLDOWN_PARK on its own worker (no worker
+        field: shopmac) with shop.start, the prompt `/trevskills-scrum resume <id>`, the job's account and its
+        orchestrator model, once that worker's flag is gone here and shop_cool_sync has removed it on the shop Mac
+        (SHOP_COOL_SYNCED False); it stores the new shop pid, clears the reason and returns the sessions restarted. An
+        unmarked or finished job is never started; a job that moved during the start is not marked and the new session
+        is stopped."""
+        s = self.serve
+        self.workers("shopmac 2 owa,main\nmac2 1 main\n")
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        root = self.project("mm", [
+            {"id": "050-x", "stage": "cloud", "shop": "4242", "account": "main", "worker": "shopmac", "reason": self.PARK},
+            {"id": "051-y", "stage": "cloud", "shop": "4343", "account": "owa", "reason": self.PARK},  # no worker: shopmac
+            {"id": "052-z", "stage": "cloud", "shop": "4444", "account": "owa", "worker": "shopmac"},  # not marked
+            {"id": "053-d", "stage": "done", "shop": "4545", "worker": "shopmac", "reason": self.PARK},
+            {"id": "054-m", "stage": "cloud", "shop": "4646", "account": "main", "worker": "mac2", "reason": self.PARK}])
+        pids = {"050-x": 5050, "051-y": 5151, "054-m": 5454}
+        self.sh.start.side_effect = lambda project, job_id, prompt, account, model, alias: pids[job_id]
+        flag = self.base / "cooldown"
+        resume = lambda: s.shop_resume_parked("mm", self.projects["mm"], root)
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(self.board, "orchestrator_model", side_effect=lambda r, job_id=None: f"m-{job_id}"):
+            (self.base / "cooldown-shopmac").write_text("")
+            (self.base / "cooldown-mac2").write_text("")
+            s.SHOP_COOL_SYNCED.update(shopmac=False, mac2=False)
+            self.assertEqual(resume(), 0, "the flag still exists here")
+            (self.base / "cooldown-shopmac").unlink()
+            for state in (None, True):
+                with self.subTest(synced=state):
+                    s.SHOP_COOL_SYNCED["shopmac"] = state
+                    self.assertEqual(resume(), 0, "the shop Mac's own flag is not known to be gone")
+            self.sh.start.assert_not_called()
+            s.SHOP_COOL_SYNCED["shopmac"] = False
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(resume(), 2)
+            self.assertEqual(self.sh.start.call_args_list, [
+                mock.call("mm", "050-x", "/trevskills-scrum resume 050-x", "main", model="m-050-x", alias="shopmac"),
+                mock.call("mm", "051-y", "/trevskills-scrum resume 051-y", "owa", model="m-051-y", alias="shopmac")])
+            self.assertEqual(out.getvalue(), "shop: mm: 050-x: resumed on shopmac (pid 5050)\n"
+                                             "shop: mm: 051-y: resumed on shopmac (pid 5151)\n")
+            for job_id, pid in (("050-x", "5050"), ("051-y", "5151")):
+                job = self.job(root, job_id)
+                self.assertEqual((job["stage"], job["shop"], job["reason"]), ("cloud", pid, None), job_id)
+            self.assertEqual(self.job(root, "050-x")["worker"], "shopmac")
+            self.assertEqual((self.job(root, "054-m")["shop"], self.job(root, "054-m")["reason"]), ("4646", self.PARK),
+                             "mac2 still cooled")
+            self.assertEqual(self.job(root, "053-d")["shop"], "4545")
+            self.sh.start.reset_mock()
+            self.assertEqual(resume(), 0, "nothing left marked on shopmac")
+            self.sh.start.assert_not_called()
+            (self.base / "cooldown-mac2").unlink()
+
+            def aborted(project, job_id, prompt, account, model, alias):  # Trevor aborted it while the start ran
+                with self.board.locked_board(root) as b:
+                    self.board.find(b, job_id)["stage"] = "aborted"
+                return 5454
+            self.sh.start.side_effect = aborted
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(resume(), 0)
+            self.assertEqual(self.sh.run.call_args_list, [mock.call("kill 5454", 60, alias="mac2")])
+            self.assertEqual(self.job(root, "054-m")["shop"], "4646", "not marked")
+            self.assertTrue(err.getvalue().startswith("shop: mm: 054-m: not resumed ("), err.getvalue())
+
+    def test_shop_resume_parked_retries_failed_start(self):
+        """Job 1994: a shop.start that returns None leaves the job marked COOLDOWN_PARK with its old shop pid and prints
+        one `resume failed` line; the next call starts it again."""
+        s = self.serve
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        s.SHOP_COOL_SYNCED["shopmac"] = False
+        root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa",
+                                    "worker": "shopmac", "reason": self.PARK}])
+        self.sh.start.return_value = None
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(s.shop_resume_parked("mm", self.projects["mm"], root), 0)
+        self.assertEqual(err.getvalue(), "shop: mm: 050-x: resume failed on shopmac\n")
+        job = self.job(root, "050-x")
+        self.assertEqual((job["stage"], job["shop"], job["reason"]), ("cloud", "4242", self.PARK))
+        self.sh.start.return_value = 6060
+        self.assertEqual(s.shop_resume_parked("mm", self.projects["mm"], root), 1)
+        self.assertEqual(self.sh.start.call_count, 2)
+        job = self.job(root, "050-x")
+        self.assertEqual((job["stage"], job["shop"], job["reason"]), ("cloud", "6060", None))
 
     def test_fast_job_goes_before_older_standard_job(self):
         root = self.project("mm", self.runall({"id": "043-a", "lane": "standard"}, {"id": "090-b", "lane": "fast"}))
