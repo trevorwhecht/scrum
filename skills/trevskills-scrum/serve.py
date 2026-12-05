@@ -7868,8 +7868,12 @@ def set_cooldown(on, worker=None):
 
 def cooldown_start():
     """serve.py startup's cool-down pass (main, job 1994): delete the flag file the removed job 1308 button left beside
-    board.cooldown_path(), then end a flag older than the last boot (cooldown_boot_end)."""
-    board.cooldown_path().with_name("soft-cooldown").unlink(missing_ok=True)  # job 1994: that cap is gone
+    board.cooldown_path(), then end a flag older than the last boot (cooldown_boot_end). A path it cannot remove
+    (its folder is a file, as the tests' os.devnull flag path) never stops startup."""
+    try:
+        board.cooldown_path().with_name("soft-cooldown").unlink(missing_ok=True)  # job 1994: that cap is gone
+    except OSError:
+        pass
     cooldown_boot_end()
 
 

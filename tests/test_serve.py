@@ -3030,6 +3030,9 @@ class ServeTest(unittest.TestCase):
             self.assertFalse(soft.exists())
             self.assertTrue(flag.exists())
             self.serve.cooldown_start()  # nothing left to remove: no error
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag / "under-a-file")), \
+                mock.patch.object(self.serve.board, "boot_time", return_value=None, create=True):
+            self.serve.cooldown_start()  # the tests' os.devnull path: an unreadable folder never stops startup
         self.assertIn("cooldown_start()", inspect.getsource(self.serve.main))
 
     def stale_flags(self):
