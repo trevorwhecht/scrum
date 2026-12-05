@@ -12525,6 +12525,19 @@ class LilguyPromptTest(unittest.TestCase):
         job_id = self.make(title, feature, parent)
         return job_id, board.lilguy_prompt(self.root, board.find(board.read_board(self.root), job_id))
 
+    def test_relative_dir_is_embedded_absolute(self):
+        """Job 1944: a relative --dir would resolve against the session's cwd (root.parent), so F= and REPO= embed absolute paths."""
+        job_id = self.make("Rel dir", "# Rel\nLane: lilguy\n\nFix a typo in README.md\n")
+        job = board.find(board.read_board(self.root), job_id)
+        old = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, old)
+        prompt = board.lilguy_prompt(Path("scrum"), job)
+        want = os.path.abspath("scrum")
+        self.assertTrue(os.path.isabs(want))
+        self.assertIn(f"REPO={shlex.quote(os.path.dirname(want))}; F={shlex.quote(want)}; ID={job_id}; ", prompt)
+        self.assertNotIn("F=scrum;", prompt)
+
     def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
         """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
         job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")

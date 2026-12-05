@@ -10867,7 +10867,8 @@ def lilguy_prompt(root, job) -> str:
     merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
     headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
     boardpy = Path(__file__).resolve()
-    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
+    root = os.path.abspath(root)  # job 1944: the session runs in root.parent, so a relative --dir must not reach $F (abspath keeps symlinks)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
     return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
             f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "
