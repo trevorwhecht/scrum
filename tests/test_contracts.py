@@ -2833,11 +2833,15 @@ class ContractTest(unittest.TestCase):
         for name in ("ui", "ux"):
             text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
+            instead = "adding the BASE worktree" if name == "ui" else "a BASE worktree"
             for phrase in ("When your prompt has `RENDER_BASE_DIR=<dir>`",
-                           "`<dir>/manifest.json` instead of adding the BASE worktree",
+                           f"`<dir>/manifest.json` instead of {instead}",
                            "add it only for a changed existing screen not listed or not `ok`"):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
             self.assertLess(para.index("RENDER_BASE_DIR"), para.index("worktree add --detach"), name)
+        ux = (ROOT / "agents" / "scrum-review-ux.md").read_text()
+        para = next(l for l in ux.splitlines() if l.startswith("**Compare with the base.**"))
+        self.assertIn("or, offline, symlink WORKTREE's `node_modules` and run `next dev --webpack`", para)
 
     def test_review_ux_ui_dev_lock_reuse(self):
         stale = "Do not decline it as possibly stale."
