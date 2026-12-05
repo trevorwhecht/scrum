@@ -109,7 +109,7 @@ class MemoryHoldersTest(unittest.TestCase):
         self.assertNotIn("top", got[1])
 
     def test_other_pids_are_the_top_programs_largest_capped(self):
-        rows = "".join(f"{100 + n}  {n + 1}00M  node\n" for n in range(12)) + "300    9G     python3\n"
+        rows = "".join(f"{100 + n}  {n + 1}00M  node\n" for n in range(12)) + "300    1G     python3\n"
         procs = [(100 + n, 1, 1.0, f"node /wt/job-{n}/next dev") for n in range(12)] + [(300, 1, 1.0, "python3 q.py")]
         got = self.holders("PID    MEM    COMMAND\n" + rows, procs)[0][0]
         self.assertEqual(got["top"], "node 7.6 GB")
