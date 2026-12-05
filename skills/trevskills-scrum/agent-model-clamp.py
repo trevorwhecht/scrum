@@ -65,7 +65,7 @@ def builder_model(tool_input):
         if (board.header_value(job / "feature.md", "Complex", ("yes", "no"))
                 or board.header_value(job / "spec.md", "Complex", ("yes", "no"))) != "no":
             return None
-        with open(log, "a") as out:
+        with open(job / "jev.log", "a") as out:
             out.write("\t".join((datetime.datetime.now().isoformat(timespec="seconds"), "model", "-",
                                  "Complex: no (agent-model-clamp)", "sonnet", "0.00")) + "\n")
         last = "sonnet"
