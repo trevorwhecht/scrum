@@ -262,7 +262,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   header{gap:4px 6px;padding:6px 12px;align-items:center}#controls{gap:4px 6px}#meters{flex:1 1 100%}#aiUsage{padding-block:0}#machine,#aiUsage{line-height:14px}#filter,#laneFilter{flex:1 0 auto;field-sizing:content}#meters .spark{display:none}
   #menuBtn{display:inline-grid}#menu{display:none}#menu.open{display:flex;flex-direction:column;flex:1 1 100%;gap:4px}#menu>*,#menu .btn{width:100%;min-height:44px;white-space:nowrap}
   #meters .grp{display:block;margin:0 0 4px}#meters .ttl{display:block}#aiUsage .grp>span:not(.acct,.ttl){display:block}
-  #meters .grp>span.acct{display:grid;grid-template-columns:40px max-content max-content;gap:0 6px;align-items:center;white-space:nowrap}#meters .acct>.crl{display:contents}#meters .acct>.crl>.bar{grid-column:1}#meters .acct>.crl>.rd{grid-column:2/-1}  /* the credit line's bar and text fill the next grid row under the plan line */
+  #meters .grp>span.acct{display:grid;grid-template-columns:40px max-content max-content;gap:0 6px;align-items:center;white-space:nowrap}#meters .acct>.crl{display:contents}#meters .acct>.crl>.bar{grid-column:1}#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%}  /* the credit line's bar and text fill the next grid row under the plan line */
   #machine .grp{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px}#machine .grp>.ttl{flex:0 0 100%}#machine .lbl{min-width:36px;margin:0}#machine .ttd{white-space:nowrap}
   #colPick{display:block;width:calc(100% - 32px);margin:0 16px 12px;min-height:44px;font-size:16px}#colPick:empty{display:none}.col:not(.pick){display:none}
   #filter,#laneFilter{min-height:44px}
@@ -770,7 +770,11 @@ function resetText(epoch) {
 // end when the group wraps.
 function usagePart(u, credits) {
   if (!u) return "";
-  if (u === "unknown") return '<span class="ok">usage: unknown</span>';
+  if (u === "unknown") {
+    // No weekly reading: the credit balances still show, each in its own account block.
+    const cl = credits && typeof credits === "object" ? ["main", "owa"].map(n => `<span class="acct ok">${creditLine(n, credits)}</span>`).join(" ") : "";
+    return '<span class="ok">usage: unknown</span>' + (cl ? " " + cl : "");
+  }
   const parts = (u.accounts || []).map(a => {
     const v = a.seven_day_pct, stale = a.stale === true && v != null, lvl = v == null || stale ? "ok" : v >= a.max_pct ? "danger" : v >= a.max_pct - 10 ? "low" : "ok";
     const tip = [a.resets_at ? `resets ${heldUntilText(a.resets_at)}` : "", typeof a.as_of === "number" ? `updated ${ago(a.as_of)}` : ""].filter(Boolean).join(" · ");

@@ -81,6 +81,14 @@ class CreditGroupTest(unittest.TestCase):
         self.assertIn("#meters .bar.nt::after{display:none}", text, "no tick on a credit bar")
         self.assertIn("#meters .acct>.crl{display:contents}", text, "phone: credit bar and text join the account's grid")
         self.assertNotIn("function creditPart", text)
+        self.assertIn("#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%}", text, "phone: the long credit text never widens the plan line's columns")
+
+    def test_credit_lines_still_show_when_usage_is_unknown(self):
+        out = self.node(f"console.log(JSON.stringify([usagePart('unknown', {json.dumps(FRESH)}), usagePart('unknown')]));")
+        self.assertTrue(out[0].startswith('<span class="ok">usage: unknown</span>'))
+        self.assertEqual(re.findall(r'<span class="crl">.*?</span></span>', out[0]),
+                         [line(44, "cloud 44% · $140.00 left"), line(16, "API 16% · $67.50 left · expires Dec 13")])
+        self.assertEqual(out[1], '<span class="ok">usage: unknown</span>')
 
     def test_usage_dialog_credit_inputs(self):
         text = DASHBOARD.read_text()
