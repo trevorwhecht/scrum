@@ -6447,6 +6447,18 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", {"updatedAt": job["updatedAt"]}, {})[0]  # a local job has no Cloud
         self.assertEqual(cells[11], "-")
 
+    def test_timing_api_runner_job_shows_cloud(self):
+        t0 = 1_700_000_000
+        for at, rel in ((0, "feature.md"), (7200, "spec.md"), (7200, "round-1/head.txt")):
+            p = self.write(f"j/{rel}", "x\n")
+            os.utime(p, (t0 + at, t0 + at))
+        done = datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()
+        (self.root / "jobs/j/claimed-at.txt").write_text(f"{t0 + 600}\n")
+        cells = board._timing_row(self.root, "j", {"runner": "api", "updatedAt": done}, {})[0]
+        self.assertEqual((cells[3], cells[11]), ("10m", "1h50m"))  # the API session from its claim is Cloud, not unnamed Queue
+        cells = board._timing_row(self.root, "j", {"updatedAt": done}, {})[0]
+        self.assertEqual(cells[11], "-")  # a local job has no Cloud
+
     def test_timing_shop_needs_human_before_home_build_is_human_wait(self):
         t0 = 1_700_000_000
         stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%d-%H%M%S")
