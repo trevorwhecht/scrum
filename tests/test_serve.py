@@ -2284,6 +2284,30 @@ class ServeTest(unittest.TestCase):
             self.assertIn("set cmd to cmd & sep & quoted form of (a as text)", text)  # every word, no bare one
             self.assertEqual(text.count("set cmd to cmd &"), 1)
 
+    def test_remember_terminal_cli_stores_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.assertTrue(self.serve.remember_terminal_cli(scrum, "7-x", "T-123"))
+            self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {f"{scrum.resolve().parent}::7-x": "T-123"})
+
+    def test_remember_terminal_cli_rejects_bad_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.serve.remember_terminal("/r", "1-a", "T-keep")
+            for bad in ("", "a b", " ", "T-1\n2"):
+                self.assertFalse(self.serve.remember_terminal_cli(scrum, "7-x", bad), repr(bad))
+            self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {"/r::1-a": "T-keep"})
+
+    def test_remember_terminal_cli_then_job_window_reuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.assertTrue(self.serve.remember_terminal_cli(scrum, "9-batch", "T-77"))
+            argv = self.serve.osa_job_window(scrum.resolve().parent, "9-batch", "claude")
+            self.assertEqual(argv[5], "T-77")  # argv item 4 of the script
+
     def test_job_window_reuses_live_terminal(self):
         self.serve.remember_terminal("/r", "5-x", "T-live")
         calls = []
