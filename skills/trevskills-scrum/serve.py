@@ -3336,8 +3336,8 @@ def offload_held(project, root, jobs):
     """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
-    spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
-    (board.stored_runs_on), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
+    (board.stored_runs_on), not kept home by board.shop_excluded (a lilguy job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
     jobs_dir = Path(root) / "jobs"
     terms, busy = board.main_only_terms(), None
@@ -3352,8 +3352,9 @@ def offload_held(project, root, jobs):
         spec, feature = jobs_dir / job["id"] / "spec.md", jobs_dir / job["id"] / "feature.md"
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
-        files = board.likely_files(text)
-        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms):
+        files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
+        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms) \
+                or board.shop_excluded(root, job, jobs):  # a lilguy job goes only once the shop would take it
             continue
         if busy is None:
             busy = busy_files(project, root, jobs) + [board.child_files(jobs_dir, j["id"]) for j in jobs

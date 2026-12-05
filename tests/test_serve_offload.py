@@ -754,6 +754,28 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages()["1-a"], "spec")
         self.assertEqual(self.client.prompts, [])
 
+    def test_no_spec_md_uses_the_paths_feature_md_names(self):  # job 1989
+        root = self.setup_project([("1-a", "shop_full:shopmac", {}), ("2-b", "swap", {})])
+        (root / "jobs" / "1-a" / "spec.md").unlink()
+        (root / "jobs" / "1-a" / "feature.md").write_text("Fix the thing in `src/held.py`\n")
+        (root / "jobs" / "2-b" / "spec.md").unlink()
+        (root / "jobs" / "2-b" / "feature.md").write_text("Held thing with no path named\n")
+        self.tick()
+        self.assertEqual(self.stages(), {"1-a": "cloud", "2-b": "spec"})  # 2-b names no path: it stays home
+
+    def test_lilguy_launch_goes_only_once_held_long_enough(self):  # job 1989
+        root = self.setup_project([("1-a", "swap", {})])
+        d = root / "jobs" / "1-a"
+        (d / "spec.md").unlink()
+        (d / "feature.md").write_text("Lane: lilguy\nFix the thing in `src/held.py`\n")
+        self.tick()
+        self.assertEqual((self.stages()["1-a"], self.client.prompts), ("spec", []))
+        (d / "queue-gates.txt").write_text("swap\n")
+        (d / "current-gates.json").write_text(json.dumps(
+            {"swap": {"at": time.time(), "text": "swap", "held": self.board.SHOP_LILGUY_MEM_HELD_SECS + 60}}))
+        self.tick()
+        self.assertEqual(self.stages()["1-a"], "cloud")
+
     def waiting_child(self, files="- `src/held.py`", gate="swap", parent_extra=None, **extra):
         """A Run-all parent with one waiting child held on `gate` (no queued launch)."""
         shutil.rmtree(self.base / "mm", True)  # a fresh project each call
