@@ -720,6 +720,27 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages(), {"1-a": "spec"})
         self.assertEqual(self.client.prompts, [])
 
+    def test_stale_snapshot_never_spawns_a_taken_launch(self):
+        """Round 2: a watchdog tick read its board before offload_take claimed the job; launch_queued and idle_claim with
+        that stale dict never spawn it here (two paid sessions) nor put its queue fields back."""
+        launch = {"stage": "spec", "action": "start", "prompt": "/trevskills-scrum start 1-a"}
+        root = self.setup_project([("1-a", "swap", {"queued_launch": launch})], items=())
+        stale = self.board.read_board(root)["jobs"]
+        self.assertIsNotNone(self.serve.offload_take("mm", root, "1-a"))
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "running", return_value=False), \
+                mock.patch.object(self.serve, "take_room", return_value=True), \
+                mock.patch.object(self.serve, "cpu_hot", return_value=False), \
+                mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "live_sessions", return_value=0), \
+                mock.patch.object(self.board, "stored_runs_on", return_value=None):
+            self.assertEqual(self.serve.launch_queued("mm", root, stale[0], stale), "dropped")
+            self.assertIs(self.serve.idle_claim("mm", root, stale), False)
+        spawn.assert_not_called()
+        job, = self.jobs()
+        self.assertTrue(job["cloudClaim"])
+        self.assertNotIn("queued_launch", job)
+
     def test_shop_tick_never_sees_a_taken_launch(self):
         self.setup_project([("1-a", "swap", {})])
         self.tick()

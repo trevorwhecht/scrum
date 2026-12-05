@@ -922,9 +922,20 @@ def unqueue(root, job):
             live.pop("machine_hold", None)
 
 
+def launch_taken(root, job_id) -> bool:
+    """True when the live board no longer holds job_id as a queued launch here (job 1928): offload_take claimed it for
+    the API runner (cloudClaim), its queued_launch is gone, or the job left the board. launch_queued and idle_claim
+    check it right before spawn, since their job dict is the watchdog tick's snapshot."""
+    try:
+        live = board.find(board.read_board(root), job_id)
+    except (SystemExit, OSError, ValueError, KeyError):
+        return True
+    return bool(live.get("cloudClaim")) or not live.get("queued_launch")
+
+
 def launch_queued(project, root, job, jobs) -> str:
     """Re-run a launch spawn's gate queued (queued_launch) through spawn as it was: "dropped" (unqueued: its job is
-    running or left that stage), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
+    running or left that stage; or launch_taken, job 1928: offload_take claimed it since the snapshot), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
     running shop pass may be sending or a pass took this tick, shop_may_send: it stays queued for shop_tick), "stop" (take_room refused: the resume budget is spent or solo_only holds it; mark_ram_hold ran),
     "capped" ("waits" whose only current gate is heavy_cap, job 1668), "waits" (spawn held it again: the room goes back, and when the job is still queued (re-read; LiveSession unqueues
     it) the hold is noted queued_launch:<id> (note_hold) for pulse_tick) or "started". One held past RAM_HOLD_SECS
@@ -940,6 +951,8 @@ def launch_queued(project, root, job, jobs) -> str:
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
     if shop_may_send(project, job):
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
+    if launch_taken(root, job["id"]):
+        return "dropped"  # job 1928: offload_take sent it to the API runner after this tick's snapshot, or it was unqueued
     if not take_room(root, job["id"]):
         mark_ram_hold(project, root, jobs)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
@@ -1143,6 +1156,8 @@ def idle_claim(project, root, jobs) -> bool:
     head = cpu_first()  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
     if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
         pick = lead
+    if pick.get("queued_launch") and launch_taken(root, pick["id"]):
+        return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
     if cpu_hot(bool(pick.get("queued_launch") and pick.get("play_queued_manual"))) \
             or not take_room(root, pick["id"]):
         return False
