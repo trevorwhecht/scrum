@@ -203,7 +203,36 @@ class ApiRouteTest(Base):
                        "Cloud job step with its API job deltas for job 007-fix-it"):
             self.assertIn(phrase, prompt, phrase)
         self.assertLess(prompt.index("ln -sfn"), prompt.index("SKILL.md"))
+        self.assertIn("export SCRUM_API_WORKER=1", prompt)
+        self.assertIn("~/.bashrc", prompt)
         self.assertTrue(prompt.endswith("\n\nFix it\nmore"), prompt[-40:])
+
+    def test_api_prompt_exports_worker_marker(self):
+        for tooling, project in (("/workspace/scrum-tooling", "/workspace/mm"), ("/workspace/scrum", "/workspace/scrum")):
+            prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", tooling, project)
+            i = prompt.index(cloud_runner.WORKER_MARK)
+            self.assertGreater(i, prompt.rindex("ln -sfn"))
+            self.assertLess(i, prompt.index("SKILL.md"))
+            self.assertIn("Start every later Bash call that runs board.py with export SCRUM_API_WORKER=1", prompt)
+            self.assertNotIn("on_worker() is false", prompt)
+            for gone in ("git clone", "GH_TOKEN", "setup.sh", "cloud-job", "~/scrum"):
+                self.assertNotIn(gone, prompt)
+            self.assertTrue(prompt.endswith("\n\nFix it"))
+
+    def test_worker_mark_is_idempotent(self):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, ".bashrc").write_text("alias ll=ls\n")
+            env = {k: v for k, v in os.environ.items() if k != "SCRUM_API_WORKER"} | {"HOME": home}
+            for _ in range(2):
+                subprocess.run(["bash", "-c", cloud_runner.WORKER_MARK], env=env, check=True, timeout=10)
+            for name in (".bashrc", ".profile", ".zshenv"):
+                lines = Path(home, name).read_text().splitlines()
+                self.assertEqual(lines.count("export SCRUM_API_WORKER=1"), 1, name)
+            self.assertIn("alias ll=ls", Path(home, ".bashrc").read_text())
+            out = subprocess.run(["bash", "-lc", 'printf %s "$SCRUM_API_WORKER"'], env=env, capture_output=True,
+                                 text=True, timeout=10, check=True)
+            self.assertEqual(out.stdout, "1")
 
     def test_scrum_project_prompt_names_one_mount(self):
         prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "/workspace/scrum", "/workspace/scrum")

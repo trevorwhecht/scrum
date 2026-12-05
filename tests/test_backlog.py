@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; backlog-add without --job is refused there (job 1504)
 os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud session sets it; same refusal
+os.environ.pop("SCRUM_API_WORKER", None)  # a Managed Agents session exports it; same refusal
 import board, jev  # noqa: E402
 
 
@@ -1714,13 +1715,14 @@ class WorkerBacklogTest(unittest.TestCase):
                                            "SCRUM_COOLDOWN": str(base / "no-cooldown")})
         env.start()
         self.addCleanup(env.stop)
-        for var in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE"):
+        for var in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE", "SCRUM_API_WORKER"):
             os.environ.pop(var, None)
 
     def cli(self, *args, worker="SCRUM_SHOP"):
-        """B backlog-add in process (no detached estimate spawns) with worker ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE" or
-        None) set; returns (exit code, stderr text)."""
-        env = {"SCRUM_SHOP": "1"} if worker == "SCRUM_SHOP" else {"CLAUDE_CODE_REMOTE": "true"} if worker else {}
+        """B backlog-add in process (no detached estimate spawns) with worker ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE",
+        "SCRUM_API_WORKER" or None) set; returns (exit code, stderr text)."""
+        env = ({"SCRUM_SHOP": "1"} if worker == "SCRUM_SHOP" else {"SCRUM_API_WORKER": "1"} if worker == "SCRUM_API_WORKER"
+               else {"CLAUDE_CODE_REMOTE": "true"} if worker else {})
         err = io.StringIO()
         with mock.patch.dict(os.environ, env), mock.patch.object(board, "spawn_estimates") as self.estimates, \
                 redirect_stderr(err):
@@ -1746,7 +1748,7 @@ class WorkerBacklogTest(unittest.TestCase):
     # --- criterion 1: the refusal ---
     def test_worker_backlog_add_refused_without_job(self):
         before = (self.backlog(self.home), self.backlog(self.other))
-        for worker in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE"):
+        for worker in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE", "SCRUM_API_WORKER"):
             with self.subTest(worker=worker):
                 code, err = self.cli("--top", "--", "x", worker=worker)
                 self.assertNotEqual(code, 0)
@@ -1962,7 +1964,9 @@ class WorkerBacklogTest(unittest.TestCase):
 
     def test_on_worker_env(self):
         for env, want in (({}, False), ({"SCRUM_SHOP": "1"}, True), ({"SCRUM_SHOP": ""}, False),
-                          ({"CLAUDE_CODE_REMOTE": "true"}, True), ({"CLAUDE_CODE_REMOTE": "false"}, False)):
+                          ({"CLAUDE_CODE_REMOTE": "true"}, True), ({"CLAUDE_CODE_REMOTE": "false"}, False),
+                          ({"SCRUM_API_WORKER": "1"}, True), ({"SCRUM_API_WORKER": "0"}, False),
+                          ({"SCRUM_API_WORKER": ""}, False)):
             with self.subTest(env=env), mock.patch.dict(os.environ, env):
                 self.assertIs(board.on_worker(), want)
 

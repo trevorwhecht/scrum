@@ -53,7 +53,7 @@
   board.py backlog-add --job <id> [--project <folder>] [flags] "<item>"...
                                    write each item, with its flags and target project folder, as a "Backlog: add" file
                                    jobs/<id>/followups/add-<n>.md instead (the job folder syncs home; the home backlog-spec
-                                   files it); on a shop or cloud worker (SCRUM_SHOP set, CLAUDE_CODE_REMOTE=true) backlog-add
+                                   files it); on a shop or cloud worker (SCRUM_SHOP set, CLAUDE_CODE_REMOTE=true, SCRUM_API_WORKER=1) backlog-add
                                    without --job is refused, as that worker's backlog.md never syncs home
   board.py rank-backlog [--all]    Jev rates each open backlog item with no {p:N} marker, or every open item with --all
                                    (jev-gate.py rank, plus critical for an agent "Critical:" item, logged to jev.log), writes
@@ -1394,9 +1394,11 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
 
 
 def on_worker() -> bool:
-    """A shop Mac run (SCRUM_SHOP non-empty) or a claude.ai cloud session (CLAUDE_CODE_REMOTE=true): its scrum/ is a
-    throwaway board, and only jobs/<id>/ comes home (the Artifacts push)."""
-    return bool(os.environ.get("SCRUM_SHOP")) or os.environ.get("CLAUDE_CODE_REMOTE") == "true"
+    """A shop Mac run (SCRUM_SHOP non-empty), a claude.ai cloud session (CLAUDE_CODE_REMOTE=true) or a Managed Agents
+    session (SCRUM_API_WORKER=1, which cloud_runner.api_prompt exports): its scrum/ is a throwaway board, and only
+    jobs/<id>/ comes home (the Artifacts push)."""
+    return (bool(os.environ.get("SCRUM_SHOP")) or os.environ.get("CLAUDE_CODE_REMOTE") == "true"
+            or os.environ.get("SCRUM_API_WORKER") == "1")
 
 
 FOLDER_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # a repo folder name a worker add may name (--project)

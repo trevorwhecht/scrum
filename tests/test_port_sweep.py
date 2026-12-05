@@ -20,6 +20,7 @@ os.environ["SCRUM_SWAP_PCT"] = "1"
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"
 os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; the sweep files nothing there
 os.environ.pop("CLAUDE_CODE_REMOTE", None)
+os.environ.pop("SCRUM_API_WORKER", None)
 import serve  # noqa: E402
 
 board = serve.board

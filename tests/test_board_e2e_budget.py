@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; backlog-add without --job is refused there (job 1504)
 os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud session sets it; same refusal
+os.environ.pop("SCRUM_API_WORKER", None)  # a Managed Agents session exports it; same refusal
 os.environ["SCRUM_MUTE"] = "1"
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))
 import board  # noqa: E402
@@ -216,13 +217,18 @@ class E2eBudgetBacklogTest(unittest.TestCase):
         """Job 1504: a shop run's backlog.md never comes home, so the slow-E2E item goes to the job's followups."""
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Existing\n")
         before = (self.root / "backlog.md").read_bytes()
-        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}):
-            out = board.cmd_e2e_budget(self.root, "1764-slow-run", self.log)
+        for n, env in enumerate(({"SCRUM_SHOP": "1"}, {"SCRUM_API_WORKER": "1"})):
+            with self.subTest(env=env):
+                self.check_worker_followup(env, f"1764-slow-run-{n}", before)
+
+    def check_worker_followup(self, env, job_id, before):
+        with mock.patch.dict(os.environ, env):
+            out = board.cmd_e2e_budget(self.root, job_id, self.log)
         text = ("Speed up the slowest job E2E spec files: e2e/orders.spec.ts 69.2s, e2e/payroll.spec.ts 50s, "
-                "e2e/inks.spec.ts 0.5s (job 1764-slow-run E2E ran past the 10 min budget)")
+                "e2e/inks.spec.ts 0.5s (job " + job_id + " E2E ran past the 10 min budget)")
         self.assertEqual(out["backlog"], text)
         self.assertEqual((self.root / "backlog.md").read_bytes(), before)
-        followups = self.root / "jobs" / "1764-slow-run" / "followups"
+        followups = self.root / "jobs" / job_id / "followups"
         self.assertEqual([p.name for p in followups.iterdir()], ["add-1.md"])
         self.assertEqual((followups / "add-1.md").read_text(), f"Backlog: add\nItem: {text}\n")
 
