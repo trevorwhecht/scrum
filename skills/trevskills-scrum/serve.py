@@ -933,6 +933,25 @@ def launch_taken(root, job_id) -> bool:
     return bool(live.get("cloudClaim")) or not live.get("queued_launch")
 
 
+LAUNCHING, LAUNCHING_LOCK = set(), threading.Lock()  # (root, job id) a local launch holds between launch_taken and spawn's return (job 1932)
+
+
+def reserve_launch(root, job_id) -> bool:
+    """launch_taken's check and a local reservation as one step under LAUNCHING_LOCK, the lock offload_take claims under
+    too (job 1932): True when job_id is still a queued launch here and no offload_take can claim it until
+    release_launch, so a held launch never starts both locally and on the API runner."""
+    with LAUNCHING_LOCK:
+        if launch_taken(root, job_id):
+            return False
+        LAUNCHING.add((str(root), job_id))
+        return True
+
+
+def release_launch(root, job_id):
+    with LAUNCHING_LOCK:
+        LAUNCHING.discard((str(root), job_id))
+
+
 def launch_queued(project, root, job, jobs) -> str:
     """Re-run a launch spawn's gate queued (queued_launch) through spawn as it was: "dropped" (unqueued: its job is
     running or left that stage; or launch_taken, job 1928: offload_take claimed it since the snapshot), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
@@ -951,8 +970,16 @@ def launch_queued(project, root, job, jobs) -> str:
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
     if shop_may_send(project, job):
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
-    if launch_taken(root, job["id"]):
+    if not reserve_launch(root, job["id"]):
         return "dropped"  # job 1928: offload_take sent it to the API runner after this tick's snapshot, or it was unqueued
+    try:
+        return launch_reserved(project, root, job, jobs, launch, manual)
+    finally:
+        release_launch(root, job["id"])  # job 1932
+
+
+def launch_reserved(project, root, job, jobs, launch, manual) -> str:
+    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values."""
     if not take_room(root, job["id"]):
         mark_ram_hold(project, root, jobs)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
@@ -1156,8 +1183,17 @@ def idle_claim(project, root, jobs) -> bool:
     head = cpu_first()  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
     if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
         pick = lead
-    if pick.get("queued_launch") and launch_taken(root, pick["id"]):
+    if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
         return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
+    try:
+        return claim_picked(project, root, pick)
+    finally:
+        if pick.get("queued_launch"):
+            release_launch(root, pick["id"])  # job 1932
+
+
+def claim_picked(project, root, pick) -> bool:
+    """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932)."""
     if cpu_hot(bool(pick.get("queued_launch") and pick.get("play_queued_manual"))) \
             or not take_room(root, pick["id"]):
         return False
@@ -3310,7 +3346,9 @@ def offload_take(project, root, job_id):
     and drops the queued launch (so shop_tick's held_work and play_queue_tick never take it too). Returns (the launch
     fields dropped, the feature.md text without its spec section), or None when it changed meanwhile."""
     keys = ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
-    with board.locked_board(root) as b:
+    with LAUNCHING_LOCK, board.locked_board(root) as b:  # job 1932: a local launch between launch_taken and spawn holds it
+        if (str(root), job_id) in LAUNCHING:
+            return None
         live = board.find(b, job_id)
         launch = live.get("queued_launch") or {}
         if live.get("stage") != "spec" or launch.get("stage") != "spec" or launch.get("action") != "start" \
