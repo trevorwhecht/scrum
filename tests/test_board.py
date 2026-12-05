@@ -12479,6 +12479,98 @@ class RouteCheckTest(unittest.TestCase):
             self.assertFalse(board.glob_match(path, globs), path)
 
 
+class LilguyPromptTest(unittest.TestCase):
+    """board.lilguy_prompt (job 1927): the slim lilguy prompt serve.slim_prompt and `B spawn <id> start` both run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        read = mock.patch.object(board, "lilguy_read", return_value="sed -n '1,9p' /lanes/newjob.md")
+        read.start()
+        self.addCleanup(read.stop)
+
+    def make(self, title, feature, parent=None, lane=None):
+        job_id = board.cmd_new(self.root, title)
+        with board.locked_board(self.root) as data:
+            job = board.find(data, job_id)
+            job["lane"] = lane
+            if parent:
+                job["parent"] = parent
+        (self.root / "jobs" / job_id / "feature.md").write_text(feature)
+        return job_id
+
+    def prompt_for(self, title, feature, parent=None):
+        job_id = self.make(title, feature, parent)
+        return job_id, board.lilguy_prompt(self.root, board.find(board.read_board(self.root), job_id))
+
+    def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
+        """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
+        job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+        self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
+        self.assertIn(f"/trevskills-scrum start {job_id}", prompt)  # the leftover-session scan still names the job
+        self.assertIn("lanes/lilguy.md", prompt)
+        self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
+        self.assertIn(f"ID={job_id}; ", prompt)
+        self.assertIn("(1) `B lilguy-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
+        self.assertIn("never read SKILL.md", prompt)
+        self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
+        self.assertIn("Schema guard", prompt)
+        self.assertIn("WT, BASE and DEFAULT", prompt)
+        awk = prompt[prompt.index("awk '"):].split("`")[0]
+        out = subprocess.run(["sh", "-c", awk], capture_output=True, text=True).stdout
+        self.assertIn("**Schema guard (deterministic):**", out)
+        self.assertIn("`B set $ID stage=merging`", out)
+        self.assertNotIn("## Migrate", out)
+        self.assertIn("five Bash calls", prompt)
+        self.assertIn("(5) `grep ", prompt)
+        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph lilguy.md step 3 waits on
+        out = subprocess.run(["sh", "-c", grep], capture_output=True, text=True).stdout
+        self.assertTrue(out.startswith("**Headless sessions block.**"), out)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn("never ends its turn while an agent or subprocess", out)
+
+    def test_start_keeps_the_full_prompt_when_not_slim(self):
+        """Not fit, or a BigBoy child (a parent that is not a Run-all), keeps the /trevskills-scrum prompt."""
+        cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", None),
+                 ("Slim child", "# x\nLane: lilguy\n\nChange README.md\n", "900-parent"))
+        for title, feature, parent in cases:
+            with self.subTest(title):
+                job_id, prompt = self.prompt_for(title, feature, parent)
+                self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
+
+    def test_start_of_an_ops_job_keeps_the_full_prompt(self):
+        """An ops-data or ops-content job is fit by the verdict but runs New job step 1d (Ops route) in the full skill."""
+        for kind in ("ops-data", "ops-content"):
+            with self.subTest(kind):
+                job_id, prompt = self.prompt_for(f"Slim {kind}", f"# x\nKind: {kind}\nLane: lilguy\n\nChange README.md\n")
+                self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
+
+    def test_run_all_child_gets_the_slim_prompt(self):
+        """A child of a Run-all parent is fit like a top-level job."""
+        parent = self.make("Run all parent", "# p\n", lane="runall")
+        job_id, prompt = self.prompt_for("Slim runall child", "# x\nLane: lilguy\n\nFix a typo in README.md\n", parent)
+        self.assertIn("never read SKILL.md", prompt)
+
+    def test_spawn_cli_start_without_a_prompt_gets_the_slim_prompt(self):
+        """Job 1927: `B spawn <id> start` with no prompt passes board.spawn the slim prompt; an explicit prompt, or a
+        resume, passes through as given (None, so spawn builds the plain one)."""
+        job_id = self.make("Slim cli", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+        proc = mock.Mock(pid=1)
+        with mock.patch.object(board, "spawn", return_value=(proc, "runs/x.log")) as sp, \
+                contextlib.redirect_stdout(io.StringIO()):
+            board.main(["--dir", str(self.root), "spawn", job_id, "start"])
+            board.main(["--dir", str(self.root), "spawn", job_id, "start", "custom prompt"])
+            board.main(["--dir", str(self.root), "spawn", job_id, "resume"])
+        prompts = [c.args[3] for c in sp.call_args_list]
+        self.assertIn("never read SKILL.md", prompts[0])
+        self.assertIn(f"ID={job_id}; ", prompts[0])
+        self.assertEqual(prompts[1:], ["custom prompt", None])
+
+
 class LilguyFitTest(unittest.TestCase):
     """board.py lilguy-fit: whether a new job is tiny and safe enough for Lilguy Worktree mode."""
 

@@ -10793,6 +10793,48 @@ def require_scrum_dir(d: Path) -> Path:
     return d
 
 
+def lilguy_prompt(root, job) -> str:
+    """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _lilguy_verdict calls fit
+    (no parent or a Run-all parent, lilguy_read() found its anchors, not an ops job) gets a slim prompt that loads
+    lanes/lilguy.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B lilguy-fit`
+    itself (writes lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
+    Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`."""
+    job_id = job.get("id")
+    plain = f"/trevskills-scrum start {job_id}"
+    try:
+        jobs = read_board(root)["jobs"]
+        parent = next((j for j in jobs if j["id"] == job.get("parent")), None) if job.get("parent") else None
+        if job.get("parent") and (parent is None or parent.get("lane") != "runall"):
+            return plain
+        feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+        if ops_kind(feature) or job.get("kind") in ("ops-data", "ops-content"):
+            return plain  # New job step 1d (Ops route) runs in the full skill, never the lilguy build flow
+        read = lilguy_read()
+        if not read or not _lilguy_verdict(root, job_id)["fit"]:
+            return plain
+    except (SystemExit, OSError, ValueError, KeyError):
+        return plain
+    lane = LANE_DIR / "lilguy.md"
+    skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
+    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
+    boardpy = Path(__file__).resolve()
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(str(root))}; ID={job_id}; "
+            f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
+    return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
+            f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "
+            f"so no output passes the 30,000-character preview cut), each starting with `{defs}; `: "
+            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
+            f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
+            f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
+            f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold; (5) prints SKILL.md's "
+            f"Headless sessions block, which says how to wait on the background check without ending the turn. "
+            f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
+            f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
+            f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
+            f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dir", type=Path, default=Path("scrum"))
@@ -11129,7 +11171,13 @@ def main(argv=None):
     elif a.cmd == "live-record":
         print(cmd_live_record(a.dir, a.id))
     elif a.cmd == "spawn":
-        proc, log = spawn(a.dir, a.id, a.action, a.prompt, model=a.model, caller=caller_claude_pid(), hot_hold=False)
+        prompt = a.prompt
+        if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim lilguy prompt, as serve.slim_prompt gives a queued one
+            try:
+                prompt = lilguy_prompt(a.dir, find(read_board(a.dir), a.id))
+            except (SystemExit, OSError):
+                prompt = None  # not on the board, or a bare job number: spawn resolves it and runs the plain prompt
+        proc, log = spawn(a.dir, a.id, a.action, prompt, model=a.model, caller=caller_claude_pid(), hot_hold=False)
         print(json.dumps({"log": log, "pid": proc.pid}))
     elif a.cmd == "port-sweep":
         if on_worker() and not a.dry_run:
