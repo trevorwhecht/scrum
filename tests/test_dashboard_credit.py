@@ -53,13 +53,13 @@ class CreditGroupTest(unittest.TestCase):
                  {"cloud": {**FRESH["cloud"], "left": "12"}, "api": {**FRESH["api"], "left": None}},
                  {"cloud": {**FRESH["cloud"], "grant_usd": 0}, "api": None}]
         self.assertEqual(self.lines(cases), [
-            [line(44, "cloud 44% · $140.00 left"), line(16, "API 16% · $67.50 left · expires Dec 13")],
-            [line(0, "cloud: type the balance"), line(0, "API: type the balance")],
-            [line(0, "cloud: type the balance"), line(100, "API expired")],
-            [line(0, "cloud 0% · $250.00 left"), line(0, "API 0% · $80.00 left · expires &lt;b&gt;")],
-            [line(100, "cloud 100% · $-15.00 left"), line(0, "API 0% · $90.00 left · expires Dec 13")],
-            [line(0, "cloud: type the balance"), line(0, "API: type the balance")],
-            [line(0, "cloud: type the balance"), line(0, "API: type the balance")]])
+            [line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")],
+            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")],
+            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(100, "API expired")],
+            [line(0, "cloud 0% · $250.00 left · typed Dec 1"), line(0, "API 0% · $80.00 left · expires &lt;b&gt;")],
+            [line(100, "cloud 100% · $-15.00 left · typed Dec 1"), line(0, "API 0% · $90.00 left · expires Dec 13")],
+            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")],
+            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")]])
 
     def test_credit_line_sits_inside_its_account_after_the_plan_line(self):
         out = self.node(f"console.log(JSON.stringify(usagePart({json.dumps(USAGE)}, {json.dumps(FRESH)})));")
@@ -81,13 +81,13 @@ class CreditGroupTest(unittest.TestCase):
         self.assertIn("#meters .bar.nt::after{display:none}", text, "no tick on a credit bar")
         self.assertIn("#meters .acct>.crl{display:contents}", text, "phone: credit bar and text join the account's grid")
         self.assertNotIn("function creditPart", text)
-        self.assertIn("#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%}", text, "phone: the long credit text never widens the plan line's columns")
+        self.assertIn("#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%;white-space:normal}", text, "phone: the long credit text never widens the plan line's columns")
 
     def test_credit_lines_still_show_when_usage_is_unknown(self):
         out = self.node(f"console.log(JSON.stringify([usagePart('unknown', {json.dumps(FRESH)}), usagePart('unknown')]));")
         self.assertTrue(out[0].startswith('<span class="ok">usage: unknown</span>'))
         self.assertEqual(re.findall(r'<span class="crl">.*?</span></span>', out[0]),
-                         [line(44, "cloud 44% · $140.00 left"), line(16, "API 16% · $67.50 left · expires Dec 13")])
+                         [line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")])
         self.assertEqual(out[1], '<span class="ok">usage: unknown</span>')
 
     def test_usage_dialog_credit_inputs(self):
