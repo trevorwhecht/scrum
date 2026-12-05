@@ -4193,7 +4193,9 @@ def _escape_neutral(root, job) -> bool:
 
 def _escape_additive(old, new) -> bool:
     """True when `new` only inserts one run into `old` (old is new's common prefix plus its common suffix, non-overlapping)
-    and that run, stripped, ends with `;` or starts with `,`: an appended element or statement, not an edit (bug 1891)."""
+    and that run, stripped, starts with `,`, or ends with `;` after a statement boundary (the run starts with `;`, or the text
+    before it is empty or ends with `;`, `{` or `}`): an appended element or statement, not an edit (bug 1891). A run that
+    ends with `;` but follows an open expression (`return cached` to `return cached || reload();`) is an edit."""
     if len(new) <= len(old):
         return False
     p = 0
@@ -4205,7 +4207,8 @@ def _escape_additive(old, new) -> bool:
     if p + s != len(old):
         return False
     run = new[p:len(new) - s].strip()
-    return run.endswith(";") or run.startswith(",")
+    before = old[:p].rstrip()
+    return run.startswith(",") or run.endswith(";") and (run.startswith(";") or not before or before[-1] in ";{}")
 
 
 def _escape_hunks(diff):
