@@ -3813,10 +3813,14 @@ def shop_tick_bg(shops) -> bool:
     shop_tick and write_shop_room are the ones in place at the call. True when it started the thread."""
     if not shops or not SHOP_TICK_LOCK.acquire(blocking=False):
         return False
-    tick, room = shop_tick, write_shop_room
+    tick, room, sync = shop_tick, write_shop_room, shop_cool_sync
 
     def run():
         try:
+            try:  # job 1994: the shop Macs' cool-down mirror, first, so a resume below never meets a stale shop flag
+                sync()
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
             for project, repo, root in shops:
                 with SHOP_SENT_LOCK:
                     SHOP_SENDING.update(project=project, job=None)
@@ -6451,7 +6455,7 @@ def watchdog_tick():
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
-    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
+    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
@@ -6470,6 +6474,10 @@ def watchdog_tick():
         shop_stats()  # job 1575: starts the TTL-gated background SHOP_STATS read, so the shop disk gate needs no open dashboard
     except Exception as e:
         print(f"watchdog: shop stats: {e}", file=sys.stderr, flush=True)
+    try:  # job 1994: a cool-down flag older than its Mac's last boot ends here, before any gate reads it
+        cooldown_boot_end()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: cool down boot end: {e}", file=sys.stderr, flush=True)
     try:
         e2e_lock_reap(time.time())  # frees e2e.lock (dead, out-of-check, orphaned holder), stops orphaned E2E dev servers
     except Exception as e:
@@ -7826,8 +7834,65 @@ def set_cooldown(on, worker=None):
 
 def cooldown_start():
     """serve.py startup's cool-down pass (main, job 1994): delete the flag file the removed job 1308 button left beside
-    board.cooldown_path()."""
+    board.cooldown_path(), then end a flag older than the last boot (cooldown_boot_end)."""
     board.cooldown_path().with_name("soft-cooldown").unlink(missing_ok=True)  # job 1994: that cap is gone
+    cooldown_boot_end()
+
+
+def cooldown_boot_end() -> list[str]:
+    """End every cool down that a restart has made stale (job 1994): this Mac's flag when board.cooldown_stale() (its
+    mtime is older than sysctl kern.boottime), and each shop Mac's cooldown-<alias> flag when older than that worker's
+    SHOP_STATS boot_at. Prints one `cooldown: ended ...` line per flag removed and returns the names ("this Mac", then
+    each alias). Runs at startup (cooldown_start) and on each watchdog tick, so it never runs ssh: an ended worker's
+    SHOP_COOL_SYNCED state is dropped, and the background shop pass's shop_cool_sync then removes the shop Mac's own
+    copy before shop_resume_parked restarts anything there. A missing boot time or a flag newer than it ends nothing."""
+    ended = []
+    if board.cooldown_stale():
+        board.cooldown_path().unlink(missing_ok=True)
+        ended.append("this Mac")
+    with SHOP_STATS_LOCK:
+        entries = list(SHOP_STATS["value"])
+    for e in entries:
+        if board.cooldown_stale(e["name"], e.get("boot_at")):
+            board.cooldown_path(e["name"]).unlink(missing_ok=True)
+            SHOP_COOL_SYNCED.pop(e["name"], None)
+            ended.append(e["name"])
+    for name in ended:
+        print(f"cooldown: ended {name}'s cool down: its flag is older than the last boot", flush=True)
+    return ended
+
+
+SHOP_COOL_SYNCED: dict[str, bool | None] = {}  # worker alias -> its shop-side flag as the last ssh left it (None: failed)
+SHOP_COOL_ON = "mkdir -p ~/.claude/trevskills-scrum && touch ~/.claude/trevskills-scrum/cooldown"
+SHOP_COOL_OFF = "rm -f ~/.claude/trevskills-scrum/cooldown"
+
+
+def shop_cool_sync(alias=None) -> None:
+    """Mirror each shop.workers() worker's cool-down flag (board.cooldown_path(alias), its meter button) to the shop
+    Mac's own ~/.claude/trevskills-scrum/cooldown (job 1994), so the shop's board.py parks its sessions at their next
+    column the way this Mac's do (board.cmd_set). alias= syncs that worker only. One shop.run per worker whose flag
+    differs from SHOP_COOL_SYNCED (a worker with no entry: unknown, after a restart or cooldown_boot_end); none when in
+    sync. A failed or raising ssh leaves the state None, prints once until a sync succeeds, and is retried on the next
+    background shop pass (shop_tick_bg's thread runs this first); it never raises."""
+    for w in shop.workers():
+        if alias is not None and w.alias != alias:
+            continue
+        on = board.cooling_down(w.alias)
+        if SHOP_COOL_SYNCED.get(w.alias) is on:
+            continue
+        try:
+            ok = shop.run(SHOP_COOL_ON if on else SHOP_COOL_OFF, shop.PROBE_TIMEOUT, alias=w.alias).returncode == 0
+        except Exception as e:  # never raised: the next pass retries
+            ok, why = False, str(e)
+        else:
+            why = "ssh failed"
+        if ok:
+            SHOP_COOL_SYNCED[w.alias] = on
+            continue
+        if SHOP_COOL_SYNCED.get(w.alias, True) is not None:
+            print(f"shop: {w.alias}: cool-down flag not mirrored ({why}); retrying each shop pass", file=sys.stderr,
+                  flush=True)
+        SHOP_COOL_SYNCED[w.alias] = None
 
 
 CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
@@ -8275,8 +8340,9 @@ def cached_machine_status():
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
-# shop.PROBE_CMD's load lines, free RAM, then the shop home volume's free disk (df's last line, column 4: KiB available)
-SHOP_STATS_CMD = 'sysctl -n vm.loadavg hw.ncpu; memory_pressure -Q; df -k "$HOME"'
+# shop.PROBE_CMD's load lines and the last boot (kern.boottime, job 1994), free RAM, then the shop home volume's free
+# disk (df's last line, column 4: KiB available)
+SHOP_STATS_CMD = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'
 SHOP_STATS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last refresh ended
 SHOP_STATS_LOCK = threading.Lock()
 
@@ -8292,10 +8358,11 @@ def shop_stats():
 
 
 def refresh_shop_stats():
-    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb", "at"} per shop.workers() worker from one
-    shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all cores (board.cpu_load_pct's unit), the
-    core count, the shop home volume's free GB (the Available column of df -k's last line, after its Filesystem header,
-    x 1024 / 1e9, 1 place; job 1550) and time.time() of the read. An unreadable value is null; a worker with neither a
+    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb", "boot_at", "at"} per shop.workers() worker
+    from one shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all cores (board.cpu_load_pct's
+    unit), the core count, the shop home volume's free GB (the Available column of df -k's last line, after its
+    Filesystem header, x 1024 / 1e9, 1 place; job 1550), its last boot in epoch seconds (board.parse_boottime of
+    kern.boottime's line; cooldown_boot_end reads it, job 1994) and time.time() of the read. An unreadable value is null; a worker with neither a
     RAM nor a CPU reading is unreachable and is re-read only after shop.DOWN_TTL, as shop.probe backs off a sleeping Mac."""
     try:
         old, value = {e["name"]: e for e in SHOP_STATS["value"]}, []
@@ -8318,7 +8385,8 @@ def refresh_shop_stats():
                 disk = None
             value.append({"name": w.alias, "free_ram_pct": float(ram.group(1)) if ram else None,
                           "cpu_load_pct": round(load / cores * 100, 1) if load is not None and cores else None,
-                          "cpu_cores": cores, "free_disk_gb": disk, "at": time.time()})
+                          "cpu_cores": cores, "free_disk_gb": disk, "boot_at": board.parse_boottime(out),
+                          "at": time.time()})
         with SHOP_STATS_LOCK:
             SHOP_STATS["value"] = value
     finally:

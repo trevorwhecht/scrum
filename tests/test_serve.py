@@ -2769,11 +2769,11 @@ class ServeTest(unittest.TestCase):
             s.refresh_shop_stats()
             self.assertEqual(s.SHOP_STATS["value"], [
                 {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "free_disk_gb": 12.5,
-                 "at": 1000.0},
+                 "boot_at": None, "at": 1000.0},
                 {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "free_disk_gb": None,
-                 "at": 1000.0}])
-            self.assertEqual(calls, [('sysctl -n vm.loadavg hw.ncpu; memory_pressure -Q; df -k "$HOME"', 10, "shopmac"),
-                                     ('sysctl -n vm.loadavg hw.ncpu; memory_pressure -Q; df -k "$HOME"', 10, "mac2")])
+                 "boot_at": None, "at": 1000.0}])
+            cmd = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'  # job 1994: kern.boottime
+            self.assertEqual(calls, [(cmd, 10, "shopmac"), (cmd, 10, "mac2")])
             self.assertFalse(s.SHOP_STATS["busy"])
             calls.clear()
             clock.return_value = 1299.0
@@ -2787,7 +2787,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual([c[2] for c in calls], ["shopmac", "mac2"])
             self.assertEqual(s.SHOP_STATS["value"][1],
                              {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "free_disk_gb": None,
-                              "at": 1300.0})
+                              "boot_at": None, "at": 1300.0})
         with mock.patch.object(s.shop, "workers", return_value=workers), \
                 mock.patch.object(s.shop, "run", side_effect=KeyError("boom")):
             with self.assertRaises(KeyError):
