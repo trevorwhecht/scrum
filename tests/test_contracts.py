@@ -1053,6 +1053,26 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(step4.rstrip().endswith("Then `B set $ID worktree=$WT stage=build`."), step4[-120:])
         self.assertIn("\n6. Continue: **Check gate**.\n", newjob)
 
+    def test_cooldown_docs_have_no_soft_and_name_park(self):
+        """Job 1994: there is no soft cool down; a cooled shop Mac's jobs park at their next column and resume there, a
+        failed shop start is held while this Mac cools down, and cloud.md's Sync restarts a parked shop job with resume."""
+        lanes = SKILL_DIR / "lanes"
+        shop = (lanes / "shop.md").read_text()
+        dispatch = shop[shop.index("## Dispatch"):]
+        when = next(l for l in dispatch.splitlines() if l.startswith("- **When.**"))
+        for gone in ("Soft cool down", "soft cool", "at 4 sessions", "its started jobs finish"):
+            self.assertNotIn(gone, dispatch, gone)
+        for phrase in ("finishes its current agent step and parks at its next column", "`shop_park_ended`",
+                       "`shop_resume_parked` restarts it on that worker with `/trevskills-scrum resume <id>`",
+                       "a shop start that fails is held, not started on this Mac", "`launch_queued`"):
+            self.assertIn(phrase, when, phrase)
+        self.assertIn("one `Shop Mac: <text>` line (`Shop Mac <alias>: <text>` for another worker)", dispatch)
+        sync = (lanes / "cloud.md").read_text()
+        sync = sync[sync.index("3. **Sync**"):sync.index("   - PR `MERGED`")]
+        self.assertIn("A shop job marked parked for cool down (`board.COOLDOWN_PARK`, set by serve.py `shop_park_ended`) "
+                      "stays in `cloud`: serve.py `shop_resume_parked` restarts it on its worker with "
+                      "`/trevskills-scrum resume <id>` once that worker's cool-down flag is gone.", sync)
+
     def test_newjob_e2e_stopped_rule(self):
         """Job 1497: a runaway-stopped job E2E is a retry, never a CHECK: FAIL, triage, rework or backlog item."""
         text = (SKILL_DIR / "lanes" / "newjob.md").read_text()

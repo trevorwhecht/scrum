@@ -1,7 +1,11 @@
-import json, re, shutil, subprocess, unittest
+import json, os, re, shutil, subprocess, unittest
 from pathlib import Path
 
 DASHBOARD = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum" / "dashboard.html"
+NOW = 1796392380  # 2026-12-04 13:53:00 UTC (the node runs in TZ=UTC)
+ETA = 1796393060  # 14:04:20: 11 min 20 s away, so ~12 min, about 2:05 PM
+ERR = "Cool down didn't save. Try again."
+SAFE = "Safe to restart: yes <code>sudo shutdown -r now</code>"
 
 
 def fn_body(text, name):
@@ -9,195 +13,177 @@ def fn_body(text, name):
     return text[start:text.index("\n}\n", start) + 2]
 
 
-class CooldownButton(unittest.TestCase):
-    """Job 305: a header button that turns cool-down on and off, and a state text that says when the Mac is idle."""
-
-    def test_markup_and_posts(self):
-        text = DASHBOARD.read_text()
-        header = text[text.index("<header>"):text.index("</header>")]
-        self.assertRegex(header, r'<button class="btn" id="aiUsage"[^>]*></button></div>\s*<div id="controls">\s*<span id="cooldownState"(?s:.*?)<div id="menu"><button class="btn" id="cooldown" type="button"',
-                         "after the meters (job 1171: #machine then #aiUsage), Cool down first in the #menu panel of the header's buttons (job 1225)")
-        btn = re.search(r'<button class="btn" id="cooldown"[^>]*>', header).group(0)
-        self.assertIn("data-agent-hint=", btn, "the explanation is in the hint, not on screen")
-        self.assertIn("holds only new work", btn)
-        self.assertIn("The shop Mac and the cloud runner are not held by cool-down", btn)
-        self.assertIn('<span id="cooldownState"', header)
-        click = text[text.index('$("cooldown").addEventListener("click"'):]
-        click = click[:click.index("\n});\n")]
-        self.assertIn('post("api/cooldown", {on: !btn.dataset.on})', click, "the opposite of the shown state")
-        self.assertIn("renderCooldown({cooldown: out.cooldown", click, "re-renders from the response")
-        self.assertIn("restart_waiting: waiting", click, "the click re-render keeps the last poll's Safe to restart")
-        self.assertIn("if (focused) btn.focus()", click, "disabling during the POST drops focus; it comes back")
-        self.assertIn('act === "resume" ? {manual: true}', text, "the Play/Resume form marks the click manual")
-        self.assertIn("renderCooldown(m)", fn_body(text, "poll"))
-        css = " ".join(re.findall(r"#cooldown[^{]*\{[^}]*\}", text))
-        self.assertIn("min-height:44px;min-width:44px", css)
-        self.assertNotRegex(css, r"#[0-9a-fA-F]{3,6}\b|\bwhite\b")
-
-    def test_render_states(self):
-        node = shutil.which("node")
-        if not node:
-            raise unittest.SkipTest("node not on PATH")
-        text = DASHBOARD.read_text()
-        esc = text[text.index("const esc = "):text.index("\n", text.index("const esc = "))]
-        script = (f"const els = {{cooldown: {{dataset: {{}}}}, cooldownState: {{}}}};\nconst $ = id => els[id];\n{esc}\n"
-                  f"{fn_body(text, 'renderCooldown')}\n"
-                  "const out = [{cooldown: false, sessions: 3}, {cooldown: true, sessions: 3}, {cooldown: true, sessions: 1},\n"
-                  "  {cooldown: true, sessions: 0}, {cooldown: true, sessions: 0, restart_waiting: []},\n"
-                  "  {cooldown: true, sessions: 2, restart_waiting: ['p/618']},\n"
-                  "  {cooldown: true, sessions: 0, restart_waiting: ['p/<b>', 'q/7']},\n"
-                  "  {cooldown: false, sessions: 0, restart_waiting: ['p/618']}].map(m => { renderCooldown(m);\n"
-                  "  return [els.cooldown.hidden, els.cooldown.textContent, els.cooldownState.innerHTML]; });\n"
-                  "renderCooldown(null);\n"
-                  "out.push(els.cooldown.hidden);\n"
-                  "delete els.cooldownState; renderCooldown({cooldown: true, sessions: 0});\n"
-                  "console.log(JSON.stringify(out));")
-        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(out, [[False, "Cool down", ""],
-                               [False, "Resume work", "Cooling down · 3 sessions finishing"],
-                               [False, "Resume work", "Cooling down · 1 session finishing"],
-                               [False, "Resume work", "Idle, safe to restart <code>sudo shutdown -r now</code>"],
-                               [False, "Resume work", "Safe to restart: yes <code>sudo shutdown -r now</code>"],
-                               [False, "Resume work",
-                                "Cooling down · 2 sessions finishing · Safe to restart: no — waiting on p/618"],
-                               [False, "Resume work", "Safe to restart: no — waiting on p/&lt;b&gt;, q/7"],
-                               [False, "Cool down", ""],
-                               True])
+def cool(key="", on=False, state="", pending=False, error=None):
+    """One Mac's cool line right under its title, as coolLine draws it (job 1994): its Cool down / Resume work button
+    (this Mac's keeps id="cooldown" and the hint; a shop Mac's names its worker), disabled with the spinner while its
+    POST is out, then the error sentence after a failed click ("fresh" announces it once), then the state text."""
+    label = "this Mac" if not key else "Shop Mac" if key == "shopmac" else f"Shop Mac {key}"
+    who = ' id="cooldown" data-agent-hint="hint"' if not key else f' data-worker="{key}"'
+    data_on, busy, alert = ' data-on="1"' if on else "", ' disabled aria-busy="true"' if pending else "", ' role="alert"'
+    return (f'<span class="cool"><button class="btn" type="button"{who}{data_on}{busy} '
+            f'aria-label="{"Resume work on" if on else "Cool down"} {label}">{"Resume work" if on else "Cool down"}</button>'
+            + (f' <span class="error"{alert if error == "fresh" else ""}>{ERR}</span>' if error else "")
+            + (f' <span class="cst">{state}</span>' if state else "") + "</span>")
 
 
-class SoftCooldownButton(unittest.TestCase):
-    """Job 1308: a Soft cool down button beside Cool down in #menu, with its own state text."""
-
-    def test_markup_and_post(self):
-        text = DASHBOARD.read_text()
-        header = text[text.index("<header>"):text.index("</header>")]
-        menu = header[header.index('<div id="menu">'):]
-        self.assertRegex(menu, r'id="cooldown"(?s:.*?)</button><button class="btn" id="softCooldown" type="button" hidden data-agent-hint="[^"]*holds new work[^"]*">Soft cool down</button>')
-        self.assertIn("post(\"api/cooldown\", {soft: !btn.dataset.on})", text)
-        self.assertIn("#cooldown,#softCooldown,#machine .btn{min-height:44px;min-width:44px}", text)
-
-    def test_render_states(self):
-        node = shutil.which("node")
-        if not node:
-            raise unittest.SkipTest("node not on PATH")
-        text = DASHBOARD.read_text()
-        esc = text[text.index("const esc = "):text.index("\n", text.index("const esc = "))]
-        script = (f"const els = {{cooldown: {{dataset: {{}}}}, cooldownState: {{}}, softCooldown: {{dataset: {{}}}}}};\nconst $ = id => els[id];\n{esc}\n"
-                  f"{fn_body(text, 'renderCooldown')}\n"
-                  "const out = [{cooldown: false, sessions: 0, soft_cooldown: true, soft_sessions: 3, soft_cap: 4},\n"
-                  "  {cooldown: false, sessions: 0, soft_cooldown: false, soft_sessions: 3, soft_cap: 4},\n"
-                  "  {cooldown: true, sessions: 2, soft_cooldown: true, soft_sessions: 3, soft_cap: 4}].map(m => { renderCooldown(m);\n"
-                  "  return [els.softCooldown.textContent, els.softCooldown.hidden, els.cooldownState.innerHTML]; });\n"
-                  "console.log(JSON.stringify(out));")
-        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(out, [["End soft cool down", False, "soft cool down: 3 of 4 sessions"],
-                               ["Soft cool down", False, ""],
-                               ["End soft cool down", False, "Cooling down · 2 sessions finishing"]])
+HARNESS = """
+const M = {min_free_ram_pct: 20, max_swap_pct: 25, min_free_disk_gb: 10, max_cpu_load_pct: 150, cpu_cores: 8,
+  free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, cooldown: false, restart_waiting: [], eta_at: null};
+const shop = (name, cooldown, extra) => ({name, free_ram_pct: 50, cpu_load_pct: 10, cpu_cores: 4, at: 1796392340,
+  cooldown, restart_waiting: [], eta_at: null, ...extra});
+const groups = () => els.machine.innerHTML.split('<span class="grp">').slice(1);
+const heads = () => groups().map(g => g.indexOf(' <span class="ring') < 0 ? g : g.slice(0, g.indexOf(' <span class="ring')));
+const cools = () => heads().filter(h => h.includes('<span class="cool">')).map(h => h.slice(h.indexOf('<span class="cool">')));
+const fake = (key, on) => ({dataset: {...(key ? {worker: key} : {}), ...(on ? {on: '1'} : {})}, closest() { return this; }});
+const settle = () => new Promise(r => setTimeout(r));
+"""
 
 
-def button(worker, on=False, disabled=False):
-    """A shop Mac's own Cool down / Resume work button, as renderMachine draws it."""
-    return (f'<button class="btn" type="button" data-worker="{worker}"{' data-on="1"' if on else ""}'
-            f'{" disabled" if disabled else ""} aria-label="{"Resume work on" if on else "Cool down"} {worker}">'
-            f'{"Resume work" if on else "Cool down"}</button>')
+def run_node(body, now=NOW):
+    """Runs body (async) after renderMachine, the cool line and #machine's click handler, with the clock at `now`
+    in TZ=UTC; post() is a stub whose answers the body resolves or rejects; returns the body's JSON output."""
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not on PATH")
+    text = DASHBOARD.read_text()
+    line = lambda s: text[text.index(s):text.index("\n", text.index(s))]
+    ago = text[text.index("const ago = "):text.index("\n};\n", text.index("const ago = ")) + 3]
+    click = text[text.index('$("machine").addEventListener("click"'):]
+    click = click[:click.index("\n});\n") + 5]
+    script = (f"Date.now = () => {now} * 1000;\nconst document = {{activeElement: null}};\n"
+              "const els = {machine: {hidden: false, innerHTML: '', querySelectorAll: () => [],"
+              " addEventListener(type, f) { this.on = f; }}};\n"
+              "const $ = id => els[id];\n"
+              "const posts = [], post = (url, body, opts) => new Promise((ok, fail) => posts.push({url, body, opts, ok, fail}));\n"
+              "const COOL_HINT = 'hint';\n"
+              + "\n".join(line(s) for s in ("const esc = ", "const FETCH_TIMEOUT_MS = ", "const coolPending = ",
+                                            "let machineLast = ", "const shopNoteOpen = "))
+              + f"\n{ago}\n" + "".join(fn_body(text, f) + "\n" for f in ("machineLevel", "coolState", "coolLine", "renderMachine"))
+              + click + "\n" + HARNESS + f"(async () => {{ {body} }})();")
+    return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True,
+                                     env={**os.environ, "TZ": "UTC"}).stdout)
 
 
-class ShopCooldownButtons(unittest.TestCase):
-    """Job 1185: each shop Mac gets its own Cool down / Resume work button beside its rings in the meter, with
-    #cooldown's click pattern: an explicit on/off POST naming the worker, disabled while it is in flight."""
+class CoolStateText(unittest.TestCase):
+    """Job 1994: the state text under each Mac's button: the ETA while work still runs, ETA unknown, or Safe to restart."""
 
-    def test_markup_hints_and_css(self):
-        text = DASHBOARD.read_text()
-        header = text[text.index("<header>"):text.index("</header>")]
-        btn = re.search(r'<button class="btn" id="cooldown"[^>]*>', header).group(0)
-        self.assertIn("each shop Mac has its own Cool down button", btn)
-        meter = re.search(r'<span id="machine"[^>]*>', header).group(0)
-        self.assertIn("ends with its own Cool down button", meter)
-        self.assertIn("cooldown-&lt;alias&gt;", meter)
-        self.assertIn("#machine .btn{min-height:44px;min-width:44px", text, "a 44x44 tap target, as #cooldown")
+    def test_state_text_eta(self):
+        out = run_node(
+            "const out = [coolState(true, ['p/618', 'q/<b>'], 1796393060, true), coolState(true, ['p/618'], 1796392410, false),\n"
+            "  coolState(true, ['p/618'], 1796391780, true)];\n"
+            "renderMachine({...M, cooldown: true, restart_waiting: ['p/618'], eta_at: 1796393060,\n"
+            "  shop: [shop('shopmac', true, {restart_waiting: ['p/7'], eta_at: 1796393060})]});\n"
+            "out.push(cools()); console.log(JSON.stringify(out));")
+        self.assertEqual(out[:3], ["Safe to restart in ~12 min, about 2:05 PM — waiting on p/618, q/&lt;b&gt;",
+                                   "Safe to restart in ~1 min, about 1:54 PM — waiting on p/618",
+                                   "Safe to restart in ~1 min, about 1:53 PM — waiting on p/618"],
+                         "minutes rounded up, local 12-hour time; a passed ETA still reads ~1 min")
+        self.assertEqual(out[3], [cool(on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on p/618"),
+                                  cool("shopmac", on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on p/7")],
+                         "the same wording for the shop Mac, never the restart code")
+        night = run_node("console.log(JSON.stringify(coolState(true, ['a/1'], 1796429070, true)));", now=1796428680)
+        self.assertEqual(night, "Safe to restart in ~7 min, about 12:05 AM — waiting on a/1")
 
-    def run_node(self, body):
-        node = shutil.which("node")
-        if not node:
-            raise unittest.SkipTest("node not on PATH")
-        text = DASHBOARD.read_text()
-        line = lambda s: text[text.index(s):text.index("\n", text.index(s))]
-        ago = text[text.index("const ago = "):text.index("\n};\n", text.index("const ago = ")) + 3]
-        click = text[text.index('$("machine").addEventListener("click"'):]
-        click = click[:click.index("\n});\n") + 5]
-        script = ("Date.now = () => 1763460000000;\nconst document = {activeElement: null};\n"
-                  "const els = {machine: {hidden: false, innerHTML: '', querySelectorAll: () => [],"
-                  " addEventListener(type, f) { this.on = f; }}, cooldownState: {textContent: ''}};\n"
-                  "const $ = id => els[id];\n"
-                  "const posts = [], post = (url, body) => new Promise((ok, fail) => posts.push({url, body, ok, fail}));\n"
-                  + "\n".join(line(s) for s in ("const esc = ", "const shopCoolPending = ", "let machineLast = "))
-                  + f"\n{ago}\n" + "".join(fn_body(text, f) + "\n" for f in ("machineLevel", "heldUntilText", "usagePart", "renderMachine"))
-                  + click + "\n"
-                  "const M = {min_free_ram_pct: 20, max_swap_pct: 25, min_free_disk_gb: 10, max_cpu_load_pct: 150, cpu_cores: 8,\n"
-                  "  free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null};\n"
-                  "const shop = (name, cooldown) => ({name, free_ram_pct: 50, cpu_load_pct: 10, cpu_cores: 4, at: 1763459960, cooldown});\n"
-                  "const btns = () => [...els.machine.innerHTML.matchAll(/<button [^>]*>[^<]*<\\/button>/g)].map(m => m[0]);\n"
-                  "const errs = () => [...els.machine.innerHTML.matchAll(/<button [^>]*>[^<]*<\\/button> <span class=\"error\"[^>]*>[^<]*<\\/span>/g)].map(m => m[0]);\n"
-                  "const fake = (worker, on) => ({dataset: on ? {worker, on: '1'} : {worker}, closest() { return this; }});\n"
-                  "const settle = () => new Promise(r => setTimeout(r));\n"
-                  f"(async () => {{ {body} }})();")
-        return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    def test_state_text_eta_unknown(self):
+        out = run_node(
+            "const out = [null, undefined, 'soon', NaN].map(eta => coolState(true, ['p/1', 'q/2'], eta, true));\n"
+            "renderMachine({...M, cooldown: true, restart_waiting: ['p/1'], shop: [shop('mac2', true, {restart_waiting: ['p/9']})]});\n"
+            "out.push(cools()); console.log(JSON.stringify(out));")
+        self.assertEqual(out[:4], ["ETA unknown — waiting on p/1, q/2"] * 4)
+        self.assertEqual(out[4], [cool(on=True, state="ETA unknown — waiting on p/1"),
+                                  cool("mac2", on=True, state="ETA unknown — waiting on p/9")])
 
-    def test_one_button_per_worker(self):
-        out = self.run_node(
-            "renderMachine({...M, shop: [shop('shopmac', false), shop('mac2', true), shop('mac3')]});\n"
-            "const groups = els.machine.innerHTML.split('<span class=\"grp\">').slice(1);\n"
-            "renderMachine({...M, shop: [shop('<b>', false)]}); const odd = btns();\n"
-            "renderMachine({...M, shop: []}); const none = btns();\n"
-            "console.log(JSON.stringify([groups.map(g => [...g.matchAll(/<button [^>]*>[^<]*<\\/button>/g)].map(m => m[0])),"
-            " groups.map(g => g.includes('<span>cooling down</span>')), odd, none]));")
-        self.assertEqual(out, [[[], [button("shopmac")], [button("mac2", on=True)], [button("mac3")]],
-                               [False, False, True, False],
-                               [button("&lt;b&gt;")], []])
+    def test_state_text_safe(self):
+        out = run_node(
+            "const out = [coolState(true, [], 1796393060, true), coolState(true, [], null, false), coolState(false, ['p/1'], 1796393060, true),\n"
+            "  coolState(true, undefined, null, true)];\n"
+            "renderMachine({...M, cooldown: true, shop: [shop('shopmac', true), shop('mac2', false, {restart_waiting: ['p/3']})]});\n"
+            "out.push(cools()); console.log(JSON.stringify(out));")
+        self.assertEqual(out[:4], [SAFE, "Safe to restart: yes", "", "Cooling down"],
+                         "the code only for this Mac; nothing while off; an older serve.py with no list says Cooling down")
+        self.assertEqual(out[4], [cool(on=True, state=SAFE), cool("shopmac", on=True, state="Safe to restart: yes"), cool("mac2")])
 
-    def test_click_posts_worker_and_keeps_pending_through_poll(self):
-        """A second click while the POST is in flight sends nothing; a poll re-render keeps it disabled; two workers'
-        answers arriving out of order each land on their own button; a failed POST leaves the label and shows the error
-        beside that button until the next click on it."""
-        out = self.run_node(
-            "const poll = () => renderMachine({...M, shop: [shop('a', false), shop('b', true)]});\n"
-            "poll(); const out = {};\n"
-            "els.machine.on({target: fake('a', false)}); els.machine.on({target: fake('a', false)});\n"
-            "poll(); out.pending = btns();\n"
-            "els.machine.on({target: fake('b', true)});\n"
-            "out.posts = posts.map(p => [p.url, p.body]);\n"
-            "posts[1].ok({cooldown: false, worker: 'b'}); await settle(); out.bFirst = btns();\n"
-            "posts[0].ok({cooldown: true, worker: 'a'}); await settle(); out.both = btns();\n"
-            "els.machine.on({target: fake('a', true)}); posts[2].fail(new Error('Server error 500')); await settle();\n"
-            "out.failed = [btns(), errs(), els.cooldownState.textContent, posts[2].body];\n"
-            "poll(); out.polled = errs();\n"
-            "els.machine.on({target: fake('a', false)}); out.retry = errs(); posts[3].ok({cooldown: true, worker: 'a'}); await settle();\n"
-            "out.retried = [btns(), errs()];\n"
-            "els.machine.on({target: {closest: () => null}}); out.count = posts.length;\n"
+
+class CooldownClicks(unittest.TestCase):
+    """Job 1994: both Macs' buttons show the clicked state at once, keep it through the 2 s poll, and revert with one
+    plain sentence when the POST fails or never answers."""
+
+    def test_click_shows_new_state_before_answer(self):
+        out = run_node(
+            "renderMachine({...M, restart_waiting: ['p/1'], shop: [shop('shopmac', true)]}); const out = {};\n"
+            "els.machine.on({target: fake('', false)}); out.mac = cools();\n"
+            "els.machine.on({target: fake('shopmac', true)}); out.both = cools();\n"
+            "out.posts = posts.map(p => [p.url, p.body, p.opts?.signal instanceof AbortSignal]);\n"
+            "posts[0].ok({cooldown: true}); await settle(); out.macDone = cools();\n"
+            "posts[1].ok({cooldown: false, worker: 'shopmac'}); await settle(); out.shopDone = cools();\n"
             "console.log(JSON.stringify(out));")
-        self.assertEqual(out["pending"], [button("a", disabled=True), button("b", on=True)])
-        self.assertEqual(out["posts"], [["api/cooldown", {"worker": "a", "on": True}],
-                                        ["api/cooldown", {"worker": "b", "on": False}]])
-        self.assertEqual(out["bFirst"], [button("a", disabled=True), button("b")], "b's answer first: a still waits")
-        self.assertEqual(out["both"], [button("a", on=True), button("b")])
-        alert = '<span class="error" role="alert">Server error 500</span>'
-        self.assertEqual(out["failed"], [[button("a", on=True), button("b")], [button("a", on=True) + " " + alert], "",
-                                         {"worker": "a", "on": False}], "the error sits beside a's own button, not #cooldownState")
-        self.assertEqual(out["polled"], [button("a") + ' <span class="error">Server error 500</span>'],
-                         "a poll keeps the error, and does not announce it again")
-        self.assertEqual(out["retry"], [], "the next click on that worker clears its error")
-        self.assertEqual(out["retried"], [[button("a", on=True), button("b", on=True)], []])
-        self.assertEqual(out["count"], 4, "a click outside a button posts nothing")
+        self.assertEqual(out["mac"], [cool(on=True, pending=True, state="ETA unknown — waiting on p/1"),
+                                      cool("shopmac", on=True, state="Safe to restart: yes")],
+                         "the label flips at once, disabled with the spinner, before any answer")
+        self.assertEqual(out["both"], [cool(on=True, pending=True, state="ETA unknown — waiting on p/1"),
+                                       cool("shopmac", pending=True)])
+        self.assertEqual(out["posts"], [["api/cooldown", {"on": True}, True],
+                                        ["api/cooldown", {"worker": "shopmac", "on": False}, True]],
+                         "the opposite of the shown state, each POST with a timeout signal")
+        self.assertEqual(out["macDone"], [cool(on=True, state="ETA unknown — waiting on p/1"), cool("shopmac", pending=True)])
+        self.assertEqual(out["shopDone"], [cool(on=True, state="ETA unknown — waiting on p/1"), cool("shopmac")])
 
-    def test_poll_refocus_never_scrolls(self):
-        """The 2 s poll redraw gives focus back to the focused shop button without scrolling the page to the header."""
-        out = self.run_node(
-            "const calls = [];\n"
-            "document.activeElement = {matches: s => s === '#machine [data-worker]', dataset: {worker: 'a'}};\n"
-            "els.machine.querySelectorAll = () => ['b', 'a'].map(w => ({dataset: {worker: w}, focus(o) { calls.push([w, o]); }}));\n"
+    def test_click_error_reverts_with_sentence(self):
+        out = run_node(
+            "const poll = () => renderMachine({...M, shop: [shop('shopmac', false)]}); poll(); const out = {};\n"
+            "els.machine.on({target: fake('', false)}); posts[0].fail(new TypeError('Failed to fetch')); await settle();\n"
+            "out.network = [cools(), els.machine.innerHTML.includes('Failed to fetch')];\n"
+            "poll(); out.polled = cools();\n"
+            "els.machine.on({target: fake('', false)}); out.retry = cools();\n"
+            "posts[1].fail(Object.assign(new Error('HTTP 500'), {status: 500})); await settle();\n"
+            "out.http = [cools(), els.machine.innerHTML.includes('HTTP 500')];\n"
+            "els.machine.on({target: fake('shopmac', false)}); posts[2].fail(new DOMException('timed out', 'TimeoutError'));\n"
+            "await settle(); out.shop = cools(); console.log(JSON.stringify(out));")
+        self.assertEqual(out["network"], [[cool(error="fresh"), cool("shopmac")], False],
+                         "the label reverts and one plain sentence shows beside it, never Failed to fetch")
+        self.assertEqual(out["polled"], [cool(error="plain"), cool("shopmac")], "a poll keeps it and does not announce it again")
+        self.assertEqual(out["retry"], [cool(on=True, pending=True, state=SAFE), cool("shopmac")], "the next click clears it")
+        self.assertEqual(out["http"], [[cool(error="fresh"), cool("shopmac")], False], "a non-200 answer reads the same")
+        self.assertEqual(out["shop"], [cool(error="plain"), cool("shopmac", error="fresh")], "a shop Mac's timeout too")
+
+    def test_pending_survives_meter_rerender(self):
+        out = run_node(
+            "const poll = () => renderMachine({...M, shop: [shop('a', false), shop('b', true)]}); poll(); const out = {};\n"
+            "els.machine.on({target: fake('', false)}); els.machine.on({target: fake('', false)});\n"
+            "poll(); out.polled = cools(); out.count = posts.length;\n"
+            "els.machine.on({target: fake('a', false)}); els.machine.on({target: fake('b', true)});\n"
+            "posts[2].ok({cooldown: false, worker: 'b'}); await settle(); out.bFirst = cools();\n"
+            "posts[1].ok({cooldown: true, worker: 'a'}); await settle(); posts[0].ok({cooldown: true}); await settle();\n"
+            "out.done = cools(); els.machine.on({target: {closest: () => null}}); out.total = posts.length;\n"
+            "console.log(JSON.stringify(out));")
+        self.assertEqual(out["polled"], [cool(on=True, pending=True, state=SAFE), cool("a"), cool("b", on=True, state="Safe to restart: yes")],
+                         "the poll still says off, but the clicked state and spinner stay until the answer")
+        self.assertEqual(out["count"], 1, "a second click while the POST is out sends nothing")
+        self.assertEqual(out["bFirst"], [cool(on=True, pending=True, state=SAFE), cool("a", on=True, pending=True, state="Safe to restart: yes"),
+                                         cool("b")], "b's answer first: a and this Mac still wait")
+        self.assertEqual(out["done"], [cool(on=True, state=SAFE), cool("a", on=True, state="Safe to restart: yes"), cool("b")])
+        self.assertEqual(out["total"], 3, "a click outside a button posts nothing")
+
+    def test_focus_returns_without_scrolling(self):
+        """The 2 s poll redraw and the click's answer give focus back to the focused button (this Mac's or a shop
+        Mac's) without scrolling the page to the header."""
+        out = run_node(
+            "const calls = [], btns = ['', 'b', 'a'].map(w => ({dataset: w ? {worker: w} : {}, focus(o) { calls.push([w, o]); }}));\n"
+            "els.machine.querySelectorAll = () => btns;\n"
+            "renderMachine({...M, shop: [shop('a', false), shop('b', false)]});\n"
+            "const t = fake('', false); document.activeElement = t; els.machine.on({target: t}); document.activeElement = null;\n"
+            "posts[0].ok({cooldown: true}); await settle();\n"
+            "console.log(JSON.stringify(calls));")
+        self.assertEqual(out, [["", {"preventScroll": True}]], "the disabled redraw dropped focus; the answer gives it back")
+        polled = run_node(
+            "const calls = [], btns = ['', 'b', 'a'].map(w => ({dataset: w ? {worker: w} : {}, focus(o) { calls.push([w, o]); }}));\n"
+            "els.machine.querySelectorAll = () => btns;\n"
+            "document.activeElement = {matches: s => s === '#machine .cool .btn', dataset: {worker: 'a'}};\n"
+            "renderMachine({...M, shop: [shop('a', false), shop('b', false)]});\n"
+            "document.activeElement = {matches: s => s === '#machine .cool .btn', dataset: {}};\n"
             "renderMachine({...M, shop: [shop('a', false), shop('b', false)]});\n"
             "console.log(JSON.stringify(calls));")
-        self.assertEqual(out, [["a", {"preventScroll": True}]])
+        self.assertEqual(polled, [["a", {"preventScroll": True}], ["", {"preventScroll": True}]])
 
     def test_board_refocus_never_scrolls(self):
         """renderBoard's focus restores ([data-more], [data-kids-more], [data-roadmap]) pass preventScroll."""
@@ -205,6 +191,56 @@ class ShopCooldownButtons(unittest.TestCase):
         calls = re.findall(r"\.focus\(([^)]*)\)", body)
         self.assertEqual(len(calls), 3)
         self.assertEqual(set(calls), {"{preventScroll: true}"})
+
+
+class CooldownLayout(unittest.TestCase):
+    """Job 1994: one cool line per Mac right under its title in #machine; nothing of cool down is left in the header."""
+
+    def test_button_under_each_mac_title(self):
+        out = run_node(
+            "renderMachine({...M, cooldown: true, shop: [shop('shopmac', false), {name: 'mac2', at: 1796392340, cooldown: false}],\n"
+            "  ttd: {hours: 5, items: 2, points: 3, pts_per_hour: 1, at: 1796392000}});\n"
+            "console.log(JSON.stringify(heads()));")
+        self.assertEqual(out[:3], ['<span class="ttl">This Mac</span> ' + cool(on=True, state=SAFE),
+                                   '<span class="ttl">Shop Mac</span> ' + cool("shopmac"),
+                                   '<span class="ttl">Shop Mac mac2</span> ' + cool("mac2")],
+                         "the title, then that Mac's button and state text, then its rings")
+        self.assertNotIn('class="cool"', out[3], "TTD has no button")
+        render = fn_body(DASHBOARD.read_text(), "renderMachine")
+        self.assertEqual(re.findall(r"coolLine\(([^,]*),", render), ['""', "s.name"],
+                         "one shared function draws this Mac's line and each shop Mac's")
+        self.assertNotIn("<button", render)
+
+    def test_cooldown_not_in_menu(self):
+        text = DASHBOARD.read_text()
+        header = text[text.index("<header>"):text.index("</header>")]
+        for gone in ('id="cooldown"', 'id="softCooldown"', 'id="cooldownState"'):
+            self.assertNotIn(gone, header, gone)
+        self.assertNotIn("function renderCooldown(", text)
+        self.assertNotIn("renderCooldown", fn_body(text, "poll"))
+        for gone in ("#softCooldown", "#cooldownState", '$("cooldown").addEventListener', '$("softCooldown")'):
+            self.assertNotIn(gone, text, gone)
+        self.assertIn("#machine .btn{min-height:44px;min-width:44px}", text, "a 44x44 tap target for every Mac's button")
+        click = text[text.index('$("machine").addEventListener("click"'):]
+        self.assertIn('e.target.closest("#cooldown, button[data-worker]")', click[:click.index("\n});\n")])
+        self.assertIn('act === "resume" ? {manual: true}', text, "the Play/Resume form still marks the click manual")
+
+    def test_hints_name_the_new_meaning(self):
+        text = DASHBOARD.read_text()
+        hint = text[text.index("const COOL_HINT = "):text.index("\n", text.index("const COOL_HINT = "))]
+        for phrase in ("finish their current agent step and park at their next column", "auto_resume restarts each parked job",
+                       "cooldown_boot_end", "The cloud runner is never held", ERR, "Safe to restart in ~12 min, about 2:05 PM"):
+            self.assertIn(phrase, hint, phrase)
+        for gone in ("holds only new work", "never parks", "Soft cool down", "menu"):
+            self.assertNotIn(gone, hint, gone)
+        header = text[text.index("<header>"):text.index("</header>")]
+        menu_btn = re.search(r'<button class="btn" id="menuBtn"[^>]*>', header).group(0)
+        self.assertIn("(Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks)", menu_btn)
+        self.assertNotIn("Cool down,", menu_btn)
+        self.assertNotIn("Soft cool down", menu_btn)
+        meter = re.search(r'<span id="machine"[^>]*>', header).group(0)
+        self.assertNotIn("ends with its own Cool down button", meter)
+        self.assertIn("right under each Mac's title", meter)
 
 
 if __name__ == "__main__":

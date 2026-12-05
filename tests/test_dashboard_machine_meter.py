@@ -504,6 +504,23 @@ class MachineMeter(unittest.TestCase):
         self.assertIn("text-transform:uppercase", ttl.group(0))
         self.assertIn("color:var(--muted)", ttl.group(0))
 
+    def test_shop_title_reads_shop_mac(self):
+        """Job 1994: alias shopmac reads Shop Mac and any other alias Shop Mac <alias>, in the title, the ring tips, the
+        Cool down button's aria-label and the notes line; never Shop shopmac."""
+        at = NOW - 40
+        note = {"text": "mm: 1-x: clone failed", "kind": "failed", "at": at}
+        up = {"name": "shopmac", "free_ram_pct": 41, "cpu_load_pct": 62.5, "cpu_cores": 4, "at": at, "note": note}
+        down = {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "at": at, "note": note}
+        out = self.node_meter("renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, "
+                              f"shop: [{json.dumps(up)}, {json.dumps(down)}]}}); console.log(JSON.stringify(el.innerHTML));")
+        self.assertNotIn("Shop shopmac", out)
+        for want in ('<span class="ttl">Shop Mac</span> <span class="cool">', 'aria-label="Shop Mac RAM 41% free · read 40s ago"',
+                     'aria-label="Shop Mac CPU load 63% of 4 cores · read 40s ago"', 'aria-label="Cool down Shop Mac"',
+                     'title="Shop Mac: mm: 1-x: clone failed">Shop Mac: mm: 1-x: clone failed</span>',
+                     '<span class="ttl">Shop Mac mac2</span> <span class="cool">', 'aria-label="Shop Mac mac2 unreachable · checked 40s ago"',
+                     'aria-label="Cool down Shop Mac mac2"', '>Shop Mac mac2: mm: 1-x: clone failed</span>'):
+            self.assertIn(want, out, want)
+
     def test_reset_text(self):
         """Weekday, 12-hour time (minutes only off the hour) and AM/PM from the local Date getters; "" for no reset."""
         out = self.node_meter("console.log(JSON.stringify([1763830800, 1763474700, 1763424000, 1763467200, null, undefined, "

@@ -76,6 +76,35 @@ class CreditGroupTest(unittest.TestCase):
         self.assertEqual(out[2], "", "credits alone draw nothing")
         self.assertEqual(out[0].count('class="crl"'), 2)
 
+    def test_claude_main_and_owa_tiles(self):
+        """Job 1994: row 2's Claude group is two tiles. Claude main holds main's row with its cloud credit, any account
+        named neither main nor owa, and the allowance, hold and Fable text; Claude owa holds owa's row with its API
+        credit. Each tile is drawn only when it has something; Codex is unchanged."""
+        held = {**USAGE, "allowance": 1, "fable": "warn"}
+        only = lambda names: {**USAGE, "accounts": [a for a in USAGE["accounts"] if a["name"] in names]}
+        out = self.node("console.log(JSON.stringify([" + ", ".join((
+            f"aiUsageHtml({json.dumps(held)}, undefined, {json.dumps(FRESH)})",
+            f"aiUsageHtml({json.dumps(only(['main']))}, undefined, null)",
+            f"aiUsageHtml({json.dumps(only(['owa']))})",
+            f"aiUsageHtml('unknown', undefined, {json.dumps(FRESH)})",
+            "aiUsageHtml('unknown')",
+            f"aiUsageHtml({json.dumps(only(['main']))}, {{codex: {{}}, codex_limits: {{}}}})"))
+            + "]));")
+        tiles = [[(g[g.index('"ttl">') + 6:g.index("</span>")], g[g.index("</span> ") + 8:-7]) for g in h.split('<span class="grp">')[1:]]
+                 for h in out]
+        row = lambda name, credit="": (f'<span class="acct ok"><span class="bar" style="--pct:20;--cap:90"></span> '
+                                       f'<span class="rd">{name} 20%</span>{credit}</span>')
+        cloud, api = line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")
+        self.assertEqual(tiles[0], [("Claude main", row("main", cloud) + " " + row("other") + ' <span class="low">allowance 1</span>'
+                                     ' <span class="low">Fable near limit (main)</span>'),
+                                    ("Claude owa", row("owa", api))])
+        self.assertEqual(tiles[1], [("Claude main", row("main"))])
+        self.assertEqual(tiles[2], [("Claude owa", row("owa"))], "no empty Claude main tile")
+        self.assertEqual(tiles[3], [("Claude main", f'<span class="ok">usage: unknown</span> <span class="acct ok">{cloud}</span>'),
+                                    ("Claude owa", f'<span class="acct ok">{api}</span>')])
+        self.assertEqual(tiles[4], [("Claude main", '<span class="ok">usage: unknown</span>')])
+        self.assertEqual([t for t, _ in tiles[5]], ["Claude main", "Codex"])
+
     def test_layout_css(self):
         text = DASHBOARD.read_text()
         self.assertIn("#meters .bar.nt::after{display:none}", text, "no tick on a credit bar")
