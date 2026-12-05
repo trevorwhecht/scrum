@@ -1515,14 +1515,19 @@ def cmd_manual_add(root, items):
         return _append_manual(root, items)
 
 
+def _manual_tick(root, lines, item):
+    """Write manual-checks.md with read_manual's `item` marked [x] in its `lines`. Caller holds the board lock."""
+    lines[item["line"]] = f"- [x] {item['text']}"
+    (Path(root) / "manual-checks.md").write_text("\n".join(lines) + "\n")
+
+
 def manual_tick(root, index):
     """Mark one manual check [x] under the board lock. Returns the new item list."""
     with locked_board(root):
         lines, items = read_manual(root)
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(items):
             raise SystemExit(f"no manual check {index!r}")
-        lines[items[index]["line"]] = f"- [x] {items[index]['text']}"
-        (Path(root) / "manual-checks.md").write_text("\n".join(lines) + "\n")
+        _manual_tick(root, lines, items[index])
     return manual_items(root)
 
 
@@ -2213,6 +2218,7 @@ PROCESSES = (
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
     ("Backlog ranking", ("cmd_rank_backlog",), ("jev.log",)),
     ("Held items", (), ("held.md",)),
+    ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
 
