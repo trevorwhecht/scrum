@@ -3516,47 +3516,6 @@ class BoardTest(unittest.TestCase):
             with self.machine("14", "1000"):
                 self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "free RAM 14% (< 20%)")
 
-    def soft(self, live, shop):
-        """Soft cool down on (soft-cooldown beside the cool-down flag), `live` headless sessions here, `shop` shop jobs."""
-        flag = Path(self.tmp.name) / "cooldown"
-        (Path(self.tmp.name) / "soft-cooldown").write_text("")
-        stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)))
-        stack.enter_context(mock.patch.object(board, "live_sessions", return_value=live))
-        stack.enter_context(mock.patch.object(board, "shop_jobs_running", return_value=shop))
-        return stack
-
-    def test_machine_ok_soft_cooldown(self):
-        """Job 1308: soft cool down refuses new claims once this Mac's sessions plus the shop jobs reach 4; 3 passes;
-        manual clicks and claim=False skip it; the real cool down's reason wins when both are on."""
-        self.assertEqual(board.SOFT_COOLDOWN_SESSIONS, 4)
-        with self.soft(2, 2):
-            self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "soft cool down: 4 of 4 sessions running (this Mac + shop)")
-            self.assertIsNone(board.machine_ok(self.tmp.name, manual=True, claim=True))
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=False))
-            (Path(self.tmp.name) / "cooldown").write_text("")
-            self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "cooling down")
-            (Path(self.tmp.name) / "cooldown").unlink()
-        with self.soft(3, 0):
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True))
-        with self.soft(1, 2):
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True))
-        with self.soft(6, 0):
-            (Path(self.tmp.name) / "soft-cooldown").unlink()
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True), "flag off: no cap")
-
-    def test_soft_cooldown_holds_only_new_claims(self):
-        """Job 1308: at the cap cmd_next (no index) and cmd_cloud_claim claim nothing, a hand-picked index still claims,
-        and soft cool down never parks a job."""
-        with self.soft(4, 0):
-            with self.assertRaises(SystemExit) as e:
-                board.cmd_next(self.tmp.name)
-            self.assertIn("soft cool down: 4 of 4", str(e.exception))
-            self.assertEqual(board.cmd_cloud_claim(self.tmp.name, 2), {"claimed": []})
-            self.assertEqual(board.cmd_roadmap_next(self.tmp.name, "1-a"), None)
-            self.assertFalse(board.cooling_down(), "the real flag stays off")
-            self.assertTrue(board.soft_cooling_down())
-
     def test_shop_jobs_by_worker(self):
         """Job 1308: shop_jobs_by_worker counts stage-cloud jobs with a shop field, per worker (none named: shopmac)."""
         root = Path(self.tmp.name) / "repo"
@@ -3566,7 +3525,6 @@ class BoardTest(unittest.TestCase):
             {"id": "3-c", "stage": "cloud"}, {"id": "4-d", "stage": "build", "shop": 4}]}))
         with mock.patch.object(board, "projects", return_value={"p": root}):
             self.assertEqual(dict(board.shop_jobs_by_worker()), {"shopmac": 1, "newmac": 1})
-            self.assertEqual(board.shop_jobs_running(), 2)
 
     def test_cooldown_path_default(self):
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=""):
@@ -3636,7 +3594,8 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c, d], "claims once the flag is gone")
 
     def test_cooldown_refuses_new_backlog_claims(self):
-        """Job 421: cool-down refuses the automatic backlog claims; Trevor's Run now (an explicit index) still claims."""
+        """Job 421: cool-down refuses the automatic backlog claims; Trevor's Run now (an explicit index) still claims.
+        cloud-claim is never held by cool-down (Trevor 2026-12-05; test_serve_offload pins that claim)."""
         msg = "cooling down: no new backlog claim. Fix: click Resume work in the header."
         self.root.mkdir(parents=True, exist_ok=True)
         backlog = "# Backlog\n- [ ] Alpha\n- [ ] Beta\n"
@@ -3649,7 +3608,6 @@ class BoardTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     call()
                 self.assertEqual(str(e.exception), msg)
-            self.assertEqual(board.cmd_cloud_claim(self.root, 2), {"claimed": []})
             self.assertEqual((self.root / "backlog.md").read_text(), backlog)
             after = (self.root / "board.json").read_text() if (self.root / "board.json").exists() else None
             self.assertEqual(after, board_before, "no job created")
@@ -17374,7 +17332,7 @@ class HeavyCapBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         # job 1381: heavy_count stops at live_sessions(); 3 counts every job these fixtures start, under MAX_SESSIONS
-        # and SOFT_COOLDOWN_SESSIONS so no other gate holds
+        # so no other gate holds
         live = mock.patch.object(board, "live_sessions", return_value=3)
         self.live = live.start()
         self.addCleanup(live.stop)

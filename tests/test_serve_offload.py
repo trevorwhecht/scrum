@@ -173,9 +173,9 @@ class OffloadTriggerTest(OffloadBase):
         self.assert_offloaded()
 
     def test_cooldown_still_offloads(self):
-        """Cool down cools only this Mac: the cloud runner still claims under it (Trevor 2026-12-05); soft cool down at its cap holds it."""
+        """Cool down cools only this Mac: the cloud runner still claims under it (Trevor 2026-12-05); a disk refusal holds it."""
         self.project()
-        with mock.patch.object(self.board, "machine_ok", return_value="soft cool down: 4 of 4 sessions"):
+        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
             self.tick()
         self.assert_nothing()
         (self.base / "cooldown").write_text("")

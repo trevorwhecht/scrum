@@ -605,8 +605,6 @@ def held_gate(why):
         return "finish_first"
     if why == board.COOLING:
         return "cool_down"
-    if why.startswith(board.SOFT_COOLING) and (m := re.search(r"(\d+) of (\d+) sessions", why)):
-        return f"soft_cap({m[1]}/{m[2]})"
     if m := re.search(r"(\d+) sessions running \(ceiling (\d+)\)", why):
         return f"session_cap({m[1]}/{m[2]})"
     if "sessions running" in why:
@@ -710,7 +708,7 @@ def wake_waiting(project, root):
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
-    cooling = why == board.COOLING or bool(why and why.startswith((board.FINISH_FIRST, board.SOFT_COOLING)))
+    cooling = why == board.COOLING or bool(why and why.startswith(board.FINISH_FIRST))
     cool_gate, cool_why = (held_gate(why), why) if cooling else (None, None)
     if cooling:  # only a parked wake job passes; plain waiting jobs stay held (hold below)
         why = board.machine_ok(root) or (None if any(j.get("wake") for j in filter(board.parked_waiting, board.read_board(root)["jobs"])) else why)
@@ -3430,7 +3428,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
     2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
-    RAM or CPU (its held_gate in OFFLOAD_GATES): a disk, session-cap or soft cool-down refusal never offloads. A RAM or
+    RAM or CPU (its held_gate in OFFLOAD_GATES): a disk or session-cap refusal never offloads. A RAM or
     CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
     a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
     complete and proven and pick_route giving api, else it returns with nothing claimed, asked or logged. It also waits
@@ -3701,16 +3699,12 @@ def shop_worker(why=None):
     stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
     and has an account: pick_account's own order (soonest seven-day reset), then prefer= each of the worker's accounts
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
-    never probes a later worker; write_shop_room lists them all. While soft cool down is at its cap
-    (board.soft_cap_reason) it yields nothing: the shop Macs take no new work, their started jobs finish.
+    never probes a later worker; write_shop_room lists them all.
     `why` (default SHOP_WHY, shop_tick's own) records each worker's first failed check as text (job 1611); a worker that
     passes has none. write_shop_room passes its own dict, so its reading shares nothing with shop_tick's (job 1801)."""
     now = time.time()
     why = SHOP_WHY if why is None else why
     why.clear()
-    if cap := board.soft_cap_reason():
-        why.update({w.alias: cap for w in shop.workers()})
-        return
     with SHOP_STATS_LOCK:
         low = {e["name"] for e in SHOP_STATS["value"]
                if e.get("free_disk_gb") is not None and e["free_disk_gb"] < board.MIN_FREE_DISK_GB}
@@ -6707,7 +6701,7 @@ def window_tick():
                 weekly_reset_play(project, root, board.read_board(root)["jobs"])
             note_run_limits(project, root)
             now = time.time()
-            if not board.cooling_down() and not board.soft_cap_reason() \
+            if not board.cooling_down() \
                     and str(board.cmd_digest_due(root)["reason"]).startswith("bad window") \
                     and board.pick_account(now)[0] is not None:
                 digest_now(project, root)
@@ -6772,7 +6766,7 @@ def weekly_tick():
         board.log_process("Weekly digest", "started", digest=out["id"])
 
 
-PULSE_GATES = (("soft cool down", "soft_cap"), ("free RAM", "ram"), ("memory pressure", "vm_pressure"), ("swap used", "swap"), ("free disk", "disk"),
+PULSE_GATES = (("free RAM", "ram"), ("memory pressure", "vm_pressure"), ("swap used", "swap"), ("free disk", "disk"),
                ("CPU busy", "cpu_busy"), ("CPU load", "cpu_load"),
                ("sessions running", "sessions"))  # pulse_tick: machine_ok reason -> gate token
 PULSE_STARTS: list[dict] = []  # spawn's non-manual board starts since the last pulse_tick: {project, job, cpu}
@@ -7826,20 +7820,10 @@ def set_cooldown(on, worker=None):
     return 200, {"cooldown": on} if worker is None else {"cooldown": on, "worker": worker}
 
 
-def set_soft_cooldown(on):
-    """POST /api/cooldown {"soft": bool}: create or remove the soft cool-down flag (board.soft_cooldown_path). An explicit
-    set, like set_cooldown's "on"; a non-bool is a 400."""
-    if type(on) is not bool:
-        return 400, {"error": "soft must be true or false"}
-    flag = board.soft_cooldown_path()
-    if on:
-        flag.parent.mkdir(parents=True, exist_ok=True)
-        flag.touch()
-    else:
-        flag.unlink(missing_ok=True)
-    with MACHINE_LOCK:
-        MACHINE_CACHE.clear()
-    return 200, {"soft": on}
+def cooldown_start():
+    """serve.py startup's cool-down pass (main, job 1994): delete the flag file the removed job 1308 button left beside
+    board.cooldown_path()."""
+    board.cooldown_path().with_name("soft-cooldown").unlink(missing_ok=True)  # job 1994: that cap is gone
 
 
 CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
@@ -8370,8 +8354,7 @@ def machine_status():
             "free_disk_gb": r(board.free_disk_gb(HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
             "verdict": board.machine_ok(HERE, claim=True), "usage": machine_usage(now), "cooldown": board.cooling_down(),
-            "soft_cooldown": board.soft_cooling_down(), "soft_sessions": board.soft_sessions(),
-            "soft_cap": board.SOFT_COOLDOWN_SESSIONS, "sessions": board.live_sessions(), "cpu_busy_pct": r(board.cpu_busy_pct()),
+            "sessions": board.live_sessions(), "cpu_busy_pct": r(board.cpu_busy_pct()),
             "max_cpu_busy_pct": board.MAX_CPU_BUSY_PCT, "cpu_load_pct": cpu,
             "cpu_cores": os.cpu_count(), "max_cpu_load_pct": board.MAX_CPU_LOAD_PCT,
             "restart_waiting": restart_blockers(), "history": machine_history("mac", ram, cpu, now),
@@ -11731,8 +11714,6 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = ai_toggle(body.get("id"), path.endswith("/enable"))
             elif path == "/api/ai-settings/research":
                 code, obj = ai_research(body.get("id"))
-            elif path == "/api/cooldown" and "soft" in body:
-                code, obj = set_soft_cooldown(body.get("soft"))
             elif path == "/api/cooldown":
                 code, obj = set_cooldown(body.get("on"), body.get("worker"))
             elif path == "/api/credit":
@@ -12034,6 +12015,7 @@ def main():
         print(f"serve.py: port {a.port} already in use (another serve.py is running)", file=sys.stderr)
         sys.exit(1)
     rotate_serve_log()  # only once the port is ours, so a duplicate start never moves the live log
+    cooldown_start()
     try:
         board.migrate_focus()  # one-time: `- Focus: yes` projects become the top of the rank
         board.migrate_backlog_sources()  # one-time per project: {by:t} on Trevor's items, the p:4 floor and p:3 agent cap
