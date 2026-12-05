@@ -687,6 +687,61 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages()["1-a"], "spec")
         self.assertEqual(self.client.prompts, [])
 
+    def waiting_child(self, files="- `src/held.py`", gate="swap", parent_extra=None, **extra):
+        """A Run-all parent with one waiting child held on `gate` (no queued launch)."""
+        shutil.rmtree(self.base / "mm", True)  # a fresh project each call
+        root = self.setup_project([("1-a", gate, {})])
+        board = json.loads((root / "board.json").read_text())
+        child = dict(board["jobs"][0], stage="waiting", parent="100-p", **extra)
+        for k in ("queued_launch", "play_queued"):
+            child.pop(k)
+        parent = dict({"id": "100-p", "title": "p", "stage": "running", "lane": "runall", "reason": None,
+                       "children": ["1-a"]}, **(parent_extra or {}))
+        board["jobs"] = [parent, child]
+        (root / "board.json").write_text(json.dumps(board))
+        (root / "jobs" / "1-a" / "spec.md").write_text(f"# Spec\n\n## Likely files\n{files}\n")
+        return root
+
+    def test_held_waiting_child_goes_to_the_api_runner(self):
+        for gate in ("swap", "vm_pressure", "cpu_load", "shop_full:alpha"):
+            self.client.prompts.clear()
+            root = self.waiting_child(gate=gate)
+            self.tick()
+            kid = [j for j in self.jobs() if j["id"] == "1-a"][0]
+            self.assertEqual((kid["stage"], kid["runner"], kid["parent"]), ("cloud", "api", "100-p"), gate)
+            self.assertEqual(len(self.client.prompts), 1)
+            self.assertTrue((root / "jobs" / "1-a" / "claimed-at.txt").is_file())
+
+    def test_waiting_child_with_busy_files_or_open_parent_gate_stays_home(self):
+        root = self.waiting_child()
+        board = json.loads((root / "board.json").read_text())
+        board["jobs"].append({"id": "2-run", "stage": "cloud", "reason": None})
+        (root / "board.json").write_text(json.dumps(board))
+        (root / "jobs" / "2-run").mkdir()
+        (root / "jobs" / "2-run" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        self.tick()
+        self.assertEqual(self.client.prompts, [])
+        self.assertEqual(self.stages()["1-a"], "waiting")
+        for extra in ({"paused": True}, {"stage": "needs-human"}):  # a paused or stopped parent holds its children
+            root = self.waiting_child(parent_extra=extra)
+            self.tick()
+            self.assertEqual(self.client.prompts, [])
+            self.assertEqual(self.stages()["1-a"], "waiting")
+
+    def test_waiting_child_failed_start_goes_back_to_waiting(self):
+        self.waiting_child()
+        self.client.fail = RuntimeError("boom")
+        self.tick()
+        kid = [j for j in self.jobs() if j["id"] == "1-a"][0]
+        self.assertEqual(kid["stage"], "waiting")
+        self.assertNotIn("cloudClaim", kid)
+
+    def test_take_refuses_a_child_that_moved_on(self):
+        root = self.waiting_child(parent_extra={"paused": True})
+        self.assertIsNone(self.serve.offload_take("mm", root, "1-a"))
+        root = self.waiting_child(setup="pending")
+        self.assertIsNone(self.serve.offload_take("mm", root, "1-a"))
+
     def test_failed_start_puts_the_launch_back_held(self):
         self.setup_project([("1-a", "swap", {})], items=("Fix the widget",))
         self.client.fail = RuntimeError("boom")
