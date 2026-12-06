@@ -859,8 +859,9 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "resume_refusal", return_value="waiting: free RAM 5% (< 20%)"), \
                 mock.patch.object(self.serve, "spawn"):
             self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {"manual": True})[0], 202)
-        with self.cooling(), mock.patch.object(self.serve, "spawn"):
-            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {})[0], 202)
+        with self.cooling(), mock.patch.object(self.serve, "spawn"):  # job 2021: only a click's bypass resumes in cool down
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {})[0], 409)
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {"cooldown_bypass": True})[0], 202)
         self.assertEqual(lines(queued), [], "a queued click and a cooling-down resume are not refused stops")
         for j in (stalled, held, asked, queued):
             b.cmd_abort(self.root, j, False)
@@ -3118,7 +3119,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(job_id, stage="build", stalled=True, reason=b.STALL + b.COOLDOWN_PARK)
         with self.cooling(), mock.patch.object(self.serve, "spawn") as spawn:
             self.assertTrue(b.cooling_down())
-            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True, "cooldown_bypass": True}),
                              (202, {"id": job_id, "action": "resume"}))
         self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
         self.assertIs(spawn.call_args.kwargs.get("manual"), True)
@@ -3255,8 +3256,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual([f.exists() for f in flags], [True, True, True])
         self.assertEqual(out.getvalue(), "")
 
-    def test_cooldown_allows_automatic_resume_post(self):
-        """Job 421: continue.py POSTs {} to Resume; cool-down holds only new work, so a stalled or paused job resumes."""
+    def test_cooldown_holds_resume_post_without_bypass(self):
+        """Job 2021 (reverses job 421): a Resume POST with no cooldown_bypass (a chat's curl, continue.py's {}) starts
+        nothing while cooling down; with the dashboard's bypass a stalled or paused job resumes."""
         stalled = self.serve.board.cmd_new(self.root, "Cool stalled")
         self.edit_job(stalled, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
         self.addCleanup(self.serve.board.cmd_abort, self.root, stalled, False)
@@ -3265,7 +3267,9 @@ class ServeTest(unittest.TestCase):
             for job_id in (stalled, paused):
                 with self.subTest(job=job_id):
                     self.assertEqual(self.serve.resume_refusal("repo", self.root, self.stage_of(job_id)), None)
-                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {}),
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {}), (409, {
+                        "error": "Cool down is on: nothing started. Resume work first, or click it on the dashboard."}))
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"cooldown_bypass": True}),
                                      (202, {"id": job_id, "action": "resume"}))
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
 
@@ -3283,11 +3287,11 @@ class ServeTest(unittest.TestCase):
         with self.cooling():
             with mock.patch.object(self.serve, "spawn") as spawn:
                 for job_id in (stalled, paused):
-                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True, "cooldown_bypass": True}),
                                      (202, {"id": job_id, "action": "resume"}))
             self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
             with mock.patch.object(self.serve, "spawn") as spawn:
-                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{parent}/resume", {"manual": True}),
+                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{parent}/resume", {"manual": True, "cooldown_bypass": True}),
                                  (202, {"id": parent, "action": "resume"}))
             self.assertEqual([c.args[2:] for c in spawn.call_args_list],
                              [(kid, "resume", f"/trevskills-scrum resume {kid}"), (wait, "start", f"/trevskills-scrum start {wait}")])
@@ -3300,12 +3304,12 @@ class ServeTest(unittest.TestCase):
             m["resume"].assert_called_once()
             with mock.patch.object(self.serve, "spawn") as spawn:
                 item = b.backlog_op(self.root, "add", text="Cool run now", points=1)[-1]
-                code, out = self.req("POST", "/api/p/repo/backlog/run", {"index": item["index"]})
+                code, out = self.req("POST", "/api/p/repo/backlog/run", {"index": item["index"], "cooldown_bypass": True})
             self.assertEqual(code, 202, out)
             self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(out["id"], "start")])
             low = self.paused_job("Cool low RAM")
             with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"), mock.patch.object(self.serve, "spawn") as spawn:
-                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{low}/resume", {"manual": True}),
+                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{low}/resume", {"manual": True, "cooldown_bypass": True}),
                                  (202, {"id": low, "action": "resume", "queued": True, "message": "queued, starts next"}))
             spawn.assert_not_called()
         for j in (stalled, kid, wait, parent, out["id"], asked):

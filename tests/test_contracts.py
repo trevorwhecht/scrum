@@ -2383,7 +2383,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn('<button class="btn" type="submit">Reopen</button>', form)
         actions = text[text.index("function renderActions(job)"):text.index("const blProject")]
         self.assertIn("reopenForm(job)", actions)
-        self.assertIn("{note: form.note.value}", actions)
+        self.assertIn("{note: form.note.value, cooldown_bypass: true}", actions)
         self.assertIn("/${act}`", actions)
         card = text[text.index("function card(job)"):text.index("function render()")]
         self.assertIn("Reopened as ${esc(job.reopened_to)}", card)
@@ -2505,7 +2505,7 @@ class ContractTest(unittest.TestCase):
         text = DASHBOARD.read_text()
         for phrase in ('id="blAskme"', "blAskmeLabel", '"scrum.askme"', "#blAskme"):
             self.assertNotIn(phrase, text, phrase)
-        self.assertIn("post(`${url}/run`, {index})", text)
+        self.assertIn("post(`${url}/run`, {index, cooldown_bypass: true})", text)
 
     def test_dashboard_run_all_askme_picker(self):
         text = DASHBOARD.read_text()
