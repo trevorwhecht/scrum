@@ -16,10 +16,10 @@ def esc_line(text):
 
 
 class ClosedChatsMarkup(unittest.TestCase):
-    def render(self, busy=()):
+    def render(self, busy=(), first=None):
         text = DASHBOARD.read_text()
         src = text[text.index("function closedChatsHtml("):text.index("function renderClosedChats(")]
-        chats = [{"session": "s1", "status": "question", "first": 'fix <b>"it"</b> & more', "end": "which <one>?", "idleSince": 100},
+        chats = [{"session": "s1", "status": "question", "first": 'fix <b>"it"</b> & more' if first is None else first, "end": "which <one>?", "idleSince": 100},
                  {"session": "s2", "status": "idle", "first": "second ask", "end": "done?", "idleSince": 50}]
         return node_run(esc_line(text) + f"\nlet closedErr = ''; const closedBusy = new Set({json.dumps(list(busy))});\n" + src +
                         f"console.log(JSON.stringify(closedChatsHtml({json.dumps(chats)})));")
@@ -43,6 +43,11 @@ class ClosedChatsMarkup(unittest.TestCase):
         self.assertNotIn("<p", html)
         self.assertNotIn("tall", html)
         self.assertIn('data-act="dismiss" disabled>Dismiss<', self.render(["s2:dismiss"]))
+
+    def test_empty_first_ask_has_no_trailing_dot(self):
+        row = re.search(r'<span class="what">.*?</span>', self.render(first=""), re.S).group(0)
+        self.assertNotIn("· </span>", row)
+        self.assertRegex(row, r'idle since [^<]+</span>$')
 
     def test_44px_buttons_only_on_phones(self):
         text = DASHBOARD.read_text()
