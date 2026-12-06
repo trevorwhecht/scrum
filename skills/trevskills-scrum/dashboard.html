@@ -428,6 +428,9 @@ const getText = (url, prev) => timed(url, {cache: "no-store", headers: etags[url
 // Chrome's 6 connections per host.
 const single = fn => { let p = null; return () => p || (p = fn().finally(() => { p = null; })); };
 const SLOW = "Server is slow: showing the last good data.";
+// getJson's fallback for a board.json that failed with no last good body; poll() tells it from a real empty board by identity.
+const NO_BOARD = {jobs: []};
+const notLoaded = names => `${names.join(", ")} didn't load (server slow), retrying`;
 // #status sits in a fixed, ellipsised track, so its full text goes in the title too.
 const setStatus = text => { const el = $("status"); if (el) el.textContent = el.title = text; };
 
@@ -1126,7 +1129,7 @@ async function poll() {
     projectColour = Object.fromEntries(list.map(p => [p.name, p.colour ?? null]));
     if (filter && !projects.includes(filter)) filter = "";
     const [boards, items, checks, runList, roadmapList] = await Promise.all([
-      Promise.all(ps.map(p => getJson(`p/${enc(p)}/board.json`, {jobs: []}))),
+      Promise.all(ps.map(p => getJson(`p/${enc(p)}/board.json`, NO_BOARD, {jobs: []}))),
       Promise.all(ps.map(p => getJson(`api/p/${enc(p)}/backlog`, null, []))),
       Promise.all(ps.map(p => getJson(`api/p/${enc(p)}/manual-checks`, []))),
       getJson("api/runs", []),
@@ -1167,8 +1170,10 @@ async function poll() {
     if (backlogChanged && $("backlog").open && !editingBacklog()) renderBacklog();
     if ($("digest").open) loadDigests();
     tickAgo();
-    if (missed) setStatus(SLOW);
-    else if ($("status").textContent === SLOW) setStatus("");
+    const unloaded = ps.filter((p, i) => boards[i] === NO_BOARD);
+    if (unloaded.length) setStatus(poll.unloaded = notLoaded(unloaded));
+    else if (missed) setStatus(SLOW);
+    else if ([SLOW, poll.unloaded].includes($("status").textContent)) setStatus("");
   } catch (e) {
     setStatus(e.status ? `Server error (HTTP ${e.status}).` : "Can't reach the server.");
     boardFailed();
