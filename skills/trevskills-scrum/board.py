@@ -9102,8 +9102,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
+        # job 2063: unless the question itself says the failure is on main or not from load
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \
-            and checks_load(job)
+            and not NOT_LOAD_RE.search(question) and checks_load(job)
         if job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
             if job.get("loadParked"):  # Trevor picked Carry on after a park: start the counts over, stall until load drops
                 for k in ("loadWaits", "loadSolo", "loadParked"):
@@ -10265,13 +10266,14 @@ LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # 
 SOLO_RUN_MAX_S = 3 * 3600  # a solo run (soloRun/soloAt, mark_solo_run) holds the Mac at most this long: solo_hold
 LOAD_ASK_TITLES = ("CHECKS_FAILING", "BUILDER_BLOCKED", "REVIEW_ESCALATED")
 QUIET_PREFIX = "waiting on a quiet machine"  # a lane asks it on purpose
+NOT_LOAD_RE = re.compile(r"main itself|fails on main|not from (?:machine )?load", re.I)  # the question rules load out (job 2063)
 
 
 def _load_ask(question, title) -> bool:
     """True for a stop that is machine load, not the job's code: the explicit QUIET_PREFIX, `debug: blocked` or a
     LOAD_ASK_TITLES stop whose text matches LOAD_BLOCK_RE."""
     q = question.lower()
-    return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
+    return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and not NOT_LOAD_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
 
 
 QUIET_CHECK_WAIT = f"{QUIET_PREFIX}: the checks ran at load5"  # serve.py auto_resume re-runs them at cpu_load_pct <= 100

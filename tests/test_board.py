@@ -1082,6 +1082,19 @@ class BoardTest(unittest.TestCase):
             self.assertNotIn(k, job)
         self.assertEqual([(l["kind"], l.get("auto")) for l in self.log_lines()[before:]], [("stall", True)])
 
+    def test_ask_checks_failing_not_load_question_parks_despite_loaded_mac(self):
+        for q in ("Typecheck fails on main itself: TS2459 in lib/x.ts", "Test fails on MAIN too: it fails on main",
+                  "Build failed, and it is not from machine load", "E2E failed, not from load"):
+            with self.subTest(q=q):
+                job_id, env = self.heavy_job([("e2e", None, "23.78", 8)])
+                with env, mock.patch.object(board, "play") as play:
+                    out = self.check_ask(job_id, q, title="CHECKS_FAILING")
+                self.assertNotEqual(out, {"stalled": True})
+                play.assert_called_once()
+                job = next(j for j in self.jobs() if j["id"] == job_id)
+                self.assertEqual(job["stage"], "needs-human")
+                self.assertNotIn("loadWaits", job)
+
     def test_ask_checks_failing_quiet_last_line_parks(self):
         job_id, env = self.heavy_job([("e2e", None, "23.78", 8), ("check", None, "7.90", 8), ("build", None, "30.00", 8)])
         with env, mock.patch.object(board, "play") as play:
