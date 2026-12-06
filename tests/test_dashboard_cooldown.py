@@ -304,7 +304,7 @@ class CooldownLayout(unittest.TestCase):
         text = DASHBOARD.read_text()
         hint = text[text.index("const COOL_HINT = "):text.index("\n", text.index("const COOL_HINT = "))]
         for phrase in ("finish their current agent step and park at their next column", "auto_resume restarts each parked job",
-                       "cooldown_boot_end", "The cloud runner is never held", ERR, "Safe to restart in ~12 min, about 2:05 PM"):
+                       "cooldown_boot_end", '{"cooldown_bypass": true}', "The cloud runner is never held", ERR, "Safe to restart in ~12 min, about 2:05 PM"):
             self.assertIn(phrase, hint, phrase)
         for gone in ("holds only new work", "never parks", "Soft cool down", "menu"):
             self.assertNotIn(gone, hint, gone)
