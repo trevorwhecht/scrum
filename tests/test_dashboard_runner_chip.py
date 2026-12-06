@@ -1,6 +1,6 @@
 """Job 1917: a job the Managed Agents runner took (`runner: "api"`) shows a Cloud runner chip on its card in every
-column, where a shop job shows its Shop chip, and reads "Running on the cloud runner" while in stage cloud. It never
-gets the shop card's blue border. A cloud job without a runner and a shop job render as before."""
+column, where a shop job shows its Shop chip, and reads "Running on the cloud runner" while in stage cloud. It gets
+the shop card's blue border in every column (Trevor 2026-12-05). A cloud job without a runner and a shop job render as before."""
 import json, sys, unittest
 from pathlib import Path
 
@@ -26,7 +26,7 @@ class RunnerChip(unittest.TestCase):
         self.assertNotIn("Running in cloud", cloud)
         for html in (cloud, *later):
             self.assertIn(CHIP, html)
-            self.assertNotIn("card shop", html)
+            self.assertRegex(html, r'class="card[^"]* shop[ "]')
             self.assertNotIn("Shop", html)
         for html in later:
             self.assertNotIn("cloud runner,", html)
@@ -34,6 +34,7 @@ class RunnerChip(unittest.TestCase):
     def test_cloud_and_shop_cards_unchanged(self):
         plain, shop, worker = run(card() + card(shop="4242") + card(shop="4242", worker="mac2", runner="api"))
         self.assertIn("Running in cloud, ", plain)
+        self.assertNotRegex(plain, r'class="card[^"]* shop[ "]')  # a plain cloud card has no blue border
         self.assertIn('<span class="lanechip">cloud</span><span class="id">', plain)  # its stage chip, then the id
         self.assertIn('class="card shop"', shop)
         self.assertIn('<span class="lanechip">Shop</span>', shop)
