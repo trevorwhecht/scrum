@@ -1982,8 +1982,8 @@ def e2e_full_tick(project, repo, root) -> None:
     once (retried=True). The running record carries the last record's `loads`, whatever its HEAD (job 1512). A no-git
     project (board.no_git, job 1362) never starts one."""
     cmd = e2e_command(root)
-    if cmd.lower() in ("", "none") or E2E_FULL["running"] or board.no_git(root):
-        return
+    if cmd.lower() in ("", "none") or E2E_FULL["running"] or board.no_git(root) or None in RESTART_COMMITTED:
+        return  # None: this Mac's restart was committed this watchdog tick, so a run would die with the reboot
     now = time.time()
     for other in board.projects().values():
         if (rec := e2e_full_record(other / "scrum")) and rec.get("result") == "running":
@@ -6649,8 +6649,9 @@ def watchdog_tick():
         cooldown_eta_tick()
     except (Exception, SystemExit) as e:
         print(f"watchdog: cool down eta: {e}", file=sys.stderr, flush=True)
+    RESTART_COMMITTED.clear()
     try:  # job 2018: Restart when safe: countdown and restart of an armed Mac whose cool down has parked everything
-        restart_when_safe_tick()
+        RESTART_COMMITTED.update(restart_when_safe_tick())
     except (Exception, SystemExit) as e:
         print(f"watchdog: restart when safe: {e}", file=sys.stderr, flush=True)
     try:
@@ -8109,17 +8110,25 @@ def cooldown_eta_kick():
         print(f"cooldown: eta: {e}", file=sys.stderr, flush=True)
 
 
-RESTART_WHEN_SAFE: dict = {}  # job 2018: None (this Mac) or a shop alias -> {"on", "restart_at", "blocked", "by_hand", "check"}; ponytail: in memory, a serve.py restart clears it
+RESTART_WHEN_SAFE: dict = {}  # job 2018: None (this Mac) or a shop alias -> {"on", "restart_at", "blocked", "by_hand", "check"}; only "on" survives a serve.py restart (restart_state_save / restart_state_load)
 RESTART_WHEN_SAFE_LOCK = threading.Lock()
+RESTART_STATE_SAVE_LOCK = threading.Lock()  # one around restart_state_save's snapshot and file write, so the later snapshot is always the later write
+RESTART_COMMITTED: set = set()  # keys (None: this Mac) restart_when_safe_tick called restart_mac for in the current watchdog tick; e2e_full_tick starts nothing on None
 RESTART_COUNTDOWN_S = 60  # seconds from the first safe tick to the restart call
 RESTART_STILL_UP_S = 300  # a call that succeeded but left the boot time unmoved this long after is reported
 RESTART_CMD = ["osascript", "-e", 'tell application "System Events" to restart']
 RESTART_DENIED_RE = re.compile(r"-1743|not allowed|not authori[sz]ed", re.I)  # osascript refused: restart by hand
+RESTART_FALLBACK = "sudo -n /sbin/shutdown -r now"  # a shop Mac whose osascript restart ssh refused: works once its sudoers line allows only this
+RESTART_SUDOERS_ITEM = ("On the shop Mac, add one sudoers line (sudo visudo -f /etc/sudoers.d/scrum-restart) allowing only "
+                        "/sbin/shutdown -r now for the ssh user, so Restart when safe can restart it when osascript is refused over ssh")
+RESTART_MANUAL_ROOT = HERE.parent.parent / "scrum"  # this repo's own scrum/, where manual-checks.md lives; tests patch it
 
 
 def restart_mac(worker=None) -> tuple[bool, str]:
     """The single restart command (job 2018; tests mock it): this Mac's graceful, no-root osascript System Events
-    restart, or the same command on a shop Mac through shop.run(alias=worker). (ok, the command's own error text)."""
+    restart, or the same command on a shop Mac through shop.run(alias=worker). (ok, the command's own error text). A shop Mac whose
+    osascript restart is refused (RESTART_DENIED_RE) gets one manual-checks.md item for a sudoers line allowing only
+    /sbin/shutdown -r now, and RESTART_FALLBACK runs once; its failure returns the osascript error (job 2034)."""
     try:
         if worker is None:
             done = subprocess.run(RESTART_CMD, capture_output=True, text=True, timeout=30)
@@ -8127,7 +8136,20 @@ def restart_mac(worker=None) -> tuple[bool, str]:
             done = shop.run(shlex.join(RESTART_CMD), 30, alias=worker)
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e).strip()
-    return done.returncode == 0, "" if done.returncode == 0 else (done.stderr or done.stdout or "").strip()
+    if done.returncode == 0:
+        return True, ""
+    err = (done.stderr or done.stdout or "").strip()
+    if worker is not None and RESTART_DENIED_RE.search(err):  # osascript is refused over ssh: ask for the sudoers line, try shutdown
+        try:
+            board.cmd_manual_add(RESTART_MANUAL_ROOT, [RESTART_SUDOERS_ITEM])
+        except (OSError, SystemExit) as e:
+            print(f"restart: manual check not added: {e}", file=sys.stderr, flush=True)
+        try:
+            if shop.run(RESTART_FALLBACK, 30, alias=worker).returncode == 0:
+                return True, ""
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False, err
 
 
 def restart_notify(text: str) -> None:
@@ -8137,6 +8159,43 @@ def restart_notify(text: str) -> None:
                        capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def restart_state_path() -> Path:
+    return credit_dir() / "restart-when-safe.json"
+
+
+def restart_state_save() -> None:
+    """Write which Macs have Restart when safe armed (`on`) to restart_state_path(), so a serve.py restart keeps the option
+    (the countdown, outcome and blocked reason are not kept). Never raises; under unittest the real path is never written."""
+    with RESTART_STATE_SAVE_LOCK:
+        with RESTART_WHEN_SAFE_LOCK:
+            armed = [k for k, st in RESTART_WHEN_SAFE.items() if st.get("on")]
+        path = restart_state_path()
+        if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
+            return
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps({"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}))
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
+
+
+def restart_state_load() -> None:
+    """serve.py's startup: re-arm each Mac restart_state_save recorded (a shop Mac only while it is still in
+    shop.workers()). A missing or malformed file arms nothing."""
+    try:
+        data = json.loads(restart_state_path().read_text())
+        keys = ([None] if data.get("this_mac") is True else []) + [w for w in data.get("workers") or [] if isinstance(w, str)]
+        live = {w.alias for w in shop.workers()}
+    except (OSError, ValueError, AttributeError):
+        return
+    with RESTART_WHEN_SAFE_LOCK:
+        for key in keys:
+            if key is None or key in live:
+                _restart_state(key).update(on=True)
 
 
 def _restart_state(key) -> dict:
@@ -8169,6 +8228,7 @@ def set_restart_when_safe(on, worker=None):
         st.update(on=on, restart_at=None)
         if on:
             st["blocked"] = None
+    restart_state_save()
     return 200, {"on": on} if worker is None else {"on": on, "worker": worker}
 
 
@@ -8212,7 +8272,8 @@ def restart_when_safe_tick(now=None) -> list:
     the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
     that landed wins) and cleared, and restart_fire runs restart_mac once on a daemon thread (restart_async; so does the
     notification), which writes the outcome back. A failure sets "blocked" to its error text ("Restart command failed" with none), an osascript refusal sets
-    "by_hand"; neither retries. Returns the keys it called restart_mac for."""
+    "by_hand"; neither retries. Returns the keys it called restart_mac for (watchdog_tick keeps them in RESTART_COMMITTED for the rest of
+    the tick, so e2e_full_tick starts no run on a Mac that is about to reboot; job 2034) and rewrites the saved option (restart_state_save)."""
     now = time.time() if now is None else now
     called = []
     for key in [None] + [w.alias for w in shop.workers()]:
@@ -8250,6 +8311,8 @@ def restart_when_safe_tick(now=None) -> list:
         else:
             called.append(key)
             restart_async(restart_fire, key, now)
+    if called:
+        restart_state_save()  # the option is cleared: a serve.py restart must not re-arm it
     return called
 
 
@@ -12720,6 +12783,7 @@ def main():
         print(f"focus migration: {e}", file=sys.stderr, flush=True)
     threading.Thread(target=drain_all_spools, daemon=True).start()  # async backlog adds a restart left in a spool
     threading.Thread(target=watchdog_loop, daemon=True).start()
+    restart_state_load()  # Restart when safe stays armed across a serve.py restart
     threading.Thread(target=pulse_loop, daemon=True).start()  # stuck_alert on its own timer (job 1429)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)
