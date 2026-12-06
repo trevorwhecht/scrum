@@ -3336,8 +3336,8 @@ def offload_held(project, root, jobs):
     """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
-    spec.md listing Likely files that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
-    (board.stored_runs_on), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
+    (board.stored_runs_on), not kept home by board.shop_excluded (a lilguy job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
     jobs_dir = Path(root) / "jobs"
     terms, busy = board.main_only_terms(), None
@@ -3352,8 +3352,9 @@ def offload_held(project, root, jobs):
         spec, feature = jobs_dir / job["id"] / "spec.md", jobs_dir / job["id"] / "feature.md"
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
-        files = board.likely_files(text)
-        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms):
+        files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
+        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms) \
+                or board.shop_excluded(root, job, jobs):  # a lilguy job goes only once the shop would take it
             continue
         if busy is None:
             busy = busy_files(project, root, jobs) + [board.child_files(jobs_dir, j["id"]) for j in jobs
@@ -6910,6 +6911,7 @@ TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?
 MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
 MEMORY_HOLDERS_LOCK = threading.Lock()
 MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
+MEMORY_HOLDER_PIDS = 10  # memory_holders: the other group's "pids" keeps this many of its top program's largest processes
 DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
 
 
@@ -6944,7 +6946,8 @@ def memory_holders() -> list[dict]:
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
-    (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837). top missing, failing,
+    (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
+    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). top missing, failing,
     timing out or printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
@@ -6971,6 +6974,7 @@ def memory_holders() -> list[dict]:
 
     groups: dict[str, float] = {}
     others: dict[str, float] = {}
+    other_rows: dict[str, list[tuple[float, int, str]]] = {}
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
         name = ("Chrome" if "Google Chrome" in cmd
@@ -6982,6 +6986,7 @@ def memory_holders() -> list[dict]:
         if name == "other":
             prog = hog_name(cmd) or "?"
             others[prog] = others.get(prog, 0.0) + top_gb(m)
+            other_rows.setdefault(prog, []).append((top_gb(m), int(m.group(1)), cmd))
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
     if others:
@@ -6989,6 +6994,8 @@ def memory_holders() -> list[dict]:
         for h in out:
             if h["name"] == "other":
                 h["top"] = f"{prog} {gb:.1f} GB"
+                big = sorted(other_rows[prog], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
+                h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
     return out
 
 
@@ -9477,20 +9484,22 @@ def mem_alert(today: str | None = None) -> str | None:
     """hog_alert's memory twin: while a job on any board is held on swap, vm_pressure or ram_room (gate_held) and the
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
-    else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids); never
+    else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
+    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
         if h.get("name") == "scrum sessions":
             continue
-        name, gb = h["name"], h["gb"]
+        name, gb, pids, cmds = h["name"], h["gb"], [], []
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
-        holders.append((gb, name))
+            pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
+        holders.append((gb, name, pids, cmds))
     if not holders:
         return None
-    gb, name = max(holders)
+    gb, name, pids, cmds = max(holders, key=lambda x: x[:2])
     if gb < MEM_ALERT_GB:
         return None
     held = []
@@ -9505,7 +9514,7 @@ def mem_alert(today: str | None = None) -> str | None:
     today = today or time.strftime("%Y-%m-%d")
     if (name, today) not in MEM_CAUGHT:
         MEM_CAUGHT.add((name, today))
-        board.log_waste("mem-hog", project=None, jobs=held, pids=[], cpu_min=0, name=name, gb=gb, caught=True)
+        board.log_waste("mem-hog", project=None, jobs=held, pids=pids, cpu_min=0, name=name, gb=gb, caught=True, cmds=cmds)
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
     return f"{name} holds {gb:.1f} GB while {', '.join(held[:3])}{more} wait for memory. Quit it."
 
@@ -9971,6 +9980,15 @@ def remember_terminal(cwd, job_id, terminal):
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(dict(list(ids.items())[-TERMINAL_IDS_MAX:])))
         os.replace(tmp, path)
+
+
+def remember_terminal_cli(scrum_dir, job_id, terminal):
+    """--remember-terminal: store the terminal id a lane's osascript printed under the key open_job_window uses (the
+    project dir, scrum_dir's parent). True when stored; a TERMINAL that is not one non-blank word stores nothing."""
+    if not re.fullmatch(r"\S+", terminal or ""):
+        return False
+    remember_terminal(Path(scrum_dir).resolve().parent, job_id, terminal)
+    return True
 
 
 def osa_job_window(cwd, job_id, *words, raise_window=False):
@@ -11975,12 +11993,17 @@ def main():
     p.add_argument("--weekly-ask", metavar="NNN", help="park one needs-human job per pending proposal of this weekly digest, print JSON and exit")
     p.add_argument("--digest-skill-check", nargs=2, metavar=("NNN", "PID"),
                    help="re-check a queued skill proposal before creating it, print JSON, exit 1 when it no longer holds")
+    p.add_argument("--remember-terminal", nargs=2, metavar=("ID", "TERMINAL"),
+                   help="store the Ghostty terminal id job-window.applescript printed for job ID and exit (exit 1 when TERMINAL is not one word)")
     p.add_argument("--tailnet-host", default="", help="also accept this tailnet hostname in Host/Origin (else SCRUM_TAILNET_HOST, else detected)")
     p.add_argument("--dir", type=Path, default=Path("scrum"),
-                   help="the project's scrum/ folder, for --estimate, --digest-auto and --digest-skill-check")
+                   help="the project's scrum/ folder, for --estimate, --digest-auto, --digest-skill-check and --remember-terminal")
     a = p.parse_args()
     if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None or a.data_run is not None:
         board.require_scrum_dir(a.dir)
+    if a.remember_terminal is not None:
+        board.require_scrum_dir(a.dir)
+        sys.exit(0 if remember_terminal_cli(a.dir, *a.remember_terminal) else 1)
     if a.digest_skill_check is not None:
         res = digest_skill_check(a.dir.resolve(), *a.digest_skill_check)
         print(json.dumps(res))

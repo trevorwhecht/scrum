@@ -2284,6 +2284,30 @@ class ServeTest(unittest.TestCase):
             self.assertIn("set cmd to cmd & sep & quoted form of (a as text)", text)  # every word, no bare one
             self.assertEqual(text.count("set cmd to cmd &"), 1)
 
+    def test_remember_terminal_cli_stores_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.assertTrue(self.serve.remember_terminal_cli(scrum, "7-x", "T-123"))
+            self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {f"{scrum.resolve().parent}::7-x": "T-123"})
+
+    def test_remember_terminal_cli_rejects_bad_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.serve.remember_terminal("/r", "1-a", "T-keep")
+            for bad in ("", "a b", " ", "T-1\n2"):
+                self.assertFalse(self.serve.remember_terminal_cli(scrum, "7-x", bad), repr(bad))
+            self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {"/r::1-a": "T-keep"})
+
+    def test_remember_terminal_cli_then_job_window_reuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            scrum = Path(d) / "proj" / "scrum"
+            scrum.mkdir(parents=True)
+            self.assertTrue(self.serve.remember_terminal_cli(scrum, "9-batch", "T-77"))
+            argv = self.serve.osa_job_window(scrum.resolve().parent, "9-batch", "claude")
+            self.assertEqual(argv[5], "T-77")  # argv item 4 of the script
+
     def test_job_window_reuses_live_terminal(self):
         self.serve.remember_terminal("/r", "5-x", "T-live")
         calls = []
@@ -13836,6 +13860,22 @@ class MemAlertTest(HogAlertTest):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB"}, {"name": "Chrome", "gb": 3.5}]
         self.put(("1-a", "swap"))
         self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
+
+    def test_other_top_logs_pids_and_full_commands(self):
+        self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB", "pids": [41, 42],
+                         "cmds": ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"]}]
+        self.put(("1-a", "swap"))
+        self.serve.mem_alert("2026-11-22")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("node", [41, 42], ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"])])
+
+    def test_named_app_holder_logs_no_pids(self):
+        self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]
+        self.put(("1-a", "swap"))
+        self.serve.mem_alert("2026-11-22")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log], [("Chrome", [], [])])
 
     def test_other_top_program_swapped_before_largest_pick(self):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 2.0 GB"}, {"name": "Chrome", "gb": 5.0}]

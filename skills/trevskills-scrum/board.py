@@ -3927,6 +3927,25 @@ def _merge_spans(spans):
     return out
 
 
+def _unnamed_clue(pieces, covered):
+    """` (longest 14:02-15:10)`: the longest stretch of the Queue `pieces` that none of the `covered` spans (a gate, depends_on, sleep, setup or human wait) holds,
+    as local clock times so the digest can match it against serve.log; empty when nothing is left (job 1993)."""
+    cut, best = _merge_spans(covered), None
+    for a, b in _merge_spans(pieces):
+        for c, d in cut:
+            if d <= a:
+                continue
+            if c >= b:
+                break
+            if c > a and (best is None or c - a > best[1] - best[0]):
+                best = (a, c)
+            a = max(a, d)
+        if b > a and (best is None or b - a > best[1] - best[0]):
+            best = (a, b)
+    hm = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")
+    return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
+
+
 def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=()):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
@@ -3948,7 +3967,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     gate's are the Queue pieces before that blocker's updatedAt when by_id has it at stage done, else its held
     seconds, else the whole Queue. With a Queue over 0, each head's minutes are clipped to it and the Queue less the
     longest depends_on head less the union of the other heads' held spans (job 1593), floored at 0, prints last as `unnamed <m>` when it rounds to
-    1m or more (jobs 1568, 1587).
+    1m or more (jobs 1568, 1587), then ` (longest HH:MM-HH:MM)`: the longest Queue stretch no gate, depends_on, sleep, setup or human wait covers (_unnamed_clue, job 1993).
     by_id (write_timing's {id: board job}): when every depends_on blocker is on it at stage done (_deps_done_at), the
     Queue cell is `<total> (<after> after depends_on)`, <after> being the part of each Queue piece (feature.md to the
     claim, each dep-waits.txt span, spec.md to round 1's start) after the latest blocker's updatedAt."""
@@ -4152,7 +4171,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     human_q = _union_secs(_merge_spans([(max(a, x), min(b, y)) for a, b in human for x, y in pieces if min(b, y) > max(a, x)])) if queue and human else 0  # an answered ask inside the Queue is Human wait, not an unnamed gate (job 2594)
     human_q = max(human_q - _union_secs(head_spans), 0)  # a head's span already holds its own part
     if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
-        cells_g.append(f"unnamed {_mins(rest)}")
+        covered = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human]]  # job 1993: where the unnamed rest lies, as clock times
+        if setup_wait:
+            covered.append((created, created + setup_wait))
+        cells_g.append(f"unnamed {_mins(rest)}{_unnamed_clue(pieces, covered)}")
     gate_cell = ", ".join(cells_g) or "-"
     queue_cell = _mins(queue)
     if queue is not None and (blocked := _deps_done_at(job, by_id)) is not None:  # the part after the planned wait
