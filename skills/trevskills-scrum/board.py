@@ -8337,6 +8337,19 @@ def dep_met(job) -> bool:
                           or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
 
 
+def drop_dead_deps(root, job_id) -> list[str]:
+    """Remove from the job's depends_on each id that is missing from the board or aborted without dep_met (the "gone"
+    test of wake_waiting); Trevor's answer that runs the job is the decision to go without it. Returns the dropped ids."""
+    with locked_board(root) as board:
+        by_id = {j["id"]: j for j in board["jobs"]}
+        job = by_id.get(job_id)
+        deps = (job or {}).get("depends_on") or []
+        gone = [d for d in deps if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))]
+        if gone:
+            job["depends_on"] = [d for d in deps if d not in gone]
+        return gone
+
+
 def parked_bigboy(k, by_id, live, root) -> bool:
     """A running, unpaused BigBoy job that runs no session: it has children, all idle and none live, and none waits
     to start (a waiting child with setup not pending and every depends_on job done is about to be claimed), and no

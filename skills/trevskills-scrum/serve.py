@@ -1626,6 +1626,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
         board.cmd_answer(root, job_id, key, **typed)
+        board.drop_dead_deps(root, job_id)  # the pick runs the job without an aborted blocker
         with board.locked_board(root) as b:  # the machine guard or a sibling queues the pick like a Play; play_queue_tick starts it
             if (live := board.find(b, job_id))["stage"] == "needs-human":
                 live.setdefault("play_queued", board.now())
@@ -1652,6 +1653,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if verb == "followup":  # files the fix on the backlog and marks the job done; no session
         board.cmd_followup(root, job_id, arg)
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
+    board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
         started = approve_job(project, root, job_id, migrated=arg == "migrated")
     elif verb == "rework":
@@ -5796,8 +5798,8 @@ def leftover_job(root, by_id, job_id, cutoff) -> dict | None:
 def stop_leftovers(procs=None) -> list[int]:
     """Stop leftover sessions: a claude line (board._is_claude) running /trevskills-scrum <cmd> <id> whose cwd
     (proc_cwds, one lsof call) is a registered project's repo or inside it, whose job and hand-off family are finished
-    (leftover_job, LEFTOVER_GRACE_MIN), and with a descendant still running a test, server or build (LEFTOVER_WORK_RE).
-    Each one gets stop_tree, then board.stop_worktree_servers on its job's worktree and base copies, and one
+    (leftover_job, LEFTOVER_GRACE_MIN), and with a descendant still running a test, server or build (LEFTOVER_WORK_RE);
+    a session with a descendant running --digest-auto (Merge's in-session Digest apply) is skipped. Each one gets stop_tree, then board.stop_worktree_servers on its job's worktree and base copies, and one
     board.log_waste("leftover") line (once per session pid: LEFTOVER_LOGGED) that also names the session's
     /trevskills-scrum command, each stopped command (120 chars), the job's stage and the minutes since it finished. procs defaults to process_scan(). Returns
     every pid signalled. SCRUM_IDLE_CLEANUP=0 turns it off, as idle_cleanup."""
@@ -5839,6 +5841,8 @@ def stop_leftovers(procs=None) -> list[int]:
                 below.append(p)
                 todo += kids.get(p, [])
         if not job or not any(LEFTOVER_WORK_RE.search(cmds.get(p, "")) for p in below):
+            continue
+        if any("--digest-auto" in cmds.get(p, "") for p in below):  # Merge's in-session Digest, mid-apply
             continue
         pids, _ = stop_tree(spid, procs)
         pids += [p for p in board.stop_worktree_servers(repo, job.get("worktree"), job_id=job_id) if p not in pids]
