@@ -2485,10 +2485,52 @@ class ServeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.panes, True)
         self.pane_marker("a", "ttys001", self.CLEARED, 1, cwd="/work/a")
         self.pane_marker("b", "ttys002", self.CLEARED, 2)
-        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes):
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=True), \
+                mock.patch.object(self.serve, "transcript_untouched", return_value=True):
             self.assertEqual(self.serve.take_free_pane("ttys001"), "/work/a")
             self.assertIsNone(self.serve.take_free_pane("ttys001"))  # second take is a no-op
         self.assertEqual([f.stem for f in self.panes.glob("*.json")], ["b"])
+
+    def test_take_free_pane_none_when_claude_gone(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        self.pane_marker("a", "ttys001", self.CLEARED, 1, cwd="/work/a")
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=False), \
+                mock.patch.object(self.serve, "transcript_untouched", return_value=True):
+            self.assertIsNone(self.serve.take_free_pane("ttys001"))
+        self.assertEqual(list(self.panes.glob("*.json")), [])
+
+    def test_take_free_pane_none_when_transcript_typed(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        typed = [*self.CLEARED, {"type": "user", "message": {"content": "fix the thing"}}]
+        self.pane_marker("a", "ttys001", typed, 1)
+        self.pane_marker("b", "ttys002", None, 2)  # transcript missing
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=True):
+            self.assertIsNone(self.serve.take_free_pane("ttys001"))
+            self.assertIsNone(self.serve.take_free_pane("ttys002"))
+        self.assertEqual(list(self.panes.glob("*.json")), [])
+
+    def test_job_window_script_pane_budget(self):
+        text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
+        for phrase in ("set startedAt to", "set budget to 10", "(current date) - startedAt"):
+            self.assertIn(phrase, text, phrase)
+        loop = text.index("repeat with tty in ttys")
+        self.assertLess(text.index("set startedAt to"), loop)
+        self.assertLess(text.index("(current date) - startedAt", loop), text.index("set winTitle", loop))
+        self.assertLess(text.index("(current date) - startedAt", text.index("repeat 20 times")), text.index("if gone then"))
+        self.assertLess(text.index("exit repeat", text.index("if gone then")), text.index("set cfg to new surface configuration"))
+
+    def test_job_window_script_frontmost_guarded(self):
+        text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
+        i = text.index("tell application \"System Events\"")
+        self.assertLess(text.index('set frontName to ""'), text.rindex("try", 0, i))
+        self.assertLess(text.rindex("try", 0, i), i)
+        self.assertLess(i, text.index("end try", i))
+        self.assertLess(text.index("end try", i), text.index('if frontName is "Ghostty"'))
 
     def test_answer_lilguy_terminal_failure_keeps_question(self):
         job_id = self.asked("lilguy 77", "abort 77 --cascade")
