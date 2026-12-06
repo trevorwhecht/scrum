@@ -16189,6 +16189,12 @@ class RowCostTest(unittest.TestCase):
         # haiku: 1 / 5 / 0.1 / 1.25
         self.assertAlmostEqual(board.row_cost(self.row("claude-haiku-4-5", 0, 1_000_000, 1_000_000, 0)), 5.1)
 
+    def test_fable_rows_are_priced(self):
+        m = 1_000_000
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-1", m, m, m, m)), 72.75)
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-2", m, m, m, m)), 58.20)
+        self.assertGreater(board.row_cost(self.row("claude-fable-1", 1, 1, 1, 1)), 0)
+
     def test_unknown_or_missing_model_is_free(self):
         for model in (None, "", "claude-x", "<synthetic>", 7):
             with self.subTest(model=model):
@@ -16700,6 +16706,19 @@ class FableTest(unittest.TestCase):
         self.assertEqual(self.cli("008-bigboy", "planner").stdout, "none\n")
         self.usage_file.unlink()
         self.assertEqual(self.cli("008-bigboy", "planner").stdout, "none\n", "no usage.json: Opus")
+
+    def test_fable_ok_spec_writer_none_when_fully_specified(self):
+        """A spec-model score under 0.5 in jev.log sends the spec writer to the Jev pick; the planner keeps Fable."""
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        log = self.root / "jobs" / "001-std" / "jev.log"
+        row = lambda score: f"2026-12-05T14:16:53\tspec-model\tq\t{json.dumps({'type': 'score', 'score': score})}\tsonnet\t0.1\n"
+        for score, want in ((0.09, "none"), (0.49, "none"), (0.5, "fable"), (2.0, "fable")):
+            log.write_text("junk line\n" + row(score))
+            self.assertEqual(self.cli("001-std", "spec-writer").stdout.strip(), want, score)
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), "fable", score)
+        log.write_text("2026-12-05T14:16:53\tspec-model\tq\tnot json\tsonnet\t0.1\n")
+        self.assertEqual(self.cli("001-std", "spec-writer").stdout.strip(), "fable", "unreadable score")
 
     def test_fable_ok_counts_stale_usage(self):
         """A usage.json hours old still counts: the cli gate passes written_at through as fresh (a missing one stays unknown)."""

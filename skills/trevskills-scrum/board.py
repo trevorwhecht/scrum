@@ -6628,8 +6628,10 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache
 
 
 # API-equivalent list prices, USD per million tokens, in TOKEN_KEYS order (input, output, cache read, cache creation; cache
-# read is 0.1x input, cache creation 1.25x). Keyed by a family substring of the transcript's model string; edit here.
-PRICES_USD_PER_MTOK = {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)}
+# read is 0.1x input, cache creation 1.25x; Fable's cache read is 0.025x). Keyed by a family substring of the transcript's model
+# string; the first match wins, so "fable-5-1" sits before "fable" (any other Fable row gets the 5.2 prices); edit here.
+PRICES_USD_PER_MTOK = {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25),
+                       "fable-5-1": (10, 50, 0.25, 12.5), "fable": (8, 40, 0.2, 10)}
 
 
 def row_cost(row):
@@ -11527,9 +11529,30 @@ def big_ticket(root: Path, job_id: str) -> bool:
     return any(i.get("job") == job_id and (i.get("points") or 0) >= BIG_POINTS for i in items)
 
 
+SPEC_FULLY_SPECIFIED_BELOW = 0.5  # jev-gate.py spec-model score under this = "fully specified" (also its sonnet cut)
+
+
+def _spec_model_score(root: Path, job_id: str) -> float:
+    """The score of the last spec-model line in jobs/<id>/jev.log, else 1.0 (no log or no readable score: not fully specified)."""
+    try:
+        lines = (Path(root) / "jobs" / job_id / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 1.0
+    for line in reversed(lines):
+        f = line.split("\t")
+        if len(f) > 3 and f[1] == "spec-model":
+            try:
+                score = json.loads(f[3]).get("score")
+            except (ValueError, AttributeError):
+                return 1.0
+            return float(score) if is_num(score) else 1.0
+    return 1.0
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner or spec-writer spawn. Only a job_complex job on the board is
-    eligible, and its spec-writer only when the board lane is missing, empty or standard. An eligible call gets Fable
+    eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
+    not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
     if role not in ("planner", "spec-writer"):
@@ -11541,6 +11564,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         return "none"
     if not job_complex(root, job_id) or role == "spec-writer" and lane not in (None, "", "standard"):
         return "none"
+    if role == "spec-writer" and _spec_model_score(root, job_id) < SPEC_FULLY_SPECIFIED_BELOW:
+        return "none"  # the feature text already names the files and the fix: the Jev sonnet/opus pick writes the spec
     now = time.time()
     usage = read_usage()
     if isinstance(usage, dict) and is_num(usage.get("written_at")):

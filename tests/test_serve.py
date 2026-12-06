@@ -2185,6 +2185,30 @@ class ServeTest(unittest.TestCase):
         self.assertIsNone(self.serve.option_command("lilguy 012 x"))
         self.assertIsNone(self.serve.option_command("lilguy"))
 
+    def window_env(self, job_id):
+        """terminal_env() with the SCRUM_JOB_WINDOW word open_job_window inserts after `env`."""
+        env = self.serve.terminal_env()
+        return (env[0], f"SCRUM_JOB_WINDOW={job_id}", *env[1:])
+
+    def test_answer_raises_only_on_manual(self):
+        for body, mode in (({"key": "a"}, "keep"), ({"key": "a", "manual": False}, "keep"), ({"key": "a", "manual": "yes"}, "keep"),
+                           ({"key": "a", "manual": True}, "raise")):
+            job_id = self.asked("lilguy 77", "abort 77 --cascade")
+            tries = []
+            with mock.patch.object(self.serve, "run_terminal",
+                                   side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Ghostty window."})):
+                code, out, m = self.answer(job_id, body, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(tries[0][0][0][4], mode, body)
+
+    def test_terminal_batch_pick_uses_keep(self):
+        job_id = self.asked("lilguy 77", "abort 77")
+        job = {"id": job_id, "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": "lilguy 77"}]}
+        with mock.patch.object(self.serve, "run_terminal", return_value=(200, {})) as term, \
+                mock.patch.object(self.serve, "running", return_value=False):
+            self.serve.answer_job(self.root.parent, self.root, job, [job], "a")
+        self.assertEqual(term.call_args[0][0][0][0][4], "keep")
+
     def test_answer_dispatch_lilguy_opens_terminal(self):
         job_id = self.asked("lilguy 77", "abort 77 --cascade")
         tries = []
@@ -2194,8 +2218,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual((code, out), (200, {"message": "Opened in a Ghostty window."}))
         m["answer"].assert_called_once_with(self.root.resolve(), job_id, "a")
         script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
-        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise", "",
-                                    *self.serve.terminal_env(), self.serve.CLAUDE, f"/trevskills-scrum lilguy {job_id}"],
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "keep", "",
+                                    *self.window_env(job_id), self.serve.CLAUDE, f"/trevskills-scrum lilguy {job_id}"],
                                    "Opened in a Ghostty window.")]])
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
@@ -2233,8 +2257,8 @@ class ServeTest(unittest.TestCase):
             code, out, m = self.answer(job_id, {"key": "a"})
         self.assertEqual((code, out), (200, {"message": "Opened in a Ghostty window."}))
         script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
-        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "raise", "",
-                                    *self.serve.terminal_env(), self.serve.CLAUDE,
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "keep", "",
+                                    *self.window_env(job_id), self.serve.CLAUDE,
                                     "/trevskills-datafix fix the tee framing on dev, then prod"], "Opened in a Ghostty window.")]])
         self.assert_nothing_ran(m)
         self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
@@ -2262,16 +2286,21 @@ class ServeTest(unittest.TestCase):
         for phrase in ("set wanted to item 4 of argv", 'return "focused " & wanted', 'return "opened " & (id of t as text)',
                        'set initial input of cfg to cmd & " && exit" & linefeed', "set initial working directory of cfg to item 1 of argv"):
             self.assertIn(phrase, text, phrase)
-        # a live terminal returns before any new window, and nothing types into a terminal that already runs
+        # a live terminal returns before any free pane or new window; only a reused free pane gets typed into
+        self.assertLess(text.index('return "focused "'), text.index('serveCmd & " --free-panes"'))
         self.assertLess(text.index('return "focused "'), text.index("set w to new window"))
-        self.assertNotIn("input text", text)
+        self.assertEqual(text.count("input text"), 1)
+        self.assertLess(text.index('serveCmd & " --free-panes"'), text.index("input text"))
+        self.assertLess(text.index("input text"), text.index("set w to new window"))
 
     def test_ghostty_window_argv(self):
         bad = "it's $(rm -rf ~); `x` -n"
         self.assertEqual(self.serve.osa_new_window("/d", "env", "A=1", bad),
                          ["osascript", "-e", self.serve.NEW_WINDOW_SCRIPT, "/d", "env", "A=1", bad])
         self.serve.remember_terminal("/d", "7", "T-9")
-        self.assertEqual(self.serve.osa_job_window("/d", "7", "env", bad, raise_window=True),
+        with mock.patch.object(self.serve, "job_window_live", return_value=True):
+            argv = self.serve.osa_job_window("/d", "7", "env", bad, raise_window=True)
+        self.assertEqual(argv,
                          ["osascript", str(Path(self.serve.__file__).with_name("job-window.applescript")), "/d", "7", "raise", "T-9", "env", bad])
         self.assertEqual(self.serve.osa_job_window("/d", "8", "x")[5:], ["", "x"])  # no stored id
         skill = Path(self.serve.__file__).parent
@@ -2305,14 +2334,16 @@ class ServeTest(unittest.TestCase):
             scrum = Path(d) / "proj" / "scrum"
             scrum.mkdir(parents=True)
             self.assertTrue(self.serve.remember_terminal_cli(scrum, "9-batch", "T-77"))
-            argv = self.serve.osa_job_window(scrum.resolve().parent, "9-batch", "claude")
+            with mock.patch.object(self.serve, "job_window_live", return_value=True):
+                argv = self.serve.osa_job_window(scrum.resolve().parent, "9-batch", "claude")
             self.assertEqual(argv[5], "T-77")  # argv item 4 of the script
 
     def test_job_window_reuses_live_terminal(self):
         self.serve.remember_terminal("/r", "5-x", "T-live")
         calls = []
-        with mock.patch.object(self.serve, "run_terminal",
-                               side_effect=lambda t: calls.append(t[0][0]) or (200, {"message": "Opened in a Ghostty window.", "out": "focused T-live"})):
+        with mock.patch.object(self.serve, "job_window_live", return_value=True), \
+                mock.patch.object(self.serve, "run_terminal",
+                                  side_effect=lambda t: calls.append(t[0][0]) or (200, {"message": "Opened in a Ghostty window.", "out": "focused T-live"})):
             out = self.serve.open_job_window("/r", "5-x", "claude", "go", raise_window=True)
         self.assertEqual(out, (200, {"message": "Opened in a Ghostty window."}))
         self.assertEqual(calls[0][4:], ["raise", "T-live", "claude", "go"])
@@ -2322,8 +2353,9 @@ class ServeTest(unittest.TestCase):
         self.serve.remember_terminal("/r", "6-x", "T-old")
         calls = []
         outs = iter(["opened T-new", "opened T-other"])
-        with mock.patch.object(self.serve, "run_terminal",
-                               side_effect=lambda t: calls.append(t[0][0]) or (200, {"message": "m", "out": next(outs)})):
+        with mock.patch.object(self.serve, "job_window_live", return_value=True), \
+                mock.patch.object(self.serve, "run_terminal",
+                                  side_effect=lambda t: calls.append(t[0][0]) or (200, {"message": "m", "out": next(outs)})):
             self.assertEqual(self.serve.open_job_window("/r", "6-x", "claude"), (200, {"message": "m"}))
             self.assertEqual(self.serve.open_job_window("/r", "9-y", "claude"), (200, {"message": "m"}))  # none stored
         self.assertEqual([c[4:6] for c in calls], [["keep", "T-old"], ["keep", ""]])
@@ -2332,6 +2364,79 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(self.serve.open_job_window("/r", "6-x", "claude"), (500, {"error": "couldn't open the terminal"}))
         self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text())["/r::6-x"], "T-new")
 
+    def test_job_window_script_reuses_free_pane_first(self):
+        text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
+        for phrase in ("--take-free-pane", 'send key "c" modifiers "control" to pane', 'return "reused "', "not doRaise",
+                       "is not prevId", "ps -t", 'set tail to "; cd -- " & quoted form of paneCwd & " && claude"'):
+            self.assertIn(phrase, text, phrase)
+        self.assertEqual(text.count('send key "c"'), 2)
+        self.assertLess(text.index("ps -t"), text.index("input text"))  # waits for claude to exit before typing
+        self.assertNotIn('" && exit" & linefeed to pane', text)
+
+    def test_job_window_live_gates_stored_id(self):
+        self.serve.remember_terminal("/r", "5-x", "T-1")
+        ps = "\n".join(["/bin/zsh -l SCRUM_JOB_WINDOW=5-x", "claude --chrome TERM=x SCRUM_JOB_WINDOW=5-xy",
+                        "claude -p go A=1 SCRUM_JOB_WINDOW=6-x"])
+        done = mock.Mock(returncode=0, stdout=ps)
+        with mock.patch.object(self.serve.subprocess, "run", return_value=done):
+            self.assertFalse(self.serve.job_window_live("5-x"))  # a shell, a longer id and another job never count
+            self.assertEqual(self.serve.osa_job_window("/r", "5-x", "claude")[5], "")
+            self.assertTrue(self.serve.job_window_live("6-x"))
+        done.stdout = ps + "\nclaude --model x CLAUDE_NOTIFIER_DISABLE=1 SCRUM_JOB_WINDOW=5-x COLORTERM="
+        with mock.patch.object(self.serve.subprocess, "run", return_value=done):
+            self.assertTrue(self.serve.job_window_live("5-x"))
+            self.assertEqual(self.serve.osa_job_window("/r", "5-x", "claude")[5], "T-1")
+        with mock.patch.object(self.serve.subprocess, "run", side_effect=OSError("no ps")):
+            self.assertFalse(self.serve.job_window_live("5-x"))
+
+    def test_open_job_window_stores_reused_id(self):
+        calls = []
+        with mock.patch.object(self.serve, "job_window_live", return_value=False), \
+                mock.patch.object(self.serve, "run_terminal",
+                                  side_effect=lambda t: calls.append(t[0][0]) or (200, {"message": "m", "out": "reused T-pane"})):
+            out = self.serve.open_job_window("/r", "8-y", "env", "A=1", "claude", "go")
+        self.assertEqual(out, (200, {"message": "m"}))
+        self.assertEqual(calls[0][6:], ["env", "SCRUM_JOB_WINDOW=8-y", "A=1", "claude", "go"])
+        self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {"/r::8-y": "T-pane"})
+
+    def pane_marker(self, name, tty, lines, at, cwd="/work"):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        tr = d / f"{name}.jsonl"
+        if lines is not None:
+            tr.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+        (self.panes / f"{name}.json").write_text(json.dumps({"tty": tty, "transcript": str(tr), "cwd": cwd, "at": at}))
+
+    CLEARED = [{"type": "user", "isMeta": True, "message": {"content": "<local-command-caveat>x</local-command-caveat>"}},
+               {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+               {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}]
+
+    def test_free_panes_filters_and_orders(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        typed = [*self.CLEARED, {"type": "user", "message": {"content": "fix the thing"}}]
+        self.pane_marker("late", "ttys002", self.CLEARED, 200)
+        self.pane_marker("early", "ttys001", self.CLEARED, 100)
+        self.pane_marker("typed", "ttys003", typed, 50)
+        self.pane_marker("gone", "ttys004", self.CLEARED, 60)  # claude no longer runs there
+        self.pane_marker("notr", "ttys005", None, 70)  # transcript missing
+        alive = {"ttys001", "ttys002", "ttys003", "ttys005"}
+        run = lambda cmd, **kw: mock.Mock(returncode=0, stdout="claude --x\n" if cmd[2] in alive else "-zsh\n")
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve.subprocess, "run", side_effect=run):
+            self.assertEqual(self.serve.free_panes(), ["ttys001", "ttys002"])
+            self.assertEqual(sorted(f.stem for f in self.panes.glob("*.json")), ["early", "late"])
+
+    def test_take_free_pane_deletes(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        self.pane_marker("a", "ttys001", self.CLEARED, 1, cwd="/work/a")
+        self.pane_marker("b", "ttys002", self.CLEARED, 2)
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes):
+            self.assertEqual(self.serve.take_free_pane("ttys001"), "/work/a")
+            self.assertIsNone(self.serve.take_free_pane("ttys001"))  # second take is a no-op
+        self.assertEqual([f.stem for f in self.panes.glob("*.json")], ["b"])
+
     def test_answer_lilguy_terminal_failure_keeps_question(self):
         job_id = self.asked("lilguy 77", "abort 77 --cascade")
         with mock.patch.object(self.serve, "run_terminal", return_value=(500, {"error": "couldn't open the terminal"})), \
@@ -2339,6 +2444,7 @@ class ServeTest(unittest.TestCase):
             code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
         self.assertEqual((code, out), (500, {"error": "couldn't open the terminal"}))
         spawn.assert_not_called()
+        self.assertFalse(self.serve.terminal_ids_path().exists())  # a failed open stores no id
         job = self.stage_of(job_id)
         self.assertEqual((job["stage"], job["question"], [o["command"] for o in job["options"]]),
                          ("needs-human", "Which way?", ["lilguy 77", "abort 77 --cascade"]))
@@ -14000,6 +14106,16 @@ class MemAlertTest(HogAlertTest):
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
                          [("node", [41, 42], ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"])])
+
+    def test_claude_chats_logs_pids_and_full_commands(self):
+        self.holders = [{"name": "claude chats", "gb": 4.0, "pids": [77, 78],
+                         "cmds": ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"]},
+                        {"name": "other", "gb": 3.5, "top": "node 3.5 GB", "pids": [9], "cmds": ["node"]}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "claude chats holds 4.0 GB while 1-a wait for memory. Quit it.")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
 
     def test_named_app_holder_logs_no_pids(self):
         self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]

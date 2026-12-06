@@ -7043,7 +7043,7 @@ TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?
 MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
 MEMORY_HOLDERS_LOCK = threading.Lock()
 MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
-MEMORY_HOLDER_PIDS = 10  # memory_holders: the other group's "pids" keeps this many of its top program's largest processes
+MEMORY_HOLDER_PIDS = 10  # memory_holders: "pids" keeps this many of the other group's top program's (or claude chats') largest processes
 DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
 
 
@@ -7079,8 +7079,10 @@ def memory_holders() -> list[dict]:
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
-    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). top missing, failing,
-    timing out or printing no row gives []."""
+    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
+    claude chats group has "pids" and "cmds" too (its own largest MEMORY_HOLDER_PIDS, largest first; job 2006), so a
+    mem-hog line tells a dashboard-opened job window from Trevor's own chat. top missing, failing, timing out or
+    printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -7106,7 +7108,7 @@ def memory_holders() -> list[dict]:
 
     groups: dict[str, float] = {}
     others: dict[str, float] = {}
-    other_rows: dict[str, list[tuple[float, int, str]]] = {}
+    named_rows: dict[tuple[str, str], list[tuple[float, int, str]]] = {}  # (group, other's program or "") -> (GB, pid, cmd)
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
         name = ("Chrome" if "Google Chrome" in cmd
@@ -7115,19 +7117,22 @@ def memory_holders() -> list[dict]:
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
                 else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
-        if name == "other":
-            prog = hog_name(cmd) or "?"
-            others[prog] = others.get(prog, 0.0) + top_gb(m)
-            other_rows.setdefault(prog, []).append((top_gb(m), int(m.group(1)), cmd))
+        if name in ("other", "claude chats"):
+            prog = (hog_name(cmd) or "?") if name == "other" else ""
+            if name == "other":
+                others[prog] = others.get(prog, 0.0) + top_gb(m)
+            named_rows.setdefault((name, prog), []).append((top_gb(m), int(m.group(1)), cmd))
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
-    if others:
-        prog, gb = max(others.items(), key=lambda g: g[1])
-        for h in out:
-            if h["name"] == "other":
-                h["top"] = f"{prog} {gb:.1f} GB"
-                big = sorted(other_rows[prog], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
-                h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
+    for h in out:
+        key = ("claude chats", "") if h["name"] == "claude chats" else None
+        if h["name"] == "other" and others:
+            prog, gb = max(others.items(), key=lambda g: g[1])
+            h["top"] = f"{prog} {gb:.1f} GB"
+            key = ("other", prog)
+        if key in named_rows:
+            big = sorted(named_rows[key], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
+            h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
     return out
 
 
@@ -9805,7 +9810,8 @@ def mem_alert(today: str | None = None) -> str | None:
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
-    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987); never
+    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
+    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
@@ -9815,6 +9821,7 @@ def mem_alert(today: str | None = None) -> str | None:
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
+        if (h["name"] == "other" and found) or name == "claude chats":
             pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
         holders.append((gb, name, pids, cmds))
     if not holders:
@@ -10311,18 +10318,110 @@ def remember_terminal_cli(scrum_dir, job_id, terminal):
     return True
 
 
+def free_panes_dir():
+    return Path.home() / ".claude" / "state" / "free-panes"
+
+
+def tty_runs_claude(tty):
+    """True when a `claude` process still runs on this tty (`ps -t <tty> -o command=`); False when ps fails."""
+    try:
+        out = subprocess.run(["ps", "-t", tty, "-o", "command="], capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return out.returncode == 0 and "claude" in out.stdout
+
+
+def transcript_untouched(path):
+    """True when the transcript holds no prompt Trevor typed: every `user` line is a meta line (the
+    <local-command-caveat>), a /clear command line, or a tool result. Missing or unreadable is False."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, ValueError):
+        return False
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "user":
+            continue
+        if row.get("isMeta") is True:
+            continue
+        content = (row.get("message") or {}).get("content")
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+        if isinstance(content, str) and content.startswith(("<command-name>/clear", "<local-command-stdout>")):
+            continue
+        return False
+    return True
+
+
+def free_panes(now=None):
+    """tty names of the cleared chat panes auto-clear.py marked in ~/.claude/state/free-panes/*.json, oldest `at` first.
+    A marker is valid while a `claude` still runs on its tty and its transcript holds no typed prompt; any other
+    marker (unreadable, no tty, missing transcript) is deleted."""
+    found = []
+    for f in sorted(free_panes_dir().glob("*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            data = None
+        tty = data.get("tty") if isinstance(data, dict) else None
+        tty = tty[len("/dev/"):] if isinstance(tty, str) and tty.startswith("/dev/") else tty
+        if isinstance(tty, str) and re.fullmatch(r"[A-Za-z0-9]+", tty) and tty_runs_claude(tty) \
+                and isinstance(data.get("transcript"), str) and transcript_untouched(data["transcript"]):
+            at = data.get("at")
+            found.append((at if isinstance(at, (int, float)) else 0, tty))
+        else:
+            f.unlink(missing_ok=True)
+    return [t for _, t in sorted(found)]
+
+
+def take_free_pane(tty):
+    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None."""
+    for f in sorted(free_panes_dir().glob("*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and str(data.get("tty", "")).removeprefix("/dev/") == tty:
+            f.unlink(missing_ok=True)
+            return data["cwd"] if isinstance(data.get("cwd"), str) else ""
+    return None
+
+
+def job_window_live(job_id):
+    """True while a `claude` process whose environment holds SCRUM_JOB_WINDOW=<job_id> runs (ps -E shows the environment).
+    open_job_window puts that word in the command; a finished, failed or reused pane no longer carries it."""
+    try:
+        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "command="], capture_output=True, text=True, timeout=10,
+                             stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    pat = re.compile(rf"(?:^|\s)SCRUM_JOB_WINDOW={re.escape(job_id)}(?:\s|$)")
+    return any("claude" in line and pat.search(line) for line in out.stdout.splitlines())
+
+
 def osa_job_window(cwd, job_id, *words, raise_window=False):
-    """Focus job_id's Ghostty terminal while it still runs (raised and activated only when raise_window), else run the
-    words in a new window (job-window.applescript). The stored terminal id ("" for none) goes in as argv item 4."""
+    """Focus job_id's Ghostty terminal while its claude still runs (raised and activated only when raise_window), else
+    reuse a free chat pane or open a new window (job-window.applescript). The stored terminal id goes in as argv item 4,
+    "" when job_window_live says the job no longer runs there."""
+    stored = terminal_ids().get(f"{cwd}::{job_id}", "")
     return ["osascript", str(JOB_WINDOW), str(cwd), job_id, "raise" if raise_window else "keep",
-            terminal_ids().get(f"{cwd}::{job_id}", ""), *words]
+            stored if stored and job_window_live(job_id) else "", *words]
 
 
 def open_job_window(cwd, job_id, *words, raise_window=False):
-    """run_terminal on osa_job_window; the terminal id the script prints ("focused <id>" or "opened <id>") is stored
-    under the job, so the next open finds that window. The script's output never reaches the client."""
+    """run_terminal on osa_job_window; the terminal id the script prints ("focused", "reused" or "opened" <id>) is stored
+    under the job, so the next open finds that window. The script's output never reaches the client. The command's
+    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for."""
+    if words and words[0] == "env":
+        words = (words[0], f"SCRUM_JOB_WINDOW={job_id}", *words[1:])
     out = run_terminal([(osa_job_window(cwd, job_id, *words, raise_window=raise_window), "Opened in a Ghostty window.")])
-    if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|opened) (\S+)", out[1].pop("out", ""))):
+    if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|reused|opened) (\S+)", out[1].pop("out", ""))):
         remember_terminal(cwd, job_id, m.group(1))
     return out
 
@@ -12199,7 +12298,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == "view":
             return view_job(root, job)
         if action == "answer":
-            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=True)
+            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True)
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):
@@ -12315,12 +12414,22 @@ def main():
                    help="re-check a queued skill proposal before creating it, print JSON, exit 1 when it no longer holds")
     p.add_argument("--remember-terminal", nargs=2, metavar=("ID", "TERMINAL"),
                    help="store the Ghostty terminal id job-window.applescript printed for job ID and exit (exit 1 when TERMINAL is not one word)")
+    p.add_argument("--free-panes", action="store_true", help="print the tty of each free (cleared) chat pane, oldest first, and exit")
+    p.add_argument("--take-free-pane", metavar="TTY", help="delete that pane's free marker, print its cwd and exit")
     p.add_argument("--tailnet-host", default="", help="also accept this tailnet hostname in Host/Origin (else SCRUM_TAILNET_HOST, else detected)")
     p.add_argument("--dir", type=Path, default=Path("scrum"),
                    help="the project's scrum/ folder, for --estimate, --digest-auto, --digest-skill-check and --remember-terminal")
     a = p.parse_args()
     if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None or a.data_run is not None:
         board.require_scrum_dir(a.dir)
+    if a.free_panes:
+        for tty in free_panes():
+            print(tty)
+        sys.exit(0)
+    if a.take_free_pane is not None:
+        cwd = take_free_pane(a.take_free_pane)
+        print(cwd or "")
+        sys.exit(0 if cwd is not None else 1)
     if a.remember_terminal is not None:
         board.require_scrum_dir(a.dir)
         sys.exit(0 if remember_terminal_cli(a.dir, *a.remember_terminal) else 1)
