@@ -41,6 +41,11 @@ def write_lines(path, lines):
 
 
 class CostByJobTest(unittest.TestCase):
+    def setUp(self):
+        prices = mock.patch.dict(board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
+
     @staticmethod
     def row(project, job, model="claude-opus-4-5", **counts):
         return {"ts": 1, "model": model, "project": project, "job": job, "agent": "main", "skill": None,
@@ -133,6 +138,9 @@ class AgentPinTest(unittest.TestCase):
 
 class WriteTokensTest(unittest.TestCase):
     def setUp(self):
+        prices = mock.patch.dict(board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         base = Path(self.tmp.name).resolve()

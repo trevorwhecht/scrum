@@ -334,6 +334,12 @@ class ApiRouteTest(Base):
 
 
 class SpendTest(Base):
+    def setUp(self):
+        super().setUp()
+        prices = mock.patch.dict(board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
+
     def credit(self, obj):
         path = self.base / "api-credit.json"
         path.write_text(obj if isinstance(obj, str) else json.dumps(obj))
