@@ -5996,13 +5996,16 @@ def no_git(root) -> bool:
 
 
 KNOWLEDGE_ITEM_RE = re.compile(r"Kind: knowledge(?:[.\s]|$)")
+GO_ITEM_RE = re.compile(r"(?:^|\s)Go: Trevor\b")  # he already said go in chat; the item only waited out cool down
 
 
 def auto_claim_ok(root, text: str) -> bool:
     """True when an automatic claim (cmd_next with no index, cmd_runall_start, serve.claimable_count) may take the backlog
     item `text` (job 1750): always in a project with git; in a `- Git: none` project only an item whose text starts with
-    `Kind: knowledge` (then `.`, a space or the end), since edit work there starts only when Trevor says go."""
-    return not no_git(root) or bool(KNOWLEDGE_ITEM_RE.match((text or "").lstrip()))
+    `Kind: knowledge` (then `.`, a space or the end), since edit work there starts only when Trevor says go, or one
+    carrying `Go: Trevor` (he said go in chat while cool down held it, Trevor 2026-12-05: "VERY uncomplete")."""
+    text = text or ""
+    return not no_git(root) or bool(KNOWLEDGE_ITEM_RE.match(text.lstrip()) or GO_ITEM_RE.search(text))
 
 
 def edit_kind(text: str) -> str | None:
