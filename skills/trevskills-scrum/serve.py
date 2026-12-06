@@ -6952,7 +6952,7 @@ TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?
 MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
 MEMORY_HOLDERS_LOCK = threading.Lock()
 MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
-MEMORY_HOLDER_PIDS = 10  # memory_holders: the other group's "pids" keeps this many of its top program's largest processes
+MEMORY_HOLDER_PIDS = 10  # memory_holders: "pids" keeps this many of the other group's top program's (or claude chats') largest processes
 DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
 
 
@@ -6988,8 +6988,10 @@ def memory_holders() -> list[dict]:
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
-    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). top missing, failing,
-    timing out or printing no row gives []."""
+    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
+    claude chats group has "pids" and "cmds" too (its own largest MEMORY_HOLDER_PIDS, largest first; job 2006), so a
+    mem-hog line tells a dashboard-opened job window from Trevor's own chat. top missing, failing, timing out or
+    printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -7015,7 +7017,7 @@ def memory_holders() -> list[dict]:
 
     groups: dict[str, float] = {}
     others: dict[str, float] = {}
-    other_rows: dict[str, list[tuple[float, int, str]]] = {}
+    named_rows: dict[tuple[str, str], list[tuple[float, int, str]]] = {}  # (group, other's program or "") -> (GB, pid, cmd)
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
         name = ("Chrome" if "Google Chrome" in cmd
@@ -7024,19 +7026,22 @@ def memory_holders() -> list[dict]:
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
                 else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
-        if name == "other":
-            prog = hog_name(cmd) or "?"
-            others[prog] = others.get(prog, 0.0) + top_gb(m)
-            other_rows.setdefault(prog, []).append((top_gb(m), int(m.group(1)), cmd))
+        if name in ("other", "claude chats"):
+            prog = (hog_name(cmd) or "?") if name == "other" else ""
+            if name == "other":
+                others[prog] = others.get(prog, 0.0) + top_gb(m)
+            named_rows.setdefault((name, prog), []).append((top_gb(m), int(m.group(1)), cmd))
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
-    if others:
-        prog, gb = max(others.items(), key=lambda g: g[1])
-        for h in out:
-            if h["name"] == "other":
-                h["top"] = f"{prog} {gb:.1f} GB"
-                big = sorted(other_rows[prog], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
-                h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
+    for h in out:
+        key = ("claude chats", "") if h["name"] == "claude chats" else None
+        if h["name"] == "other" and others:
+            prog, gb = max(others.items(), key=lambda g: g[1])
+            h["top"] = f"{prog} {gb:.1f} GB"
+            key = ("other", prog)
+        if key in named_rows:
+            big = sorted(named_rows[key], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
+            h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
     return out
 
 
@@ -9714,7 +9719,8 @@ def mem_alert(today: str | None = None) -> str | None:
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
-    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987); never
+    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
+    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
@@ -9724,6 +9730,7 @@ def mem_alert(today: str | None = None) -> str | None:
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
+        if (h["name"] == "other" and found) or name == "claude chats":
             pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
         holders.append((gb, name, pids, cmds))
     if not holders:
