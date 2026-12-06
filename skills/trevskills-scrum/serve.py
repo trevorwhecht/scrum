@@ -7831,15 +7831,6 @@ def live_check_run(repo: Path, argv: list, since: int) -> tuple[int, str]:
         return LIVE_CHECK_TIMED_OUT, (out or "") + f"\ntimed out after {LIVE_CHECK_TIMEOUT_S} s\n"
 
 
-def live_checks_read(root: Path, job_id: str) -> list | None:
-    """jobs/<id>/live-checks.json as a list, or None when it is missing or unreadable."""
-    try:
-        data = json.loads((root / "jobs" / job_id / "live-checks.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, list) else None
-
-
 def live_unfiled(entry: dict) -> bool:
     """A failed live-checks.json entry that live_check_fail has not yet filed or texted."""
     return entry.get("state") == "failed" and not entry.get("filed") and not entry.get("texted")
@@ -7847,19 +7838,17 @@ def live_unfiled(entry: dict) -> bool:
 
 def live_check_update(root: Path, job_id: str, index: int, command: str, change) -> dict | None:
     """Under board.locked_board(root): re-read live-checks.json, apply change(entry) to entry `index` only when it
-    still holds command, write the file (tmp + os.replace) and set the job's `liveCheck` (board.live_state), and its
+    still holds command, write the file (board._write_json) and set the job's `liveCheck` (board.live_state), and its
     `liveCheckUnfiled` while any failed entry is neither filed nor texted (live_unfiled). Returns the updated entry, or
     None when the file or entry is gone."""
     with board.locked_board(root) as b:
-        checks = live_checks_read(root, job_id)
+        checks = board._health_file(root / "jobs" / job_id / "live-checks.json", list)
         if not checks or index >= len(checks) or not isinstance(checks[index], dict) \
                 or checks[index].get("command") != command:
             return None
         change(checks[index])
         path = root / "jobs" / job_id / "live-checks.json"
-        tmp = path.with_name("live-checks.json.tmp")
-        tmp.write_text(json.dumps(checks, indent=1) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, checks, indent=1)
         job = next((j for j in b["jobs"] if j.get("id") == job_id), None)
         if job is not None:
             job["liveCheck"] = board.live_state(checks)
@@ -7933,7 +7922,7 @@ def live_check_tick(seen, now=None, run=None, send=None) -> str | None:
             if job.get("liveCheck") != "waiting" and not job.get("liveCheckUnfiled"):
                 continue
             job_id = str(job.get("id"))
-            for i, c in enumerate(live_checks_read(root, job_id) or []):
+            for i, c in enumerate(board._health_file(root / "jobs" / job_id / "live-checks.json", list)):
                 if isinstance(c, dict) and live_unfiled(c):
                     failed.append((project, root, job, i, c))  # an earlier tick's filing raised: try again
                     continue
@@ -8496,10 +8485,8 @@ def read_closed_chats():
 
 def write_closed_chats(rows):
     path = closed_chats_path()
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(json.dumps(rows))
-    os.replace(tmp, path)
+    board._write_json(path, rows, indent=None)
 
 
 def add_closed_chat(body) -> tuple[int, dict]:
@@ -10352,7 +10339,7 @@ def live_check_info(root: Path, job: dict) -> dict | None:
     time}, {"state": "failed", "item": "Live check failed: <id>"} or {"state": "refused", "reason": ...}; None when
     the file is missing or unreadable."""
     job_id = str(job.get("id"))
-    checks = [c for c in live_checks_read(root, job_id) or [] if isinstance(c, dict)]
+    checks = [c for c in board._health_file(root / "jobs" / job_id / "live-checks.json", list) if isinstance(c, dict)]
     if not checks:
         return None
     state = board.live_state(checks)
@@ -10563,9 +10550,7 @@ def remember_terminal(cwd, job_id, terminal):
         ids[key] = terminal
         path = terminal_ids_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(dict(list(ids.items())[-TERMINAL_IDS_MAX:])))
-        os.replace(tmp, path)
+        board._write_json(path, dict(list(ids.items())[-TERMINAL_IDS_MAX:]), indent=None)
 
 
 def remember_terminal_cli(scrum_dir, job_id, terminal):
