@@ -396,24 +396,24 @@ class ContractTest(unittest.TestCase):
         self.assertLess(template.index("## Dropped"), template.index("## Manual checks"))
 
     def test_nextjs_ui_rules_in_agents(self):
-        once = ("**Next.js UI rules.**", "trevskills-nextjs-ui/SKILL.md",
+        once = ("**Web UI rules.**", "trevskills-nextjs-ui/SKILL.md",
                 "lists `next` under `dependencies` or `devDependencies`", "never the whole skill")
         for name in ("scrum-spec-writer", "scrum-builder", "scrum-review-ui", "scrum-review-ux"):
             text = (ROOT / "agents" / f"{name}.md").read_text()
             for phrase in once:
                 self.assertEqual(text.count(phrase), 1, f"{name}: {phrase}")
-            para = next(l for l in text.splitlines() if "**Next.js UI rules.**" in l)
+            para = next(l for l in text.splitlines() if "**Web UI rules.**" in l)
             for phrase in once + ("grep -n '^#' $HOME/.claude/skills/trevskills-nextjs-ui/SKILL.md", "read the `## Index` of",
                                   "`references/*.md` file(s) its Index names", "`references/tables.md`",
                                   "has no `## Index`", "where a section disagrees with `ui-behaviour.md`, `ui-behaviour.md` wins",
-                                  "skip this step when the skill file or package.json is missing",
-                                  "does not list `next`", "no blocked status", "`dashboard.html`"):
+                                  "skip this step when the skill file is missing",
+                                  "`references/heroui.md`", "## Tailwind 4 + shadcn Compatibility", "no blocked status"):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
             if name == "scrum-spec-writer":
                 self.assertIn("never contradict", para)
             else:
                 self.assertIn("`UI surface: yes`", para)
-                self.assertIn("`WORKTREE/package.json`", para)
+                self.assertNotIn("WORKTREE/package.json", para)
             if name == "scrum-review-ui":
                 for phrase in ("(nextjs-ui: <heading>)", "(nextjs-ui: Alignment — left, always)",
                                "`[blocking]` with confidence ≥ 80", "`pre-existing:"):
@@ -1695,7 +1695,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(text.count(p2 + "\n"), 1)
         self.assertEqual(text.count(p3 + "\n"), 1)
         self.assertIn("add a route test for it.\n" + p2 + "\n   - In every route file your diff touches, a malformed JSON body", text)
-        self.assertIn("in a headless render of the touched component.\n" + p3 + "\n   - **Next.js UI rules.**", text)
+        self.assertIn("in a headless render of the touched component.\n" + p3 + "\n   - **Web UI rules.**", text)
         step2 = self.section(text, "2. Implement the spec.", "3. For each acceptance criterion:")
         self.assertIn(p2, step2)
         self.assertIn(p3, step2)
