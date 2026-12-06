@@ -1,6 +1,6 @@
 """Job 1650: shop_tick on a worker that drops mid-dispatch costs one failed ssh call, not one STEP_TIMEOUT per step.
 Unlike test_serve_shop.py, the real shop.py runs here; only subprocess.run (the ssh) is faked."""
-import subprocess, sys, unittest
+import subprocess, sys
 from pathlib import Path
 from unittest import mock
 

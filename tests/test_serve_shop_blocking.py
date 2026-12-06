@@ -1,6 +1,6 @@
 """Job 1794: a blocked shop call (ssh to a worker waiting out its timeout) must not hold watchdog_tick's thread, so the
 steps after shop_tick (idle_cleanup, stop_leftovers) still run on time."""
-import contextlib, io, os, threading, time, unittest
+import contextlib, io, threading, time, unittest
 from unittest import mock
 
 import test_serve_shop as base
