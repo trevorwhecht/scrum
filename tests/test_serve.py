@@ -2156,6 +2156,59 @@ class ServeTest(unittest.TestCase):
         run.assert_not_called()
         popen.assert_not_called()
 
+    def dead_blocker(self, job_id, blocker_stage="aborted"):
+        """A blocker with this stage (reason "Aborted by Trevor") that job_id depends on. Returns its id."""
+        dep = self.serve.board.cmd_new(self.root, "Blocker")
+        self.edit_job(dep, stage=blocker_stage, reason="Aborted by Trevor")
+        self.edit_job(job_id, depends_on=[dep])
+        return dep
+
+    def test_answer_rework_drops_aborted_blocker(self):
+        job_id = self.asked('rework 77 "go"')
+        self.dead_blocker(job_id)
+        code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it now", "command": 'rework 77 "go"'})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+
+    def test_answer_resume_queued_drops_aborted_blocker(self):
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                job_id = self.asked("resume 77")
+                self.dead_blocker(job_id)
+                refusal = self.serve.board.MACHINE_WAIT + " busy" if queued else None
+                with mock.patch.object(self.serve, "resume_refusal", return_value=refusal):
+                    code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Go", "command": "resume 77"})
+                self.assertEqual(code, 202, out)
+                self.assertEqual(out.get("queued", False), queued)
+                self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+                self.assertEqual("play_queued_manual" in self.stage_of(job_id), queued)
+
+    def test_answer_approve_drops_aborted_blocker(self):
+        job_id = self.asked("approve 77")
+        self.dead_blocker(job_id)
+        code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Ship", "command": "approve 77"})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+
+    def test_answer_abort_keeps_depends_on(self):
+        job_id = self.asked("abort 77 --requeue")
+        dep = self.dead_blocker(job_id)
+        b = self.serve.board
+        with mock.patch.object(b, "cmd_answer", create=True, return_value={"key": "a", "label": "Drop", "command": "abort 77 --requeue"}), \
+                mock.patch.object(self.serve, "stop"), mock.patch.object(b, "cmd_abort", return_value=[job_id]):
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [dep])
+
+    def test_answer_keeps_live_blocker(self):
+        for stage in ("waiting", "build"):
+            with self.subTest(stage=stage):
+                job_id = self.asked("approve 77")
+                dep = self.dead_blocker(job_id, stage)
+                code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Ship", "command": "approve 77"})
+                self.assertEqual(code, 202, out)
+                self.assertEqual(self.stage_of(job_id)["depends_on"], [dep])
+
     def test_option_command_followup(self):
         self.assertEqual(self.serve.option_command('followup 5 "fix it"'), ("followup", "fix it"))
         for bad in ("followup 5", 'followup 5 ""', 'followup 5 "  "', "followup 5 fix it", 'followup "fix it"'):
