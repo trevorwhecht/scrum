@@ -803,10 +803,21 @@ class RefreshUsageTest(AccountEnv):
         self.assertEqual(run.call_args.args[0][:2], ["claude", "-p"])
         self.assertEqual(run.call_args.kwargs["timeout"], 90)
 
+    def test_main_account_runs_without_config_dir(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.main)}):
+            run = self.fake(STREAM)
+            self.assertTrue(board.refresh_usage(board.accounts()[0], run=run))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", run.call_args.kwargs["env"])
+
+    def test_nonzero_exit_still_saves_the_stream(self):
+        run = self.fake(STREAM, 1)
+        self.assertTrue(board.refresh_usage(self.acc(), run=run))
+        self.assertEqual(json.loads(self.path().read_text())["rate_limits"]["seven_day"]["used_percentage"], 21.0)
+
     def test_failures_leave_file_alone(self):
         self.path().write_text("old")
         for run in (mock.Mock(side_effect=OSError("x")), mock.Mock(side_effect=subprocess.TimeoutExpired("claude", 90)),
-                    self.fake(STREAM, 1), self.fake('{"type":"result"}')):
+                    self.fake('{"type":"result"}', 1), self.fake('{"type":"result"}')):
             self.assertFalse(board.refresh_usage(self.acc(), run=run))
             self.assertEqual(self.path().read_text(), "old")
 
