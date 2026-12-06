@@ -10220,18 +10220,110 @@ def remember_terminal_cli(scrum_dir, job_id, terminal):
     return True
 
 
+def free_panes_dir():
+    return Path.home() / ".claude" / "state" / "free-panes"
+
+
+def tty_runs_claude(tty):
+    """True when a `claude` process still runs on this tty (`ps -t <tty> -o command=`); False when ps fails."""
+    try:
+        out = subprocess.run(["ps", "-t", tty, "-o", "command="], capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return out.returncode == 0 and "claude" in out.stdout
+
+
+def transcript_untouched(path):
+    """True when the transcript holds no prompt Trevor typed: every `user` line is a meta line (the
+    <local-command-caveat>), a /clear command line, or a tool result. Missing or unreadable is False."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, ValueError):
+        return False
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "user":
+            continue
+        if row.get("isMeta") is True:
+            continue
+        content = (row.get("message") or {}).get("content")
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+        if isinstance(content, str) and content.startswith(("<command-name>/clear", "<local-command-stdout>")):
+            continue
+        return False
+    return True
+
+
+def free_panes(now=None):
+    """tty names of the cleared chat panes auto-clear.py marked in ~/.claude/state/free-panes/*.json, oldest `at` first.
+    A marker is valid while a `claude` still runs on its tty and its transcript holds no typed prompt; any other
+    marker (unreadable, no tty, missing transcript) is deleted."""
+    found = []
+    for f in sorted(free_panes_dir().glob("*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            data = None
+        tty = data.get("tty") if isinstance(data, dict) else None
+        tty = tty[len("/dev/"):] if isinstance(tty, str) and tty.startswith("/dev/") else tty
+        if isinstance(tty, str) and re.fullmatch(r"[A-Za-z0-9]+", tty) and tty_runs_claude(tty) \
+                and isinstance(data.get("transcript"), str) and transcript_untouched(data["transcript"]):
+            at = data.get("at")
+            found.append((at if isinstance(at, (int, float)) else 0, tty))
+        else:
+            f.unlink(missing_ok=True)
+    return [t for _, t in sorted(found)]
+
+
+def take_free_pane(tty):
+    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None."""
+    for f in sorted(free_panes_dir().glob("*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and str(data.get("tty", "")).removeprefix("/dev/") == tty:
+            f.unlink(missing_ok=True)
+            return data["cwd"] if isinstance(data.get("cwd"), str) else ""
+    return None
+
+
+def job_window_live(job_id):
+    """True while a `claude` process whose environment holds SCRUM_JOB_WINDOW=<job_id> runs (ps -E shows the environment).
+    open_job_window puts that word in the command; a finished, failed or reused pane no longer carries it."""
+    try:
+        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "command="], capture_output=True, text=True, timeout=10,
+                             stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    pat = re.compile(rf"(?:^|\s)SCRUM_JOB_WINDOW={re.escape(job_id)}(?:\s|$)")
+    return any("claude" in line and pat.search(line) for line in out.stdout.splitlines())
+
+
 def osa_job_window(cwd, job_id, *words, raise_window=False):
-    """Focus job_id's Ghostty terminal while it still runs (raised and activated only when raise_window), else run the
-    words in a new window (job-window.applescript). The stored terminal id ("" for none) goes in as argv item 4."""
+    """Focus job_id's Ghostty terminal while its claude still runs (raised and activated only when raise_window), else
+    reuse a free chat pane or open a new window (job-window.applescript). The stored terminal id goes in as argv item 4,
+    "" when job_window_live says the job no longer runs there."""
+    stored = terminal_ids().get(f"{cwd}::{job_id}", "")
     return ["osascript", str(JOB_WINDOW), str(cwd), job_id, "raise" if raise_window else "keep",
-            terminal_ids().get(f"{cwd}::{job_id}", ""), *words]
+            stored if stored and job_window_live(job_id) else "", *words]
 
 
 def open_job_window(cwd, job_id, *words, raise_window=False):
-    """run_terminal on osa_job_window; the terminal id the script prints ("focused <id>" or "opened <id>") is stored
-    under the job, so the next open finds that window. The script's output never reaches the client."""
+    """run_terminal on osa_job_window; the terminal id the script prints ("focused", "reused" or "opened" <id>) is stored
+    under the job, so the next open finds that window. The script's output never reaches the client. The command's
+    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for."""
+    if words and words[0] == "env":
+        words = (words[0], f"SCRUM_JOB_WINDOW={job_id}", *words[1:])
     out = run_terminal([(osa_job_window(cwd, job_id, *words, raise_window=raise_window), "Opened in a Ghostty window.")])
-    if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|opened) (\S+)", out[1].pop("out", ""))):
+    if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|reused|opened) (\S+)", out[1].pop("out", ""))):
         remember_terminal(cwd, job_id, m.group(1))
     return out
 
@@ -12106,7 +12198,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == "view":
             return view_job(root, job)
         if action == "answer":
-            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=True)
+            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True)
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):
@@ -12222,12 +12314,22 @@ def main():
                    help="re-check a queued skill proposal before creating it, print JSON, exit 1 when it no longer holds")
     p.add_argument("--remember-terminal", nargs=2, metavar=("ID", "TERMINAL"),
                    help="store the Ghostty terminal id job-window.applescript printed for job ID and exit (exit 1 when TERMINAL is not one word)")
+    p.add_argument("--free-panes", action="store_true", help="print the tty of each free (cleared) chat pane, oldest first, and exit")
+    p.add_argument("--take-free-pane", metavar="TTY", help="delete that pane's free marker, print its cwd and exit")
     p.add_argument("--tailnet-host", default="", help="also accept this tailnet hostname in Host/Origin (else SCRUM_TAILNET_HOST, else detected)")
     p.add_argument("--dir", type=Path, default=Path("scrum"),
                    help="the project's scrum/ folder, for --estimate, --digest-auto, --digest-skill-check and --remember-terminal")
     a = p.parse_args()
     if a.digest_skill_check is not None or a.digest_auto is not None or a.estimate is not None or a.data_run is not None:
         board.require_scrum_dir(a.dir)
+    if a.free_panes:
+        for tty in free_panes():
+            print(tty)
+        sys.exit(0)
+    if a.take_free_pane is not None:
+        cwd = take_free_pane(a.take_free_pane)
+        print(cwd or "")
+        sys.exit(0 if cwd is not None else 1)
     if a.remember_terminal is not None:
         board.require_scrum_dir(a.dir)
         sys.exit(0 if remember_terminal_cli(a.dir, *a.remember_terminal) else 1)
