@@ -686,9 +686,64 @@ const compactNum = new Intl.NumberFormat("en", {notation: "compact", maximumFrac
 // A job's API-equivalent spend over the last 7 days (serve.py job_costs), or "" when it has none.
 const costLine = job => typeof job.costUsd === "number" ? `<span class="meta">$${job.costUsd.toFixed(2)} · ${compactNum.format(job.costTokens || 0)} tokens</span>` : "";
 
-// The Done column shows this many cards; Load more adds DONE_STEP. Kept outside the DOM so a poll re-render keeps it.
+// The Done column (job 2090): poll() reads only active jobs (board.json?active=1), so finished jobs come from api/done,
+// DONE_STEP a page, newest first, for the project and lane filter (the roadmap lane pages every lane and render()
+// filters). Pages stay across polls in done.jobs and merge into jobs, where an active copy wins; done.paged holds the
+// page rows, the only finished jobs the column shows (a page's kid rows only feed kid lines and the modal). A filter
+// change starts the pages over, and a page answered for an earlier start is dropped. Kept outside the DOM so a poll
+// re-render keeps it.
 const DONE_STEP = 10;
-let doneShown = DONE_STEP;
+let done = {q: null, jobs: {}, paged: new Set(), next: null, more: false, busy: false, loaded: false}, liveJobs = [], doneCounts = {};
+const doneQuery = () => (filter ? `&project=${enc(filter)}` : "") + (laneFilter && laneFilter !== "roadmap" ? `&lane=${enc(laneFilter)}` : "");
+const withDone = () => { const live = new Set(liveJobs.map(j => j.key)); return [...liveJobs, ...Object.values(done.jobs).filter(j => !live.has(j.key))]; };
+// The Done count before any card loads: each shown project's doneCount, or doneByLane under a lane filter. The roadmap
+// lane, and a project whose board came without a count, count the loaded Done cards instead.
+const doneCount = list => projects.filter(p => !filter || p === filter).reduce((n, p) => {
+  const c = doneCounts[p];
+  return n + (c && laneFilter !== "roadmap" ? (laneFilter ? c.doneByLane[laneFilter] || 0 : c.doneCount)
+    : list.filter(j => j.project === p && colOf(j) === "done" && done.paged.has(j.key)).length);
+}, 0);
+// One api/done request at a time: "reset" starts the pages over for the current filters, "more" adds the next page and
+// "head" re-reads the first page into the loaded ones (a job just finished). A failed request keeps what is loaded and
+// says SLOW; render() runs before the status, as it clears #status.
+async function loadDone(mode) {
+  if (mode === "reset") done = {q: doneQuery(), jobs: {}, paged: new Set(), next: null, more: false, busy: false, loaded: false};
+  else if (done.busy || !done.loaded) return;
+  const st = done, empty = !st.next && !st.paged.size, url = `api/done?limit=${DONE_STEP}${st.q}${mode === "more" && st.next ? `&before=${enc(st.next)}` : ""}`;
+  let failed = false;
+  st.busy = mode;
+  if (boardLoaded) render();
+  try {
+    const r = await timed(url, {cache: "no-store"});
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const page = await r.json();
+    if (st !== done) return;
+    for (const j of page.jobs || []) { st.jobs[j.key] = j; if (!j.kid) st.paged.add(j.key); }
+    if (mode !== "head" || empty) { st.next = page.next || null; st.more = !!page.more && !!page.next; }
+    st.loaded = true;
+  } catch { failed = true; }
+  finally {
+    if (st === done) {
+      st.busy = false;
+      jobs = withDone();
+      roadmapSteps = roadmapLookup(jobs);
+      if (boardLoaded) render();
+      if (failed) setStatus(SLOW);
+    }
+  }
+}
+// Starts the pages over when the filters changed since the last start, or when no page has loaded yet.
+const syncDone = () => { if (done.q !== doneQuery() || (!done.loaded && !done.busy)) loadDone("reset"); };
+const isFinal = j => ["done", "aborted"].includes(j.stage);
+// A finished job's routing.log can't change: it is fetched once, the first time its Done card renders or its modal
+// opens (routesFinal), never by the poll, which fetches only active jobs' logs.
+function loadFinalRoutes(list) {
+  const want = list.filter(j => j.routed && isFinal(j) && !routesFinal.has(j.key));
+  if (!want.length) return;
+  want.forEach(j => routesFinal.add(j.key));
+  Promise.all(want.map(j => getText(`p/${enc(j.project)}/jobs/${enc(j.id)}/routing.log`, routes[j.key]).then(t => { routes[j.key] = t; })))
+    .then(() => { if (boardLoaded) render(); });
+}
 // Newest first: the job whose board entry changed last leads its column.
 const newestFirst = (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
 
@@ -697,7 +752,7 @@ function render() {
   const rIn = s => rcards.filter(([c]) => c === s).map(([, html]) => html);
   // Extra columns (waiting, running) sit before done, which can be off the right edge: a card Trevor just approved must stay in view.
   const cols = [...STAGES.slice(0, -1), ...new Set([...list.map(colOf), ...rcards.map(([c]) => c)].filter(s => !STAGES.includes(s))), ...STAGES.slice(-1)];
-  const count = s => list.filter(j => colOf(j) === s).length + rIn(s).length;
+  const count = s => (s === "done" ? doneCount(list) : list.filter(j => colOf(j) === s).length) + rIn(s).length;
   // Empty stages stay visible but narrow, so the columns holding jobs get the room.
   $("board").style.gridTemplateColumns = cols.map(s => count(s) ? "minmax(230px,2fr)" : "minmax(min-content,.5fr)").join(" ");
   // On a phone only the picked column shows: the stored pick while it is still a column, else needs-human when it holds a
@@ -714,13 +769,17 @@ function render() {
   const moreFocused = !!document.activeElement?.matches?.("#board [data-more]");
   const kidsFocused = document.activeElement?.matches?.("#board [data-kids-more]") && document.activeElement.dataset.kidsMore;
   const rmFocused = document.activeElement?.matches?.("#board [data-roadmap]") && document.activeElement.dataset.roadmap;
+  const doneCards = list.filter(j => colOf(j) === "done" && done.paged.has(j.key)).sort(newestFirst);
   $("board").innerHTML = cols.map(stage => {
-    const all = list.filter(j => colOf(j) === stage).sort(newestFirst);
-    const inCol = stage === "done" ? all.slice(0, doneShown) : all;
-    const more = inCol.length < all.length ? `<button class="btn tall more" type="button" data-more>Load more</button>` : "";
+    const inCol = stage === "done" ? doneCards : list.filter(j => colOf(j) === stage).sort(newestFirst);
+    const more = stage === "done" && done.more
+      ? `<button class="btn tall more" type="button" data-more${done.busy === "more" ? ' disabled aria-busy="true"' : ""}>Load more</button>` : "";
+    // Done's first page is still on its way while the count says it holds jobs.
+    const wait = stage === "done" && !inCol.length && !done.loaded && count(stage) > rIn(stage).length ? '<p class="empty">Loading…</p>' : "";
     return `<section class="col${stage === "needs-human" ? " human" : ""}${stage === pick ? " pick" : ""}" data-col="${esc(stage)}"><h2><span>${esc(stage)}</span> <span>· ${count(stage)}</span></h2>
-      ${rIn(stage).join("") + inCol.map(j => card(j) + kidsMore(j)).join("") + more || '<p class="empty">—</p>'}</section>`;
+      ${rIn(stage).join("") + inCol.map(j => card(j) + kidsMore(j)).join("") + more + wait || '<p class="empty">—</p>'}</section>`;
   }).join("");
+  loadFinalRoutes(doneCards);
   // preventScroll: the 2 s poll would otherwise scroll a scrolled page back to the focused control
   if (moreFocused) $("board").querySelector("[data-more]")?.focus({preventScroll: true});
   if (kidsFocused) [...$("board").querySelectorAll("[data-kids-more]")].find(b => b.dataset.kidsMore === kidsFocused)?.focus({preventScroll: true});
@@ -1133,7 +1192,7 @@ async function poll() {
     projectColour = Object.fromEntries(list.map(p => [p.name, p.colour ?? null]));
     if (filter && !projects.includes(filter)) filter = "";
     const [boards, items, checks, runList, roadmapList] = await Promise.all([
-      Promise.all(ps.map(p => getJson(`p/${enc(p)}/board.json`, NO_BOARD, {jobs: []}))),
+      Promise.all(ps.map(p => getJson(`p/${enc(p)}/board.json?active=1`, NO_BOARD, {jobs: []}))),
       Promise.all(ps.map(p => getJson(`api/p/${enc(p)}/backlog`, null, []))),
       Promise.all(ps.map(p => getJson(`api/p/${enc(p)}/manual-checks`, []))),
       getJson("api/runs", []),
@@ -1144,15 +1203,15 @@ async function poll() {
     renderClaimHold(boards, ps);
     roadmaps = Object.fromEntries(ps.map((p, i) => [p, roadmapList[i]]));
     const all = boards.flatMap((b, i) => (b.jobs || []).map(j => ({...j, project: ps[i], key: `${ps[i]}/${j.id}`})));
-    roadmapSteps = roadmapLookup(all);
+    doneCounts = Object.fromEntries(ps.map((p, i) => [p, typeof boards[i].doneCount === "number"
+      ? {doneCount: boards[i].doneCount, doneByLane: boards[i].doneByLane || {}} : null]));
+    roadmapSteps = roadmapLookup([...all, ...Object.values(done.jobs)]);
     runs = runsByKey(runList);
-    // A done or aborted job's routing.log can't change, so it is fetched once; active ones refetch every poll, sending
-    // the last ETag so an unchanged log comes back as a bodyless 304 and keeps its text.
-    const final = j => ["done", "aborted"].includes(j.stage);
-    await Promise.all(all.filter(j => j.routed && !(final(j) && routesFinal.has(j.key))).map(j => {
+    // Active jobs' routing.log refetches every poll, sending the last ETag so an unchanged log comes back as a bodyless
+    // 304 and keeps its text. A finished job's is loadFinalRoutes', once its card or modal shows.
+    await Promise.all(all.filter(j => j.routed && !isFinal(j)).map(j => {
       const url = `p/${enc(j.project)}/jobs/${enc(j.id)}/routing.log`;
-      return getText(url, routes[j.key])
-        .then(t => { routes[j.key] = t; if (final(j)) routesFinal.add(j.key); });
+      return getText(url, routes[j.key]).then(t => { routes[j.key] = t; });
     }));
     auditRunsChanged();
     const nextBacklogs = Object.fromEntries(ps.map((p, i) => [p, items[i]]));
@@ -1162,15 +1221,20 @@ async function poll() {
     manuals = nextManuals;
     renderSelect($("filter"), filter, true);
     if ($("rank")?.open) renderRank();
-    const text = JSON.stringify([all, runs, backlogs, roadmaps, filter, routes, projectColour]);
+    const text = JSON.stringify([all, runs, backlogs, roadmaps, filter, routes, projectColour, doneCounts]);
     if (text !== lastText) {
-      jobs = all; lastText = text; boardLoaded = true; render(); paintTags();
+      liveJobs = all; jobs = withDone(); lastText = text; boardLoaded = true; render(); paintTags();
       const openJob = $("viewer").open && jobs.find(j => j.key === $("viewer").dataset.key);
       if (openJob && !$("actions").contains(document.activeElement)) renderActions(openJob);
       if (openJob) renderDiverged(openJob);
       if (openJob) renderBatchEdits(openJob);
       if (openJob) loadRework(openJob);
     }
+    // Done loads after the active columns painted, never awaited. A changed doneCount (a job finished or came back)
+    // re-reads the first page; one that changes while a page is loading is re-read on the next poll.
+    const doneSig = JSON.stringify(doneCounts), fresh = done.q === doneQuery() && done.loaded;
+    if (!fresh) { syncDone(); poll.doneSig = doneSig; }
+    else if (doneSig !== poll.doneSig && !done.busy) { poll.doneSig = doneSig; loadDone("head"); }
     if (backlogChanged && $("backlog").open && !editingBacklog()) renderBacklog();
     if ($("digest").open) loadDigests();
     tickAgo();
@@ -1190,7 +1254,7 @@ const boardFailed = () => { if (!boardLoaded && $("board")) $("board").innerHTML
 $("filter").addEventListener("change", e => { filter = e.target.value; store.set("scrum.filter", filter); lastText = ""; poll(); });
 $("laneFilter").value = laneFilter;
 if ($("laneFilter").value !== laneFilter) laneFilter = "";  // a stored value that is no longer an option
-$("laneFilter").addEventListener("change", e => { laneFilter = e.target.value; store.set("scrum.lane", laneFilter); if (boardLoaded) render(); });
+$("laneFilter").addEventListener("change", e => { laneFilter = e.target.value; store.set("scrum.lane", laneFilter); if (boardLoaded) { render(); syncDone(); } });
 $("colPick").addEventListener("change", e => { colPick = e.target.value; store.set("scrum.col", colPick); if (boardLoaded) render(); });
 
 // spec.md's header lines (UI surface, Hard stops, Human setup, Lane) above the first "## " as plain labelled rows:
@@ -1254,9 +1318,29 @@ function open(job) {
   renderDiverged(job);
   renderBatchEdits(job);
   loadRework(job);
+  loadFinalRoutes([job]);
   if (!$("viewer").open) $("viewer").showModal();
   const first = files.includes("decision.md") ? "decision.md" : files.includes("spec.md") ? "spec.md" : files[0];
   if (first) show(job, first);
+}
+
+// A goto or reopened_to target: a finished job past the loaded Done pages is fetched by id first (api/done ids=), then
+// opened, unless the viewer moved on to another job meanwhile.
+async function openKey(key) {
+  const hit = jobs.find(j => j.key === key);
+  if (hit) return open(hit);
+  const from = $("viewer").dataset.key, cut = key.lastIndexOf("/");
+  let got;
+  try {
+    const r = await timed(`api/done?project=${enc(key.slice(0, cut))}&ids=${enc(key.slice(cut + 1))}`, {cache: "no-store"});
+    if (!r.ok && r.status !== 404) throw new Error(`HTTP ${r.status}`);
+    got = r.ok ? ((await r.json()).jobs || []).find(j => j.key === key) : null;
+  } catch { return setStatus(SLOW); }
+  if ($("viewer").dataset.key !== from) return;
+  if (!got) return setStatus("Job not found.");
+  done.jobs[key] = got;
+  jobs = withDone();
+  open(jobs.find(j => j.key === key));
 }
 
 // The roadmap card's viewer: the project's roadmap.md, rendered by show(), with no job actions. The key is never a
@@ -1525,7 +1609,7 @@ $("actions").addEventListener("submit", async e => {
   e.preventDefault();
   const form = e.target, btn = e.submitter || form.querySelector("button"), act = btn.dataset.act || form.dataset.act, key = $("viewer").dataset.key;
   const job = jobs.find(j => j.key === key);
-  if (act === "goto") { const linked = jobs.find(j => j.key === form.dataset.key); if (linked) open(linked); return; }
+  if (act === "goto") return openKey(form.dataset.key);
   if (act === "approve" && !form.dataset.armed) {
     form.dataset.armed = "1"; btn.textContent = "Confirm: merge into main";
     btn.insertAdjacentHTML("afterend", feedbackWarning($("actions").querySelector('textarea[name="feedback"]')?.value)); return;
@@ -2394,13 +2478,15 @@ $("board").addEventListener("click", e => {
   const all = $("board").querySelectorAll("[data-kids-more], .card[data-key]");
   ([...all].find(b => b.dataset.kidsMore === key) || [...all].find(c => c.dataset.key === key))?.focus();
 });
-$("board").addEventListener("click", e => {
-  if (!e.target.closest("[data-more]")) return;
+$("board").addEventListener("click", async e => {
+  if (!e.target.closest("[data-more]") || done.busy) return;
   const doneCards = () => $("board").querySelectorAll('[data-col="done"] .card'), before = doneCards().length;
-  doneShown += DONE_STEP;
-  render();
-  // Keep keyboard focus: on the button while more remain, else on the first card it just revealed.
-  if (!$("board").querySelector("[data-more]")) doneCards()[before]?.focus();
+  await loadDone("more");
+  // Keep keyboard focus, which the disabled busy button dropped: on the button while more remain, else on the first
+  // card it just revealed. Focus moved elsewhere meanwhile stays there.
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const more = $("board").querySelector("[data-more]");
+  if (more) more.focus({preventScroll: true}); else doneCards()[before]?.focus();
 });
 $("board").addEventListener("click", e => {
   const t = e.target.closest(".tag[data-project]");

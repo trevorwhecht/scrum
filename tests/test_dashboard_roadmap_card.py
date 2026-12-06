@@ -94,9 +94,12 @@ class RoadmapCard(unittest.TestCase):
         col = html[html.index('data-col="done"'):]
         self.assertEqual(col.count('class="card roadmap"'), 1, "a finished roadmap sits in done")
         self.assertNotIn('class="card roadmap"', html[:html.index('data-col="done"')])
-        # The roadmap card is not one of the Done column's paged cards: 10 done jobs plus the card, no Load more.
+        # The roadmap card is not one of the Done column's paged cards: 10 done jobs plus the card, no Load more. The count
+        # comes from the board's doneCount and Load more from api/done's more flag (job 2090).
         html, = run('card = j => `<i data-key="${j.key}"></i>`; jobs = Array.from({length: 10}, (_, i) => ({id: `00${i}-x`, project: "p", key: `p/00${i}-x`, '
-                    'stage: "done", title: "x", updatedAt: "2026-10-01T00:00:00Z"})); render(); '
+                    'stage: "done", title: "x", updatedAt: "2026-10-01T00:00:00Z"})); '
+                    'done = {...done, loaded: true, more: false, paged: new Set(jobs.map(j => j.key))}; '
+                    'doneCounts = {p: {doneCount: 10, doneByLane: {standard: 10}}, q: {doneCount: 0, doneByLane: {}}}; render(); '
                     'console.log(JSON.stringify(els.board.innerHTML));', {"p": DONE, "q": None})
         col = html[html.index('data-col="done"'):]
         self.assertEqual(col.count('data-key="p/'), 10)
