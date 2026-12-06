@@ -224,6 +224,8 @@ class BacklogTest(unittest.TestCase):
         photo = (self.root / "jobs" / ids[0] / "feature.md").read_text()
         self.assertEqual(photo, "Kind: edit-photo\nMake a back photo of the hoodie\nPoints: 2\n")
         self.assertEqual(board.edit_kind(photo), "edit-photo")
+        with mock.patch.object(board, "jev_main_only", side_effect=AssertionError("Jev asked")):
+            self.assertEqual(board.tag_runs_on(self.root, ids[0]), "main")  # an edit job never goes to a shop worker
         with mock.patch.object(board, "jev_ops_kind", side_effect=AssertionError("Jev asked")):
             self.assertIsNone(board.tag_kind(self.root, ids[0]))
             self.assertEqual(board.tag_kind(self.root, ids[1]), "ops-data")
