@@ -1485,7 +1485,7 @@ class ContractTest(unittest.TestCase):
         step3 = self.section(skill_text(), "3. **Spec:**", "4. **Worktree:**")
         for phrase in ("B claude-paths $ID", "B claude-batch $ID", "moved to Terminal batch",
                        "--a \"Run it in a Terminal window=lilguy $ID\"", "--title BUILDER_BLOCKED",
-                       "Claude Code refuses those edits in a session that runs on its own", "dependents' `depends_on`"):
+                       "Claude Code refuses hooks and settings files in a session that runs on its own", "dependents' `depends_on`"):
             self.assertIn(phrase, step3, phrase)
         self.assertLess(step3.index("B claude-paths $ID"), step3.index("B set $ID lane=<fast|standard|debug|bigboy>"))
         self.assertEqual(step3.count("job-window.applescript"), 1)

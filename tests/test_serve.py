@@ -11216,7 +11216,7 @@ class ExitedRunSweepTest(unittest.TestCase):
         old = "blocked: this job changes files in the project .claude folder, and Claude Code refuses those edits"
         self.write([{"id": "010-mixed", "title": "Mixed", "stage": "needs-human", "reason": old},
                     {"id": "011-only", "title": "Only", "stage": "needs-human", "reason": old}])
-        for jid, likely in (("010-mixed", "- `src/a.py`\n- `.claude/rules/c.md`\n"), ("011-only", "- `.claude/rules/d.md`\n")):
+        for jid, likely in (("010-mixed", "- `src/a.py`\n- `.claude/hooks/c.md`\n"), ("011-only", "- `.claude/hooks/d.md`\n")):
             (self.root / "jobs" / jid).mkdir()
             (self.root / "jobs" / jid / "spec.md").write_text(f"# {jid}\n## Likely files\n{likely}")
         err = io.StringIO()

@@ -13448,6 +13448,11 @@ class ClaudePathsTest(unittest.TestCase):
         self.job = board.cmd_new(self.root, "Edit a skill")
         self.spec = self.root / "jobs" / self.job / "spec.md"
 
+    def test_batch_wording_names_hooks_and_settings_only(self):
+        for text in (board.TERMINAL_BATCH_QUESTION, board.TERMINAL_BATCH_INTRO):
+            self.assertIn("hooks and settings files", text)
+            self.assertNotIn("refuses those edits", text)
+
     def ps(self, command, pid=4242):
         """Patch caller_claude_pid to pid and ps to print command for it; returns the run mock."""
         out = subprocess.CompletedProcess([], 0, stdout=command + "\n", stderr="")
@@ -13461,14 +13466,14 @@ class ClaudePathsTest(unittest.TestCase):
 
     def test_lists_claude_paths_from_likely_files(self):
         self.spec.write_text("# Spec\n## Likely files\n- `src/a.py`\n- `.claude/skills/b/SKILL.md`: the digest\n"
-                             "- `.claude/rules/c.md` and `.claude/skills/b/SKILL.md`\n## Assumptions\n- none\n")
+                             "- `.claude/hooks/c.sh` and `.claude/rules/r.md` and `.claude/skills/b/SKILL.md`\n## Assumptions\n- none\n")
         self.ps("claude -p --permission-mode acceptEdits")
         out = io.StringIO()
         with redirect_stdout(out):
             code = board.main(["--dir", str(self.root), "claude-paths", self.job])
         self.assertIn(code, (0, None))
         self.assertEqual(json.loads(out.getvalue()),
-                         {"paths": [".claude/rules/c.md"], "headless": True})
+                         {"paths": [".claude/hooks/c.sh"], "headless": True})
 
     def test_ignores_worktrees_and_other_sections(self):
         self.spec.write_text("## Scope\n- `.claude/skills/x/SKILL.md`\n## Likely files\n- `.claude/worktrees/scrum-1/a.py`\n"
@@ -13477,9 +13482,10 @@ class ClaudePathsTest(unittest.TestCase):
         self.assertEqual(self.paths(), [])
 
     def test_skills_paths_are_not_claude_paths(self):
-        for path in (".claude/settings.json", ".claude/agents/a.md", ".claude/hooks/h.sh", ".claude/rules/c.md"):
+        for path in (".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/h.sh"):
             self.assertTrue(board.is_claude_path(path), path)
-        for path in (".claude/skills/x/SKILL.md", ".claude/worktrees/scrum-1/a.py"):
+        for path in (".claude/skills/x/SKILL.md", ".claude/worktrees/scrum-1/a.py", ".claude/agents/a.md",
+                     ".claude/rules/c.md", ".claude/commands/c.md"):
             self.assertFalse(board.is_claude_path(path), path)
         self.spec.write_text("# Spec\n## Likely files\n- `.claude/skills/x/SKILL.md`\n")
         with self.assertRaises(SystemExit):
@@ -13517,8 +13523,8 @@ class ClaudeBatchTest(unittest.TestCase):
     """board.py claude-batch: a headless job's project .claude/ edits move into one parked Terminal batch job."""
 
     SPEC = ("# Edit a skill\n## Acceptance criteria\n1. `src/a.py` returns 2 (verify: test_a)\n"
-            "2. `.claude/rules/c.md` names the new rule (verify: grep)\n## Likely files\n- `src/a.py`\n"
-            "- `.claude/rules/c.md`\n## Claude edits\n- `.claude/rules/c.md`: add the line `- Never X.`\n"
+            "2. `.claude/hooks/c.md` names the new rule (verify: grep)\n## Likely files\n- `src/a.py`\n"
+            "- `.claude/hooks/c.md`\n## Claude edits\n- `.claude/hooks/c.md`: add the line `- Never X.`\n"
             "## Assumptions\n- none\n")
 
     def setUp(self):
@@ -13561,12 +13567,12 @@ class ClaudeBatchTest(unittest.TestCase):
         feature = self.feature(bid)
         self.assertTrue(feature.startswith("Lane: lilguy\nComplex: no\n"), feature)
         self.assertEqual(board.header_value(self.root / "jobs" / bid / "feature.md", "Lane", board.LANES), "lilguy")
-        self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/rules/c.md`: add the line `- Never X.`\n", feature)
+        self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/hooks/c.md`: add the line `- Never X.`\n", feature)
         self.assertNotIn("for the full requirements", feature)
         spec = self.spec.read_text()
         self.assertIn("## Moved to Terminal batch\n", spec)
         self.assertIn(f"`{bid}`", spec.split("## Moved to Terminal batch")[1])
-        self.assertIn("`.claude/rules/c.md`", spec.split("## Moved to Terminal batch")[1])
+        self.assertIn("`.claude/hooks/c.md`", spec.split("## Moved to Terminal batch")[1])
         self.assertIn("makes none of those edits", spec)
         log = [json.loads(l) for l in (self.root / "questions.log").read_text().splitlines()]
         self.assertEqual([(e["job"], e["stopTitle"]) for e in log], [(bid, "BUILDER_BLOCKED")])
@@ -13589,37 +13595,37 @@ class ClaudeBatchTest(unittest.TestCase):
         bid = self.batch()["batch"]
         other = board.cmd_new(self.root, "Another skill edit")
         (self.root / "jobs" / other / "spec.md").write_text(
-            "# B\n## Likely files\n- `.claude/rules/x.md`\n## Claude edits\n- `.claude/rules/x.md`: say Y\n")
+            "# B\n## Likely files\n- `.claude/hooks/x.md`\n## Claude edits\n- `.claude/hooks/x.md`: say Y\n")
         with mock.patch.object(board, "play") as play:
             out = self.batch(other)
         self.assertEqual(out, {"batch": bid, "only": True, "created": False})
         play.assert_not_called()
         feature = self.feature(bid)
         self.assertIn(f"## From {self.job}: Edit a skill\n", feature)
-        self.assertIn(f"## From {other}: Another skill edit\n- `.claude/rules/x.md`: say Y\n", feature)
+        self.assertIn(f"## From {other}: Another skill edit\n- `.claude/hooks/x.md`: say Y\n", feature)
         self.assertEqual([j["title"] for j in board.read_board(self.root)["jobs"]].count(board.TERMINAL_BATCH_TITLE), 1)
 
     def test_only_when_all_likely_files_are_claude(self):
-        self.spec.write_text("# A\n## Likely files\n- `.claude/rules/c.md`\n- `.claude/rules/b.md`: x\n")
+        self.spec.write_text("# A\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/hooks/b.md`: x\n")
         self.assertIs(self.batch()["only"], True)
         other = board.cmd_new(self.root, "Mixed")
         (self.root / "jobs" / other / "spec.md").write_text(
-            "# M\n## Likely files\n- `.claude/rules/c.md`\n- `.claude/worktrees/x/a.py`\n")
+            "# M\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/worktrees/x/a.py`\n")
         self.assertIs(self.batch(other)["only"], False)
 
     def test_fallback_without_claude_edits_section(self):
         self.spec.write_text(self.SPEC.split("## Claude edits")[0] + "## Assumptions\n- none\n")
         bid = self.batch()["batch"]
         section = self.feature(bid).split(f"## From {self.job}: Edit a skill\n")[1]
-        self.assertIn("- `.claude/rules/c.md`\n", section)
-        self.assertIn("2. `.claude/rules/c.md` names the new rule (verify: grep)", section)
+        self.assertIn("- `.claude/hooks/c.md`\n", section)
+        self.assertIn("2. `.claude/hooks/c.md` names the new rule (verify: grep)", section)
         self.assertNotIn("`src/a.py` returns 2", section)
         self.assertTrue(section.rstrip("\n").endswith(
             f"Read `{self.spec.resolve()}` for the full requirements."), section)
 
     def dependents(self, only=True):
         if only:
-            self.spec.write_text("# t\n## Likely files\n- `.claude/rules/c.md`\n")
+            self.spec.write_text("# t\n## Likely files\n- `.claude/hooks/c.md`\n")
         a = board.cmd_new(self.root, "Dep a")
         b = board.cmd_new(self.root, "Dep b")
         c = board.cmd_new(self.root, "Dep c")
@@ -13674,7 +13680,7 @@ class ClaudeBatchTest(unittest.TestCase):
         first = self.batch()["batch"]
         board.cmd_set(self.root, first, ["stage=build", "reason="])
         other = board.cmd_new(self.root, "Another")
-        (self.root / "jobs" / other / "spec.md").write_text("# B\n## Likely files\n- `.claude/rules/d.md`\n")
+        (self.root / "jobs" / other / "spec.md").write_text("# B\n## Likely files\n- `.claude/hooks/d.md`\n")
         out = self.batch(other)
         self.assertTrue(out["created"])
         self.assertNotEqual(out["batch"], first)
@@ -13698,7 +13704,7 @@ class ClaudeBatchTest(unittest.TestCase):
         self.assertEqual(len(board.read_board(self.root)["jobs"]), 1)
 
     def test_batch_question_not_resumable_or_legacy(self):
-        self.assertIn("Claude Code refuses those edits in a session that runs on its own", board.TERMINAL_BATCH_QUESTION)
+        self.assertIn("Claude Code refuses hooks and settings files in a session that runs on its own", board.TERMINAL_BATCH_QUESTION)
         self.assertFalse(board.TERMINAL_BATCH_QUESTION.startswith(board.RESUMABLE))
         self.assertEqual(board.LEGACY_CLAUDE_PARK, "blocked: this job changes files in the project .claude folder")
         self.assertFalse(board.TERMINAL_BATCH_QUESTION.startswith(board.LEGACY_CLAUDE_PARK))
@@ -13714,8 +13720,8 @@ class ClaudeMigrateTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "scrum"
-        self.mixed = self.parked("Mixed job", "- `src/a.py`\n- `.claude/rules/c.md`\n")
-        self.only = self.parked("Only claude", "- `.claude/rules/x.md`\n")
+        self.mixed = self.parked("Mixed job", "- `src/a.py`\n- `.claude/hooks/c.md`\n")
+        self.only = self.parked("Only claude", "- `.claude/hooks/x.md`\n")
         self.other = board.cmd_new(self.root, "Unrelated")
         board.cmd_ask(self.root, self.other, "blocked: something else", ["Carry on=resume " + self.other,
                       "Remove=abort " + self.other], title="BUILDER_BLOCKED")
@@ -13766,8 +13772,8 @@ class ClaudeMigrateTest(unittest.TestCase):
         self.assertEqual(self.job(self.other)["stage"], "needs-human")
         self.assertEqual(self.job(bid)["stage"], "needs-human")
         feature = (self.root / "jobs" / bid / "feature.md").read_text()
-        self.assertIn(f"## From {self.mixed}: Mixed job\n- `.claude/rules/c.md`\n", feature)
-        self.assertIn(f"## From {self.only}: Only claude\n- `.claude/rules/x.md`\n", feature)
+        self.assertIn(f"## From {self.mixed}: Mixed job\n- `.claude/hooks/c.md`\n", feature)
+        self.assertIn(f"## From {self.only}: Only claude\n- `.claude/hooks/x.md`\n", feature)
         self.assertIn(f"`{bid}`", (self.root / "jobs" / self.mixed / "spec.md").read_text())
 
     def test_dry_run_writes_nothing(self):
