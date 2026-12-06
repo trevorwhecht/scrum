@@ -1626,6 +1626,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
         board.cmd_answer(root, job_id, key, **typed)
+        board.drop_dead_deps(root, job_id)  # the pick runs the job without an aborted blocker
         with board.locked_board(root) as b:  # the machine guard or a sibling queues the pick like a Play; play_queue_tick starts it
             if (live := board.find(b, job_id))["stage"] == "needs-human":
                 live.setdefault("play_queued", board.now())
@@ -1652,6 +1653,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if verb == "followup":  # files the fix on the backlog and marks the job done; no session
         board.cmd_followup(root, job_id, arg)
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
+    board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
         started = approve_job(project, root, job_id, migrated=arg == "migrated")
     elif verb == "rework":
