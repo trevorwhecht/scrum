@@ -15712,16 +15712,16 @@ class WindowReportTest(unittest.TestCase):
         cost = c["cost_usd"]
         self.assertEqual(set(cost), {"total", "by_job", "by_lane"})
         self.assertEqual(set(cost["by_job"]), {"101-a", "102-b", "999-z"})
-        # 101-a: opus 100/50/300/50 + opus 40/60 = 0.0022125 + 0.0017; 102-b: sonnet 10/20/60/10 = 0.0003855
-        self.assertAlmostEqual(cost["by_job"]["101-a"], 0.0039125, places=6)
-        self.assertAlmostEqual(cost["by_job"]["102-b"], 0.0003855, places=6)
-        self.assertAlmostEqual(cost["by_job"]["999-z"], 0.001, places=6)
+        # 101-a: opus 100/50/300/50 + opus 40/60 = 0.00171 + 0.00136; 102-b: sonnet 10/20/60/10 = 0.000251
+        self.assertAlmostEqual(cost["by_job"]["101-a"], 0.00307, places=6)
+        self.assertAlmostEqual(cost["by_job"]["102-b"], 0.000251, places=6)
+        self.assertAlmostEqual(cost["by_job"]["999-z"], 0.0001, places=6)
         self.assertEqual(set(cost["by_lane"]), {"standard", "fast", "unknown"})
-        self.assertAlmostEqual(cost["by_lane"]["standard"], 0.0039125, places=6)
-        self.assertAlmostEqual(cost["by_lane"]["fast"], 0.0003855, places=6)
-        self.assertAlmostEqual(cost["by_lane"]["unknown"], 0.001, places=6)
-        # total: the three jobs plus the unattributed opus row (1000 output = 0.025)
-        self.assertAlmostEqual(cost["total"], 0.030298, places=6)
+        self.assertAlmostEqual(cost["by_lane"]["standard"], 0.00307, places=6)
+        self.assertAlmostEqual(cost["by_lane"]["fast"], 0.000251, places=6)
+        self.assertAlmostEqual(cost["by_lane"]["unknown"], 0.0001, places=6)
+        # total: the three jobs plus the unattributed opus row (1000 output = 0.02)
+        self.assertAlmostEqual(cost["total"], 0.023421, places=6)
 
     def test_window_report_cost_usd_null_without_tokens(self):
         self.scoring_fixture()
@@ -16195,15 +16195,15 @@ class RowCostTest(unittest.TestCase):
                 "cache_creation_input_tokens": cc, "project": "p", "job": "1-a", "agent": "main", "skill": None}
 
     def test_known_model_sums_four_kinds(self):
-        # opus: 5 in, 25 out, 0.5 cache read, 6.25 cache creation USD per million tokens
+        # opus: 4 in, 20 out, 0.2 cache read, 5 cache creation USD per million tokens
         self.assertAlmostEqual(board.row_cost(self.row("claude-opus-4-5-20251101", 1_000_000, 1_000_000, 1_000_000,
-                                                       1_000_000)), 36.75)
-        self.assertAlmostEqual(board.row_cost(self.row("claude-opus", 100, 50, 300, 50)), 0.0022125)
-        # sonnet: 3 / 15 / 0.3 / 3.75
-        self.assertAlmostEqual(board.row_cost(self.row("claude-sonnet-4-5", 2_000_000, 0, 0, 0)), 6.0)
-        self.assertAlmostEqual(board.row_cost(self.row("claude-sonnet-4-5", 0, 0, 0, 2_000_000)), 7.5)
-        # haiku: 1 / 5 / 0.1 / 1.25
-        self.assertAlmostEqual(board.row_cost(self.row("claude-haiku-4-5", 0, 1_000_000, 1_000_000, 0)), 5.1)
+                                                       1_000_000)), 29.2)
+        self.assertAlmostEqual(board.row_cost(self.row("claude-opus", 100, 50, 300, 50)), 0.00171)
+        # sonnet: 2 / 10 / 0.1 / 2.5
+        self.assertAlmostEqual(board.row_cost(self.row("claude-sonnet-4-5", 2_000_000, 0, 0, 0)), 4.0)
+        self.assertAlmostEqual(board.row_cost(self.row("claude-sonnet-4-5", 0, 0, 0, 2_000_000)), 5.0)
+        # haiku: 0.1 / 0.5 / 0.01 / 0.125
+        self.assertAlmostEqual(board.row_cost(self.row("claude-haiku-4-5", 0, 1_000_000, 1_000_000, 0)), 0.51)
 
     def test_fable_rows_are_priced(self):
         m = 1_000_000
