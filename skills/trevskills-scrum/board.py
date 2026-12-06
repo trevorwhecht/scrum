@@ -9957,7 +9957,7 @@ def headless_caller_pid():
 
 
 def cmd_claude_paths(root, job_id: str) -> dict:
-    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths under `.claude/` (not `.claude/worktrees/` or `.claude/skills/`),
+    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths under `.claude/` that is_claude_path keeps,
     in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
     try:
         text = (Path(root) / "jobs" / check_id(job_id) / "spec.md").read_text(encoding="utf-8", errors="replace")
@@ -9971,19 +9971,25 @@ def likely_backticked(spec: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"`([^`\s]+)`", md_section(spec, "Likely files") or "")))
 
 
+# A headless acceptEdits session edits these like any file (tested 2026-12-05, Claude Code 2.1.337); .claude/hooks/ is
+# refused as sensitive, and settings*.json and the rest stay batched for a Terminal window. Trevor 2026-12-05: "I would
+# like for you to haver permisson to edit this as long as it is for improving our claude strucre, for bettering our apps
+# and our scrum production".
+HEADLESS_CLAUDE_DIRS = (".claude/worktrees/", ".claude/skills/", ".claude/rules/", ".claude/agents/", ".claude/commands/")
+
+
 def is_claude_path(path: str) -> bool:
-    # .claude/skills/** is allowed in settings.json, so a headless builder edits it like any file.
-    return path.startswith(".claude/") and not path.startswith((".claude/worktrees/", ".claude/skills/"))
+    return path.startswith(".claude/") and not path.startswith(HEADLESS_CLAUDE_DIRS)
 
 
 TERMINAL_BATCH_TITLE = "Terminal batch: project .claude edits"
 # The old lanes/newjob.md 3c park reason; cmd_claude_migrate moves such jobs into the batch once.
 LEGACY_CLAUDE_PARK = "blocked: this job changes files in the project .claude folder"
 # Never starts with a RESUMABLE prefix: a parked batch is run in a Terminal window, never resumed headless.
-TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses those edits in a session that runs on its own; "
+TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses hooks and settings files in a session that runs on its own; "
                            "approve each in a Terminal window.")
 TERMINAL_BATCH_INTRO = ("Lane: lilguy\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
-                        "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses them in a "
+                        "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses hooks and settings files in a "
                         "session that runs on its own. Make every edit below in this repo as one change.\n")
 
 

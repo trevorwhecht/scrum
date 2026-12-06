@@ -129,8 +129,8 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/roadmap.md` when this lane run
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/lilguy.md` when this lane runs.
 
-The parked `Terminal batch: project .claude edits` job's default answer is `Run it in a Terminal window`: serve.py's terminal_batch_tick opens its `lilguy <id>` window itself, so no run waits on that click; Trevor approves each `.claude/` edit there.
-A single job parked on a refused `.claude/` edit takes the same default: ask it with a question starting `blocked: this job changes files in the project .claude folder`, `--title BUILDER_BLOCKED`, `--recommend a` and option a `Run it in a Terminal window=lilguy <id>`, so the watchdog folds it into that batch.
+The parked `Terminal batch: project .claude edits` job's default answer is `Run it in a Terminal window`: serve.py's terminal_batch_tick opens its `lilguy <id>` window itself, so no run waits on that click; Trevor approves each hooks or settings edit there.
+A single job parked on a refused hooks or settings edit takes the same default: ask it with a question starting `blocked: this job changes files in the project .claude folder`, `--title BUILDER_BLOCKED`, `--recommend a` and option a `Run it in a Terminal window=lilguy <id>`, so the watchdog folds it into that batch.
 
 ## Cloud lane
 
