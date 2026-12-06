@@ -2277,6 +2277,7 @@ PROCESSES = (
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+               "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
@@ -8334,6 +8335,19 @@ def dep_met(job) -> bool:
     already done, so a BigBoy child that closed itself that way never blocks its siblings)."""
     return bool(job) and (job.get("stage") == "done"
                           or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
+
+
+def drop_dead_deps(root, job_id) -> list[str]:
+    """Remove from the job's depends_on each id that is missing from the board or aborted without dep_met (the "gone"
+    test of wake_waiting); Trevor's answer that runs the job is the decision to go without it. Returns the dropped ids."""
+    with locked_board(root) as board:
+        by_id = {j["id"]: j for j in board["jobs"]}
+        job = by_id.get(job_id)
+        deps = (job or {}).get("depends_on") or []
+        gone = [d for d in deps if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))]
+        if gone:
+            job["depends_on"] = [d for d in deps if d not in gone]
+        return gone
 
 
 def parked_bigboy(k, by_id, live, root) -> bool:

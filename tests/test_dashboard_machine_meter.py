@@ -52,9 +52,9 @@ def meter_globals(text):
     """renderMachine's globals: nothing focused, no Cool down POST in flight and no failed one (jobs 1185, 1994), and
     each Mac's cool line (coolState, coolLine) with a stub hint."""
     line = lambda s: text[text.index(s):text.index("\n", text.index(s))]
-    return ("const document = {activeElement: null};\nconst COOL_HINT = 'hint';\n" + line("const coolPending = ") + "\n"
+    return ("const document = {activeElement: null};\nconst COOL_HINT = 'hint';\n" + line("const coolPending = ") + "\n" + line("const rwsPending = ") + "\n"
             + line("let machineLast = ") + "\n" + line("const shopNoteOpen = ") + "\n"
-            + fn_body(text, "coolState") + "\n" + fn_body(text, "coolLine") + "\n")
+            + fn_body(text, "coolState") + "\n" + fn_body(text, "coolLine") + "\n" + fn_body(text, "restartLine") + "\n")
 
 
 def SHOP(worker, inner):

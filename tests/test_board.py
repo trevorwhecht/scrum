@@ -1599,6 +1599,16 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("childSpecs", self.child(parent))
         self.assertEqual((self.child(c1)["stage"], self.child(parent)["stage"]), ("spec", "running"))
 
+    def test_answer_then_cmd_ready_claims_child(self):
+        """Job 2009 (onewitharts 2583): once the answer drops the aborted blocker, cmd_ready claims the child instead of holding it."""
+        parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
+        c1, c2 = board.cmd_plan_apply(self.root, parent)["children"]
+        self.raw_set(c1, stage="aborted", reason="Aborted by Trevor")
+        self.assertEqual(board.cmd_ready(self.root, parent, specs_done=True)["ready"], [])
+        self.assertEqual(self.child(c2)["depends_on"], [c1])
+        self.assertEqual(board.drop_dead_deps(self.root, c2), [c1])
+        self.assertEqual(board.cmd_ready(self.root, parent, specs_done=True)["ready"], [c2])
+
     def test_ready_ignores_a_child_specs_mark_over_an_hour_old(self):
         """A parent that died in step 2 never strands its children: a mark over 60 min old, or unreadable, holds nothing."""
         parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
@@ -18274,3 +18284,35 @@ class ReplyMarkerTest(unittest.TestCase):
         self.assertEqual((self.root / "manual-checks.md").read_text(),
                          "# Manual checks\n- [ ] after SanMar onboarding, do X {reply: sanmar.com 2026-12-04}\n"
                          "- [ ] Check Safari\n")
+
+
+class DropDeadDepsTest(unittest.TestCase):
+    """Job 2009: board.drop_dead_deps drops aborted (not dep_met) and missing blockers from depends_on."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+
+    def board(self, jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+
+    def deps(self, job_id):
+        return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id).get("depends_on")
+
+    def test_drops_aborted_and_missing_keeps_live_and_done(self):
+        self.board([{"id": "A", "stage": "aborted", "reason": "Aborted by Trevor"}, {"id": "B", "stage": "done"},
+                    {"id": "C", "stage": "waiting"}, {"id": "J", "stage": "needs-human", "depends_on": ["A", "B", "C", "Z"]}])
+        self.assertEqual(board.drop_dead_deps(self.root, "J"), ["A", "Z"])
+        self.assertEqual(self.deps("J"), ["B", "C"])
+
+    def test_closed_done_and_empty_untouched(self):
+        self.board([{"id": "A", "stage": "aborted", "reason": "obsolete: nothing left"},
+                    {"id": "B", "stage": "aborted", "reason": "looks already fixed: on main"},
+                    {"id": "J", "stage": "needs-human", "depends_on": ["A", "B"]}, {"id": "K", "stage": "needs-human"}])
+        before = (self.root / "board.json").read_text()
+        self.assertEqual(board.drop_dead_deps(self.root, "J"), [])
+        self.assertEqual(board.drop_dead_deps(self.root, "K"), [])
+        self.assertEqual(self.deps("J"), ["A", "B"])
+        self.assertNotIn("depends_on", json.loads((self.root / "board.json").read_text())["jobs"][3])
+        self.assertEqual(json.loads(before)["jobs"][3], {"id": "K", "stage": "needs-human"})

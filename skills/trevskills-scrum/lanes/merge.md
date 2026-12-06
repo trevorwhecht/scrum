@@ -64,7 +64,7 @@
    - **Roadmap chaining.** If the job has no `parent`, after `stage=done` run `B roadmap-next $ID`. When it prints a step, do **Roadmap lane** **Starting a step** with it after the Digest check. When it prints `null`, do **Roadmap lane** step 6 (**Roadmap done**) after the Digest check.
    - **BigBoy chaining.** If the job has a `parent`, after `stage=done` run **BigBoy lane** step 5 (tracker, `B ready`, start the next children or the final review).
    - **Digest check.** After `stage=done`, run `B digest-due`. If it prints `"due": true`, run **Digest** in this same session before the final report.
-   - **Background shells.** Before the final report, stop (KillShell) every `run_in_background` Bash this session started that still runs, never a `nohup` server **Restart** started: their processes kept the `claude -p` session alive after done (job 2616-split 18 min, billmeez 220 12 min).
+   - **Background shells.** Before the final report, stop (KillShell) every `run_in_background` Bash this session started that still runs, never a `nohup` server **Restart** started: their processes kept the `claude -p` session alive after done.
 
 ## Migrate (Merge's schema guard)
 
@@ -88,7 +88,7 @@ Applies in the Check gate, step 2, before the E2E run, when `git -C "$WT" diff -
 ## Resuming the builder
 
 Use SendMessage to the recorded `builder` (the name `builder-$ID`, or the stored agent id) with a message naming the exact file(s) to read. If SendMessage fails because the agent no longer exists (for example after a session restart):
-1. Spawn a fresh `scrum-builder` with the 5 lines plus `You are resuming this job. Read spec.md, build.md, and <the file(s) above>, then continue.` Pass Agent override `model: "sonnet"` only when `$F/jobs/$ID/jev.log` has no `promote` line and either a `model` line in it decided `sonnet` or `$F/jobs/$ID/feature.md` has a `Complex: no` line above its first `## `, which a rework can add after that decision; **Sonnet promotion** counts that builder as Sonnet. Otherwise no override (Opus). It makes no Jev call.
+1. Spawn a fresh `scrum-builder` with the 5 lines plus `You are resuming this job. Read build-progress.md, build.md, only the spec.md criteria build-progress.md does not list yet, and <the file(s) above>, then continue.` Pass Agent override `model: "sonnet"` only when `$F/jobs/$ID/jev.log` has no `promote` line and either a `model` line in it decided `sonnet` or `$F/jobs/$ID/feature.md` has a `Complex: no` line above its first `## `, which a rework can add after that decision; **Sonnet promotion** counts that builder as Sonnet. Otherwise no override (Opus). It makes no Jev call.
 2. Run `B set $ID builder=<new id>`.
 
 In a headless (`claude -p`) session, skip SendMessage: its reply would arrive after the turn ends, and the process exits with it (see **Headless sessions block.**). Resume through step 1 instead (spawn a fresh `scrum-builder` in the foreground and wait for it to return), then step 2.
