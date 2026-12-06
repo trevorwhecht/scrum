@@ -13189,7 +13189,7 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(self.fit()["why"], "backlog item is 1 point")
 
     def test_feature_text_points_header(self):
-        self.assertEqual(board.feature_text("Do it. Lane: fast.", 3), "Do it. Lane: fast.\nPoints: 3\nLane: fast.\n")
+        self.assertEqual(board.feature_text("Do it. Lane: fast.", 3), "Do it. Lane: fast.\nPoints: 3\nLane: fast\n")
         self.assertEqual(board.feature_text("Do it.", None), "Do it.\n")
         self.assertEqual(board.feature_text("Do it.", 4), "Do it.\n")
         self.assertEqual(board.feature_text("Do it.", True), "Do it.\n")
@@ -17590,6 +17590,35 @@ class ObsoleteFeaturesToTest(unittest.TestCase):
         self.assertEqual(self.backlog(), "")
         with board.locked_board(self.root) as b:
             self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
+
+class EnvValuesTest(unittest.TestCase):
+    """board.env_values: the one dotenv parser read_env, write_env, db_up and reply_tick share (job 2054)."""
+
+    def test_parses_keys_comments_export_and_quotes(self):
+        text = ("# DATABASE_URL=postgresql://commented/out\n"
+                "\n"
+                "   \n"
+                "PLAIN=one\n"
+                "export EXPORTED='two words'\n"
+                '  SPACED = "three"  \n'
+                "EMPTY=\n"
+                "MISMATCHED='four\"\n"
+                "SINGLE='\n"
+                "INNER=a'b'c\n"
+                "TWICE=\"\"five\"\"\n"
+                "no equals sign here\n"
+                "=no key\n"
+                "bad key=x\n"
+                "URL=postgresql://u:p@localhost:5432/db?schema=public\n")
+        self.assertEqual(board.env_values(text), {
+            "PLAIN": "one", "EXPORTED": "two words", "SPACED": "three", "EMPTY": "",
+            "MISMATCHED": "'four\"", "SINGLE": "'", "INNER": "a'b'c", "TWICE": '"five"',
+            "URL": "postgresql://u:p@localhost:5432/db?schema=public"})
+
+    def test_empty_text_is_empty_dict(self):
+        self.assertEqual(board.env_values(""), {})
+        self.assertEqual(board.env_values("# only a comment\n"), {})
 
 
 class TestDbUp(unittest.TestCase):

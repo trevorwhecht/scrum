@@ -68,7 +68,7 @@ class EditView(unittest.TestCase):
             const sent = [];
             fetchImpl = async (url, opts) => {{ sent.push([url, opts.body]); return {{ok: true, status: 200, json: async () => ({{}})}}; }};
             await answer(job.key, "a"); out(sent.slice(0, 1));""")
-        self.assertEqual(sent, [["api/p/edit/jobs/020-cut/answer", '{"key":"a","manual":true}']])
+        self.assertEqual(sent, [["api/p/edit/jobs/020-cut/answer", '{"key":"a","manual":true,"cooldown_bypass":true}']])
 
     def test_click_routes_view_button_to_view(self):
         text = (__import__("pathlib").Path(__file__).resolve().parent.parent / "skills/trevskills-scrum/dashboard.html").read_text()

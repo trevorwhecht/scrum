@@ -334,6 +334,12 @@ class ApiRouteTest(Base):
 
 
 class SpendTest(Base):
+    def setUp(self):
+        super().setUp()
+        prices = mock.patch.dict(board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
+
     def credit(self, obj):
         path = self.base / "api-credit.json"
         path.write_text(obj if isinstance(obj, str) else json.dumps(obj))
@@ -611,6 +617,14 @@ class SecretTest(Base):
         self.assertEqual(missing, ["GH_TOKEN", "MANAGED_ENVIRONMENT_ID", "PROVEN"])
         path.write_text(ENV_TEXT)
         self.assertEqual(cloud_runner.read_env(path)[1], [])
+
+    def test_read_and_write_env_share_board_parser(self):
+        """Job 2054: a key that is not a plain name is skipped, and `export<TAB>KEY=` is rewritten in place."""
+        path = self.base / "shared.env"
+        path.write_text("bad key=x\nexport\tMANAGED_VAULT_ID=vlt_old\n")
+        self.assertEqual(cloud_runner.read_env(path)[0], {"MANAGED_VAULT_ID": "vlt_old"})
+        cloud_runner.write_env({"MANAGED_VAULT_ID": "vlt_new"}, path)
+        self.assertEqual(path.read_text(), "bad key=x\nexport MANAGED_VAULT_ID=vlt_new\n")
 
     def test_secret_never_logged(self):
         path = self.base / "cloud-runner.env"

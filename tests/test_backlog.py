@@ -184,11 +184,31 @@ class BacklogTest(unittest.TestCase):
         (d2 / "feature.md").write_text(board.feature_text("Fix it. Lane: debug, re-report of job 583"))
         self.assertEqual(board.header_value(d2 / "feature.md", "Lane", board.LANES), "debug")
 
+    def test_clause_value_is_only_its_word(self):
+        """Job 2051: a clause's header line holds only its word, never the rest of the item up to the next key."""
+        out = board.feature_text("Fix X with 'Lane: fast).' inside it into a malformed Lane header line. "
+                                 "Points: 1 (from 2010-a)")
+        lane_lines = [ln for ln in out.splitlines() if ln.startswith("Lane:")]
+        self.assertEqual(lane_lines, ["Lane: fast"])
+        out = board.feature_text("Fix the thing. Complex: no — one file. Runs on: main.")
+        self.assertEqual(out.splitlines()[1:], ["Complex: no", "Runs on: main"])
+        self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
+        self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main")
+
+    def test_lane_dash_qualifier_kept_to_its_sentence_end(self):
+        """Job 2051: `Lane: lilguy — mechanical ...` / `— bug, cause pinned: ...` route the lilguy lane (_lilguy_trigger,
+        ESCAPE_BUG_LANE_RE), so a Lane clause keeps its em-dash qualifier, but only up to the end of its sentence."""
+        out = board.feature_text("Rename x to y. Lane: lilguy — mechanical rename. It touches 40 files (from 1-a)")
+        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — mechanical rename"])
+        out = board.feature_text("Fix z. Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates. More text")
+        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates"])
+        self.assertEqual(board.feature_text("Fix it. Lane: fast — one file").splitlines()[1:], ["Lane: fast — one file"])
+
     def test_backticked_clause_key_pins_nothing(self):
         quoted = ("Builder runs on Opus: 1x, job 1570 (fit lilguy; lilguy-fit said `feature.md Lane: fast` against its "
                   "estimate). It matched the backticked `Lane: fast (feature.md)` and `Complex: no` and `Runs on: main` here.")
         self.assertEqual(board.feature_text(quoted), quoted + "\n")
-        self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast.")
+        self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast")
 
     def test_leading_kind_goes_on_its_own_line(self):
         """Job 2010: a one-line backlog item starting `Kind: <kind>` (then a space, `.` or `:`) gets the kind on its own
@@ -206,7 +226,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.edit_kind(board.feature_text(cases[1][0])), "edit-vector")
         self.assertEqual(board.ops_kind(board.feature_text(cases[2][0])), "ops-data")
         self.assertEqual(board.feature_text("Kind: edit-photo Make a back photo. Lane: fast.", 2),
-                         "Kind: edit-photo\nMake a back photo. Lane: fast.\nPoints: 2\nLane: fast.\n")
+                         "Kind: edit-photo\nMake a back photo. Lane: fast.\nPoints: 2\nLane: fast\n")
         for same in ("Kind: edit-photos look blurry on the dashboard", "Fix the Kind: edit-photo parse",
                      "Kind: edit-photo\nMake a back photo", "Kind: edit-photo-back Make one"):
             self.assertEqual(board.feature_text(same), same + "\n", same)

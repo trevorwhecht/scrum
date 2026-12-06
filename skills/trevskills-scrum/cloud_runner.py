@@ -77,24 +77,13 @@ def env_path() -> Path:
 
 
 def read_env(path=None) -> tuple[dict, list[str]]:
-    """(values, missing): KEY=value lines of path (default env_path(); `#` comments, blank lines and an `export `
-    prefix skipped, one pair of matching quotes stripped), and the ENV_KEYS with no value plus PROVEN unless it is 1.
-    A missing or unreadable file is ({}, every name)."""
+    """(values, missing): KEY=value lines of path (default env_path()) as board.env_values parses them, and the
+    ENV_KEYS with no value plus PROVEN unless it is 1. A missing or unreadable file is ({}, every name)."""
     try:
         text = Path(path or env_path()).read_text(encoding="utf-8")
     except (OSError, ValueError):
         return {}, [*ENV_KEYS, "PROVEN"]
-    values = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.removeprefix("export ").partition("=")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        if sep and key.strip():
-            values[key.strip()] = value
+    values = board.env_values(text)
     missing = [k for k in ENV_KEYS if not values.get(k)]
     return values, missing + ([] if values.get("PROVEN") == "1" else ["PROVEN"])
 
@@ -115,14 +104,11 @@ def write_env(updates: dict, path=None) -> None:
         text, mode = "", 0o600
     lines, done = text.splitlines(keepends=True), set()
     for i, line in enumerate(lines):
-        bare = line.strip()
-        if not bare or bare.startswith("#"):
-            continue
-        key, sep, _ = bare.removeprefix("export ").partition("=")
-        if sep and key.strip() in updates:
-            prefix = "export " if bare.startswith("export ") else ""
-            lines[i] = f"{prefix}{key.strip()}={updates[key.strip()]}\n"
-            done.add(key.strip())
+        key = next(iter(board.env_values(line)), None)
+        if key in updates:
+            prefix = "export " if re.match(r"export\s", line.strip()) else ""
+            lines[i] = f"{prefix}{key}={updates[key]}\n"
+            done.add(key)
     added = [f"{k}={v}\n" for k, v in updates.items() if k not in done]
     if added and lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"

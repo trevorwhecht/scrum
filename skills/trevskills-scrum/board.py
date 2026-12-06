@@ -5887,8 +5887,9 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
 
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
-    written on its own header line after the first line, where header_value reads it. The last valid clause of each key wins.
-    A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
+    written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
+    keeps a ` — <qualifier>` to its sentence end (`lilguy — mechanical`), never the rest of the item (job 2051).
+    The last valid clause of each key wins. A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
     board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
@@ -5899,8 +5900,10 @@ def feature_text(text: str, points: int | None = None) -> str:
             continue
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
-        if re.match(r"\w+", rest)[0].lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            hdr[key] = rest
+        word = re.match(r"\w+", rest)[0]
+        if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
+            hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
     lead = f"Kind: {kind[1]}\n" if kind else ""
@@ -11028,6 +11031,26 @@ def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
         return f"database start failed: {e}"
 
 
+ENV_LINE_RE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
+
+
+def env_values(text) -> dict:
+    """The KEY=value pairs of dotenv text: blank lines, `#` comments and lines with no `=` or a key that is not a plain
+    name are skipped, an `export ` prefix is dropped, the value is trimmed and one pair of matching quotes around it is
+    stripped. A key set twice keeps its last value. cloud_runner.read_env/write_env, db_up and serve.py reply_tick
+    all read dotenv files through it (job 2054). Values are never printed."""
+    out = {}
+    for line in text.splitlines():
+        m = ENV_LINE_RE.fullmatch(line.strip())
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        out[m.group(1)] = value
+    return out
+
+
 def db_up(env_file, wait=120, start=None, probe=None, sleep=None) -> dict:
     """The Check gate's database probe. Reads DATABASE_URL (quotes stripped) from env_file and TCP-probes its host:port
     (5432 when the URL has none). Open: {"up": true, "started": false}. Refused on a LOCAL_DB_HOSTS host: call start
@@ -11039,11 +11062,11 @@ def db_up(env_file, wait=120, start=None, probe=None, sleep=None) -> dict:
         text = Path(env_file).read_text()
     except (OSError, UnicodeDecodeError):
         return {"up": None, "skipped": f"no readable env file {env_file}"}
-    m = re.search(r"^\s*(?:export\s+)?DATABASE_URL\s*=\s*(.*)$", text, re.M)
-    if not m:
+    url = env_values(text).get("DATABASE_URL")
+    if not url:
         return {"up": None, "skipped": "no DATABASE_URL"}
     try:
-        u = urlsplit(m.group(1).strip().strip("\"'"))
+        u = urlsplit(url)
         host, port = u.hostname, u.port or 5432
     except ValueError:
         host = None

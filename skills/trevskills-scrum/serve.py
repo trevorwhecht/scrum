@@ -3663,7 +3663,7 @@ def offload_tick(project, repo, root, jobs, now=None):
             return pinned == "lilguy"
         request = board._request_text(item["text"])
         files, lines = board.lilguy_estimate(request, root.parent)
-        return (item["points"] in (1, 2) and not board.LILGUY_HARD_STOP_RE.search(request)
+        return ((item["points"] in (1, 2) or files) and not board.LILGUY_HARD_STOP_RE.search(request)  # a named file fits unpointed too (job 1986)
                 and lines <= board.LILGUY_MAX_LINES and files <= board.LILGUY_MAX_FILES)
 
     dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
@@ -5159,21 +5159,6 @@ def reply_fetch(url, data=None, token=None) -> dict:
     return out
 
 
-def env_keys(path, keys) -> dict:
-    """The values of `keys` set in the dotenv file at path (`KEY=value`, `export KEY=value`, quotes stripped); a key
-    unset or empty is left out. Raises OSError when the file cannot be read. Values are never printed."""
-    out = {}
-    for line in Path(path).read_text().splitlines():
-        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
-        if m and m.group(1) in keys:
-            v = m.group(2)
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
-                v = v[1:-1]
-            if v:
-                out[m.group(1)] = v
-    return out
-
-
 def _reply_why(e) -> str:
     """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
     a URL or body holding a token)."""
@@ -5204,7 +5189,8 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         print(f"watchdog: reply: {project}: {reason}", file=sys.stderr, flush=True)
         return True
     try:
-        env = env_keys(Path(repo) / ".env.local", REPLY_KEYS)
+        env = {k: v for k, v in board.env_values((Path(repo) / ".env.local").read_text()).items()
+               if k in REPLY_KEYS and v}
     except OSError as e:
         return fail(f"no readable .env.local ({type(e).__name__})")
     if missing := [k for k in REPLY_KEYS if k not in env]:
@@ -7129,7 +7115,8 @@ def memory_holders() -> list[dict]:
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
     characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
-    process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
+    process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882;
+    a command naming a /.claude/worktrees/scrum- path counts too, with its children; job 2029),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
     (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
@@ -7148,7 +7135,8 @@ def memory_holders() -> list[dict]:
     ppids = {pid: ppid for pid, ppid, _, _ in scan}
 
     def scrum_session(cmd: str) -> bool:
-        return (board._is_claude(cmd) and ("-p" in cmd.split() or "--print" in cmd.split())) or is_codex(cmd)
+        return ((board._is_claude(cmd) and ("-p" in cmd.split() or "--print" in cmd.split())) or is_codex(cmd)
+                or "/.claude/worktrees/scrum-" in cmd)  # a job worktree's own tsc or next dev (job 2029)
 
     def under_session(pid: int) -> bool:
         seen = set()
@@ -7832,15 +7820,6 @@ def live_check_run(repo: Path, argv: list, since: int) -> tuple[int, str]:
         return LIVE_CHECK_TIMED_OUT, (out or "") + f"\ntimed out after {LIVE_CHECK_TIMEOUT_S} s\n"
 
 
-def live_checks_read(root: Path, job_id: str) -> list | None:
-    """jobs/<id>/live-checks.json as a list, or None when it is missing or unreadable."""
-    try:
-        data = json.loads((root / "jobs" / job_id / "live-checks.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, list) else None
-
-
 def live_unfiled(entry: dict) -> bool:
     """A failed live-checks.json entry that live_check_fail has not yet filed or texted."""
     return entry.get("state") == "failed" and not entry.get("filed") and not entry.get("texted")
@@ -7848,19 +7827,17 @@ def live_unfiled(entry: dict) -> bool:
 
 def live_check_update(root: Path, job_id: str, index: int, command: str, change) -> dict | None:
     """Under board.locked_board(root): re-read live-checks.json, apply change(entry) to entry `index` only when it
-    still holds command, write the file (tmp + os.replace) and set the job's `liveCheck` (board.live_state), and its
+    still holds command, write the file (board._write_json) and set the job's `liveCheck` (board.live_state), and its
     `liveCheckUnfiled` while any failed entry is neither filed nor texted (live_unfiled). Returns the updated entry, or
     None when the file or entry is gone."""
     with board.locked_board(root) as b:
-        checks = live_checks_read(root, job_id)
+        checks = board._health_file(root / "jobs" / job_id / "live-checks.json", list)
         if not checks or index >= len(checks) or not isinstance(checks[index], dict) \
                 or checks[index].get("command") != command:
             return None
         change(checks[index])
         path = root / "jobs" / job_id / "live-checks.json"
-        tmp = path.with_name("live-checks.json.tmp")
-        tmp.write_text(json.dumps(checks, indent=1) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, checks, indent=1)
         job = next((j for j in b["jobs"] if j.get("id") == job_id), None)
         if job is not None:
             job["liveCheck"] = board.live_state(checks)
@@ -7934,7 +7911,7 @@ def live_check_tick(seen, now=None, run=None, send=None) -> str | None:
             if job.get("liveCheck") != "waiting" and not job.get("liveCheckUnfiled"):
                 continue
             job_id = str(job.get("id"))
-            for i, c in enumerate(live_checks_read(root, job_id) or []):
+            for i, c in enumerate(board._health_file(root / "jobs" / job_id / "live-checks.json", list)):
                 if isinstance(c, dict) and live_unfiled(c):
                     failed.append((project, root, job, i, c))  # an earlier tick's filing raised: try again
                     continue
@@ -8497,10 +8474,8 @@ def read_closed_chats():
 
 def write_closed_chats(rows):
     path = closed_chats_path()
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(json.dumps(rows))
-    os.replace(tmp, path)
+    board._write_json(path, rows, indent=None)
 
 
 def add_closed_chat(body) -> tuple[int, dict]:
@@ -10361,7 +10336,7 @@ def live_check_info(root: Path, job: dict) -> dict | None:
     time}, {"state": "failed", "item": "Live check failed: <id>"} or {"state": "refused", "reason": ...}; None when
     the file is missing or unreadable."""
     job_id = str(job.get("id"))
-    checks = [c for c in live_checks_read(root, job_id) or [] if isinstance(c, dict)]
+    checks = [c for c in board._health_file(root / "jobs" / job_id / "live-checks.json", list) if isinstance(c, dict)]
     if not checks:
         return None
     state = board.live_state(checks)
@@ -10572,9 +10547,7 @@ def remember_terminal(cwd, job_id, terminal):
         ids[key] = terminal
         path = terminal_ids_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(dict(list(ids.items())[-TERMINAL_IDS_MAX:])))
-        os.replace(tmp, path)
+        board._write_json(path, dict(list(ids.items())[-TERMINAL_IDS_MAX:]), indent=None)
 
 
 def remember_terminal_cli(scrum_dir, job_id, terminal):

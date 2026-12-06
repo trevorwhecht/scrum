@@ -281,6 +281,12 @@ class OffloadClaimTest(OffloadBase):
         job = self.assert_offloaded()
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] [1] Fix the gadget\n- [ ] [2] Fix the gizmo\n", self.backlog())
+        root = self.lilguy_items("Fix src/g.py wording", name="u")  # job 1986: unpointed, names an existing file
+        (root.parent / "src").mkdir()
+        (root.parent / "src" / "g.py").write_text("x\n")
+        self.tick("u")
+        self.assertEqual(self.jobs("u"), [])
+        self.assertIn("- [ ] Fix src/g.py wording\n", self.backlog("u"))
 
     def test_skip_takes_pointed_items_with_hard_stop_word(self):
         self.lilguy_items("[1] Fix the checkout total")
@@ -446,6 +452,9 @@ class OffloadFailTest(OffloadBase):
             self.assertNotIn(value, prompt)
 
     def test_settles_every_five_minutes(self):
+        prices = mock.patch.dict(self.board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
         self.project()
         self.tick()
         job = self.assert_offloaded()
