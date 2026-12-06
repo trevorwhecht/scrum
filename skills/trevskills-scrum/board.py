@@ -5897,7 +5897,7 @@ def in_quote(text: str, pos: int) -> bool:
         elif bt:
             continue  # a quote character inside a backtick span is code, not a quote
         elif c == '"':
-            if dq or not prev.isdigit():  # a `"` right after a digit is an inch mark, never an opening quote
+            if dq or (not sq and not prev.isdigit()):  # a `"` after a digit is an inch mark; inside a single-quoted span it is text
                 dq = not dq
         elif c == "'" and not dq:
             if not sq and not prev.isalnum() and nxt.isalnum():
