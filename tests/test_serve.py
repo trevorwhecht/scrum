@@ -15674,11 +15674,11 @@ class IdleCleanupTest(unittest.TestCase):
                           {"t": 1_700_000_000, "orphan_killed": 72, "job": "8-z", "cpu_min": 0.0, "age_min": 0.0}])
 
     def test_processes_parses_ps(self):
-        out = "    1     0 /sbin/launchd\n 4242     1 /bin/zsh -c while :; do :; done\n  77   1\nbad line\n"
+        out = "    1     0   0:01.00 /sbin/launchd\n 4242     1   0:02.50 /bin/zsh -c while :; do :; done\n  77   1 0:00.00\nbad line\n"
         with self.fake_run({"ps": subprocess.CompletedProcess([], 0, out, "")}):
             self.assertEqual(self.serve.processes(),
                              [(1, 0, "/sbin/launchd"), (4242, 1, "/bin/zsh -c while :; do :; done"), (77, 1, "")])
-        self.assertEqual(self.calls, [(["ps", "-axo", "pid=,ppid=,command="], 5)])
+        self.assertEqual(self.calls, [(["ps", "-axo", "pid=,ppid=,time=,command="], 5)])
         with self.fake_run({"ps": FileNotFoundError("ps")}):
             self.assertEqual(self.serve.processes(), [])
 
