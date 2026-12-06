@@ -2453,6 +2453,29 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(calls[0][6:], ["env", "SCRUM_JOB_WINDOW=8-y", "A=1", "claude", "go"])
         self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {"/r::8-y": "T-pane"})
 
+    def test_untrusted_folder_notes_first_open_on_the_question(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        acc = d / "acc"
+        acc.mkdir()
+        (acc / ".claude.json").write_text(json.dumps({"projects": {str(d): {"hasTrustDialogAccepted": False}}}))
+        words = ("env", f"CLAUDE_CONFIG_DIR={acc}", "claude")
+        self.assertFalse(self.serve.folder_trusted(d, words))
+        self.assertFalse(self.serve.folder_trusted(d, ("env", f"CLAUDE_CONFIG_DIR={d / 'none'}")))
+        (acc / ".claude.json").write_text(json.dumps({"projects": {str(d): {"hasTrustDialogAccepted": True}}}))
+        self.assertTrue(self.serve.folder_trusted(d, words))
+        (acc / ".claude.json").write_text(json.dumps({"projects": {}}))
+        (d / "scrum").mkdir()
+        (d / "scrum" / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "5-x", "stage": "needs-human", "reason": "r", "question": "q", "options": [{"key": "a", "label": "L", "command": "lilguy 5-x"}]}]}))
+        with mock.patch.object(self.serve, "job_window_live", return_value=False), \
+                mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "m"})):
+            self.serve.open_job_window(d, "5-x", *words)
+            self.serve.open_job_window(d, "5-x", *words)  # a second open adds no second note
+        job = json.loads((d / "scrum" / "board.json").read_text())["jobs"][0]
+        self.assertEqual(job["question"], self.serve.FIRST_OPEN + "q")
+        self.assertEqual(job["reason"], self.serve.FIRST_OPEN + "r")
+
     def pane_marker(self, name, tty, lines, at, cwd="/work"):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
@@ -16146,6 +16169,32 @@ class E2eFullTest(unittest.TestCase):
         self.serve.e2e_full_worktree(self.repo, self.root, self.git("rev-parse", "HEAD"))
         self.assertEqual((wt / "installs.txt").read_text(), "x\nx\n", "Install none runs nothing")
 
+    def test_e2e_worktree_dirty_checkout_recreated(self):
+        """Job 2042: git refusing the checkout drops the worktree and creates it again, Install included."""
+        log = self.root / "installs.txt"
+        (self.root / "project.md").write_text(f"- E2E: sh run-e2e.sh\n- Install: echo x >> {log}\n")
+        self.fresh_worktree()
+        wt = self.serve.e2e_full_worktree(self.repo, self.root, self.base)
+        real = self.serve.board._git
+        for rm_fails in (False, True):
+            (wt / "a.txt").write_text("dirty\n")
+            head = self.merge("three" if rm_fails else "two")
+
+            def fake(w, *args):
+                if args[:2] == ("worktree", "remove") and rm_fails:
+                    raise ValueError("remove failed")
+                return real(w, *args)
+
+            with mock.patch.object(self.serve.board, "_git", side_effect=fake):
+                got = self.serve.e2e_full_worktree(self.repo, self.root, head)
+            self.assertEqual(got, wt)
+            self.assertEqual(self.git("-C", str(wt), "rev-parse", "HEAD"), head)
+            self.assertEqual(subprocess.run(["git", "-C", str(wt), "symbolic-ref", "-q", "HEAD"],
+                                            capture_output=True).returncode, 1, "detached")
+            self.assertEqual((wt / "a.txt").read_text(), (self.repo / "a.txt").read_text())
+            self.assertNotIn("dirty", (wt / "a.txt").read_text())
+        self.assertEqual(log.read_text(), "x\n" * 3)  # created once, then recreated by each refused checkout
+
     def commit_schema(self, body):
         """Commit prisma/schema.prisma with body; return the new head."""
         (self.repo / "prisma").mkdir(exist_ok=True)
@@ -16274,7 +16323,7 @@ class E2eFullTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text()),
                          {"at": 123.0, "head": "f" * 40, "result": "error", "exit": None, "failed": [],
                           "lastGreen": "lg"})
-        self.fresh_worktree()  # git worktree add fails too
+        self.fresh_worktree() if self.wt.exists() else None  # the refused checkout already dropped it; git worktree add fails too
         with self.assertRaises(ValueError):
             self.serve.e2e_full_run(self.repo, self.root, "sh run-e2e.sh", "f" * 40, 123.0, "lg")
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], "error")

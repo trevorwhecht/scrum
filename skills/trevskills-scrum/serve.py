@@ -2572,7 +2572,8 @@ E2E_FULL_PRISMA = ["npx", "prisma", "generate"]  # run in the e2e worktree after
 def e2e_full_worktree(repo, root, head) -> Path:
     """The detached worktree <repo>/.claude/worktrees/e2e-full at head, where e2e_full_run runs, so a dev server in the
     main checkout never holds its Next dev lock. Created once with `git worktree add --detach`, later moved with
-    `git checkout --detach` run inside it. Every top-level <repo>/.env* regular file git does not track
+    `git checkout --detach` run inside it; when git refuses that checkout (a build rewrote a tracked file) the
+    worktree is removed (`worktree remove --force`, else shutil.rmtree) and created again as new. Every top-level <repo>/.env* regular file git does not track
     (`git ls-files --error-unmatch`, as lanes/newjob.md links them) is copied in on every call. PROJECT's
     Install command runs in it when it was just created or a lockfile differs between its old HEAD and head
     (`git diff --name-only`); an empty or `none` Install runs nothing. Then, when E2E_FULL_SCHEMA exists in it,
@@ -2587,8 +2588,15 @@ def e2e_full_worktree(repo, root, head) -> Path:
     old = None
     if (wt / ".git").exists():
         old = board._git(wt, "rev-parse", "HEAD").decode().strip()
-        board._git(wt, "checkout", "--detach", head, "--")
-    else:
+        try:
+            board._git(wt, "checkout", "--detach", head, "--")
+        except ValueError:  # git refused (a build rewrote a tracked file): drop it and create it again, old stays None
+            old = None
+            try:
+                board._git(repo, "worktree", "remove", "--force", str(wt))
+            except ValueError:
+                shutil.rmtree(wt, ignore_errors=True)
+    if old is None:
         wt.parent.mkdir(parents=True, exist_ok=True)
         board._git(repo, "worktree", "prune")
         board._git(repo, "worktree", "add", "--detach", "--force", str(wt), head)
@@ -10607,15 +10615,52 @@ def osa_job_window(cwd, job_id, *words, raise_window=False):
             stored if stored and job_window_live(job_id) else "", *words]
 
 
+FIRST_OPEN = "First open: press Yes, I trust this folder in the window. "
+
+
+def folder_trusted(cwd, words):
+    """True when projects[<cwd>].hasTrustDialogAccepted is true in the .claude.json of the account the window's `env`
+    words name (CLAUDE_CONFIG_DIR=<dir> reads <dir>/.claude.json, else ~/.claude.json). Claude Code shows "Do you trust
+    this folder?" in an interactive window otherwise (job 2011: billmeez 163 opened 3 windows stuck there)."""
+    config = next((w.split("=", 1)[1] for w in words if w.startswith("CLAUDE_CONFIG_DIR=")), "")
+    path = Path(config).expanduser() / ".claude.json" if config else Path.home() / ".claude.json"
+    try:
+        return json.loads(path.read_text())["projects"][str(cwd)]["hasTrustDialogAccepted"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def note_first_open(cwd, job_id):
+    """Put FIRST_OPEN in front of the needs-human job's question and reason, once, so the stuck window reads as a
+    trust prompt and not a silent stall. A board that can't be read or has no such job is left alone."""
+    root = Path(cwd) / "scrum"
+    if not (root / "board.json").is_file():
+        return
+    try:
+        with board.locked_board(root) as b:
+            job = board.find(b, job_id)
+            if job["stage"] != "needs-human":
+                return
+            for k in ("question", "reason"):
+                if isinstance(job.get(k), str) and not job[k].startswith(FIRST_OPEN):
+                    job[k] = FIRST_OPEN + job[k]
+    except (OSError, SystemExit):
+        pass
+
+
 def open_job_window(cwd, job_id, *words, raise_window=False):
     """run_terminal on osa_job_window; the terminal id the script prints ("focused", "reused" or "opened" <id>) is stored
     under the job, so the next open finds that window. The script's output never reaches the client. The command's
-    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for."""
+    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for. An untrusted folder (folder_trusted)
+    gets FIRST_OPEN on the job's question once the window opened."""
+    untrusted = not folder_trusted(cwd, words)
     if words and words[0] == "env":
         words = (words[0], f"SCRUM_JOB_WINDOW={job_id}", *words[1:])
     out = run_terminal([(osa_job_window(cwd, job_id, *words, raise_window=raise_window), "Opened in a Ghostty window.")])
     if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|reused|opened) (\S+)", out[1].pop("out", ""))):
         remember_terminal(cwd, job_id, m.group(1))
+    if untrusted and out and out[0] == 200:
+        note_first_open(cwd, job_id)
     return out
 
 
