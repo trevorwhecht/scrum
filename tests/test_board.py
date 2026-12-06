@@ -17222,6 +17222,68 @@ class BacklogUnlessOpenTest(unittest.TestCase):
         self.assertEqual(board.cmd_backlog_add(self.root, ["plain"]), ["plain"], "no unless_open adds as before")
 
 
+class ObsoleteFeaturesToTest(unittest.TestCase):
+    """Job 2016: an `obsolete:` abort naming `features to <folder>` files the request in that project's backlog."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.root, self.dest = tmp / "owa" / "scrum", tmp / "billmeez" / "scrum"
+        self.root.mkdir(parents=True)
+        self.dest.mkdir(parents=True)
+        (self.root / "project.md").write_text("- Features to: billmeez {needs #d14d}\n")
+        reg = tmp / "projects.json"
+        reg.write_text(json.dumps([str(tmp / "billmeez"), str(tmp / "owa")]))
+        patch = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, title, feature):
+        with board.locked_board(self.root) as b:
+            job_id = board.add_job(self.root, b, title)
+        (self.root / "jobs" / job_id / "feature.md").write_text(feature)
+        return job_id
+
+    def backlog(self):
+        path = self.dest / "backlog.md"
+        return path.read_text() if path.exists() else ""
+
+    def test_files_once_with_needs_marker_and_no_manual_line(self):
+        feature = "# Add a thing\nLane: fast\nComplex: no\nPoints: 2\n\nMake the thing\nwork better\n"
+        why = "obsolete: needs Trevor, Features To billmeez: OWA code stop, moved"
+        first = self.job("Add a thing", feature)
+        board.cmd_abort(self.root, first, False, why)
+        self.assertEqual(self.backlog().count("- [ ] "), 1)
+        self.assertIn("- [ ] Make the thing work better (from owa job " + first + ", moved at abort: OWA code stop, moved)"
+                      " {needs #d14d}", self.backlog())
+        self.assertNotIn("Lane:", self.backlog())
+        self.assertFalse((self.root / "manual-checks.md").exists())
+        with board.locked_board(self.root) as b:
+            self.assertEqual(board.find(b, first)["stage"], "aborted")
+
+    def test_same_job_never_files_twice(self):
+        job_id = self.job("Add a thing", "# T\nDo it\n")
+        feature = self.root / "jobs" / job_id / "feature.md"
+        board.file_features_to(self.root, job_id, feature, "obsolete: features to billmeez: x")
+        board.file_features_to(self.root, job_id, feature, "obsolete: features to billmeez: x")
+        self.assertEqual(self.backlog().count("- [ ] Do it"), 1)
+
+    def test_plain_needs_trevor_and_other_folder_file_nothing(self):
+        for why in ("obsolete: needs Trevor, nothing to change", "obsolete: features to elsewhere: x",
+                    "requeue: features to billmeez"):
+            board.cmd_abort(self.root, self.job("Add a thing", "# T\nDo it\n"), False, why)
+        self.assertEqual(self.backlog(), "")
+
+    def test_missing_feature_never_blocks_the_abort(self):
+        job_id = self.job("Add a thing", "# T\nDo it\n")
+        (self.root / "jobs" / job_id / "feature.md").unlink()
+        with redirect_stderr(io.StringIO()):
+            board.cmd_abort(self.root, job_id, False, "obsolete: features to billmeez: x")
+        self.assertEqual(self.backlog(), "")
+        with board.locked_board(self.root) as b:
+            self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
+
 class TestDbUp(unittest.TestCase):
     """board.db_up: the Check gate's local-database probe and start (job 761)."""
 

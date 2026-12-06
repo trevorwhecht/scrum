@@ -1085,6 +1085,32 @@ def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
     return aborted
 
 
+def file_features_to(root, job_id, feature, reason):
+    """An `obsolete:` abort whose reason holds `features to <folder>` (case ignored), where project.md's `- Features to:`
+    names that same folder, files the job's feature.md request in that project's backlog (once: unless_open the same
+    job marker), with the reason's text after the folder and the `{needs #id}` marker. Never blocks the abort: a failure
+    prints to stderr."""
+    m = re.search(r"features to ([^\s:,;]+)[ \t]*[:,;]?[ \t]*(.*)", reason or "", re.I | re.S)
+    if not (reason or "").startswith("obsolete:") or not m:
+        return
+    try:
+        target = features_to(root)
+        if not target or target[0].lower() != m[1].lower():
+            return
+        dest = add_target(root, target[0])
+        if dest is None:
+            raise ValueError(f"no registered project {target[0]}")
+        lines = [ln for ln in Path(feature).read_text(encoding="utf-8", errors="replace").splitlines()
+                 if ln.strip() and not re.match(r"(#\s|Lane:|Complex:|Points:)", ln)]
+        repo = Path(root).resolve().parent.name
+        why = " ".join(m[2].split())
+        note = f" (from {repo} job {job_id}, moved at abort: {why})"
+        item = " ".join(" ".join(lines).split()) + note + (f" {{needs #{target[1]}}}" if target[1] else "")
+        cmd_backlog_add(dest, [item], unless_open=f"(from {repo} job {job_id},")
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"abort {job_id}: features-to backlog add failed: {e}", file=sys.stderr)
+
+
 def runall_child(board, job) -> bool:
     """True when job's parent on board is a Run-all job (lane runall); no parent, or one missing from the board, is
     False. Caller holds the board lock."""
@@ -1104,6 +1130,7 @@ def abort_job(root, job, requeue, reason):
     job.pop("queued_launch", None)
     job.pop("ram_hold", None)
     job.pop("machine_hold", None)  # job 1540: never a stale machine_ok reason on an aborted card
+    file_features_to(root, job["id"], feature, reason)
     if requeue:
         requeue_job(root, job, folder, feature)
     job["files"] = job_files(folder)  # after the spec move, so it never names a file that left the folder
@@ -9688,7 +9715,7 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                     cmd_set(root, job_id, pairs, expect="cloud", internal=True)
             elif abort:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
-                if reason.startswith("obsolete: needs Trevor"):  # newjob 3b's manual-add, lost on the cloud's own board
+                if reason.startswith("obsolete: needs Trevor") and "features to" not in reason.lower():  # newjob 3b's manual-add, lost on the cloud's own board
                     try:
                         cmd_manual_add(root, [f"{reason[len('obsolete: '):]} (from {job_id})"])
                     except (OSError, SystemExit) as e:  # never blocks the abort
