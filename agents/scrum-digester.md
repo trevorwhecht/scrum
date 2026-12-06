@@ -103,7 +103,8 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 **Code hygiene.** In a normal digest (never Weekly mode), use Grep, Glob and Read on the repo whose `PROJECT` you were given and propose at most 2 `"kind": "backlog"` proposals, from these two routines:
 - Dead code: a function, constant or file with no caller, no test and no doc reference. The `why` quotes the Grep that found zero hits.
 - Duplicate abstractions: two or more helpers doing the same job. The `why` names each path and function.
-- Each `backlog` line names the files as backticked repo paths, says "delete" or "merge into <one>", and follows the **Backlog fallback**'s `Lane:` sizing rules.
+- Each `backlog` line names only the files it edits or creates as backticked repo paths, says "delete" or "merge into <one>", and follows the **Backlog fallback**'s `Lane:` sizing rules.
+- It names a merge target it only imports by import path (`@/lib/round2`) and leaves out files it only reads and tests that only have to keep passing, because lilguy-fit counts each named path as 10 added lines (jobs 371 and 413 named 5 and 6 paths, so a 50 and 60 line estimate, ran fast, and changed +7 and +19 lines).
 - Hygiene proposals come last, after every proposal drawn from `notes.md`, count toward the at-most-8 cap, and are skipped when the cap is full.
 - Skip a candidate when `scrum/backlog.md` already holds an open `- [ ]` item for it, or when `history.md` lists an earlier hygiene proposal for the same path or function (proposed, queued, applied or closed).
 
