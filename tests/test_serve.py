@@ -15397,13 +15397,72 @@ class IdleCleanupTest(unittest.TestCase):
                 mock.patch.object(s.board, "cmd_watchdog", side_effect=watchdog), \
                 mock.patch.object(s, "idle_cleanup") as clean, mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            self.join_idle_cleanups()
         self.assertEqual([c.args for c in clean.call_args_list], [({"quiet": False},)])
         with mock.patch.object(s.board, "projects", return_value={"quiet": projects["quiet"]}), \
                 mock.patch.object(s, "idle_cleanup", side_effect=RuntimeError("lsof broke")), \
                 mock.patch.object(s, "weekly_tick") as weekly, mock.patch("sys.stderr", new=io.StringIO()) as err:
             s.watchdog_tick()
+            self.join_idle_cleanups()
         self.assertIn("watchdog: idle cleanup: lsof broke\n", err.getvalue())
         weekly.assert_called_once()
+
+    def join_idle_cleanups(self):
+        """Wait for every idle_cleanup thread idle_cleanup_bg started (job 2069), up to 30 s each."""
+        for t in list(self.serve.IDLE_CLEANUP_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "idle_cleanup thread finished")
+
+    def test_watchdog_tick_returns_while_idle_cleanup_blocks(self):
+        """Job 2069: idle_cleanup runs on its own thread, so a tick returns while it is still blocked, and a second
+        tick while it runs starts no second thread. It gets a copy of busy, so a later change never reaches it."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def clean(busy):
+            runs.append(busy)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "idle_cleanup", side_effect=clean), mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30), "idle_cleanup started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while idle_cleanup still blocks")
+            first = [t for t in s.IDLE_CLEANUP_THREADS if t.is_alive()]
+            self.assertEqual(len(first), 1)
+            s.watchdog_tick()
+            self.assertEqual([t for t in s.IDLE_CLEANUP_THREADS if t.is_alive()], first, "no second thread")
+            self.assertEqual(runs, [{"quiet": False}])
+            release.set()
+            self.join_idle_cleanups()
+        self.assertEqual(runs, [{"quiet": False}])
+
+    def test_idle_cleanup_bg_one_at_a_time_and_copies_busy(self):
+        """Job 2069: idle_cleanup_bg returns True when it started a thread, False while the last one runs; the
+        thread sees a copy of busy, and the lock is free again once it ends."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def clean(busy):
+            started.set()
+            release.wait(30)
+            runs.append(dict(busy))
+
+        busy = {"a": False}
+        with mock.patch.object(s, "idle_cleanup", side_effect=clean):
+            self.assertTrue(s.idle_cleanup_bg(busy))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(s.idle_cleanup_bg({"b": False}), "first pass still in flight")
+            busy["a"] = True
+            release.set()
+            self.join_idle_cleanups()
+            self.assertTrue(s.idle_cleanup_bg({"c": True}), "lock released after the pass")
+            self.join_idle_cleanups()
+        self.assertEqual(runs, [{"a": False}, {"c": True}])
 
     def test_missing_project_never_idle(self):
         s = self.serve
