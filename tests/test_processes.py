@@ -174,7 +174,7 @@ class ProcessesDigestTest(unittest.TestCase):
                          "- 2023-11-14T22:15+00:00 freed slot=e2e.lock.0 pid=42 dead=true\nFiles: none\n\n")
         self.assertEqual(self.section(text, "Held items"),
                          "## Held items\nCode: none\nRuns: none logged since the last digest\nFiles:\n- held.md: missing\n\n")
-        self.assertEqual(text.count("\n## "), 30)
+        self.assertEqual(text.count("\n## "), 31)
         names = [l[3:] for l in text.splitlines() if l.startswith("## ")]
         self.assertEqual(names[0], "Session starts")
         self.assertEqual(names[-1], "Manual checks")
@@ -253,13 +253,13 @@ class ProcessesDigestTest(unittest.TestCase):
 
     def test_malformed_and_missing_log(self):
         text = self.processes()  # no processes.log at all
-        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 30)
+        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 31)
         self.write_log("junk", "[1, 2]", {"t": "x", "process": "Disk reclaim", "result": "freed"},
                        {"t": True, "process": "Disk reclaim", "result": "freed"},
                        {"t": S, "process": 5, "result": "freed"}, {"t": S, "process": "Disk reclaim", "result": None},
                        {"t": S, "process": "Disk reclaim"})
         text = self.processes()
-        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 30)
+        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 31)
 
     def test_since_the_start(self):
         self.write_log({"t": 5, "process": "Disk reclaim", "result": "freed", "removed": 1})
@@ -402,7 +402,7 @@ class ProcessCoverageTest(unittest.TestCase):
         self.assertEqual([p[0] for p in procs], [
             "Session starts", "Stalls and exits", "Full E2E on main", "UI sweep", "Prod error sweep", "Port sweep", "Actions alerts",
             "Disk reclaim", "Idle cleanup", "Leftover sessions", "Two sessions", "Same tests", "CPU hogs", "E2E lock reaps", "E2E runaway stop", "Agent links", "Digest retry", "Digest",
-            "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Held items",
+            "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Watchdog", "Held items",
             "Vendor replies", "Manual checks"])
 
     def test_head_is_covered(self):
@@ -433,6 +433,12 @@ class ProcessCoverageTest(unittest.TestCase):
         self.assertIn("'Nope'", out[0])
         out = uncovered(self.serve_src + '\n\ndef g(name):\n    board.log_process(name, "pass")\n', self.board_src)
         self.assertEqual(len(out), 1)
+
+
+class WatchdogProcessTest(unittest.TestCase):
+    def test_watchdog_entry_names_timed_step_and_loop(self):
+        entry = [e for e in board.PROCESSES if e[0] == "Watchdog"]
+        self.assertEqual(entry, [("Watchdog", ("timed_step", "watchdog_loop"), ())])
 
 
 if __name__ == "__main__":

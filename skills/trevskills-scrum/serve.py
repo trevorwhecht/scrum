@@ -6496,6 +6496,7 @@ def timed_step(name, fn, *args, clock=None, **kw):
         took = clock() - start
         if took > SLOW_STEP_S:
             print(f"watchdog: slow step {name} {took:.0f}s", file=sys.stderr, flush=True)
+            board.log_process("Watchdog", "slow step", step=name, secs=round(took))
 
 
 TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_busy", "hand_queue_tick", "play_queue_tick", "auto_resume",
@@ -8732,12 +8733,20 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
     return False
 
 
-def watchdog_loop():
+SLOW_TICK_S = 300  # watchdog_loop logs a tick that takes longer than this
+
+
+def watchdog_loop(clock=None):
+    clock = clock or time.monotonic
     while True:
+        start = clock()
         try:
             watchdog_tick()
         except Exception as e:  # one bad tick never ends the watchdog thread
             print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+        took = clock() - start
+        if took > SLOW_TICK_S:
+            board.log_process("Watchdog", "slow tick", secs=round(took))
         reload_if_changed()
         time.sleep(60)
 
