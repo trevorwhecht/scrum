@@ -131,6 +131,9 @@
   board.py related-tests <id>      print the test files a fast-lane Check gate runs for a Test that is not jest, one per
                                    line: each test_*.py or *_test.py file the diff changes, plus tests/**/test_<stem>*.py
                                    for each other changed .py file; nothing printed: run the full Test (lanes/newjob.md)
+  board.py lilguy-tests <id>       print the test files a lilguy Check runs, one per line: every tracked test file naming a
+                                   changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
+                                   nothing printed for an .md-only diff (lanes/lilguy.md step 3)
   board.py e2e-budget <id> <log>   print {"over_budget","passed","failed","not_run","slowest","line","backlog"} for a
                                    job E2E run's output; over budget with no failed test files one deduped
                                    "Speed up the slowest job E2E spec files" backlog item (lanes/newjob.md Check gate)
@@ -5183,6 +5186,44 @@ def cmd_related_tests(root, job_id) -> list:
     """related_tests for the job's worktree and base."""
     job = worktree_job(root, job_id)
     return related_tests(job["worktree"], job["base"])
+
+
+def lilguy_tests(wt, base: str) -> list:
+    """The test files a lilguy Check (lanes/lilguy.md step 3) runs, sorted: every tracked test file (`is_test_path`, any
+    language, colocated ones included) that contains the basename of a file the diff base...HEAD changes (the step's
+    `grep -l <basename>`, fixed string), each changed test file that still exists, and tests/test_dashboard_parses.py
+    whenever the diff touches dashboard.html (job 2073: 3 of the 40 files naming it ran, and a page script syntax error
+    merged). [] for a diff of only .md files or one that can't be read."""
+    if base.startswith("-"):
+        raise SystemExit(f"base {base!r} starts with '-'")
+    wt = Path(wt)
+    names = _names(wt, f"{base}...HEAD")
+    if not names or all(f.endswith(".md") for f in names):
+        return []
+    needles = {Path(f).name for f in names}
+    out = {f for f in names if is_test_path(f) and (wt / f).is_file()}
+    if "dashboard.html" in needles and (wt / PARSES_TEST).is_file():
+        out.add(PARSES_TEST)
+    try:
+        tracked = _git(wt, "-c", "core.quotePath=false", "ls-files", "--").decode().splitlines()
+    except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        tracked = []
+    for f in tracked:
+        if f in out or not is_test_path(f) or not (wt / f).is_file():
+            continue
+        text = (wt / f).read_text(encoding="utf-8", errors="replace")
+        if any(n in text for n in needles):
+            out.add(f)
+    return sorted(out)
+
+
+PARSES_TEST = "tests/test_dashboard_parses.py"
+
+
+def cmd_lilguy_tests(root, job_id) -> list:
+    """lilguy_tests for the job's worktree and base."""
+    job = worktree_job(root, job_id)
+    return lilguy_tests(job["worktree"], job["base"])
 
 
 PW_TIMEOUT_RE = re.compile(r"Timed out waiting \d+(?:\.\d+)?s for the")
@@ -11357,6 +11398,7 @@ def main(argv=None):
     es2.add_argument("--since", type=float)
     sub.add_parser("check-reuse").add_argument("id")
     sub.add_parser("related-tests").add_argument("id")
+    sub.add_parser("lilguy-tests").add_argument("id")
     sub.add_parser("render-paths").add_argument("id")
     sub.add_parser("ui-sweep-record").add_argument("review")
     cu = sub.add_parser("chain-unlock")
@@ -11536,6 +11578,9 @@ def main(argv=None):
         print(json.dumps(cmd_check_reuse(a.dir, a.id)))
     elif a.cmd == "related-tests":
         if files := cmd_related_tests(a.dir, a.id):
+            print("\n".join(files))
+    elif a.cmd == "lilguy-tests":
+        if files := cmd_lilguy_tests(a.dir, a.id):
             print("\n".join(files))
     elif a.cmd == "render-paths":
         print(json.dumps(cmd_render_paths(a.dir, a.id)))
