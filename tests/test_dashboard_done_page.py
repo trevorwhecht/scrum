@@ -156,6 +156,15 @@ class DonePage(unittest.TestCase):
         self.assertEqual(got, [10, '<button class="btn tall more" type="button" data-more>',
                                "Server is slow: showing the last good data."])
 
+    def test_count_change_rereads_head_once(self):
+        got = run(BOARDS,
+                  "const heads = () => fetched.filter(u => u.startsWith('api/done')).length, before = heads();\n"
+                  "srv.boards.q = {jobs: [], doneCount: 8, doneByLane: {standard: 8}};\n"
+                  "srv.done.push(doneJob('q', 30));\n"
+                  "await poll(); await settle(); await poll(); await settle(); await poll(); await settle();\n"
+                  "console.log(JSON.stringify([heads() - before, cardKeys(doneCol())[0]]));")
+        self.assertEqual(got, [1, "q/030-d"])
+
     def test_done_jobs_survive_poll_active_copy_wins(self):
         got = run(BOARDS,
                   "await poll(); await settle();\n"

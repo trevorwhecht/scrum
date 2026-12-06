@@ -709,7 +709,7 @@ const doneCount = list => projects.filter(p => !filter || p === filter).reduce((
 async function loadDone(mode) {
   if (mode === "reset") done = {q: doneQuery(), jobs: {}, paged: new Set(), next: null, more: false, busy: false, loaded: false};
   else if (done.busy || !done.loaded) return;
-  const st = done, url = `api/done?limit=${DONE_STEP}${st.q}${mode === "more" && st.next ? `&before=${enc(st.next)}` : ""}`;
+  const st = done, empty = !st.next && !st.paged.size, url = `api/done?limit=${DONE_STEP}${st.q}${mode === "more" && st.next ? `&before=${enc(st.next)}` : ""}`;
   let failed = false;
   st.busy = mode;
   if (boardLoaded) render();
@@ -719,7 +719,7 @@ async function loadDone(mode) {
     const page = await r.json();
     if (st !== done) return;
     for (const j of page.jobs || []) { st.jobs[j.key] = j; if (!j.kid) st.paged.add(j.key); }
-    if (mode !== "head") { st.next = page.next || null; st.more = !!page.more && !!page.next; }
+    if (mode !== "head" || empty) { st.next = page.next || null; st.more = !!page.more && !!page.next; }
     st.loaded = true;
   } catch { failed = true; }
   finally {
@@ -1233,9 +1233,8 @@ async function poll() {
     // Done loads after the active columns painted, never awaited. A changed doneCount (a job finished or came back)
     // re-reads the first page; one that changes while a page is loading is re-read on the next poll.
     const doneSig = JSON.stringify(doneCounts), fresh = done.q === doneQuery() && done.loaded;
-    if (!fresh) syncDone();
-    else if (doneSig !== poll.doneSig && !done.busy) loadDone("head");
-    if (!fresh || !done.busy) poll.doneSig = doneSig;
+    if (!fresh) { syncDone(); poll.doneSig = doneSig; }
+    else if (doneSig !== poll.doneSig && !done.busy) { poll.doneSig = doneSig; loadDone("head"); }
     if (backlogChanged && $("backlog").open && !editingBacklog()) renderBacklog();
     if ($("digest").open) loadDigests();
     tickAgo();
