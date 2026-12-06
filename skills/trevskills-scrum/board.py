@@ -3880,14 +3880,8 @@ def _run_starts(root, job_id, skip=()):
 def _waited(prev, end, starts, mtimes, human=()):
     """Secs of [prev, end] spent waiting: each start in the window runs to the next file mtime (else end), and each
     `human` (start, end) span is clipped to the window; overlaps count once."""
-    spans = sorted([(w, min(next((t for t in mtimes if t > w), end), end)) for w in starts if prev <= w < end]
-                   + [(max(a, prev), min(b, end)) for a, b in human])
-    total, upto = 0, prev
-    for a, b in spans:
-        a = max(a, upto)
-        if b > a:
-            total, upto = total + b - a, b
-    return total
+    return _union_secs([(w, min(next((t for t in mtimes if t > w), end), end)) for w in starts if prev <= w < end]
+                       + [(max(a, prev), min(b, end)) for a, b in human])
 
 
 def _deps_done_at(job, by_id):
@@ -3926,12 +3920,7 @@ def _head_spans(v):
 
 def _union_secs(spans):
     """Total seconds covered by `spans` (start, end pairs), overlaps counted once."""
-    total, upto = 0, None
-    for a, b in sorted(spans):
-        a = a if upto is None else max(a, upto)
-        if b > a:
-            total, upto = total + b - a, b
-    return total
+    return sum(b - a for a, b in _merge_spans(spans))
 
 
 ASLEEP_GAP_S = 600  # write_timing: a pulse.log gap over this is the Mac asleep (serve.py writes a line about every 60 s awake)
@@ -3939,12 +3928,7 @@ ASLEEP_GAP_S = 600  # write_timing: a pulse.log gap over this is the Mac asleep 
 
 def _asleep_secs(gaps, spans):
     """Seconds of the (a, b) gaps lying inside the union of `spans`; each second counts once."""
-    total, upto = 0, None
-    for a, b in sorted((max(a, c), min(b, d)) for a, b in gaps for c, d in _merge_spans(spans) if min(b, d) > max(a, c)):
-        a = a if upto is None else max(a, upto)
-        if b > a:
-            total, upto = total + b - a, b
-    return total
+    return _union_secs([(max(a, c), min(b, d)) for a, b in gaps for c, d in _merge_spans(spans) if min(b, d) > max(a, c)])
 
 
 def _merge_spans(spans):
