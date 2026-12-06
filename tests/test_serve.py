@@ -2453,6 +2453,29 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(calls[0][6:], ["env", "SCRUM_JOB_WINDOW=8-y", "A=1", "claude", "go"])
         self.assertEqual(json.loads(self.serve.terminal_ids_path().read_text()), {"/r::8-y": "T-pane"})
 
+    def test_untrusted_folder_notes_first_open_on_the_question(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        acc = d / "acc"
+        acc.mkdir()
+        (acc / ".claude.json").write_text(json.dumps({"projects": {str(d): {"hasTrustDialogAccepted": False}}}))
+        words = ("env", f"CLAUDE_CONFIG_DIR={acc}", "claude")
+        self.assertFalse(self.serve.folder_trusted(d, words))
+        self.assertFalse(self.serve.folder_trusted(d, ("env", f"CLAUDE_CONFIG_DIR={d / 'none'}")))
+        (acc / ".claude.json").write_text(json.dumps({"projects": {str(d): {"hasTrustDialogAccepted": True}}}))
+        self.assertTrue(self.serve.folder_trusted(d, words))
+        (acc / ".claude.json").write_text(json.dumps({"projects": {}}))
+        (d / "scrum").mkdir()
+        (d / "scrum" / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "5-x", "stage": "needs-human", "reason": "r", "question": "q", "options": [{"key": "a", "label": "L", "command": "lilguy 5-x"}]}]}))
+        with mock.patch.object(self.serve, "job_window_live", return_value=False), \
+                mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "m"})):
+            self.serve.open_job_window(d, "5-x", *words)
+            self.serve.open_job_window(d, "5-x", *words)  # a second open adds no second note
+        job = json.loads((d / "scrum" / "board.json").read_text())["jobs"][0]
+        self.assertEqual(job["question"], self.serve.FIRST_OPEN + "q")
+        self.assertEqual(job["reason"], self.serve.FIRST_OPEN + "r")
+
     def pane_marker(self, name, tty, lines, at, cwd="/work"):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
