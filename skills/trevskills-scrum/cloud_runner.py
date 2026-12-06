@@ -106,7 +106,7 @@ def write_env(updates: dict, path=None) -> None:
     for i, line in enumerate(lines):
         key = next(iter(board.env_values(line)), None)
         if key in updates:
-            prefix = "export " if line.strip().startswith("export") else ""
+            prefix = "export " if re.match(r"export\s", line.strip()) else ""
             lines[i] = f"{prefix}{key}={updates[key]}\n"
             done.add(key)
     added = [f"{k}={v}\n" for k, v in updates.items() if k not in done]
