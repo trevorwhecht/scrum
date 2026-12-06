@@ -618,6 +618,14 @@ class SecretTest(Base):
         path.write_text(ENV_TEXT)
         self.assertEqual(cloud_runner.read_env(path)[1], [])
 
+    def test_read_and_write_env_share_board_parser(self):
+        """Job 2054: a key that is not a plain name is skipped, and `export<TAB>KEY=` is rewritten in place."""
+        path = self.base / "shared.env"
+        path.write_text("bad key=x\nexport\tMANAGED_VAULT_ID=vlt_old\n")
+        self.assertEqual(cloud_runner.read_env(path)[0], {"MANAGED_VAULT_ID": "vlt_old"})
+        cloud_runner.write_env({"MANAGED_VAULT_ID": "vlt_new"}, path)
+        self.assertEqual(path.read_text(), "bad key=x\nexport MANAGED_VAULT_ID=vlt_new\n")
+
     def test_secret_never_logged(self):
         path = self.base / "cloud-runner.env"
         path.write_text(ENV_TEXT)

@@ -11047,6 +11047,26 @@ def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
         return f"database start failed: {e}"
 
 
+ENV_LINE_RE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
+
+
+def env_values(text) -> dict:
+    """The KEY=value pairs of dotenv text: blank lines, `#` comments and lines with no `=` or a key that is not a plain
+    name are skipped, an `export ` prefix is dropped, the value is trimmed and one pair of matching quotes around it is
+    stripped. A key set twice keeps its last value. cloud_runner.read_env/write_env, db_up and serve.py reply_tick
+    all read dotenv files through it (job 2054). Values are never printed."""
+    out = {}
+    for line in text.splitlines():
+        m = ENV_LINE_RE.fullmatch(line.strip())
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        out[m.group(1)] = value
+    return out
+
+
 def db_up(env_file, wait=120, start=None, probe=None, sleep=None) -> dict:
     """The Check gate's database probe. Reads DATABASE_URL (quotes stripped) from env_file and TCP-probes its host:port
     (5432 when the URL has none). Open: {"up": true, "started": false}. Refused on a LOCAL_DB_HOSTS host: call start
@@ -11058,11 +11078,11 @@ def db_up(env_file, wait=120, start=None, probe=None, sleep=None) -> dict:
         text = Path(env_file).read_text()
     except (OSError, UnicodeDecodeError):
         return {"up": None, "skipped": f"no readable env file {env_file}"}
-    m = re.search(r"^\s*(?:export\s+)?DATABASE_URL\s*=\s*(.*)$", text, re.M)
-    if not m:
+    url = env_values(text).get("DATABASE_URL")
+    if not url:
         return {"up": None, "skipped": "no DATABASE_URL"}
     try:
-        u = urlsplit(m.group(1).strip().strip("\"'"))
+        u = urlsplit(url)
         host, port = u.hostname, u.port or 5432
     except ValueError:
         host = None

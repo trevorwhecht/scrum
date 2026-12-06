@@ -5159,21 +5159,6 @@ def reply_fetch(url, data=None, token=None) -> dict:
     return out
 
 
-def env_keys(path, keys) -> dict:
-    """The values of `keys` set in the dotenv file at path (`KEY=value`, `export KEY=value`, quotes stripped); a key
-    unset or empty is left out. Raises OSError when the file cannot be read. Values are never printed."""
-    out = {}
-    for line in Path(path).read_text().splitlines():
-        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
-        if m and m.group(1) in keys:
-            v = m.group(2)
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
-                v = v[1:-1]
-            if v:
-                out[m.group(1)] = v
-    return out
-
-
 def _reply_why(e) -> str:
     """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
     a URL or body holding a token)."""
@@ -5204,7 +5189,8 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         print(f"watchdog: reply: {project}: {reason}", file=sys.stderr, flush=True)
         return True
     try:
-        env = env_keys(Path(repo) / ".env.local", REPLY_KEYS)
+        env = {k: v for k, v in board.env_values((Path(repo) / ".env.local").read_text()).items()
+               if k in REPLY_KEYS and v}
     except OSError as e:
         return fail(f"no readable .env.local ({type(e).__name__})")
     if missing := [k for k in REPLY_KEYS if k not in env]:

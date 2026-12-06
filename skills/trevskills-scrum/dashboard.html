@@ -2511,7 +2511,7 @@ function closedChatsHtml(list) {
   if (!list.length) return "";
   const off = key => closedBusy.has(key) ? " disabled" : "";
   const btn = (c, act, label, cls) => `<button class="${cls}" type="button" data-act="${act}"${off(`${c.session}:${act}`)}>${label}</button>`;
-  const cards = list.map(c => `<div class="card human chat" data-session="${esc(c.session)}" title="${esc(`${c.first}\n\n${c.end}`)}"><span class="what"><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())} · ${esc(c.first)}</span><div class="acts">${btn(c, "resume", "Resume", "btn primary")}${btn(c, "dismiss", "Dismiss", "btn")}</div></div>`).join("");
+  const cards = list.map(c => `<div class="card human chat" data-session="${esc(c.session)}" title="${esc(`${c.first}\n\n${c.end}`)}"><span class="what"><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())}${c.first ? ` · ${esc(c.first)}` : ""}</span><div class="acts">${btn(c, "resume", "Resume", "btn primary")}${btn(c, "dismiss", "Dismiss", "btn")}</div></div>`).join("");
   return `<div class="head"><h2 id="closedChatsTitle">Closed chats · ${list.length}</h2><button class="btn" id="closedResumeAll" type="button" data-act="resume-all"${off("resume-all")}>Resume all</button></div>${closedErr ? `<p class="error" role="alert">${esc(closedErr)}</p>` : ""}${cards}`;
 }
 function renderClosedChats(list) {
