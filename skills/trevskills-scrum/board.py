@@ -7264,18 +7264,28 @@ def usage_refresh_due(acc, now):
     return not is_num(at) or now - at > USAGE_REFRESH_SECS
 
 
+def account_env(acc, env=None):
+    """The env an account's claude runs under, edited in place (os.environ copy when None): CLAUDE_CONFIG_DIR removed, then set
+    to the account's dir only when it is not the first account, since Claude Code reads a set var on the first (main) as
+    "Not logged in" (job 2088). spawn and refresh_usage both build their env here."""
+    env = dict(os.environ) if env is None else env
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if acc != accounts()[0]:
+        env["CLAUDE_CONFIG_DIR"] = str(acc.dir)
+    return env
+
+
 def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
     """Headless usage refresh: one tiny haiku turn under the account's CLAUDE_CONFIG_DIR, its rate_limit_event windows
-    saved to the account's usage.json through save_limits. True when it wrote, False on any failure (never raises).
+    saved to the account's usage.json through save_limits whatever the exit code. True when it wrote, False when nothing parsed or on any failure (never raises).
     Under unittest the real subprocess.run is refused (False), so no test ever launches a headless claude."""
     if run is _real and "unittest" in sys.modules:
         return False
     try:
         with tempfile.TemporaryDirectory() as cwd:
             r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku"],
-                    cwd=cwd, env={**os.environ, "CLAUDE_CONFIG_DIR": str(acc.dir)}, capture_output=True, text=True, timeout=90)
-        if r.returncode != 0:
-            return False
+                    cwd=cwd, env=account_env(acc), capture_output=True, text=True, timeout=90)
+        # job 2088: the stream holds the rate_limit_event even when the probe exits nonzero, so the exit code is not checked
         limits = usage_from_stream(r.stdout)
         if not limits:
             return False
@@ -12113,10 +12123,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         raise HardStop(f"job {job_id} not started: {why}")
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
-    env.pop("CLAUDE_CONFIG_DIR", None)
+    account_env(acc, env)
     env["SCRUM_SPAWN"] = "1"  # job 1261: lilguy-fit tells a spawn session from Trevor's interactive one
-    if acc != accs[0]:
-        env["CLAUDE_CONFIG_DIR"] = str(acc.dir)
     if job_lane(root, job) == "lilguy":  # its orchestrator writes the code, so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
