@@ -74,24 +74,24 @@ class CoolStateText(unittest.TestCase):
             "renderMachine({...M, cooldown: true, restart_waiting: ['p/618'], eta_at: 1796393060,\n"
             "  shop: [shop('shopmac', true, {restart_waiting: ['p/7'], eta_at: 1796393060})]});\n"
             "out.push(cools()); console.log(JSON.stringify(out));")
-        self.assertEqual(out[:3], ["Safe to restart in ~12 min, about 2:05 PM — waiting on p/618, q/&lt;b&gt;",
-                                   "Safe to restart in ~1 min, about 1:54 PM — waiting on p/618",
-                                   "Safe to restart in ~1 min, about 1:53 PM — waiting on p/618"],
+        self.assertEqual(out[:3], ["Safe to restart in ~12 min, about 2:05 PM — waiting on <span>p/618,</span> <span>q/&lt;b&gt;</span>",
+                                   "Safe to restart in ~1 min, about 1:54 PM — waiting on <span>p/618</span>",
+                                   "Safe to restart in ~1 min, about 1:53 PM — waiting on <span>p/618</span>"],
                          "minutes rounded up, local 12-hour time; a passed ETA still reads ~1 min")
-        self.assertEqual(out[3], [cool(on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on p/618"),
-                                  cool("shopmac", on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on p/7")],
+        self.assertEqual(out[3], [cool(on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on <span>p/618</span>"),
+                                  cool("shopmac", on=True, state="Safe to restart in ~12 min, about 2:05 PM — waiting on <span>p/7</span>")],
                          "the same wording for the shop Mac, never the restart code")
         night = run_node("console.log(JSON.stringify(coolState(true, ['a/1'], 1796429070, true)));", now=1796428680)
-        self.assertEqual(night, "Safe to restart in ~7 min, about 12:05 AM — waiting on a/1")
+        self.assertEqual(night, "Safe to restart in ~7 min, about 12:05 AM — waiting on <span>a/1</span>")
 
     def test_state_text_eta_unknown(self):
         out = run_node(
             "const out = [null, undefined, 'soon', NaN].map(eta => coolState(true, ['p/1', 'q/2'], eta, true));\n"
             "renderMachine({...M, cooldown: true, restart_waiting: ['p/1'], shop: [shop('mac2', true, {restart_waiting: ['p/9']})]});\n"
             "out.push(cools()); console.log(JSON.stringify(out));")
-        self.assertEqual(out[:4], ["ETA unknown — waiting on p/1, q/2"] * 4)
-        self.assertEqual(out[4], [cool(on=True, state="ETA unknown — waiting on p/1"),
-                                  cool("mac2", on=True, state="ETA unknown — waiting on p/9")])
+        self.assertEqual(out[:4], ["ETA unknown — waiting on <span>p/1,</span> <span>q/2</span>"] * 4)
+        self.assertEqual(out[4], [cool(on=True, state="ETA unknown — waiting on <span>p/1</span>"),
+                                  cool("mac2", on=True, state="ETA unknown — waiting on <span>p/9</span>")])
 
     def test_state_text_safe(self):
         out = run_node(
@@ -102,6 +102,11 @@ class CoolStateText(unittest.TestCase):
         self.assertEqual(out[:4], [SAFE, "Safe to restart: yes", "", "Cooling down"],
                          "the code only for this Mac; nothing while off; an older serve.py with no list says Cooling down")
         self.assertEqual(out[4], [cool(on=True, state=SAFE), cool("shopmac", on=True, state="Safe to restart: yes"), cool("mac2")])
+
+    def test_waiting_names_kept_whole(self):
+        """Each waiting job name (its comma with it) is its own span, an inline block no wider than the state text, so a
+        name such as trevskills-scrum/2001 wraps whole onto the next line, never split at its hyphen."""
+        self.assertIn("#meters .cst>span{display:inline-block;max-width:100%}", DASHBOARD.read_text())
 
 
 class CooldownClicks(unittest.TestCase):
@@ -117,16 +122,16 @@ class CooldownClicks(unittest.TestCase):
             "posts[0].ok({cooldown: true}); await settle(); out.macDone = cools();\n"
             "posts[1].ok({cooldown: false, worker: 'shopmac'}); await settle(); out.shopDone = cools();\n"
             "console.log(JSON.stringify(out));")
-        self.assertEqual(out["mac"], [cool(on=True, pending=True, state="ETA unknown — waiting on p/1"),
+        self.assertEqual(out["mac"], [cool(on=True, pending=True, state="ETA unknown — waiting on <span>p/1</span>"),
                                       cool("shopmac", on=True, state="Safe to restart: yes")],
                          "the label flips at once, disabled with the spinner, before any answer")
-        self.assertEqual(out["both"], [cool(on=True, pending=True, state="ETA unknown — waiting on p/1"),
+        self.assertEqual(out["both"], [cool(on=True, pending=True, state="ETA unknown — waiting on <span>p/1</span>"),
                                        cool("shopmac", pending=True)])
         self.assertEqual(out["posts"], [["api/cooldown", {"on": True}, True],
                                         ["api/cooldown", {"worker": "shopmac", "on": False}, True]],
                          "the opposite of the shown state, each POST with a timeout signal")
-        self.assertEqual(out["macDone"], [cool(on=True, state="ETA unknown — waiting on p/1"), cool("shopmac", pending=True)])
-        self.assertEqual(out["shopDone"], [cool(on=True, state="ETA unknown — waiting on p/1"), cool("shopmac")])
+        self.assertEqual(out["macDone"], [cool(on=True, state="ETA unknown — waiting on <span>p/1</span>"), cool("shopmac", pending=True)])
+        self.assertEqual(out["shopDone"], [cool(on=True, state="ETA unknown — waiting on <span>p/1</span>"), cool("shopmac")])
 
     def test_click_error_reverts_with_sentence(self):
         out = run_node(

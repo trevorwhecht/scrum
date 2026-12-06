@@ -27,7 +27,7 @@ h1{font-size:16px;margin:0}
 #meters .ring{position:relative;display:inline-grid;place-items:center;width:32px;height:32px;vertical-align:middle;font-size:9px;letter-spacing:-.5px;font-weight:600;color:var(--ink)}#meters .ring::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(var(--ring) calc(var(--pct) * 1%),var(--pending) 0);mask:radial-gradient(circle,transparent 12px,black 12.5px)}
 #meters .acct.ok,#meters .ring.ok{--ring:var(--pass)}#meters .acct.low,#meters .ring.low{--ring:var(--p5)}#meters .acct.danger,#meters .ring.danger{--ring:var(--human)}#meters .ring.none{--ring:var(--pending)}
 #meters .grp{display:inline-block;vertical-align:middle;margin-right:14px}#meters .grp>span:not(.ring,.lbl){display:inline-block}  /* This Mac, each shop Mac, Claude, Codex: each wraps as a whole, and a reading inside one never breaks mid-text */
-#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
+#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cst>span{display:inline-block;max-width:100%}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
 #meters{display:flex;flex-direction:column;align-items:flex-start}#meters .ttl{text-transform:uppercase;color:var(--muted);font-weight:600;letter-spacing:.03em}  /* row 1 (#machine) over row 2 (#aiUsage); each group starts with its plain title */
 #meters .lbl{display:inline-grid;vertical-align:middle;margin:0 4px;line-height:14px}  /* a ring's label over its sparkline */
 #meters .bar{position:relative;display:inline-block;width:40px;height:6px;border-radius:3px;vertical-align:middle;background:linear-gradient(90deg,var(--ring) calc(var(--pct) * 1%),var(--pending) 0)}#meters .bar::after{content:"";position:absolute;top:-2px;bottom:-2px;left:calc(var(--cap) * 1%);width:1px;background:var(--ink)}  /* the tick: the account's reserve */
@@ -862,12 +862,13 @@ const COOL_HINT = "Cool down: POST /api/cooldown creates ~/.claude/trevskills-sc
 // A cooling Mac's state text: "" while it is off; Cooling down from a serve.py too old to send restart_waiting; Safe to
 // restart: yes once nothing blocks a restart (code: this Mac's, with the restart command); else the jobs it waits on, with
 // "Safe to restart in ~12 min, about 2:05 PM" from eta_at (epoch s; minutes rounded up, never under 1, a passed ETA reads
-// as now; the clock is the ETA rounded up to the minute, local 12-hour time) or "ETA unknown" with none.
+// as now; the clock is the ETA rounded up to the minute, local 12-hour time) or "ETA unknown" with none. Each name, its
+// comma with it, is its own span, so it wraps whole (CSS #meters .cst>span) and never splits at its hyphen.
 function coolState(on, waiting, eta, code) {
   if (!on) return "";
   if (!Array.isArray(waiting)) return "Cooling down";
   if (!waiting.length) return "Safe to restart: yes" + (code ? " <code>sudo shutdown -r now</code>" : "");
-  const names = esc(waiting.join(", "));
+  const names = waiting.map((n, i) => `<span>${esc(n)}${i < waiting.length - 1 ? "," : ""}</span>`).join(" ");
   if (typeof eta !== "number" || !Number.isFinite(eta)) return `ETA unknown — waiting on ${names}`;
   const now = Date.now(), at = new Date(Math.ceil(Math.max(eta * 1000, now) / 60000) * 60000);
   const mins = Math.max(1, Math.ceil((eta * 1000 - now) / 60000));
