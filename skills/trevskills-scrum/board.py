@@ -5885,24 +5885,46 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
     return m[1].lower() if m else None  # `Lane: lilguy or fast.` names two words: pins neither (job 1560)
 
 
+def in_quote(text: str, pos: int) -> bool:
+    """True when pos lies inside a single or double quoted span of text. A `"` toggles; a `'` opens only before a word
+    character after a non-word one and closes only after a non-space character before a non-word one, so an apostrophe
+    (`don't`, `users' `) is no quote."""
+    dq = sq = bt = False
+    for i in range(min(pos, len(text))):
+        c, prev, nxt = text[i], text[i - 1] if i else " ", text[i + 1] if i + 1 < len(text) else " "
+        if c == "`":
+            bt = not bt
+        elif bt:
+            continue  # a quote character inside a backtick span is code, not a quote
+        elif c == '"':
+            if dq or not prev.isdigit():  # a `"` right after a digit is an inch mark, never an opening quote
+                dq = not dq
+        elif c == "'" and not dq:
+            if not sq and not prev.isalnum() and nxt.isalnum():
+                sq = True
+            elif sq and not prev.isspace() and not nxt.isalnum():
+                sq = False
+    return dq or sq
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
     keeps a ` — <qualifier>` to its sentence end (`lilguy — mechanical`), never the rest of the item (job 2051).
-    The last valid clause of each key wins. A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
+    The last valid clause of each key wins. A key inside a backtick span or a single or double quoted span (in_quote) is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
     board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
-        if text.count("`", 0, m.start()) % 2:  # inside a backtick span
+        if text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()):  # inside a backtick span or quotes
             continue
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
             hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
