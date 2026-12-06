@@ -150,6 +150,16 @@ class OpsRouteTextTest(unittest.TestCase):
         self.assertTrue(board.RUN_LINE_RE.search("Kind: ops-data\nRun: a\nRun: b\n"))
         self.assertEqual(board.ops_kind("Kind: ops-data\nDatafix: x\n"), "ops-data")
 
+    def test_newjob_rewrites_ops_data_split_by_feature_text(self):
+        """Job 2010: feature_text writes a backlog item's leading `Kind: ops-data` on its own line, so 1d also rewrites
+        the `run:` or `datafix:` text on the next line."""
+        text = (SKILL / "lanes" / "newjob.md").read_text()
+        route = text[text.index("   1d. **Ops route"):text.index("\n2. **Base:**")]
+        self.assertIn("`datafix: <text>` (on the next line as feature_text writes it, or the same)", route)
+        self.assertNotIn("a backlog item is one line", route)
+        written = board.feature_text("Kind: ops-data run: npm run a:prod -- x; npm run b:prod (from 100-x)", 3)
+        self.assertEqual(written, "Kind: ops-data\nrun: npm run a:prod -- x; npm run b:prod (from 100-x)\nPoints: 3\n")
+
     def test_newjob_strips_from_suffix_before_split(self):
         """Round 1: a real followup item ends ` (from <id>)`; 1d strips it before splitting on `;`."""
         root = Path(tempfile.mkdtemp())

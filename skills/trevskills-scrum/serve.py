@@ -1637,12 +1637,14 @@ def note_terminal_open(root, job_id):
         pass  # timing.md only: an open never fails on its note
 
 
-def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False):
+def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text; other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
-    auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true."""
+    auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
+    cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
+    (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
@@ -1650,6 +1652,9 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if not option_command(opt.get("command")):
         return 409, {"error": f"unknown option command: {opt.get('command')}"}
     job_id = job["id"]
+    if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
+            and board.cooling_down():
+        return 409, {"error": board.COOLDOWN_CHAT}
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     if option_command(opt.get("command"))[0] == "resume" and (refusal := resume_refusal(project, root, job, manual=True)):
@@ -10673,15 +10678,52 @@ def osa_job_window(cwd, job_id, *words, raise_window=False):
             stored if stored and job_window_live(job_id) else "", *words]
 
 
+FIRST_OPEN = "First open: press Yes, I trust this folder in the window. "
+
+
+def folder_trusted(cwd, words):
+    """True when projects[<cwd>].hasTrustDialogAccepted is true in the .claude.json of the account the window's `env`
+    words name (CLAUDE_CONFIG_DIR=<dir> reads <dir>/.claude.json, else ~/.claude.json). Claude Code shows "Do you trust
+    this folder?" in an interactive window otherwise (job 2011: billmeez 163 opened 3 windows stuck there)."""
+    config = next((w.split("=", 1)[1] for w in words if w.startswith("CLAUDE_CONFIG_DIR=")), "")
+    path = Path(config).expanduser() / ".claude.json" if config else Path.home() / ".claude.json"
+    try:
+        return json.loads(path.read_text())["projects"][str(cwd)]["hasTrustDialogAccepted"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def note_first_open(cwd, job_id):
+    """Put FIRST_OPEN in front of the needs-human job's question and reason, once, so the stuck window reads as a
+    trust prompt and not a silent stall. A board that can't be read or has no such job is left alone."""
+    root = Path(cwd) / "scrum"
+    if not (root / "board.json").is_file():
+        return
+    try:
+        with board.locked_board(root) as b:
+            job = board.find(b, job_id)
+            if job["stage"] != "needs-human":
+                return
+            for k in ("question", "reason"):
+                if isinstance(job.get(k), str) and not job[k].startswith(FIRST_OPEN):
+                    job[k] = FIRST_OPEN + job[k]
+    except (OSError, SystemExit):
+        pass
+
+
 def open_job_window(cwd, job_id, *words, raise_window=False):
     """run_terminal on osa_job_window; the terminal id the script prints ("focused", "reused" or "opened" <id>) is stored
     under the job, so the next open finds that window. The script's output never reaches the client. The command's
-    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for."""
+    leading `env` gets SCRUM_JOB_WINDOW=<job_id>, which job_window_live looks for. An untrusted folder (folder_trusted)
+    gets FIRST_OPEN on the job's question once the window opened."""
+    untrusted = not folder_trusted(cwd, words)
     if words and words[0] == "env":
         words = (words[0], f"SCRUM_JOB_WINDOW={job_id}", *words[1:])
     out = run_terminal([(osa_job_window(cwd, job_id, *words, raise_window=raise_window), "Opened in a Ghostty window.")])
     if out and out[0] == 200 and (m := re.fullmatch(r"(?:focused|reused|opened) (\S+)", out[1].pop("out", ""))):
         remember_terminal(cwd, job_id, m.group(1))
+    if untrusted and out and out[0] == 200:
+        note_first_open(cwd, job_id)
     return out
 
 
@@ -12565,7 +12607,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == "view":
             return view_job(root, job)
         if action == "answer":
-            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True)
+            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
+                              cooldown_bypass=body.get("cooldown_bypass") is True)
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):
