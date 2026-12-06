@@ -718,13 +718,16 @@ async function loadDone(mode) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const page = await r.json();
     if (st !== done) return;
+    // A head page with no row in common with the loaded ones left a gap: adopt its cursor so Load more appears.
+    const overlap = (page.jobs || []).some(j => st.paged.has(j.key));
     for (const j of page.jobs || []) { st.jobs[j.key] = j; if (!j.kid) st.paged.add(j.key); }
-    if (mode !== "head" || empty) { st.next = page.next || null; st.more = !!page.more && !!page.next; }
+    if (mode !== "head" || empty || !overlap) { st.next = page.next || null; st.more = !!page.more && !!page.next; }
     st.loaded = true;
   } catch { failed = true; }
   finally {
     if (st === done) {
       st.busy = false;
+      if (failed && mode === "head") poll.doneSig = null; // the next poll re-reads the head
       jobs = withDone();
       roadmapSteps = roadmapLookup(jobs);
       if (boardLoaded) render();
