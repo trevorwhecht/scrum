@@ -6632,9 +6632,9 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache
 
 
 # API-equivalent list prices, USD per million tokens, in TOKEN_KEYS order (input, output, cache read, cache creation; cache
-# read is 0.1x input, cache creation 1.25x; Fable's cache read is 0.025x). Keyed by a family substring of the transcript's model
+# read is 0.05x input for opus and sonnet, 0.1x for haiku, cache creation 1.25x; Fable's cache read is 0.025x). Keyed by a family substring of the transcript's model
 # string; the first match wins, so "fable-5-1" sits before "fable" (any other Fable row gets the 5.2 prices); edit here.
-PRICES_USD_PER_MTOK = {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25),
+PRICES_USD_PER_MTOK = {"opus": (4, 20, 0.2, 5), "sonnet": (2, 10, 0.1, 2.5), "haiku": (0.1, 0.5, 0.01, 0.125),
                        "fable-5-1": (10, 50, 0.25, 12.5), "fable": (8, 40, 0.2, 10)}
 
 
