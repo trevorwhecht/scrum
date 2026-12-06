@@ -14107,6 +14107,16 @@ class MemAlertTest(HogAlertTest):
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
                          [("node", [41, 42], ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"])])
 
+    def test_claude_chats_logs_pids_and_full_commands(self):
+        self.holders = [{"name": "claude chats", "gb": 4.0, "pids": [77, 78],
+                         "cmds": ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"]},
+                        {"name": "other", "gb": 3.5, "top": "node 3.5 GB", "pids": [9], "cmds": ["node"]}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "claude chats holds 4.0 GB while 1-a wait for memory. Quit it.")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
+
     def test_named_app_holder_logs_no_pids(self):
         self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]
         self.put(("1-a", "swap"))

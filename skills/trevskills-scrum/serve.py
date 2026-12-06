@@ -9719,7 +9719,8 @@ def mem_alert(today: str | None = None) -> str | None:
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
-    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987); never
+    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
+    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
@@ -9729,6 +9730,7 @@ def mem_alert(today: str | None = None) -> str | None:
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
+        if (h["name"] == "other" and found) or name == "claude chats":
             pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
         holders.append((gb, name, pids, cmds))
     if not holders:
