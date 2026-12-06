@@ -202,7 +202,9 @@
                                    "/trevskills-scrum <action> <id>") from the repo, logging to runs/; start/resume get the
                                    Orchestrator model unless --model; set the job's runlog (ignored when <id> is not on the
                                    board), print {"log","pid"}; a board job whose session is alive (not this caller's)
-                                   starts nothing and exits 1: "job <id> already has a live session (pid N)"
+                                   starts nothing and exits 1: "job <id> already has a live session (pid N)"; while cool
+                                   down is on, start/resume/rework from a caller that is no board job's pid (a chat) starts
+                                   nothing and exits 1 (COOLDOWN_CHAT) unless --cooldown-bypass
   board.py hook                    Claude Code hook: read one event from stdin, set or clear `waiting` on this tty's job
   board.py ops-kind <id>           print ops-data, ops-content or none: feature.md's `Kind:` line, else a stored ops kind, else
                                    Jev's one cached sort (tag_kind); New job step 1d routes an ops kind to lanes/ops.md
@@ -7690,6 +7692,22 @@ def cooling_down(worker=None):
     return cooldown_path(worker).exists()
 
 
+COOLDOWN_CHAT = "Cool down is on: nothing started. Resume work first, or click it on the dashboard."
+COOLDOWN_GATED = ("start", "resume", "rework")  # `B spawn` actions that start work; approve and run-all are not held
+
+
+def cooldown_spawn_refusal(root, action, bypass=False, caller=None):
+    """None, or COOLDOWN_CHAT when `B spawn <id> <action>` must start nothing (job 2021): this Mac's cool-down flag is
+    on, action starts work (COOLDOWN_GATED), --cooldown-bypass was not given, and caller (caller_claude_pid) is no board
+    job's recorded pid. A running job session's own hand-off (lilguy, a BigBoy child start) is let through; a chat's
+    start is held like an automatic claim. serve.py cooldown_refusal returns the same string for the dashboard API."""
+    if action not in COOLDOWN_GATED or bypass or not cooling_down():
+        return None
+    if caller is not None and any(j.get("pid") == caller for j in read_board(root)["jobs"]):
+        return None
+    return COOLDOWN_CHAT
+
+
 BOOTTIME_RE = re.compile(r"\bsec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)")  # `sysctl -n kern.boottime`: { sec = N, usec = N } ...
 
 
@@ -11293,6 +11311,7 @@ def main(argv=None):
     sp.add_argument("action")
     sp.add_argument("prompt", nargs="?")
     sp.add_argument("--model")
+    sp.add_argument("--cooldown-bypass", action="store_true")
     a = p.parse_args(argv)
     if a.cmd == "hook":
         # Never block Claude Code: no output, exit 0, whatever happens (exit 2 would block the tool call).
@@ -11477,13 +11496,16 @@ def main(argv=None):
     elif a.cmd == "live-record":
         print(cmd_live_record(a.dir, a.id))
     elif a.cmd == "spawn":
+        caller = caller_claude_pid()
+        if why := cooldown_spawn_refusal(a.dir, a.action, a.cooldown_bypass, caller):
+            raise SystemExit(why)
         prompt = a.prompt
         if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim lilguy prompt, as serve.slim_prompt gives a queued one
             try:
                 prompt = lilguy_prompt(a.dir, find(read_board(a.dir), a.id))
             except (SystemExit, OSError):
                 prompt = None  # not on the board, or a bare job number: spawn resolves it and runs the plain prompt
-        proc, log = spawn(a.dir, a.id, a.action, prompt, model=a.model, caller=caller_claude_pid(), hot_hold=False)
+        proc, log = spawn(a.dir, a.id, a.action, prompt, model=a.model, caller=caller, hot_hold=False)
         print(json.dumps({"log": log, "pid": proc.pid}))
     elif a.cmd == "port-sweep":
         if on_worker() and not a.dry_run:

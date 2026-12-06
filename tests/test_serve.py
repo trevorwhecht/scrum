@@ -13979,6 +13979,109 @@ class HighUsageStartsTest(unittest.TestCase):
         self.assertEqual([c.args[2:4] for c in self.spawn.call_args_list], [("run-all", "run-all")])
 
 
+class ChatCooldownTest(unittest.TestCase):
+    """Job 2021: while this Mac cools down, a POST that starts a job (Run now, add Now, Resume, Rework, Reopen) starts
+    nothing unless it carries {"cooldown_bypass": true}, which only the dashboard's clicks send; a chat's curl is held
+    like an automatic claim. With no flag on, every one starts as before."""
+    REFUSAL = "Cool down is on: nothing started. Resume work first, or click it on the dashboard."
+    STALLED = "stalled in build: no live session"
+
+    def setUp(self):
+        import serve
+        self.serve, self.board = serve, serve.board
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.root = self.base / "repo" / "scrum"
+        (self.root / "jobs" / "003-done").mkdir(parents=True)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Open item\n")
+        self.flag = self.base / "cooldown"
+        self.flag.write_text("")
+        env = mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.flag), SCRUM_USAGE=str(self.base / "usage.json"))
+        env.start(); self.addCleanup(env.stop)
+        for name, value in (("spawn", "runs/x.log"), ("running", False), ("start_ready", {})):
+            p = mock.patch.object(serve, name, return_value=value)
+            setattr(self, name, p.start()); self.addCleanup(p.stop)
+        self.put()
+
+    def put(self):
+        cool = self.board.MACHINE_WAIT + self.board.COOLING
+        jobs = [{"id": "001-stall", "stage": "needs-human", "reason": self.STALLED, "lane": "standard"},
+                {"id": "002-ask", "stage": "needs-human", "reason": "approver says ok", "lane": "standard"},
+                {"id": "003-done", "stage": "done", "pr": "https://x/pull/3"},
+                {"id": "004-parent", "stage": "running", "lane": "runall", "children": ["005-kid"], "reason": cool},
+                {"id": "005-kid", "stage": "waiting", "parent": "004-parent"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"updatedAt": self.board.now(), **j} for j in jobs]}))
+
+    def ids(self):
+        return [j["id"] for j in json.loads((self.root / "board.json").read_text())["jobs"]]
+
+    def route(self, rest, body):
+        return self.serve.Handler.route(None, "repo", self.root, rest, body)
+
+    def index(self):
+        return self.board.backlog_items(self.root)[0]["index"]
+
+    # (name, path, body without the flag, spawn's (id, action) when it starts, or None for the parent's start_ready)
+    ACTIONS = (("resume", "/jobs/001-stall/resume", {}, ("001-stall", "resume")),
+               ("resume manual", "/jobs/001-stall/resume", {"manual": True}, ("001-stall", "resume")),
+               ("resume parent claim", "/jobs/004-parent/resume", {"manual": True}, None),
+               ("rework", "/jobs/002-ask/rework", {"feedback": "again"}, ("002-ask", "rework")),
+               ("reopen", "/jobs/003-done/reopen", {"note": "follow up"}, (None, "start")),
+               ("add now", "/backlog", {"op": "add", "text": "Ship it now", "urgency": "now"}, (None, "start")))
+
+    def test_cooldown_refuses_chat_backlog_run(self):
+        with mock.patch.object(self.board, "cmd_next", wraps=self.board.cmd_next) as nxt:
+            for body in ({}, {"index": self.index()}, {"index": self.index(), "cooldown_bypass": "true"}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.route("/backlog/run", body), (409, {"error": self.REFUSAL}))
+        nxt.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n- [ ] Open item\n")
+
+    def test_cooldown_bypass_backlog_run_starts(self):
+        code, out = self.route("/backlog/run", {"index": self.index(), "cooldown_bypass": True})
+        self.assertEqual(code, 202, out)
+        self.assertEqual([(c.args[2:4], c.kwargs) for c in self.spawn.call_args_list],
+                         [((out["id"], "start"), {"manual": True})])
+        self.assertIn("- [x] Open item", (self.root / "backlog.md").read_text())
+
+    def test_cooldown_refuses_chat_job_actions(self):
+        before = self.ids()
+        for name, rest, body, _ in self.ACTIONS:
+            for sent in (body, {**body, "cooldown_bypass": 1}):
+                with self.subTest(name, body=sent):
+                    self.assertEqual(self.route(rest, sent), (409, {"error": self.REFUSAL}))
+        self.spawn.assert_not_called()
+        self.start_ready.assert_not_called()
+        self.assertEqual(self.ids(), before, "no job made by reopen or add now")
+        self.assertEqual(sorted(p.name for p in (self.root / "jobs").iterdir()), ["003-done"])
+
+    def check_starts(self, extra):
+        for name, rest, body, started in self.ACTIONS:
+            with self.subTest(name):
+                self.put()
+                self.spawn.reset_mock(); self.start_ready.reset_mock()
+                code, out = self.route(rest, {**body, **extra})
+                self.assertEqual(code, 202, out)
+                if started is None:
+                    self.assertEqual([c.args[2] for c in self.start_ready.call_args_list], ["004-parent"])
+                    self.spawn.assert_not_called()
+                else:
+                    self.assertEqual([c.args[3] for c in self.spawn.call_args_list], [started[1]])
+                    if started[0]:
+                        self.assertEqual(self.spawn.call_args.args[2], started[0])
+
+    def test_cooldown_bypass_job_actions_start(self):
+        self.check_starts({"cooldown_bypass": True})
+
+    def test_no_cooldown_chat_post_starts(self):
+        self.flag.unlink()
+        self.check_starts({})
+        code, out = self.route("/backlog/run", {"index": self.index()})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.spawn.call_args.args[2:4], (out["id"], "start"))
+
+
 class DropMallocLoggingTest(unittest.TestCase):
     def test_drop_malloc_logging(self):
         import serve
