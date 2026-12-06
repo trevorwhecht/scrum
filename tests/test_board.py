@@ -13189,7 +13189,7 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(self.fit()["why"], "backlog item is 1 point")
 
     def test_feature_text_points_header(self):
-        self.assertEqual(board.feature_text("Do it. Lane: fast.", 3), "Do it. Lane: fast.\nPoints: 3\nLane: fast.\n")
+        self.assertEqual(board.feature_text("Do it. Lane: fast.", 3), "Do it. Lane: fast.\nPoints: 3\nLane: fast\n")
         self.assertEqual(board.feature_text("Do it.", None), "Do it.\n")
         self.assertEqual(board.feature_text("Do it.", 4), "Do it.\n")
         self.assertEqual(board.feature_text("Do it.", True), "Do it.\n")

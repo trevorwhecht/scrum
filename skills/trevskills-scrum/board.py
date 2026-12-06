@@ -5886,8 +5886,9 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
 
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
-    written on its own header line after the first line, where header_value reads it. The last valid clause of each key wins.
-    A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
+    written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
+    keeps a ` — <qualifier>` to its sentence end (`lilguy — mechanical`), never the rest of the item (job 2051).
+    The last valid clause of each key wins. A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
     board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
@@ -5898,8 +5899,10 @@ def feature_text(text: str, points: int | None = None) -> str:
             continue
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
-        if re.match(r"\w+", rest)[0].lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            hdr[key] = rest
+        word = re.match(r"\w+", rest)[0]
+        if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
+            hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
     lead = f"Kind: {kind[1]}\n" if kind else ""
