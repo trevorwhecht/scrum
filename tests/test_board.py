@@ -16189,6 +16189,12 @@ class RowCostTest(unittest.TestCase):
         # haiku: 1 / 5 / 0.1 / 1.25
         self.assertAlmostEqual(board.row_cost(self.row("claude-haiku-4-5", 0, 1_000_000, 1_000_000, 0)), 5.1)
 
+    def test_fable_rows_are_priced(self):
+        m = 1_000_000
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-1", m, m, m, m)), 72.75)
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-2", m, m, m, m)), 58.20)
+        self.assertGreater(board.row_cost(self.row("claude-fable-1", 1, 1, 1, 1)), 0)
+
     def test_unknown_or_missing_model_is_free(self):
         for model in (None, "", "claude-x", "<synthetic>", 7):
             with self.subTest(model=model):
