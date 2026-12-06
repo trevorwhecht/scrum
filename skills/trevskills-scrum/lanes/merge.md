@@ -64,7 +64,7 @@
    - **Roadmap chaining.** If the job has no `parent`, after `stage=done` run `B roadmap-next $ID`. When it prints a step, do **Roadmap lane** **Starting a step** with it after the Digest check. When it prints `null`, do **Roadmap lane** step 6 (**Roadmap done**) after the Digest check.
    - **BigBoy chaining.** If the job has a `parent`, after `stage=done` run **BigBoy lane** step 5 (tracker, `B ready`, start the next children or the final review).
    - **Digest check.** After `stage=done`, run `B digest-due`. If it prints `"due": true`, run **Digest** in this same session before the final report.
-   - **Background shells.** Before the final report, stop (KillShell) every `run_in_background` Bash this session started that still runs, never a `nohup` server **Restart** started: their processes kept the `claude -p` session alive after done (job 2616-split 18 min, billmeez 220 12 min).
+   - **Background shells.** Before the final report, stop (KillShell) every `run_in_background` Bash this session started that still runs, never a `nohup` server **Restart** started: their processes kept the `claude -p` session alive after done.
 
 ## Migrate (Merge's schema guard)
 
