@@ -131,7 +131,8 @@ class PlayQueued(unittest.TestCase):
                     {"stage": "done", "stalled": True, "reason": "merged"},
                     {"stage": "needs-human", "reason": "bigboy off track: x", "play_queued": "2026-10-25T10:00:00Z"}]
         jobs = [{**base, **f, "key": f"p/30{i}-x", "id": f"30{i}-x"} for i, f in enumerate(fixtures)]
-        cols, html = run(f"""jobs = {json.dumps(jobs)}; out(jobs.map(colOf)); render(); out(els.board.innerHTML);""")
+        # Done shows only api/done page rows (job 2090): the done fixture is marked as one.
+        cols, html = run(f"""jobs = {json.dumps(jobs)}; done.paged = new Set(jobs.map(j => j.key)); out(jobs.map(colOf)); render(); out(els.board.innerHTML);""")
         self.assertEqual(cols, ["stalled", "stalled", "stalled", "needs-human", "build", "done", "waiting"])
         for i, col in enumerate(cols):
             self.assertEqual(column_of(html, f"p/30{i}-x"), col)
