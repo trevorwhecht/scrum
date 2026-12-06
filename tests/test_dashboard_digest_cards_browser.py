@@ -1,6 +1,8 @@
-import json, os, shutil, subprocess, sys, tempfile, threading, unittest
+import json, os, shutil, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
+
+import browser_env
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
@@ -90,14 +92,7 @@ class DigestLogBrowserTest(unittest.TestCase):
 
     def browse(self, mode):
         env = dict(os.environ, MODE=mode, DASH_URL=f"http://127.0.0.1:{self.server.server_address[1]}/dashboard.html")
-        if "NODE_PATH" not in env:
-            npm = shutil.which("npm")
-            root = subprocess.run([npm, "root", "-g"], capture_output=True, text=True).stdout.strip() if npm else ""
-            env["NODE_PATH"] = root or "/opt/node22/lib/node_modules"
-        out = subprocess.run([self.node, "-e", SCRIPT], capture_output=True, text=True, env=env, timeout=120).stdout
-        got = json.loads(out.strip().splitlines()[-1])
-        if "skip" in got:
-            raise unittest.SkipTest(got["skip"])
+        got = browser_env.run(self, self.node, SCRIPT, env)
         return got
 
     def test_row_fits_390px(self):

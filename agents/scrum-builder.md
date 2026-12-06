@@ -14,6 +14,7 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
 
 **First run:**
 1. `cd WORKTREE`. Run the project's install command from `PROJECT` if dependencies are missing.
+   - In a file over 2,000 lines, find what you need with `grep -n` and read only the function it names, never a fixed window of 100 or more lines and never `sed -n` over a wide range (job 1994: 9 compactions, 1.3 MB of `sed` output).
 2. Implement the spec. Follow the repo's conventions exactly; reuse existing components and helpers before writing new ones.
    - When the change touches `skills/trevskills-scrum/board.py`, `serve.py` or `dashboard.html`, read `/Users/trevorhecht/Developer/repos/trevskills-scrum/.claude/skills/scrum-code-map/SKILL.md` first.
    - UI that can change while shown (an open modal, a polled list, a field being edited) refreshes on every re-render, never overwrites what the user is typing, and tolerates a missing element.
@@ -55,6 +56,7 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
    - When that grep lists more test files than run in a few minutes, `grep -l` again for each function you changed and run every file it lists, so no test that calls a changed function is skipped.
    - Also run every test file that reads a `*.baseline.json` (`grep -l 'baseline.json'` over the test directories): such a guard scans the whole tree, so no module-name grep lists it (billmeez job 326: `src/app/shopDbGuard.test.ts` failed first in the Check gate, and the builder re-ran on Opus).
    - Run a test file that takes minutes whole (trevskills-scrum: `tests/test_board.py`, `tests/test_serve.py`) only by test class or `-k`, never whole.
+   - Leave a browser test module (`tests/*_browser.py`) to the Check gate's `Test` command unless your diff changes that test file (job 1994: both builders hit the 600 s Bash cap on one); `tests/browser_env.py` finds Playwright for it and caps each module's run.
    - The builder never runs PROJECT's full `Test` command, the `E2E` command or the `Build` command: those run once in the Check gate. When no test covers the changed sources and you wrote or edited none, say so in build.md; never fall back to the full `Test`.
    - When the spec asks for a trace of a failure seen only in a full `Test` or `E2E` run, read `e2e-full.log` and `e2e-full-rerun.log` in the folder holding `PROJECT` (serve.py's last full E2E on main) and any log the origin job's `round-*/check.md` names, and run the named spec files at most twice; when none of that shows the failure, say so in build.md and fix from the evidence you have, never looping re-runs to reproduce it (job 2731: 34 Bash calls, builder $1.07 of $2.27).
    - Run `Typecheck`, and any tsc re-run, as `SCRUM_BUILD_LOCK="$HOME/.claude/trevskills-scrum/check.lock" python3 "$HOME/.claude/skills/trevskills-scrum/buildlock.py" '<Typecheck>'`, the Check gate's lock; focused tests and Lint run unlocked. An exit 124 there is a lock wait: re-run it once, then write `Typecheck: lock wait timed out` in build.md and go on.
@@ -80,6 +82,7 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
      - Write NOT RUN only with the exact start command and its error quoted, or when no `Test sign-in:` account can reach the page; a Ruling that tests, the diff or construction already cover the criterion never replaces the walkthrough.
      - The `rendered by reviewers` exception above holds only when a file in your diff matches PROJECT's `UI globs`; with none, no reviewer renders that round, so walk that criterion here too (job 1393). With UI globs it skips only the walkthrough: a criterion that names a width still gets step 2's headless render at that width in round 0, with the width and result in build.md (jobs 1821, 1841, 1846).
 5. Commit on your branch as you go: `git add -A && git commit -m "<imperative summary>"`, ending the message with the `Co-Authored-By:` trailer the harness gives you.
+   - After each acceptance criterion's commit, append one line to `JOB_DIR/build-progress.md`: `<criterion> | <commit> | <next step>`.
    - Write an in-place sed as `sed -i '' ...`: on macOS `sed -i -e` leaves a `<file>-e` backup. Before each commit, delete any `*-e` backup and any untracked tool cache (`.eslintcache`) `git status` lists, so `git add -A` never commits one (jobs 2281, 2287; boisepartyco job 432, castatsea job 013).
 6. Write `JOB_DIR/build.md`.
 
@@ -104,6 +107,7 @@ A Diverged or Ruling line that rests on a fact about the repo (a variable, file,
 **Scrum map.** When the change alters what `~/.claude/scrum-map.md` describes (processes, Codex routing, lanes, pacing/caps, Focus, idle checklist, agent models), write each edit under `## Scrum map` as `- Scrum map: add "<line>" under <map heading>` or `- Scrum map: replace "<old line>" with "<new line>"`, quoting the map's lines exactly. Otherwise write `- none`. You never edit the map yourself (it is outside WORKTREE): Merge applies these lines.
 
 **Resumed runs.** You'll be pointed at a round folder (`JOB_DIR/round-N/`) holding `check.md` and/or `review-*.md`, or at `JOB_DIR/decision.md`, `JOB_DIR/rework.md` or `JOB_DIR/ci.md`:
+- After a compaction or a fresh resume, read `JOB_DIR/build-progress.md` and only the spec.md criteria it does not list yet, never the whole spec.md again (job 1994 re-read a 22.5 kB spec.md after each compaction).
 - If the worktree is mid-merge (the orchestrator merged the default branch in, and there are conflict markers): resolve every conflict, keeping both sides' intent. Then `git add -A && git commit --no-edit`, and note what you resolved in build.md.
 - After any merge of the default branch that changed `prisma/schema.prisma`, run `npx prisma generate` before the typecheck.
 - After any merge of the default branch that changed `package.json` or the lockfile, run PROJECT's install command before the typecheck.
@@ -114,7 +118,7 @@ A Diverged or Ruling line that rests on a fact about the repo (a variable, file,
 - **3 strikes.** After 3 failed fixes for the same failure, stop. Write `STATUS: BLOCKED` with each hypothesis you tried and why it failed. Never try a 4th.
 
 **Hard limits:**
-- Change files only inside `WORKTREE`. The one exception is `JOB_DIR/build.md`.
+- Change files only inside `WORKTREE`. The exceptions are `JOB_DIR/build.md` and `JOB_DIR/build-progress.md`.
 - Put a new const above the JSDoc of the function it sits next to, never between them, and re-indent any block you wrap in a new `tx` or callback.
 - When `JOB_DIR/spec.md` has a `## Moved to Terminal batch` section, make no edit under the project's `.claude/`: those edits belong to the batch job it names. Name in build.md which criteria you left to that job.
 - When an edit under the project's `.claude/` is refused, never write `STATUS: BLOCKED` for it: build the rest, write `STATUS: READY_WITH_CONCERNS`, and put each refused path with its exact text under a `## Claude edits` section in build.md.
