@@ -4034,11 +4034,27 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     for w in sorted(holds):
         limits.setdefault(after(w), w)
     qspans += [(w, nxt or float("inf")) for nxt, w in limits.items()]
+    try:  # cmd_wait_on: a parentless job's dependency wait counts as Queue, not Spec
+        dep = [float(l.split()[0]) for l in (folder / "dep-waits.txt").read_text(encoding="utf-8").splitlines()
+               if re.fullmatch(r"\d+(\.\d+)? \S+", l.strip())]
+    except OSError:
+        dep = []
+    # a dependency wait after spec.md runs to the next run log, inside a round (job 2077): cut from that round's time like `queued`, counted as Queue
+    dspans = []
+    for w in dep:
+        a = max(w, spec_at) if spec_at else None
+        b = after(w) or (float("inf") if spec_at and w >= spec_at else a)
+        if a is not None and b > a:
+            dspans.append((a, b))
+    qspans += dspans
+    dep_in = []  # each such span clipped to the round it falls in
     for n in rounds:
         rd = folder / f"round-{n}"
         end = max((t for q in rd.iterdir() if (t := _mtime(q))), default=None)
         machine = _waited(prev, end, waits, mtimes, qspans) if end and prev else 0
         both = _waited(prev, end, waits, mtimes, [*qspans, *human]) if end and prev else 0
+        if end and prev:
+            dep_in += [(max(a, prev), min(b, end)) for a, b in dspans if min(b, end) > max(a, prev)]
         times.append(_mins(end - prev - both if end and prev else None))
         hwaits.append(both - machine)
         prev = end or prev
@@ -4059,17 +4075,15 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     spec = spec_at - created if spec_at and created else None
     # cmd_ready's claim: a BigBoy child's dependency wait counts as Queue, not Spec; with no claim (a hand start) the first run log before spec.md stands in
     # a shop run with no claim and no local run log before shop-at.txt was held in the queue, and its spec writer ran on the worker (Cloud): shop-at.txt is the claim (job 1953)
+    in_round = _union_secs(dep_in)
+    if in_round:
+        queue, pieces = (queue or 0) + in_round, pieces + _merge_spans(dep_in)
     claim = claimed if claimed is not None else next((r for r in runs if created and spec_at and created <= r <= spec_at), shop_at)
     spec_from = created
     dep_pieces = []  # the dependency waits moved from Spec to Queue
     if claim and spec_at and created and created <= claim <= spec_at:
         spec, queue, spec_from = spec_at - claim, queue + claim - created, claim
         pieces.append((created, claim))
-    try:  # cmd_wait_on: a parentless job's dependency wait counts as Queue, not Spec
-        dep = [float(l.split()[0]) for l in (folder / "dep-waits.txt").read_text(encoding="utf-8").splitlines()
-               if re.fullmatch(r"\d+(\.\d+)? \S+", l.strip())]
-    except OSError:
-        dep = []
     if dep and spec is not None:
         spans = sorted((max(w, spec_from), min(after(w) or spec_at, spec_at)) for w in dep)
         total, upto = 0, spec_from
