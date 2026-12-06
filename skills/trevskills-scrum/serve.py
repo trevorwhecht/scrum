@@ -107,6 +107,59 @@ def stop(project, job_id):
             pass
 
 
+def stop_data_run(root, job_id):
+    """Job 1999: SIGTERM the job's `serve.py --data-run <id>` runner and everything under it. One `ps` scan finds the
+    runner (its command line names `--data-run <id>`; only one whose cwd is inside this project's repo counts, as
+    job ids are per project) and every descendant by parent pid. The runner dies first so it starts no next step,
+    then each process group a step runs in (each is its own session) gets SIGTERM. Pause and Abort call it
+    before the stage changes. No match, no signal. Returns the pids it signalled."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True, timeout=5).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = {}
+    for l in out.splitlines():
+        f = l.split(None, 3)
+        if len(f) == 4 and all(x.isdigit() for x in f[:3]):
+            rows[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+    match = re.compile(rf"serve\.py\b.*--data-run {re.escape(job_id)}(\s|$)")
+    runners = [pid for pid, (_, _, cmd) in rows.items() if match.search(cmd)]
+    cwds = proc_cwds(runners)
+    repo = os.path.realpath(root.parent)
+    runners = [pid for pid in runners if pid in cwds and (cwds[pid] == repo or cwds[pid].startswith(repo + os.sep))]
+    if not runners:
+        return []
+    tree, todo = set(runners), list(runners)
+    while todo:
+        parent = todo.pop()
+        for pid, (ppid, _, _) in rows.items():
+            if ppid == parent and pid not in tree:
+                tree.add(pid)
+                todo.append(pid)
+    me = {os.getpid()}
+    signalled = []
+    for pid in runners:  # the runner first, so no next step starts
+        if pid not in me:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                signalled.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+    kids = tree - set(runners) - me
+    for pgid in sorted({rows[pid][1] for pid in kids} - {os.getpgrp()}):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in kids:  # a child that left its group
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signalled.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return signalled
+
+
 def stop_job_servers(root, job_id):
     """SIGTERM the dev servers listening from inside the job's worktree, its -base sibling or /tmp/scrum-base-<id>
     (board.stop_worktree_servers, no wait so the HTTP handler never blocks). A job missing from the board or with no
@@ -1299,9 +1352,11 @@ def abort_job(project, root, job_id, requeue, cascade=False):
     dependents are aborted too (board.cmd_abort) and each one's run is stopped. Every aborted job's worktree dev
     servers get SIGTERM (stop_job_servers)."""
     stop(project, job_id)
+    stop_data_run(root, job_id)  # before the stage changes: a runner alive after Abort would start its next step
     ids = board.cmd_abort(root, job_id, requeue, cascade=True) if cascade else board.cmd_abort(root, job_id, requeue)
     for i in ids[1:]:
         stop(project, i)
+        stop_data_run(root, i)
     for i in ids:
         stop_job_servers(root, i)
     return 200, {"id": job_id, "stage": "aborted", "aborted": ids}
@@ -1379,6 +1434,20 @@ def data_run_bullets(line):
     return [(dev, base), (dev, base + ["--apply"]), (script, prod), (script, prod + ["--apply"]), (script, prod)]
 
 
+def data_run_halted(root, job_id):
+    """Why the data run must stop, or None: the job is paused or aborted on the board (job 1999). A missing board or
+    job, or an unreadable board.json, reads as not halted."""
+    try:
+        job = board.find(board.read_board(root), job_id)
+    except (SystemExit, OSError, ValueError, KeyError):
+        return None
+    if not isinstance(job, dict):
+        return None
+    if job.get("stage") == "aborted":
+        return "job is aborted"
+    return "job is paused" if job.get("paused") else None
+
+
 def data_run_text(script, args):
     return "npm run " + script + (" -- " + " ".join(args) if args else "")
 
@@ -1434,6 +1503,10 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
         (jdir / "prod.md").write_text("## Runs\n")  # a restarted run re-runs the dev pair: prod-ok counts only this file
         for script, args in bullets:
             text = data_run_text(script, args)
+            if why := data_run_halted(root, job_id):  # before every step: Pause or Abort may have landed
+                note("runs.md", f"- {text} not run: {why}\n")
+                code = 1
+                break
             if script.endswith(":prod"):
                 try:
                     board.cmd_prod_ok(root, job_id, text)
@@ -1449,6 +1522,11 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
                 proc = popen(["npm", "run", script, *(["--", *args] if args else [])], cwd=root.parent, stdin=subprocess.DEVNULL,
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
+                if code < 0:  # killed by a signal (Pause, Abort): a failure whatever the output says, never exit 0
+                    code = 128 - code
+                    note("prod.md", f"- run: {text} exit {code} (killed by signal {code - 128})\n")
+                    note("runs.md", f"- {text} exit {code} (killed by signal {code - 128})\n")
+                    break
                 f.seek(start)
                 tail, bad, hits, nhits = collections.deque(maxlen=DATA_RUN_TAIL), None, [], 0
                 for t in f:  # the whole run's output, line by line: a long run's file never sits in memory
@@ -12091,8 +12169,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == "abort":
             return abort_job(project, root, job_id, bool(body.get("requeue")), cascade=body.get("cascade") is True)
         if action == "pause":  # record first, so a session that outlives the kill is refused on its next write
+            stop_data_run(root, job_id)  # before the stage changes (job 1999)
             ids = board.cmd_pause(root, job_id)
             for i in ids:
+                stop_data_run(root, i)
                 kill_session(project, root, i)
             return 200, {"id": job_id, "paused": ids}
         if action == "setup-done":
