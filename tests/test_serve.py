@@ -838,6 +838,7 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(b, "session_alive_fn", return_value=lambda job: False), \
                 mock.patch("sys.stderr", new=__import__("io").StringIO()) as err:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertIn("watchdog: broken: board.json is not valid JSON", err.getvalue())
         flagged = self.wait_until(lambda: self.stage_of(a), lambda j: j.get("stalled") is True and j.get("reason"))
         self.assertEqual((flagged["stage"], flagged["stalled"]), ("review", True))
@@ -3582,19 +3583,24 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(b, "SOUNDS_DIR", str(ps.parent)), mock.patch.object(b, "play") as play, \
                 mock.patch.object(b, "projects", return_value={}):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(play.call_count, 0, "2 sessions still finishing")
             ps.write_text("vim board.py\n")
             s.watchdog_tick(); s.watchdog_tick(); s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(play.call_args_list, [mock.call("/System/Library/Sounds/Blow.aiff")], "once at 0")
             flag = Path(os.environ["SCRUM_COOLDOWN"])
             flag.unlink()
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             flag.write_text("")
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(play.call_count, 2, "off then on re-arms it")
             self.assertEqual(self.raw_post("/api/cooldown", {"on": False}), (200, {"cooldown": False}))
             self.assertEqual(self.raw_post("/api/cooldown", {"on": True}), (200, {"cooldown": True}))
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(play.call_count, 3, "a POST off and on between ticks re-arms it too")
 
     def test_play_queued_cleared_on_abort_pause_and_play(self):
@@ -7980,6 +7986,7 @@ class DigestTest(unittest.TestCase):
             (self.scrum).mkdir(exist_ok=True)
             (self.scrum / "board.json").write_text('{"jobs": []}')
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertIn("watchdog: reg: digest retry: boom", err.getvalue())
 
     def test_digest_auto_queues_when_checkout_unsafe(self):
@@ -10739,16 +10746,19 @@ class CloudPollTest(unittest.TestCase):
                 mock.patch.object(s.board, "record_cpu_sample", side_effect=lambda: order.append("sample")) as rec, \
                 mock.patch.object(s.board, "machine_ok", side_effect=lambda *a, **k: order.append("gate")):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(rec.call_count, 1)
             self.assertEqual(order[0], "sample", "sampled before any machine_ok")
             self.assertIn("gate", order)
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(rec.call_count, 2, "one sample per tick")
         with mock.patch.object(s.board, "projects", return_value=self.window_projects()), \
                 mock.patch.object(s.board, "record_cpu_sample", side_effect=OSError("top broke")), \
                 mock.patch.object(s.board, "machine_ok", return_value=None) as gate, \
                 mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertIn("watchdog: cpu sample: top broke", e.getvalue())
         self.assertTrue(gate.called, "the tick goes on")
 
@@ -10758,12 +10768,14 @@ class CloudPollTest(unittest.TestCase):
                 mock.patch.object(s.board, "record_cpu_sample"), mock.patch.object(s.board, "machine_ok", return_value=None), \
                 mock.patch.object(s, "shop_stats") as stats:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         stats.assert_called_once_with()
         with mock.patch.object(s.board, "projects", return_value=self.window_projects()), \
                 mock.patch.object(s.board, "record_cpu_sample"), mock.patch.object(s.board, "machine_ok", return_value=None) as gate, \
                 mock.patch.object(s, "shop_stats", side_effect=OSError("ssh broke")), \
                 mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertIn("watchdog: shop stats: ssh broke", e.getvalue())
         self.assertTrue(gate.called, "the tick goes on")
 
@@ -10783,6 +10795,7 @@ class CloudPollTest(unittest.TestCase):
                 mock.patch.object(s.board, "cmd_cloud_sync", side_effect=sync) as cs, \
                 mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual([c.args[0] for c in cs.call_args_list], [projects["bad"] / "scrum", projects["good"] / "scrum"])
         self.assertEqual(e.getvalue(), "cloud-sync: bad: gh exploded\n")
 
@@ -10806,6 +10819,7 @@ class CloudPollTest(unittest.TestCase):
                 mock.patch.object(s.board, "cmd_window_report", side_effect=report) as wr, \
                 mock.patch("sys.stderr", new=io.StringIO()) as e:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual([c.args for c in wr.call_args_list], [(projects["bad"] / "scrum",), (projects["good"] / "scrum",)])
         self.assertEqual(e.getvalue(), "watchdog: bad: window report: usage exploded\n")
 
@@ -10821,6 +10835,7 @@ class CloudPollTest(unittest.TestCase):
                     mock.patch.object(s, "running", side_effect=lambda p, j: busy and j == "digest"), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             return [c.args for c in sp.call_args_list]
         card = [{"window": "five_hour"}]
         self.assertEqual(tick(card, "bad window five_hour-1.json"),
@@ -10844,6 +10859,7 @@ class CloudPollTest(unittest.TestCase):
                     mock.patch.object(s, "running", side_effect=lambda p, j: busy and j == "digest"), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             return [c.args for c in sp.call_args_list]
         self.assertEqual(tick(True), [])
         self.assertEqual(tick(False), [("good", root, "digest", "digest", "/trevskills-scrum digest")])
@@ -10864,6 +10880,7 @@ class CloudPollTest(unittest.TestCase):
                     mock.patch.object(s, "running", return_value=False), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             return [c.args for c in wr.call_args_list], [c.args for c in sp.call_args_list]
         flag.write_text("")
         self.assertEqual(tick(), ([(root,)], []))
@@ -11399,6 +11416,7 @@ class ExitedRunSweepTest(unittest.TestCase):
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive if callable(alive) else lambda job: alive), \
                 mock.patch.object(s, "spawn", side_effect=fake_spawn) as spawn:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [(c.args[2], c.args[3]) for c in spawn.call_args_list]
 
     def test_watchdog_migrates_legacy_claude_park(self):
@@ -11582,6 +11600,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 mock.patch.object(self.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}), \
                 mock.patch.object(s, "start_ready", wraps=s.start_ready) as ready:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return spawn, ready, ps
 
     def check_starts(self, lane):
@@ -11604,6 +11623,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 mock.patch.object(s, "start_ready", calls.start_ready), \
                 mock.patch.object(s, "sweep_parents", calls.sweep_parents), mock.patch.object(s, "spawn"):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual([c[0] for c in calls.mock_calls], ["auto_resume", "start_ready", "sweep_parents"])
         self.assertEqual(calls.start_ready.call_args.args, ("idle", self.root, "001-par"))
 
@@ -12249,6 +12269,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                         mock.patch.object(s, "wake_waiting") as wake, mock.patch.object(s, "sweep_parents"), \
                         mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
                     s.watchdog_tick()
+                    for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
                 self.assertEqual(wake.called, want)
 
     def test_watchdog_tick_long_wait_lets_run_all_top_up(self):
@@ -12267,6 +12288,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                         mock.patch.object(s, "wake_waiting"), mock.patch.object(s, "sweep_parents") as sweep, \
                         mock.patch.object(s, "idle_claim", return_value=False), mock.patch.object(s, "spawn"):
                     s.watchdog_tick()
+                    for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
                 self.assertIs(sweep.call_args.kwargs["claim"], want)
 
     def test_watchdog_tick_auto_plays_oldest_paused_when_idle(self):
@@ -12800,6 +12822,7 @@ class AutoContinueTest(unittest.TestCase):
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive) as scan, \
                 mock.patch.object(s, "running", side_effect=running), mock.patch.object(s, "spawn") as spawn:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.scans = scan.call_count
         return [c.args for c in spawn.call_args_list]
 
@@ -13236,6 +13259,7 @@ class WatchdogIdleClaimableTest(unittest.TestCase):
                 mock.patch.object(s, "run_terminal"), \
                 mock.patch.object(s, "spawn", side_effect=spawn, return_value="runs/x.log") as sp:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [c.args[2:4] for c in sp.call_args_list]
 
     def gates(self):
@@ -13617,6 +13641,7 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(s, "idle_claim", calls.idle_claim), \
                         mock.patch.object(s, "sweep_parents"), mock.patch.object(s, "spawn"):
                     s.watchdog_tick()
+                    for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
                 self.assertEqual([c[0] for c in calls.mock_calls], want)
                 self.assertEqual("ic" in s.IDLE_SINCE, "start" not in (pq, ar))  # a start this tick restarts the timer
 
@@ -13644,6 +13669,7 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(s, "sweep_parents"), mock.patch.object(s, "e2e_full_tick"), \
                         mock.patch.object(s, "auto_continue_tick"), mock.patch.object(s, "terminal_batch_tick"):
                     s.watchdog_tick()
+                    for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
                 self.assertEqual([c.args[2:4] for c in spawn.call_args_list], want)
                 self.assertEqual(self.stage("003-small"), "waiting" if jobs else "spec")
 
@@ -13667,6 +13693,7 @@ class IdleClaimTest(unittest.TestCase):
                 mock.patch.object(s, "sweep_parents"), mock.patch.object(s, "e2e_full_tick"), \
                 mock.patch.object(s, "terminal_batch_tick"):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual([c.args[1:3] for c in board_spawn.call_args_list], [("005-queued", "approve")])
         self.assertIn("ic/005-queued", s.RUNS)
         self.assertNotIn("ic", s.IDLE_SINCE)
@@ -13886,6 +13913,7 @@ class ParkedParentTest(unittest.TestCase):
                 mock.patch.object(self.serve, "resume_job"), \
                 mock.patch.object(self.serve, "spawn") as spawn:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [c.args for c in spawn.call_args_list if c.args[2] == "run-all"]
 
     def jobs(self):
@@ -13981,6 +14009,7 @@ class ParkedParentTest(unittest.TestCase):
                 mock.patch.object(self.serve, "resume_job") as resume, \
                 mock.patch.object(self.serve, "spawn") as spawn:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["074-b"])
         self.assertEqual([c for c in spawn.call_args_list if c.args[2] == "run-all"], [],
                          "a stalled child does not park its parent")
@@ -14772,6 +14801,7 @@ class ActionsAlertTest(unittest.TestCase):
                 mock.patch.object(self.serve, "spawn"), \
                 mock.patch.object(self.serve.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
 
     def test_watchdog_throttles(self):
         with mock.patch.object(self.serve, "actions_alert", return_value="onewitharts: x") as gh:
@@ -14898,6 +14928,7 @@ class ReclaimDiskTest(unittest.TestCase):
                 mock.patch.object(self.serve.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}), \
                 mock.patch.object(self.serve, "reclaim_disk", return_value=1) as reclaim:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return reclaim, seen[0], gate, jobs
 
     def test_watchdog_reclaims_on_disk_refusal_only(self):
@@ -15416,6 +15447,7 @@ class IdleCleanupTest(unittest.TestCase):
                 mock.patch.object(s.board, "cmd_watchdog", return_value=[]) as watch, \
                 mock.patch.object(s, "idle_cleanup"), mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual(watch.call_args.kwargs, {"exits": {"runs/20261101-100000-start-101-a.log": 137}, "hold": s.stall_hold})
 
     def test_watchdog_tick_calls_idle_cleanup(self):
@@ -15432,12 +15464,14 @@ class IdleCleanupTest(unittest.TestCase):
                 mock.patch.object(s.board, "cmd_watchdog", side_effect=watchdog), \
                 mock.patch.object(s, "idle_cleanup") as clean, mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_idle_cleanups()
         self.assertEqual([c.args for c in clean.call_args_list], [({"quiet": False},)])
         with mock.patch.object(s.board, "projects", return_value={"quiet": projects["quiet"]}), \
                 mock.patch.object(s, "idle_cleanup", side_effect=RuntimeError("lsof broke")), \
                 mock.patch.object(s, "weekly_tick") as weekly, mock.patch("sys.stderr", new=io.StringIO()) as err:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_idle_cleanups()
         self.assertIn("watchdog: idle cleanup: lsof broke\n", err.getvalue())
         weekly.assert_called_once()
@@ -15464,11 +15498,13 @@ class IdleCleanupTest(unittest.TestCase):
         with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
                 mock.patch.object(s, "idle_cleanup", side_effect=clean), mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertTrue(started.wait(30), "idle_cleanup started on its thread")
             self.assertFalse(release.is_set(), "the tick returned while idle_cleanup still blocks")
             first = [t for t in s.IDLE_CLEANUP_THREADS if t.is_alive()]
             self.assertEqual(len(first), 1)
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual([t for t in s.IDLE_CLEANUP_THREADS if t.is_alive()], first, "no second thread")
             self.assertEqual(runs, [{"quiet": False}])
             release.set()
@@ -15498,6 +15534,90 @@ class IdleCleanupTest(unittest.TestCase):
             self.assertTrue(s.idle_cleanup_bg({"c": True}), "lock released after the pass")
             self.join_idle_cleanups()
         self.assertEqual(runs, [{"a": False}, {"c": True}])
+
+    def join_window_ticks(self):
+        """Wait for every window_tick thread window_tick_bg started (job 2100), up to 30 s each."""
+        for t in list(self.serve.WINDOW_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "window_tick thread finished")
+
+    def test_watchdog_tick_returns_while_window_tick_blocks(self):
+        """Job 2100: window_tick runs on its own thread, so a tick returns while it is still blocked, and the steps
+        after it (weekly_tick, cooldown_chime) still run in that tick."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, threads = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def window():
+            threads.append(threading.current_thread())
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=window), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "weekly_tick") as weekly, mock.patch.object(s, "cooldown_chime") as chime, \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30), "window_tick started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while window_tick still blocks")
+            weekly.assert_called_once()
+            chime.assert_called_once()
+            release.set()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.current_thread())
+        self.assertEqual(threads[0].name, "window-tick")
+
+    def test_window_tick_bg_one_at_a_time(self):
+        """Job 2100: a second tick while the first window_tick runs starts no second thread; once it ends a later
+        window_tick_bg starts one again."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def window():
+            runs.append(1)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=window), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "weekly_tick"), mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30))
+            first = [t for t in s.WINDOW_TICK_THREADS if t.is_alive()]
+            self.assertEqual(len(first), 1)
+            s.watchdog_tick()
+            self.assertEqual([t for t in s.WINDOW_TICK_THREADS if t.is_alive()], first, "no second thread")
+            self.assertFalse(s.window_tick_bg(), "first pass still in flight")
+            self.assertEqual(runs, [1])
+            release.set()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+            self.assertTrue(s.window_tick_bg(), "lock released after the pass")
+            self.join_window_ticks()
+        self.assertEqual(runs, [1, 1])
+
+    def test_window_tick_bg_failure_logged_and_lock_released(self):
+        """Job 2100: a window_tick that raises prints `watchdog: window tick: <e>`, the tick goes on, and the lock is
+        free so the next window_tick_bg starts a thread."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=RuntimeError("usage broke")) as window, \
+                mock.patch.object(s, "idle_cleanup"), mock.patch.object(s, "weekly_tick") as weekly, \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            s.watchdog_tick()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+            weekly.assert_called_once()
+            self.assertIn("watchdog: window tick: usage broke\n", err.getvalue())
+            self.assertTrue(s.window_tick_bg(), "lock released after the failure")
+            self.join_window_ticks()
+        self.assertEqual(window.call_count, 2)
 
     def test_missing_project_never_idle(self):
         s = self.serve
@@ -17482,6 +17602,7 @@ class HotStopTest(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             try:
                 self.serve.watchdog_tick()
+                for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             except Exception:
                 pass  # the rest of the tick may need more fakes; only the order matters here
         self.assertIn("watchdog: hot stop: boom", err.getvalue())
@@ -17553,6 +17674,7 @@ class UsageRefreshTickTest(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             try:
                 self.serve.watchdog_tick()
+                for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             except Exception:
                 pass
         self.assertIn("watchdog: usage refresh: boom", err.getvalue())
@@ -18116,6 +18238,7 @@ class UiSweepTickTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             s.ACTIONS_ALERT.clear()
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             s.ACTIONS_ALERT.clear()
         self.assertEqual(sweep.call_args_list, [mock.call("p1", self.repo, self.root)])
         self.assertIn("watchdog: p1: boom", err.getvalue())
@@ -18239,6 +18362,7 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s, "pulse_tick", wraps=s.pulse_tick) as spy, \
                 mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(spy.call_count, 0, "job 1429: the pulse runs on its own timer, not inside the tick")
             with mock.patch.object(s.time, "sleep", side_effect=StopIteration), self.assertRaises(StopIteration):
                 s.pulse_loop()
@@ -18478,6 +18602,7 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s, "weekly_tick") as weekly, mock.patch.object(s, "cooldown_chime") as chime, \
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             with mock.patch.object(s.time, "sleep", side_effect=StopIteration), self.assertRaises(StopIteration):
                 s.pulse_loop()  # a failing pulse is logged by its own loop and never reaches the tick
         self.assertIn("watchdog: pulse: ", err.getvalue())
@@ -19263,6 +19388,7 @@ class ProdErrorsTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.serve.ACTIONS_ALERT.clear()
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.serve.ACTIONS_ALERT.clear()
         self.assertEqual([c.args[0] for c in tick.call_args_list], ["p1", "p2"])
         self.assertEqual(tick.call_args.args[1:], (self.repo, self.root))
@@ -20879,6 +21005,7 @@ class AgentLinksTest(unittest.TestCase):
                 mock.patch.object(self.serve, "e2e_lock_reap"), mock.patch.object(self.serve, "render_reap_tick"), mock.patch.object(self.serve, "write_shop_room"), \
                 contextlib.redirect_stderr(err):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual(tick.call_count, 1)
         self.assertIn("watchdog: agent links: boom", err.getvalue())
 

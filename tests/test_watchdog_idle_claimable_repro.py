@@ -73,6 +73,7 @@ class WatchdogIdleClaimableReproTest(unittest.TestCase):
                 mock.patch.object(serve, "run_terminal"), \
                 mock.patch.object(serve, "spawn", return_value="runs/x.log") as spawn:
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return spawn
 
     def test_watchdog_tick_idle_with_claimable_work_starts_or_notes_hold(self):

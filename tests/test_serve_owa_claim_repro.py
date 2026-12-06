@@ -83,6 +83,7 @@ class OwaClaimReproTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 mock.patch.object(self.board.subprocess, "Popen", side_effect=popen) as p:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [(c.args[0][2].split()[-1], c.args[0][2].split()[-2], c.kwargs["env"].get("CLAUDE_CONFIG_DIR"))
                 for c in p.call_args_list if c.args[0][1:2] == ["-p"]]
 

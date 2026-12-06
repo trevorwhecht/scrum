@@ -31,6 +31,7 @@ def _repro(self):
             mock.patch.object(self.serve, "idle_cleanup", side_effect=lambda *a, **kw: reached.append(time.monotonic() - t0)), \
             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         self.serve.watchdog_tick()
+        for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
     release.set()
     self.assertEqual(len(reached), 1, "idle_cleanup ran once")
     self.assertLess(reached[0], LATE_S, f"idle_cleanup waited {reached[0]:.1f}s: shop_tick held the watchdog thread "

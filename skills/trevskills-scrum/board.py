@@ -2282,7 +2282,7 @@ PROCESSES = (
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
-    ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
+    ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),

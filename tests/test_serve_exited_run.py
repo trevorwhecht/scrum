@@ -66,6 +66,7 @@ class ExitedRunTest(unittest.TestCase):
                 mock.patch.object(serve, "spawn", side_effect=fake_spawn) as spawn, \
                 mock.patch.object(board, "play") as play:
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             calls = lambda: [(c.args[2], c.args[3], c.args[4]) for c in spawn.call_args_list]
             self.assertEqual(calls(), [(job_id, "resume", f"/trevskills-scrum resume {job_id}")],
                              "the exited start run mid-build must be respawned as resume")
@@ -75,6 +76,7 @@ class ExitedRunTest(unittest.TestCase):
             self.edit_job(job_id, stage="build", reason=None, stalled=None)
             serve.RUNS[key]["proc"].poll.return_value = 0
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertEqual(len(calls()), 1, "the auto-respawn happens only once")
         job = self.job(job_id)
         self.assertEqual(job["stage"], "needs-human", "its one respawn is spent: parked for Trevor, not left stalled")

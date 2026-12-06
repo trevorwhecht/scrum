@@ -50,6 +50,7 @@ class StallSpentReproTest(unittest.TestCase):
                 mock.patch.object(self.serve, "running", return_value=False), \
                 mock.patch.object(self.serve, "spawn") as spawn:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [c.args[2] for c in spawn.call_args_list]
 
     def test_spent_stall_is_parked_for_trevor_and_frees_the_project(self):

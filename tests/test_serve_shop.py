@@ -326,6 +326,7 @@ class ShopTickTest(unittest.TestCase):
         with mock.patch.object(s, "shop_reclaim_tick", side_effect=RuntimeError("boom")), \
                 mock.patch.object(s, "actions_alert", return_value=None), contextlib.redirect_stderr(err):
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertIn("watchdog: shop reclaim: boom", err.getvalue().splitlines())
 
     def test_cooldown_api_per_worker(self):
@@ -1007,6 +1008,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.board.subprocess, "Popen", side_effect=popen), \
                 contextlib.redirect_stderr(err):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_shop_ticks()
         mm, nn = self.projects["mm"], self.projects["nn"]
         self.assertEqual(order, [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn),
@@ -1065,6 +1067,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             deadline = time.monotonic() + 30  # every shop pass still running has reached its blocked md_sync
             while len(blocked) < sum(t.is_alive() for t in self.serve.SHOP_TICK_THREADS) and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -1169,6 +1172,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_shop_ticks()
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list][:1], [("051-r", "start")])
 
@@ -2303,6 +2307,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "actions_alert", return_value=None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_shop_ticks()
         self.assertEqual(seen, [(["shopmac"], "waiting"), ([], "cloud")],
                          "once before the project loop, again after the dispatch filled shopmac")

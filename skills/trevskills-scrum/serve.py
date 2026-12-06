@@ -6640,7 +6640,8 @@ def watchdog_tick():
     Then stop_same_tests stops the newer of two identical full Test or E2E runs on one clean commit and logs a full E2E rerun of a head e2e-full.json already holds.
     Then report_hogs lists, never stops, each process outside the scrum over one core for 10+ minutes, for the meter.
     Then shop_reclaim_tick starts a thread that removes finished jobs' worktrees on each due shop Mac (hourly, or at once on a low disk reading).
-    4. Window report: window_tick scores every project's closed usage windows and starts an early digest on a bad one.
+    4. Window report: window_tick_bg starts one thread (none while the last still runs; job 2100) whose window_tick
+       scores every project's closed usage windows and starts an early digest on a bad one.
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
@@ -6887,13 +6888,47 @@ def watchdog_tick():
             auto_continue_tick(busy)
         except (Exception, SystemExit) as e:
             print(f"watchdog: auto continue: {e}", file=sys.stderr, flush=True)
-    window_tick()
+    try:  # its own guard: a thread start failure must not skip the steps below
+        window_tick_bg()  # job 2100: on its own thread; none while the last still runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: window tick: {e}", file=sys.stderr, flush=True)
     try:
         weekly_tick()
     except (Exception, SystemExit) as e:
         print(f"watchdog: weekly digest: {e}", file=sys.stderr, flush=True)
     publish_busy(busy)  # pulse_loop (its own timer, job 1429) reads this tick's busy map
     cooldown_chime()
+
+
+WINDOW_TICK_LOCK = threading.Lock()  # job 2100: held while window_tick_bg's thread runs window_tick; one at a time
+WINDOW_TICK_THREADS: list[threading.Thread] = []  # window_tick_bg's threads still alive at the last start (tests join them)
+
+
+def window_tick_bg() -> bool:
+    """Job 2100: run window_tick on one daemon thread, so its window reports and digest starts (31 to 205 s in
+    messageManager digest 021) never hold the watchdog thread and the steps after it, as idle_cleanup_bg does. One
+    thread at a time (WINDOW_TICK_LOCK, non-blocking): while the last one runs this returns False at once and starts
+    nothing. A failure prints `watchdog: window tick: <e>`. window_tick is the one in place at the call (timed_step's
+    wrapper once time_steps ran, so a slow pass still logs its slow step). True when it started the thread."""
+    if not WINDOW_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = window_tick
+
+    def run():
+        try:
+            tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: window tick: {e}", file=sys.stderr, flush=True)
+        finally:
+            WINDOW_TICK_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="window-tick", daemon=True)
+        t.start()
+    except BaseException:
+        WINDOW_TICK_LOCK.release()
+        raise
+    WINDOW_TICK_THREADS[:] = [x for x in WINDOW_TICK_THREADS if x.is_alive()] + [t]
+    return True
 
 
 def window_tick():

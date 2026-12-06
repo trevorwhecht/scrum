@@ -117,6 +117,7 @@ class HandQueueTickTest(Base):
         serve.RESUME_ROOM = None
         with self.tick_mocks() as m, mock.patch.object(serve, "spawn", return_value=None):
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         m["wake_waiting"].assert_not_called()
         m["auto_continue_tick"].assert_not_called()
 
@@ -201,6 +202,7 @@ class HandQueueTickTest(Base):
         self.put(self.b, start("001-hand", started_by="hand"))
         with self.tick_mocks(), mock.patch.object(serve, "spawn", return_value="log") as spawn:
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         self.assertEqual(self.spawned(spawn), [("b", "001-hand", "start")])
 
     def test_tick_refusal_names_machine_hold_on_queued_approve(self):
@@ -211,6 +213,7 @@ class HandQueueTickTest(Base):
         with self.tick_mocks(), mock.patch.object(serve, "spawn", return_value="log") as spawn, \
                 mock.patch.object(board, "machine_ok", return_value="CPU load 340% of 8 cores (> 300%)"):
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         spawn.assert_not_called()
         job = self.jobs(self.a)["001-edit"]
         self.assertEqual(job["machine_hold"], "CPU load 340% of 8 cores (> 300%)")

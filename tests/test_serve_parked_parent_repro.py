@@ -54,6 +54,7 @@ class ParkedParentReproTest(unittest.TestCase):
                 mock.patch.object(self.serve, "running", return_value=False), \
                 mock.patch.object(self.serve, "spawn") as spawn:
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return [c.args for c in spawn.call_args_list if c.args[2] == "run-all"]
 
     def test_parked_runall_parent_does_not_block_auto_continue(self):
