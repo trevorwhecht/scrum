@@ -7126,6 +7126,22 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", {}, {})[0]
         self.assertEqual((cells[6], cells[10]), ("1h40m", "limit open"))
 
+    def test_timing_dep_wait_inside_round_is_queue(self):
+        """Job 2077: a dep-waits.txt line after spec.md runs to the next run log; the part inside a round is cut from
+        that round's time like a `queued` span and counted in Queue (billmeez 380: round 1 5h34m, 5h15m parked)."""
+        t0 = 1_700_000_000
+        for at, rel in ((0, "spec.md"), (21000, "round-1/head.txt")):
+            os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
+        (self.root / "runs").mkdir()
+        for at in (600, 19200):  # start log, then the start after the blocker merged
+            stamp = datetime.fromtimestamp(t0 + at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            (self.root / "runs" / f"{stamp}-start-j.log").write_text("x")
+        cells = board._timing_row(self.root, "j", {}, {})[0]
+        self.assertEqual((cells[3], cells[6]), ("10m", "5h40m"))  # no dep-waits.txt: the old counting
+        self.write("j/dep-waits.txt", f"{t0 + 1200} 354\ngarbage\n")
+        cells = board._timing_row(self.root, "j", {}, {})[0]
+        self.assertEqual((cells[3], cells[6]), ("5h10m", "40m"))  # 10m to the start plus the 5h wait; the round keeps 40m
+
     def test_timing_human_wait_overlap(self):
         t0 = 1_700_000_000
         self.timing_two_hour(t0)
