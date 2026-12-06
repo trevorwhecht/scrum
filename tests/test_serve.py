@@ -791,7 +791,24 @@ class ServeTest(unittest.TestCase):
     def edit_job(self, job_id, **fields):
         data = json.loads((self.root / "board.json").read_text())
         next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
-        (self.root / "board.json").write_text(json.dumps(data))
+        tmp = self.root / "board.json.tmp"  # atomic, so a server thread under load never reads a half-written board
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, self.root / "board.json")
+
+    def wait_until(self, read, ok, secs=30):
+        """read() until ok(its value) holds or `secs` pass (a deadline, never a fixed sleep); returns the last value, so
+        the caller's assert shows what it saw. A read that raises counts as not ready yet."""
+        deadline, value = time.monotonic() + secs, None
+        while True:
+            try:
+                value = read()
+                if ok(value):
+                    return value
+            except (AssertionError, OSError, ValueError, StopIteration):
+                pass
+            if time.monotonic() >= deadline:
+                return value
+            time.sleep(0.05)
 
     def test_watchdog_tick_flags_child_and_resumes_it_before_its_sibling(self):
         self.settle_board()
@@ -3194,13 +3211,15 @@ class ServeTest(unittest.TestCase):
         job_id = b.cmd_new(self.root, "Queued new-shape stall")
         self.addCleanup(self.edit_job, job_id, stage="aborted", stalled=None, play_queued=None)
         self.edit_job(job_id, **self.NEW_STALL, play_queued="2026-10-25T10:00:00+00:00")
-        jobs = json.loads((self.root / "board.json").read_text())["jobs"]
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]  # no other test's queued job
         with mock.patch.object(self.serve, "resume_refusal", return_value=None), \
                 mock.patch.object(self.serve, "running", return_value=False), \
+                mock.patch.object(self.serve, "RESUME_ROOM", None), mock.patch.object(self.serve, "RESUME_ONLY", None), \
                 mock.patch.object(self.serve, "resume_job") as resume:
             self.assertTrue(self.serve.play_queue_tick("repo", self.root, jobs))
         self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], [job_id])
-        self.assertNotIn("play_queued", self.stage_of(job_id))
+        left = self.wait_until(lambda: self.stage_of(job_id), lambda j: "play_queued" not in j)
+        self.assertNotIn("play_queued", left)
 
     def test_board_with_activity_next_retry_at(self):
         b, s = self.serve.board, self.serve
@@ -3925,7 +3944,8 @@ class ServeTest(unittest.TestCase):
             self.edit_job(job_id, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
         self.edit_job(queued, play_queued="2026-10-26T10:00:00+00:00")
         with mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="95"):
-            jobs = self.board_jobs()
+            jobs = self.wait_until(self.board_jobs, lambda js: queued in js and unqueued in js
+                                   and js[queued].get("resumeRefusal") and js[queued].get("activity"))
         self.assertEqual(jobs[queued]["resumeRefusal"],
                          "waiting: CPU busy 95% (> 90%). Fix: click Resume once memory or disk frees up.")
         self.assertEqual(jobs[queued]["activity"]["text"], "queued, starts next")
