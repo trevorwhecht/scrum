@@ -472,7 +472,7 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
     argv = ["script", "-q", "/dev/null", board.CLAUDE, "--settings",
             json.dumps({"remote": {"defaultEnvironmentId": env_id}}, separators=(",", ":")), "--cloud",
             launch_prompt(job_id, text)]
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    env = board.account_env(board.accounts()[0])
     try:
         r = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=CLOUD_START_TIMEOUT, env=env, cwd=str(repo))
