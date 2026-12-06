@@ -20866,6 +20866,15 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual(killpg.call_args_list, [mock.call(300, sg.SIGTERM)])
         self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
 
+    def test_stop_data_run_matches_a_runner_by_its_dir_outside_the_repo(self):
+        ps = (f"200 1 200 python3 serve.py --data-run 007-x --dir {self.root}\n"
+              f"300 1 300 python3 serve.py --data-run 007-x --dir=/elsewhere/scrum\n")
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=ps)), \
+                mock.patch.object(self.serve, "proc_cwds", return_value={200: "/elsewhere", 300: "/elsewhere"}), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg"):
+            self.serve.stop_data_run(self.root, "007-x")
+        self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200])
+
     def test_a_step_started_during_the_scan_gap_is_stopped_too(self):
         first = "200 1 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
         second = first + "300 200 300 npm run frame:cc-tee -- --apply\n"

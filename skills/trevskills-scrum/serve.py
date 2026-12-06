@@ -109,7 +109,7 @@ def stop(project, job_id):
 
 def stop_data_run(root, job_id):
     """Job 1999: SIGTERM the job's `serve.py --data-run <id>` runner and everything under it. One `ps` scan finds the
-    runner (its command line names `--data-run <id>`; only one whose cwd is inside this project's repo counts, as
+    runner (its command line names `--data-run <id>`; only one whose cwd is inside this project's repo or whose `--dir` resolves to this scrum dir counts, as
     job ids are per project) and every descendant by parent pid. The runner dies first so it starts no next step,
     then each process group a step runs in (each is its own session) gets SIGTERM. Pause and Abort call it
     before the stage changes. No match, no signal. Returns the pids it signalled."""
@@ -130,7 +130,21 @@ def stop_data_run(root, job_id):
     runners = [pid for pid, (_, _, cmd) in rows.items() if match.search(cmd)]
     cwds = proc_cwds(runners)
     repo = os.path.realpath(root.parent)
-    runners = [pid for pid in runners if pid in cwds and (cwds[pid] == repo or cwds[pid].startswith(repo + os.sep))]
+
+    def ours(pid):  # cwd inside the repo, or a `--dir` that resolves to this project's scrum dir (a hand-started runner elsewhere)
+        cwd = cwds.get(pid)
+        if cwd and (cwd == repo or cwd.startswith(repo + os.sep)):
+            return True
+        try:
+            argv = shlex.split(rows[pid][2])
+        except ValueError:
+            return False
+        for i, a in enumerate(argv):
+            d = argv[i + 1] if a == "--dir" and i + 1 < len(argv) else a[6:] if a.startswith("--dir=") else None
+            if d and os.path.realpath(os.path.join(cwd or "", d)) == os.path.realpath(root):
+                return True
+        return False
+    runners = [pid for pid in runners if ours(pid)]
     if not runners:
         return []
     me = {os.getpid()}
