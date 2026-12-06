@@ -20456,9 +20456,20 @@ class DataRunTest(unittest.TestCase):
                 mock.patch.object(self.serve, "proc_cwds", return_value=cwds), \
                 mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
             self.serve.stop_data_run(self.root, "007-x")
-        self.assertEqual(kill.call_args_list[0], mock.call(200, self.serve.signal.SIGTERM))
+        sg = self.serve.signal
+        self.assertEqual(kill.call_args_list[:3], [mock.call(200, sg.SIGSTOP), mock.call(200, sg.SIGTERM), mock.call(200, sg.SIGCONT)])
+        self.assertEqual(killpg.call_args_list, [mock.call(300, sg.SIGTERM)])
+        self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
+
+    def test_a_step_started_during_the_scan_gap_is_stopped_too(self):
+        first = "200 1 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
+        second = first + "300 200 300 npm run frame:cc-tee -- --apply\n"
+        with mock.patch.object(self.serve.subprocess, "run", side_effect=[mock.Mock(stdout=first), mock.Mock(stdout=second)]), \
+                mock.patch.object(self.serve, "proc_cwds", return_value={200: str(self.repo.resolve())}), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
+            self.serve.stop_data_run(self.root, "007-x")
+        self.assertEqual(kill.call_args_list[0], mock.call(200, self.serve.signal.SIGSTOP))
         self.assertEqual(killpg.call_args_list, [mock.call(300, self.serve.signal.SIGTERM)])
-        self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
 
     def test_pause_and_abort_stop_the_data_run_before_the_stage_changes(self):
         order = []

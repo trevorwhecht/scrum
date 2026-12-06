@@ -113,15 +113,19 @@ def stop_data_run(root, job_id):
     job ids are per project) and every descendant by parent pid. The runner dies first so it starts no next step,
     then each process group a step runs in (each is its own session) gets SIGTERM. Pause and Abort call it
     before the stage changes. No match, no signal. Returns the pids it signalled."""
-    try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True, timeout=5).stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        return []
-    rows = {}
-    for l in out.splitlines():
-        f = l.split(None, 3)
-        if len(f) == 4 and all(x.isdigit() for x in f[:3]):
-            rows[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+    def scan():
+        try:
+            out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True, timeout=5).stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        found = {}
+        for l in out.splitlines():
+            f = l.split(None, 3)
+            if len(f) == 4 and all(x.isdigit() for x in f[:3]):
+                found[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+        return found
+
+    rows = scan()
     match = re.compile(rf"serve\.py\b.*--data-run {re.escape(job_id)}(\s|$)")
     runners = [pid for pid, (_, _, cmd) in rows.items() if match.search(cmd)]
     cwds = proc_cwds(runners)
@@ -129,6 +133,16 @@ def stop_data_run(root, job_id):
     runners = [pid for pid in runners if pid in cwds and (cwds[pid] == repo or cwds[pid].startswith(repo + os.sep))]
     if not runners:
         return []
+    me = {os.getpid()}
+    runners = [pid for pid in runners if pid not in me]
+    frozen = []
+    for pid in runners:  # freeze the runner so it starts no next step while the tree is read
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            frozen.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    rows = scan() or rows  # re-read: a step that started during the first scan is a child now
     tree, todo = set(runners), list(runners)
     while todo:
         parent = todo.pop()
@@ -136,15 +150,14 @@ def stop_data_run(root, job_id):
             if ppid == parent and pid not in tree:
                 tree.add(pid)
                 todo.append(pid)
-    me = {os.getpid()}
     signalled = []
-    for pid in runners:  # the runner first, so no next step starts
-        if pid not in me:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                signalled.append(pid)
-            except (ProcessLookupError, PermissionError):
-                pass
+    for pid in frozen:  # the runner first; SIGCONT lets the pending SIGTERM end it
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGCONT)
+            signalled.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
     kids = tree - set(runners) - me
     for pgid in sorted({rows[pid][1] for pid in kids} - {os.getpgrp()}):
         try:
