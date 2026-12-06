@@ -87,9 +87,9 @@ class TtdTest(unittest.TestCase):
         line = lambda s: text[text.index(s):text.index("\n", text.index(s))]
         ago = text[text.index("const ago = "):text.index("\n};\n", text.index("const ago = ")) + 3]
         script = (f"Date.now = () => {NOW} * 1000;\nconst $ = () => globalThis.el;\nglobalThis.el = {{hidden: false, innerHTML: ''}};\n"
-                  "const document = {activeElement: null};\n" + line("const shopCoolPending = ") + "\n" + line("let machineLast = ") + "\n"
+                  "const document = {activeElement: null};\nconst COOL_HINT = 'hint';\n" + line("const coolPending = ") + "\n" + line("let machineLast = ") + "\n"
                   + line("const shopNoteOpen = ") + "\n" + line("const esc = ") + f"\n{ago}\n"
-                  + "".join(fn(f) + "\n" for f in ("machineLevel", "usagePart", "renderMachine"))
+                  + "".join(fn(f) + "\n" for f in ("machineLevel", "usagePart", "coolState", "coolLine", "renderMachine"))
                   + "const s = {min_free_ram_pct: 20, max_swap_pct: 25, min_free_disk_gb: 10, max_cpu_busy_pct: 90, max_cpu_load_pct: 150, cpu_cores: 8,"
                   " free_ram_pct: 50, swap_pct: 1, free_disk_gb: 100, verdict: null, shop: [{name: 'shopmac', free_ram_pct: 40, cpu_load_pct: 10, cpu_cores: 4, at: " + str(NOW) + "}]};\n"
                   "const out = [{hours: 23.2, items: 46, points: 180, pts_per_hour: 7.8, at: " + str(NOW - 3600) + "}, {hours: 60, items: 9, points: 9, pts_per_hour: 1, at: " + str(NOW) + "},\n"
@@ -97,7 +97,7 @@ class TtdTest(unittest.TestCase):
                   "  .map(t => { renderMachine({...s, ttd: t}); return el.innerHTML; });\nconsole.log(JSON.stringify(out));")
         out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, env={**os.environ, "TZ": "UTC"}).stdout)
         first = out[0]
-        self.assertGreater(first.index('<span class="ttl">TTD</span>'), first.index("Shop shopmac"))
+        self.assertGreater(first.index('<span class="ttl">TTD</span>'), first.index('<span class="ttl">Shop Mac</span>'))
         self.assertIn('>23 h · Wed 9 AM</span>', first)  # 10:00 + 23.2 h = Wed 9:12, rounded to Wed 9 AM
         self.assertIn("Time til done: about 23 h until scrum runs out of work · 46 items, 180 points left · 7.8 points/h over the last 7 days (updated by the digest 1h ago)", first)
         self.assertIn(">2.5 d · Thu 10 PM</span>", out[1])

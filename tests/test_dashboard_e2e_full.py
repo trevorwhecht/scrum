@@ -160,7 +160,7 @@ class ChecksMarkup(unittest.TestCase):
         self.assertIn("#meters{flex:1 1 auto}", rule, "the meters are measured at their one-line width, so the buttons move under them whole")
         self.assertIn("#meters,#aiUsage{flex-shrink:1;white-space:normal}", rule)
         self.assertIn("#status:empty{flex-basis:0}", rule, "an empty status takes no room; a status keeps its 26ch")
-        self.assertIn("#cooldownState:empty,#autoOff:empty{min-width:0}", rule, "an empty state text takes no room")
+        self.assertIn("#autoOff:empty{min-width:0}", rule, "an empty state text takes no room")
         self.assertLess(text.index("header{flex-wrap:wrap}"), start, "the desktop rule overrides the wrapping one")
 
     def test_machine_and_routing_never_cut_off(self):

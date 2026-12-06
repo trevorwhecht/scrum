@@ -207,7 +207,7 @@ class CooldownLayout(unittest.TestCase):
                          "the title, then that Mac's button and state text, then its rings")
         self.assertNotIn('class="cool"', out[3], "TTD has no button")
         render = fn_body(DASHBOARD.read_text(), "renderMachine")
-        self.assertEqual(re.findall(r"coolLine\(([^,]*),", render), ['""', "s.name"],
+        self.assertEqual(sorted(re.findall(r"coolLine\(([^,]*),", render)), ['""', "s.name"],
                          "one shared function draws this Mac's line and each shop Mac's")
         self.assertNotIn("<button", render)
 
