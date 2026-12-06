@@ -16123,7 +16123,7 @@ class E2eFullTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text()),
                          {"at": 123.0, "head": "f" * 40, "result": "error", "exit": None, "failed": [],
                           "lastGreen": "lg"})
-        self.fresh_worktree()  # git worktree add fails too
+        self.fresh_worktree() if self.wt.exists() else None  # the refused checkout already dropped it; git worktree add fails too
         with self.assertRaises(ValueError):
             self.serve.e2e_full_run(self.repo, self.root, "sh run-e2e.sh", "f" * 40, 123.0, "lg")
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], "error")
