@@ -826,11 +826,12 @@ class ServeTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=__import__("io").StringIO()) as err:
             self.serve.watchdog_tick()
         self.assertIn("watchdog: broken: board.json is not valid JSON", err.getvalue())
-        self.assertEqual((self.stage_of(a)["stage"], self.stage_of(a)["stalled"]), ("review", True))
-        self.assertEqual(self.stage_of(a)["reason"], "stalled: no board update for 30 min and no live session")
+        flagged = self.wait_until(lambda: self.stage_of(a), lambda j: j.get("stalled") is True and j.get("reason"))
+        self.assertEqual((flagged["stage"], flagged["stalled"]), ("review", True))
+        self.assertEqual(flagged["reason"], "stalled: no board update for 30 min and no live session")
         # auto_resume runs first: the resumed child takes the slot, so its non-parallel sibling waits
         self.assertTrue(self.wait_for(lambda: [f"/trevskills-scrum resume {a}"] in [x[1:2] for x in self.calls()]))
-        self.assertEqual(self.stage_of(c)["stage"], "waiting")
+        self.assertEqual(self.wait_until(lambda: self.stage_of(c), lambda j: j["stage"] == "waiting")["stage"], "waiting")
 
     def test_resume_endpoint_only_for_stalled_jobs(self):
         b = self.serve.board
