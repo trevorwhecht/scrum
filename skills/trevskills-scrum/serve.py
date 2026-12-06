@@ -10548,7 +10548,9 @@ def free_panes(now=None):
 
 
 def take_free_pane(tty):
-    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None."""
+    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None.
+    The pane is re-checked as free_panes does (claude still runs, transcript untouched): when Trevor has used it since,
+    the marker is deleted and None returned."""
     for f in sorted(free_panes_dir().glob("*.json")):
         try:
             data = json.loads(f.read_text())
@@ -10556,6 +10558,9 @@ def take_free_pane(tty):
             continue
         if isinstance(data, dict) and str(data.get("tty", "")).removeprefix("/dev/") == tty:
             f.unlink(missing_ok=True)
+            tr = data.get("transcript")
+            if not tty_runs_claude(tty) or not isinstance(tr, str) or not transcript_untouched(tr):
+                return None
             return data["cwd"] if isinstance(data.get("cwd"), str) else ""
     return None
 
