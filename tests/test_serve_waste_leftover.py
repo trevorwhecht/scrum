@@ -197,6 +197,10 @@ class LeftoverTest(unittest.TestCase):
         self.edit("003-sib", stage="spec")
         self.assert_left_alone()
 
+    def test_digest_auto_descendant_left_alone(self):
+        self.procs.append((103, 101, 0.5, "python3 serve.py --digest-auto 013 --dir x"))
+        self.assert_left_alone()
+
     def test_no_work_in_tree_left_alone(self):
         self.procs = self.procs[:2]
         self.procs[1] = (101, 100, 0.5, "/bin/zsh")
