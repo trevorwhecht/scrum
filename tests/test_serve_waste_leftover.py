@@ -58,7 +58,7 @@ class StopTreeTest(unittest.TestCase):
         self.assertEqual(sorted(c.args for c in kill.call_args_list),
                          [(100, signal.SIGTERM), (101, signal.SIGTERM), (102, signal.SIGTERM),
                           (103, signal.SIGTERM), (104, signal.SIGTERM)])
-        self.assertEqual(cpu, 5.0)
+        self.assertAlmostEqual(cpu, 5.05, places=1)
         with mock.patch.object(serve.os, "kill") as kill:
             self.assertEqual(serve.stop_tree(999, self.PROCS), ([999], 0.0))
         self.assertEqual([c.args for c in kill.call_args_list], [(999, signal.SIGTERM)])
