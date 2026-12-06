@@ -12262,7 +12262,8 @@ class LilguyTestsTest(unittest.TestCase):
     FILES = {"app/store.py": "x = 1\n", "app/dashboard.html": "<p>\n", "README.md": "doc\n",
              "tests/test_a.py": "import store\n", "tests/test_b.py": "reads dashboard.html\n",
              "tests/test_dashboard_parses.py": "parses\n", "tests/test_none.py": "nothing\n",
-             "src/store.test.ts": "store.py\n", "tests/helpers.py": "store.py\n"}
+             "src/store.test.ts": "store.py\n", "tests/helpers.py": "store.py\n",
+             "tests/test_hop.py": "from test_b import X\n", "tests/test_far.py": "from test_hop import X\n"}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -12304,7 +12305,13 @@ class LilguyTestsTest(unittest.TestCase):
 
     def test_dashboard_change_always_adds_the_parse_test(self):
         self.commit("app/dashboard.html")
-        self.assertEqual(self.listed(), "tests/test_b.py\ntests/test_dashboard_parses.py\n")
+        self.assertEqual(self.listed(), "tests/test_b.py\ntests/test_dashboard_parses.py\ntests/test_hop.py\n")
+
+    def test_test_file_importing_a_listed_test_module_is_added_one_hop_only(self):
+        self.commit("app/dashboard.html")
+        listed = self.listed()
+        self.assertIn("tests/test_hop.py", listed)
+        self.assertNotIn("tests/test_far.py", listed)
 
     def test_changed_test_file_is_listed(self):
         self.commit("tests/test_none.py")

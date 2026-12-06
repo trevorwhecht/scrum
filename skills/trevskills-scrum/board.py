@@ -5207,7 +5207,9 @@ def lilguy_tests(wt, base: str) -> list:
     language, colocated ones included) that contains the basename of a file the diff base...HEAD changes (the step's
     `grep -l <basename>`, fixed string), each changed test file that still exists, and tests/test_dashboard_parses.py
     whenever the diff touches dashboard.html (job 2073: 3 of the 40 files naming it ran, and a page script syntax error
-    merged). [] for a diff of only .md files or one that can't be read."""
+    merged), then one hop more: each tracked .py test file that imports (`from <stem> import` or `import <stem>`) a
+    test module already listed (job 2089 left test_dashboard_ai_dirty, which imports DASHBOARD from
+    test_dashboard_ai_focus, red on main). [] for a diff of only .md files or one that can't be read."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     wt = Path(wt)
@@ -5228,6 +5230,13 @@ def lilguy_tests(wt, base: str) -> list:
         text = (wt / f).read_text(encoding="utf-8", errors="replace")
         if any(n in text for n in needles):
             out.add(f)
+    stems = {Path(f).stem for f in out if f.endswith(".py")}
+    if stems:
+        pat = re.compile(r"^\s*(?:from|import)\s+(?:%s)\b" % "|".join(map(re.escape, sorted(stems))), re.M)
+        for f in tracked:
+            if f not in out and f.endswith(".py") and is_test_path(f) and (wt / f).is_file() \
+                    and pat.search((wt / f).read_text(encoding="utf-8", errors="replace")):
+                out.add(f)
     return sorted(out)
 
 
