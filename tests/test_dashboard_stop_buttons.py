@@ -146,7 +146,7 @@ class StopBox(unittest.TestCase):
         self.assertEqual(sent, [[ANSWER, {"key": "b", "note": "keep <the> column", "manual": True}]])
         self.assertEqual(empty, [[ANSWER, {"key": "b", "note": "", "manual": True}]])
         plain, = js(setup + ' await handlers.click({target: {closest: () => ({dataset: {answer: "a"}})}}); out(posted);')
-        self.assertEqual(plain, [[ANSWER, {"key": "a"}]])
+        self.assertEqual(plain, [[ANSWER, {"key": "a", "manual": True}]])
 
     def test_pending_answer_labels_clicked_button(self):
         job = {**ASKED, "options": OPTIONS}
