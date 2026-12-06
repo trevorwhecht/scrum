@@ -6578,7 +6578,7 @@ def watchdog_tick():
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
-    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
+    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
@@ -6605,6 +6605,10 @@ def watchdog_tick():
         cooldown_eta_tick()
     except (Exception, SystemExit) as e:
         print(f"watchdog: cool down eta: {e}", file=sys.stderr, flush=True)
+    try:  # job 2018: Restart when safe: countdown and restart of an armed Mac whose cool down has parked everything
+        restart_when_safe_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: restart when safe: {e}", file=sys.stderr, flush=True)
     try:
         e2e_lock_reap(time.time())  # frees e2e.lock (dead, out-of-check, orphaned holder), stops orphaned E2E dev servers
     except Exception as e:
@@ -8061,6 +8065,150 @@ def cooldown_eta_kick():
         print(f"cooldown: eta: {e}", file=sys.stderr, flush=True)
 
 
+RESTART_WHEN_SAFE: dict = {}  # job 2018: None (this Mac) or a shop alias -> {"on", "restart_at", "blocked", "by_hand", "check"}; ponytail: in memory, a serve.py restart clears it
+RESTART_WHEN_SAFE_LOCK = threading.Lock()
+RESTART_COUNTDOWN_S = 60  # seconds from the first safe tick to the restart call
+RESTART_STILL_UP_S = 300  # a call that succeeded but left the boot time unmoved this long after is reported
+RESTART_CMD = ["osascript", "-e", 'tell application "System Events" to restart']
+RESTART_DENIED_RE = re.compile(r"-1743|not allowed|not authori[sz]ed", re.I)  # osascript refused: restart by hand
+
+
+def restart_mac(worker=None) -> tuple[bool, str]:
+    """The single restart command (job 2018; tests mock it): this Mac's graceful, no-root osascript System Events
+    restart, or the same command on a shop Mac through shop.run(alias=worker). (ok, the command's own error text)."""
+    try:
+        if worker is None:
+            done = subprocess.run(RESTART_CMD, capture_output=True, text=True, timeout=30)
+        else:
+            done = shop.run(shlex.join(RESTART_CMD), 30, alias=worker)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e).strip()
+    return done.returncode == 0, "" if done.returncode == 0 else (done.stderr or done.stdout or "").strip()
+
+
+def restart_notify(text: str) -> None:
+    """A macOS notification on this Mac (also for a shop Mac's countdown); never raises."""
+    try:
+        subprocess.run(["osascript", "-e", f"display notification {json.dumps(text)} with title \"Scrum\""],
+                       capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _restart_state(key) -> dict:
+    return RESTART_WHEN_SAFE.setdefault(key, {"on": False, "restart_at": None, "blocked": None, "by_hand": False, "check": None})
+
+
+def restart_when_safe_view(key=None) -> dict:
+    """The {"on", "restart_at", "blocked", "by_hand"} object /api/machine sends for this Mac (key None) or a shop alias."""
+    with RESTART_WHEN_SAFE_LOCK:
+        st = RESTART_WHEN_SAFE.get(key) or {}
+    return {"on": bool(st.get("on")), "restart_at": st.get("restart_at"), "blocked": st.get("blocked"),
+            "by_hand": bool(st.get("by_hand"))}
+
+
+def restart_when_safe_overlay(value: dict) -> dict:
+    """A copy of a machine_status value with "restart_when_safe" on it and on each shop entry."""
+    return {**value, "restart_when_safe": restart_when_safe_view(None),
+            "shop": [{**e, "restart_when_safe": restart_when_safe_view(e["name"])} for e in value.get("shop") or []]}
+
+
+def set_restart_when_safe(on, worker=None):
+    """POST /api/restart-when-safe {"on": bool, "worker": alias|absent} (job 2018): arm or disarm one Mac's restart. Same
+    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason."""
+    if type(on) is not bool:
+        return 400, {"error": "on must be true or false"}
+    if worker is not None and worker not in [w.alias for w in shop.workers()]:
+        return 400, {"error": "worker must be a current shop Mac"}
+    with RESTART_WHEN_SAFE_LOCK:
+        st = _restart_state(worker)
+        st.update(on=on, restart_at=None)
+        if on:
+            st["blocked"] = None
+    return 200, {"on": on} if worker is None else {"on": on, "worker": worker}
+
+
+def _restart_boot(key):
+    """That Mac's last boot in epoch seconds: kern.boottime here, SHOP_STATS boot_at for a shop Mac; None when unread."""
+    if key is None:
+        return board.boot_time()
+    with SHOP_STATS_LOCK:
+        return next((e.get("boot_at") for e in SHOP_STATS["value"] if e["name"] == key), None)
+
+
+def restart_async(fn, *args) -> None:
+    """Run fn(*args) on its own daemon thread, so an ssh or osascript call never holds the watchdog thread (tests patch
+    this to run inline)."""
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def restart_fire(key, now) -> None:
+    """The thread restart_when_safe_tick starts once a deadline passed and the option was cleared under the lock: read the
+    Mac's boot time, run restart_mac(key), and write the outcome back under the lock (check, by_hand or blocked)."""
+    try:
+        boot0 = _restart_boot(key)
+        ok, err = restart_mac(key)
+    except Exception as e:
+        boot0, ok, err = None, False, str(e)
+    with RESTART_WHEN_SAFE_LOCK:
+        st = _restart_state(key)
+        if ok:
+            st["check"] = (now + RESTART_STILL_UP_S, boot0)
+        elif RESTART_DENIED_RE.search(err):
+            st["by_hand"] = True
+        else:
+            st["blocked"] = err or "Restart command failed"
+
+
+def restart_when_safe_tick(now=None) -> list:
+    """Watchdog pass (job 2018, after cooldown_boot_end and cooldown_eta_tick). For this Mac and each shop.workers()
+    alias: a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
+    time counts as restarting). With the option on, the Mac's cool down on and its restart_blockers empty, the first tick
+    sets restart_at = now + RESTART_COUNTDOWN_S and notifies; a blocker or a cool down that goes drops the countdown and
+    the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
+    that landed wins) and cleared, and restart_fire runs restart_mac once on a daemon thread (restart_async; so does the
+    notification), which writes the outcome back. A failure sets "blocked" to its error text ("Restart command failed" with none), an osascript refusal sets
+    "by_hand"; neither retries. Returns the keys it called restart_mac for."""
+    now = time.time() if now is None else now
+    called = []
+    for key in [None] + [w.alias for w in shop.workers()]:
+        with RESTART_WHEN_SAFE_LOCK:
+            st = RESTART_WHEN_SAFE.get(key)
+            if not st:
+                continue
+            check = st.get("check")
+        if check and now >= check[0]:
+            boot = _restart_boot(key)
+            with RESTART_WHEN_SAFE_LOCK:
+                st["check"] = None
+                if boot is not None and boot == check[1]:
+                    st["blocked"] = "Restart command ran but the Mac was still up 5 min after restart"
+        if not st["on"]:
+            continue
+        safe = board.cooling_down(key) and not restart_blockers(worker=key)
+        if not safe:
+            with RESTART_WHEN_SAFE_LOCK:
+                st["restart_at"] = None
+            continue
+        with RESTART_WHEN_SAFE_LOCK:  # re-read under the lock: a Cancel that landed since the reads above wins
+            if not st["on"]:
+                continue
+            if st["restart_at"] is None:
+                st["restart_at"] = now + RESTART_COUNTDOWN_S
+                start = True
+            elif now < st["restart_at"]:
+                continue
+            else:
+                st.update(on=False, restart_at=None)
+                start = False
+        if start:
+            restart_async(restart_notify, "Restarting in 60 s")
+        else:
+            called.append(key)
+            restart_async(restart_fire, key, now)
+    return called
+
+
 SHOP_COOL_SYNCED: dict[str, bool | None] = {}  # worker alias -> its shop-side flag as the last ssh left it (None: failed)
 SHOP_COOL_ON = "mkdir -p ~/.claude/trevskills-scrum && touch ~/.claude/trevskills-scrum/cooldown"
 SHOP_COOL_OFF = "rm -f ~/.claude/trevskills-scrum/cooldown"
@@ -8598,9 +8746,10 @@ def cached_machine_status():
         if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
         value = MACHINE_CACHE["value"]
-    return {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
-            "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
-                     for e in value.get("shop") or []]}
+    return restart_when_safe_overlay(
+        {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
+         "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
+                  for e in value.get("shop") or []]})
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
@@ -8688,7 +8837,7 @@ def machine_status():
     list (top runs in the background, never on this poll); "credits" is credit_status()."""
     r = lambda v: None if v is None else round(v, 1)
     now, ram, cpu = time.time(), r(board.free_ram_pct()), r(board.cpu_load_pct())
-    return {"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
+    return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
             "free_disk_gb": r(board.free_disk_gb(HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
             "verdict": board.machine_ok(HERE, claim=True), "usage": machine_usage(now), "cooldown": board.cooling_down(),
@@ -8701,7 +8850,7 @@ def machine_status():
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
                      for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),
-            "ttd": ttd_status(), "credits": credit_status()}
+            "ttd": ttd_status(), "credits": credit_status()})
 
 
 def machine_usage(now):
@@ -12149,6 +12298,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = ai_research(body.get("id"))
             elif path == "/api/cooldown":
                 code, obj = set_cooldown(body.get("on"), body.get("worker"))
+            elif path == "/api/restart-when-safe":
+                code, obj = set_restart_when_safe(body.get("on"), body.get("worker"))
             elif path == "/api/credit":
                 code, obj = set_credit(body.get("kind"), body.get("usd"))
             elif path == "/api/closed-chats":
