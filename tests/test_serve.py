@@ -15499,6 +15499,90 @@ class IdleCleanupTest(unittest.TestCase):
             self.join_idle_cleanups()
         self.assertEqual(runs, [{"a": False}, {"c": True}])
 
+    def join_window_ticks(self):
+        """Wait for every window_tick thread window_tick_bg started (job 2100), up to 30 s each."""
+        for t in list(self.serve.WINDOW_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "window_tick thread finished")
+
+    def test_watchdog_tick_returns_while_window_tick_blocks(self):
+        """Job 2100: window_tick runs on its own thread, so a tick returns while it is still blocked, and the steps
+        after it (weekly_tick, cooldown_chime) still run in that tick."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, threads = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def window():
+            threads.append(threading.current_thread())
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=window), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "weekly_tick") as weekly, mock.patch.object(s, "cooldown_chime") as chime, \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30), "window_tick started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while window_tick still blocks")
+            weekly.assert_called_once()
+            chime.assert_called_once()
+            release.set()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.current_thread())
+        self.assertEqual(threads[0].name, "window-tick")
+
+    def test_window_tick_bg_one_at_a_time(self):
+        """Job 2100: a second tick while the first window_tick runs starts no second thread; once it ends a later
+        window_tick_bg starts one again."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def window():
+            runs.append(1)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=window), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "weekly_tick"), mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30))
+            first = [t for t in s.WINDOW_TICK_THREADS if t.is_alive()]
+            self.assertEqual(len(first), 1)
+            s.watchdog_tick()
+            self.assertEqual([t for t in s.WINDOW_TICK_THREADS if t.is_alive()], first, "no second thread")
+            self.assertFalse(s.window_tick_bg(), "first pass still in flight")
+            self.assertEqual(runs, [1])
+            release.set()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+            self.assertTrue(s.window_tick_bg(), "lock released after the pass")
+            self.join_window_ticks()
+        self.assertEqual(runs, [1, 1])
+
+    def test_window_tick_bg_failure_logged_and_lock_released(self):
+        """Job 2100: a window_tick that raises prints `watchdog: window tick: <e>`, the tick goes on, and the lock is
+        free so the next window_tick_bg starts a thread."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "window_tick", side_effect=RuntimeError("usage broke")) as window, \
+                mock.patch.object(s, "idle_cleanup"), mock.patch.object(s, "weekly_tick") as weekly, \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            s.watchdog_tick()
+            self.join_window_ticks()
+            self.join_idle_cleanups()
+            weekly.assert_called_once()
+            self.assertIn("watchdog: window tick: usage broke\n", err.getvalue())
+            self.assertTrue(s.window_tick_bg(), "lock released after the failure")
+            self.join_window_ticks()
+        self.assertEqual(window.call_count, 2)
+
     def test_missing_project_never_idle(self):
         s = self.serve
         projects = {n: self.repo(n) for n in ("a", "b", "c", "d")}

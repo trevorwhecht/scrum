@@ -444,6 +444,8 @@ class SameTestsTest(unittest.TestCase):
                 mock.patch.object(s, "weekly_tick"), mock.patch.object(s, "pulse_tick"), \
                 mock.patch.object(s, "cooldown_chime"), mock.patch("sys.stderr", new=io.StringIO()) as err:
             s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS):  # job 2100: window_tick runs on window_tick_bg's thread
+                t.join(30)
         two.assert_called_once_with()
         same.assert_called_once_with()
         window.assert_called_once()
