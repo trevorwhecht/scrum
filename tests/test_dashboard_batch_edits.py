@@ -1,5 +1,7 @@
-import json, re, shutil, subprocess, unittest
+import json, re, shutil, subprocess, sys, unittest
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_dashboard_ai_focus import DASHBOARD
 
 INTRO = "# Terminal batch: project .claude edits\n\nRun this in a Terminal window.\n\n"

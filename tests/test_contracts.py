@@ -2861,11 +2861,15 @@ class ContractTest(unittest.TestCase):
         for name in ("ui", "ux"):
             text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
+            instead = "adding the BASE worktree" if name == "ui" else "a BASE worktree"
             for phrase in ("When your prompt has `RENDER_BASE_DIR=<dir>`",
-                           "`<dir>/manifest.json` instead of adding the BASE worktree",
+                           f"`<dir>/manifest.json` instead of {instead}",
                            "add it only for a changed existing screen not listed or not `ok`"):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
             self.assertLess(para.index("RENDER_BASE_DIR"), para.index("worktree add --detach"), name)
+        ux = (ROOT / "agents" / "scrum-review-ux.md").read_text()
+        para = next(l for l in ux.splitlines() if l.startswith("**Compare with the base.**"))
+        self.assertIn("or, offline, symlink WORKTREE's `node_modules` and run `next dev --webpack`", para)
 
     def test_review_ux_ui_dev_lock_reuse(self):
         stale = "Do not decline it as possibly stale."
@@ -5348,6 +5352,17 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "found zero hits", "names each path and function", "open `- [ ]` item", "`history.md`",
                        "never Weekly mode"):
             self.assertIn(phrase, hygiene, phrase)
+
+    def test_digester_reads_shared_skills(self):
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        section = digester[digester.index("**Read:**"):digester.index("**Decide.**")]
+        self.assertIn("~/.claude/skills/", section)
+        decide = digester[digester.index("**Decide.**"):digester.index("\n", digester.index("**Decide.**"))]
+        both = section + decide
+        for phrase in ("~/.claude/skills/*/SKILL.md", "real path", "vid-img-editing", "vectorcraft"):
+            self.assertIn(phrase, both, phrase)
+        step5 = next(l for l in section.splitlines() if l.startswith("5. "))
+        self.assertIn("~/.claude/skills/*/SKILL.md", step5)
 
 
 if __name__ == "__main__":
