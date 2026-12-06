@@ -1571,7 +1571,7 @@ async function answer(key, k, note) {
   const keep = note === undefined ? {} : {noteOpen: k, note};
   answerState[key] = {...keep, pending: k}; redrawAnswer(key, k);
   try {
-    await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/answer`, note === undefined ? {key: k, manual: true} : {key: k, note, manual: true});
+    await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/answer`, note === undefined ? {key: k, manual: true, cooldown_bypass: true} : {key: k, note, manual: true, cooldown_bypass: true});
     delete answerState[key];
     delete actionError[key];
     await poll();
