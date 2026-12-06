@@ -35,7 +35,7 @@ def backlog_script(tail):
 def poll_script(tail):
     text = DASHBOARD.read_text()
     poll = text[text.index("async function poll()"):text.index('$("filter").addEventListener')]
-    helpers = "\n".join(line(text, s) for s in ("const STALE = ", "const SLOW = ", "const setStatus = "))
+    helpers = "\n".join(line(text, s) for s in ("const STALE = ", "const SLOW = ", "const NO_BOARD = ", "const notLoaded = ", "const setStatus = "))
     return (STUBS + helpers + "\nlet missed = 0, answer = null;\n"
             "const getJson = async () => null, renderMachine = () => {}, renderAiUsage = () => {}, renderClosedChats = () => {}, reloadIfStale = () => {};\n"
             "const timed = async () => { if (answer instanceof Error) throw answer; return answer; };\n"
@@ -93,6 +93,28 @@ class HeaderErrors(unittest.TestCase):
         self.assertIn("Open the Trevskills Scrum app, or run python3 ~/.claude/skills/trevskills-scrum/serve.py".lower(), status.lower())
         self.assertIn('<main id="board"><p class="empty">Loading…</p></main>', text)
         self.assertIn("#colPick:empty{display:none}", text, "no empty stage picker before the first load")
+
+    def test_poll_names_project_whose_board_failed_with_no_last_good(self):
+        text = DASHBOARD.read_text()
+        poll = text[text.index("async function poll()"):]
+        poll = poll[:poll.index("\n}\n") + 2]
+        helpers = "\n".join(line(text, s) for s in ("const SLOW = ", "const NO_BOARD = ", "const notLoaded = ", "const setStatus = "))
+        script = (STUBS + helpers + "\n"
+                  "let projects = [], jobs = [], runs = {}, backlogs = {}, manuals = {}, roadmaps = {}, routes = {}, routesFinal = new Set(),"
+                  " lastText = '', filter = '', roadmapSteps = {}, boardLoaded = false, projectHue = {}, projectColour = {}, missed = 0, slow = true;\n"
+                  "const NOOP = () => {}, renderMachine = NOOP, renderAiUsage = NOOP, renderClosedChats = NOOP, reloadIfStale = NOOP,"
+                  " renderCheckoutAlert = NOOP, renderE2eFull = NOOP, renderAutoOff = NOOP, renderClaimHold = NOOP, auditRunsChanged = NOOP,"
+                  " renderSelect = NOOP, tickAgo = NOOP, render = NOOP, paintTags = NOOP, boardFailed = NOOP, renderBacklog = NOOP,"
+                  " roadmapLookup = () => ({}), runsByKey = () => ({}), editingBacklog = () => false, projectHues = () => ({}),"
+                  " enc = encodeURIComponent, getText = async () => '';\n"
+                  "const getJson = async url => url.endsWith('board.json') ? (url.includes('billmeez') && slow ? NO_BOARD : {jobs: []}) : (url.includes('backlog') ? [] : null);\n"
+                  "const timed = async () => ({status: 200, ok: true, json: async () => [{name: 'billmeez'}, {name: 'owa'}]});\n"
+                  + poll + "\n(async () => {\n"
+                  "const out = [];\n"
+                  "await poll(); out.push($('status').textContent);\n"
+                  "slow = false; await poll(); out.push($('status').textContent);\n"
+                  "console.log(JSON.stringify(out)); })();")
+        self.assertEqual(node_run(script), ["billmeez didn't load (server slow), retrying", ""])
 
     def test_routing_error_stays_visible(self):
         text = DASHBOARD.read_text()
