@@ -4069,7 +4069,7 @@ def shop_tick(project, repo, root) -> bool:
     Once it has a job to send it names it in SHOP_SENDING["job"], which shop_tick_bg's thread moves to SHOP_SENT (job 1794).
     """
     t0 = time.monotonic()  # the whole pass, for the `steps` line
-    if board.shop_project_excluded(root):
+    if board.shop_project_excluded(root, shop=True):
         return False
     jobs_dir = Path(root) / "jobs"
     is_child = lambda j: j["stage"] == "waiting" and bool(j.get("parent"))  # held_work's other kind is a launch

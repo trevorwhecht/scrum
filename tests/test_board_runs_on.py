@@ -244,6 +244,21 @@ class RunsOnTest(unittest.TestCase):
         self.assertFalse(board.shop_project_excluded(self.root))
         self.assertTrue(board.shop_room(self.root))
 
+    def test_shop_database_ready_skips_docker_on_shop_paths_only(self):
+        self.room()
+        (self.root / "project.md").write_text("# Project\n- Notes: docker for Postgres\n- Shop database: ready\n")
+        self.assertTrue(board.shop_room(self.root), "shop_room ignores docker with the line")
+        self.assertFalse(board.shop_project_excluded(self.root, shop=True))
+        self.assertTrue(board.shop_project_excluded(self.root), "the cloud offload still skips docker")
+        for profile in ("# Project\n- Notes: docker\n- Shop database: ready\n- Base branch: dev\n",
+                        "# Project\n- Notes: docker\n- Shop database: ready\n- Runs on: main\n",
+                        "# Project\n- Notes: docker\n- Shop database: ready\n- Git: none\n"):
+            with self.subTest(profile):
+                (self.root / "project.md").write_text(profile)
+                self.assertFalse(board.shop_room(self.root))
+        (self.root / "project.md").write_text("# Project\n- Notes: docker\n- Shop database: missing\n")
+        self.assertFalse(board.shop_room(self.root), "only the word ready counts")
+
     # --- criteria 5, 6, 7 and 9: cmd_ready with and without room ---
     def kid(self, job_id, src, **extra):
         """A parallel waiting child whose spec.md names src/<src>.py, so siblings never clash."""
