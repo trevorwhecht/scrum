@@ -810,8 +810,21 @@ class ServeTest(unittest.TestCase):
                 return value
             time.sleep(0.05)
 
+    def calm_machine(self, busy="1"):
+        """Pin every real-machine reading board.machine_ok and the watchdog's resume budget take (RAM, swap, memory
+        pressure, disk, CPU load, live sessions, solo holder), so a loaded parallel run never refuses or queues a start
+        a test expects; SCRUM_CPU_BUSY_PCT stands in for the CPU busy reading (job 2093)."""
+        b, stack = self.serve.board, contextlib.ExitStack()
+        for name, value in (("free_ram_pct", 60), ("swap_used_pct", 0), ("vm_pressure_reason", None), ("free_disk_gb", 500),
+                            ("cpu_load_pct", 0), ("live_sessions", 0), ("ram_room", 5), ("solo_hold", None)):
+            stack.enter_context(mock.patch.object(b, name, return_value=value))
+        stack.enter_context(mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT=busy))
+        self.addCleanup(stack.close)
+        return stack
+
     def test_watchdog_tick_flags_child_and_resumes_it_before_its_sibling(self):
         self.settle_board()
+        self.calm_machine()
         b = self.serve.board
         parent, a, c = (b.cmd_new(self.root, t) for t in ("Watchdog run all", "Stalled child", "Next child"))
         self.edit_job(parent, lane="runall", stage="running", children=[a, c])
@@ -3944,7 +3957,8 @@ class ServeTest(unittest.TestCase):
             self.addCleanup(self.edit_job, job_id, stage="aborted", play_queued=None)  # the shared board: no later tick resumes it
             self.edit_job(job_id, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
         self.edit_job(queued, play_queued="2026-10-26T10:00:00+00:00")
-        with mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="95"):
+        # job 2093: pin the other machine readings, and let no tick another test left running start either job
+        with self.calm_machine("95"), mock.patch.object(self.serve, "resume_job"), mock.patch.object(self.serve, "spawn"):
             jobs = self.wait_until(self.board_jobs, lambda js: queued in js and unqueued in js
                                    and js[queued].get("resumeRefusal") and js[queued].get("activity"))
         self.assertEqual(jobs[queued]["resumeRefusal"],
