@@ -412,7 +412,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         got = self.browse("picker")
         first, picked, reloaded = got["first"], got["picked"], got["reloaded"]
         self.assertEqual(first["labels"], ["spec (0)", "build (0)", "review (0)", "shipping (0)",
-                                           "stalled (0)", "needs-human (1)", "done (0)", "running (1)"], got)
+                                           "stalled (0)", "needs-human (1)", "running (1)", "done (0)"], got)
         self.assertEqual((first["value"], first["shown"], first["cards"]), ("needs-human", ["needs-human"], [f"{PROJECT}/007-human"]), got)
         self.assertLessEqual(first["bottom"], first["boardTop"], got)  # the picker sits above the board
         self.assertGreaterEqual(first["height"], 44, got)
