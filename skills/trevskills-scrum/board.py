@@ -4306,6 +4306,9 @@ ESCAPE_UI_RE = re.compile(r"\.(tsx|jsx|css|scss|html)$", re.I)
 # searched over the bug's feature.md title only (bug 2625: `guest/auth path unchanged` lower down named security)
 ESCAPE_SECURITY_RE = re.compile(r"\b(auth[nz]?|authenticat\w*|authori[sz]\w*|injections?|secrets?|tokens?|passwords?"
                                 r"|sessions?|permissions?|xss|data exposure)\b", re.I)
+# searched over the bug's feature.md title only: `ui` is charged only when the title names a visual defect (bug 2755)
+ESCAPE_VISUAL_RE = re.compile(r"\b(layouts?|spacing|overflow\w*|overlap\w*|cut off|align\w*|fonts?|mobile|scroll\w*|hidden"
+                              r"|not showing|too tall|too wide)\b", re.I)
 # a job whose feature.md says this is a refactor: _escape_lines re-blames its lines past it with --ignore-rev
 ESCAPE_NEUTRAL_RE = re.compile(r"\b(no|zero) behaviou?r changes?\b", re.I)
 ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: lilguy — bug, cause pinned: ...`
@@ -4369,7 +4372,7 @@ def _escape_lines(repo, bug, board, root=None):
     """The escapes.md lines for bug job `bug` (_bug_job): its newest HEAD commit naming scrum/jobs/<bug>/, each non-test
     file's -a,b hunk lines (_escape_hunks) blamed on <sha>^, and every other board job named in a blamed commit's body, with its last-round PASSes
     (a PASS whose jobs/<origin>/round-<last>/review-<name>.md under `root` is missing or a skip stub is left out; `ui` and `ux` are left out
-    unless a blamed file matches ESCAPE_UI_RE, `security` unless the bug's feature.md title (first line) matches ESCAPE_SECURITY_RE).
+    unless a blamed file matches ESCAPE_UI_RE (`ui` also needs the title to match ESCAPE_VISUAL_RE), `security` unless the bug's feature.md title (first line) matches ESCAPE_SECURITY_RE).
     Blame runs with -w -M -C -C, so moved or copied lines go to the commit that wrote them, and is re-run with --ignore-rev
     past every blamed commit naming a job whose feature.md matches ESCAPE_NEUTRAL_RE (no behaviour change, digest 216)."""
     shas = _git(repo, "log", "HEAD", "-F", f"--grep=scrum/jobs/{bug}/", "--format=%H").decode().split()
@@ -4411,9 +4414,9 @@ def _escape_lines(repo, bug, board, root=None):
         return [f"- {bug} ← origin unknown: no scrum job in blame"]
     try:
         title = (Path(root) / "jobs" / bug / "feature.md").read_text(errors="replace").split("\n", 1)[0]
-        secure = bool(ESCAPE_SECURITY_RE.search(title))
+        secure, visual = bool(ESCAPE_SECURITY_RE.search(title)), bool(ESCAPE_VISUAL_RE.search(title))
     except (OSError, TypeError):
-        secure = False
+        secure = visual = False
     out = []
     for origin, files in origins.items():
         ui = any(ESCAPE_UI_RE.search(f) for f in files)
@@ -4421,7 +4424,7 @@ def _escape_lines(repo, bug, board, root=None):
         folder = Path(root) / "jobs" / origin / f"round-{len(board[origin].get('rounds') or [])}" if root else None
         passed = sorted(k for k, v in rounds[-1].items() if v == "PASS" and k != "check"
                         and not (folder and not _real_review(folder / f"review-{k}.md"))
-                        and not (k in ("ui", "ux") and not ui) and not (k == "security" and not secure)) or ["none"]
+                        and not (k in ("ui", "ux") and not ui) and not (k == "ui" and not visual) and not (k == "security" and not secure)) or ["none"]
         out.append(f"- {bug} ← {origin} · {sum(files.values())} lines in {', '.join(files)} · passed by: {', '.join(passed)}")
     return out
 
