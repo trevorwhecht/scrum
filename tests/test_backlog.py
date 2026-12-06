@@ -190,6 +190,47 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.feature_text(quoted), quoted + "\n")
         self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast.")
 
+    def test_leading_kind_goes_on_its_own_line(self):
+        """Job 2010: a one-line backlog item starting `Kind: <kind>` (then a space, `.` or `:`) gets the kind on its own
+        line and the rest on the next, so edit_kind / ops_kind (whole-line matches) read it."""
+        cases = (("Kind: edit-photo Make a back photo of the Blush Oil Wash hoodie",
+                  "Kind: edit-photo\nMake a back photo of the Blush Oil Wash hoodie\n"),
+                 ("Kind: edit-vector. Billmeez logo as a vector", "Kind: edit-vector\nBillmeez logo as a vector\n"),
+                 ("Kind: ops-data datafix: rerun the colour fix", "Kind: ops-data\ndatafix: rerun the colour fix\n"),
+                 ("Kind: ops-content: a blog post on screen printing", "Kind: ops-content\na blog post on screen printing\n"),
+                 ("Kind: knowledge. Read the reel transcripts", "Kind: knowledge\nRead the reel transcripts\n"),
+                 ("Kind: edit-photo.", "Kind: edit-photo\n"))
+        for item, want in cases:
+            self.assertEqual(board.feature_text(item), want, item)
+        self.assertEqual(board.edit_kind(board.feature_text(cases[0][0])), "edit-photo")
+        self.assertEqual(board.edit_kind(board.feature_text(cases[1][0])), "edit-vector")
+        self.assertEqual(board.ops_kind(board.feature_text(cases[2][0])), "ops-data")
+        self.assertEqual(board.feature_text("Kind: edit-photo Make a back photo. Lane: fast.", 2),
+                         "Kind: edit-photo\nMake a back photo. Lane: fast.\nPoints: 2\nLane: fast.\n")
+        for same in ("Kind: edit-photos look blurry on the dashboard", "Fix the Kind: edit-photo parse",
+                     "Kind: edit-photo\nMake a back photo", "Kind: edit-photo-back Make one"):
+            self.assertEqual(board.feature_text(same), same + "\n", same)
+
+    def test_claimed_kind_item_routes_by_its_feature_md(self):
+        """Job 2010: a claimed `Kind: edit-photo ...` item, written as Run now writes it, routes to the edit lane, and a
+        `Kind: ops-data datafix: ...` one to the ops lane with no Jev call."""
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] [2] Kind: edit-photo Make a back photo of the hoodie\n"
+                                              "- [ ] Kind: ops-data datafix: rerun the colour fix on dev then prod\n")
+        ids = []
+        for index in (0, 1):
+            out = board.cmd_next(self.root, index=index)
+            (self.root / "jobs" / out["id"] / "feature.md").write_text(board.feature_text(out["feature"], out.get("points")))
+            ids.append(out["id"])
+        photo = (self.root / "jobs" / ids[0] / "feature.md").read_text()
+        self.assertEqual(photo, "Kind: edit-photo\nMake a back photo of the hoodie\nPoints: 2\n")
+        self.assertEqual(board.edit_kind(photo), "edit-photo")
+        with mock.patch.object(board, "jev_main_only", side_effect=AssertionError("Jev asked")):
+            self.assertEqual(board.tag_runs_on(self.root, ids[0]), "main")  # an edit job never goes to a shop worker
+        with mock.patch.object(board, "jev_ops_kind", side_effect=AssertionError("Jev asked")):
+            self.assertIsNone(board.tag_kind(self.root, ids[0]))
+            self.assertEqual(board.tag_kind(self.root, ids[1]), "ops-data")
+        self.assertEqual(board.find(board.read_board(self.root), ids[1])["kind"], "ops-data")
+
     def test_runall_start_child_feature_has_header_lines(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Fix it. Lane: debug \u2014 cause unknown.\n")
         kid = board.cmd_runall_start(self.root)["children"][0]
