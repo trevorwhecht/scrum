@@ -19363,6 +19363,7 @@ class RestartWhenSafeTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.s = serve
+        self.real_async = serve.restart_async
         self.state = mock.patch.dict(serve.RESTART_WHEN_SAFE, clear=True)
         self.state.start()
         self.addCleanup(self.state.stop)
@@ -19376,6 +19377,7 @@ class RestartWhenSafeTest(unittest.TestCase):
                   mock.patch.object(serve, "restart_blockers", lambda only=None, worker=None: self.blockers[worker]),
                   mock.patch.object(serve, "restart_mac", self.restart),
                   mock.patch.object(serve, "restart_notify", self.notify),
+                  mock.patch.object(serve, "restart_async", lambda fn, *a: fn(*a)),  # inline: deterministic
                   mock.patch.object(serve.board, "boot_time", lambda: self.boot[None]),
                   mock.patch.dict(serve.SHOP_STATS, self.shop_stats),
                   mock.patch.object(serve.shop, "workers", return_value=[mock.Mock(alias="shopmac")])):
@@ -19440,6 +19442,36 @@ class RestartWhenSafeTest(unittest.TestCase):
         s.restart_when_safe_tick(1060.0)
         s.restart_when_safe_tick(1200.0)
         self.restart.assert_not_called()
+
+    def test_cancel_landing_after_deadline_check_skips_the_call(self):
+        """Cancel lands after the tick's reads but before it commits (restart_blockers posts it): no restart call."""
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+
+        def cancel_during_read(only=None, worker=None):
+            s.set_restart_when_safe(False)
+            return []
+        with mock.patch.object(s, "restart_blockers", cancel_during_read):
+            self.assertEqual(s.restart_when_safe_tick(1060.0), [])
+        self.restart.assert_not_called()
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_not_called()
+
+    def test_restart_and_notification_run_off_the_watchdog_thread(self):
+        s = self.s
+        with mock.patch.object(s.threading, "Thread") as thread:
+            self.real_async(print, "x")
+        self.assertEqual((thread.call_args.kwargs["daemon"], thread.call_args.kwargs["target"]), (True, print))
+        thread.return_value.start.assert_called_once()
+        seen = []
+        with mock.patch.object(s, "restart_async", lambda fn, *a: seen.append(fn.__name__)):
+            s.set_restart_when_safe(True)
+            s.restart_when_safe_tick(1000.0)
+            s.restart_when_safe_tick(1060.0)
+        self.assertEqual(seen, ["restart_notify", "restart_fire"])
+        self.restart.assert_not_called()  # the tick itself never ran the command
 
     def test_bad_post_is_400(self):
         s = self.s

@@ -8132,13 +8132,38 @@ def _restart_boot(key):
         return next((e.get("boot_at") for e in SHOP_STATS["value"] if e["name"] == key), None)
 
 
+def restart_async(fn, *args) -> None:
+    """Run fn(*args) on its own daemon thread, so an ssh or osascript call never holds the watchdog thread (tests patch
+    this to run inline)."""
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def restart_fire(key, now) -> None:
+    """The thread restart_when_safe_tick starts once a deadline passed and the option was cleared under the lock: read the
+    Mac's boot time, run restart_mac(key), and write the outcome back under the lock (check, by_hand or blocked)."""
+    try:
+        boot0 = _restart_boot(key)
+        ok, err = restart_mac(key)
+    except Exception as e:
+        boot0, ok, err = None, False, str(e)
+    with RESTART_WHEN_SAFE_LOCK:
+        st = _restart_state(key)
+        if ok:
+            st["check"] = (now + RESTART_STILL_UP_S, boot0)
+        elif RESTART_DENIED_RE.search(err):
+            st["by_hand"] = True
+        else:
+            st["blocked"] = err or "Restart command failed"
+
+
 def restart_when_safe_tick(now=None) -> list:
     """Watchdog pass (job 2018, after cooldown_boot_end and cooldown_eta_tick). For this Mac and each shop.workers()
     alias: a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
     time counts as restarting). With the option on, the Mac's cool down on and its restart_blockers empty, the first tick
     sets restart_at = now + RESTART_COUNTDOWN_S and notifies; a blocker or a cool down that goes drops the countdown and
-    the option stays armed; at the deadline all three are re-read, then restart_mac runs once and the option clears.
-    A failure sets "blocked" to its error text ("Restart command failed" with none), an osascript refusal sets
+    the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
+    that landed wins) and cleared, and restart_fire runs restart_mac once on a daemon thread (restart_async; so does the
+    notification), which writes the outcome back. A failure sets "blocked" to its error text ("Restart command failed" with none), an osascript refusal sets
     "by_hand"; neither retries. Returns the keys it called restart_mac for."""
     now = time.time() if now is None else now
     called = []
@@ -8161,25 +8186,22 @@ def restart_when_safe_tick(now=None) -> list:
             with RESTART_WHEN_SAFE_LOCK:
                 st["restart_at"] = None
             continue
-        if st["restart_at"] is None:
-            with RESTART_WHEN_SAFE_LOCK:
+        with RESTART_WHEN_SAFE_LOCK:  # re-read under the lock: a Cancel that landed since the reads above wins
+            if not st["on"]:
+                continue
+            if st["restart_at"] is None:
                 st["restart_at"] = now + RESTART_COUNTDOWN_S
-            restart_notify("Restarting in 60 s")
-            continue
-        if now < st["restart_at"]:
-            continue
-        boot0 = _restart_boot(key)
-        with RESTART_WHEN_SAFE_LOCK:
-            st.update(on=False, restart_at=None)
-        ok, err = restart_mac(key)
-        called.append(key)
-        with RESTART_WHEN_SAFE_LOCK:
-            if ok:
-                st["check"] = (now + RESTART_STILL_UP_S, boot0)
-            elif RESTART_DENIED_RE.search(err):
-                st["by_hand"] = True
+                start = True
+            elif now < st["restart_at"]:
+                continue
             else:
-                st["blocked"] = err or "Restart command failed"
+                st.update(on=False, restart_at=None)
+                start = False
+        if start:
+            restart_async(restart_notify, "Restarting in 60 s")
+        else:
+            called.append(key)
+            restart_async(restart_fire, key, now)
     return called
 
 
