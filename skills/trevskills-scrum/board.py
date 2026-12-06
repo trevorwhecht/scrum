@@ -223,7 +223,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, string, subprocess, sys, tempfile, time
+import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -983,8 +983,6 @@ def cmd_next(root, index=None, shop=None):
     Without `shop` and index, while heavy_cap_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
-    if index is None and shop is None and (soft := soft_cap_reason()):
-        raise SystemExit(f"{soft}: no new backlog claim.")
     if index is None and shop is None and (hold := finish_first(root)):
         raise SystemExit(f"{hold}: no new backlog claim. It claims again once that job moves on.")
     with locked_board(root) as board:
@@ -1030,8 +1028,6 @@ def cmd_cloud_claim(root, n, skip=None) -> dict:
     anything, so it blocks every item."""
     if n < 1:
         raise SystemExit("N must be at least 1")
-    if cooling_down() or soft_cap_reason():  # cool-down (and soft cool down at its cap): no new backlog claim
-        return {"claimed": []}
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         taken, blocked_all = set(), False
@@ -1085,6 +1081,32 @@ def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
     return aborted
 
 
+def file_features_to(root, job_id, feature, reason):
+    """An `obsolete:` abort whose reason holds `features to <folder>` (case ignored), where project.md's `- Features to:`
+    names that same folder, files the job's feature.md request in that project's backlog (once: unless_open the same
+    job marker), with the reason's text after the folder and the `{needs #id}` marker. Never blocks the abort: a failure
+    prints to stderr."""
+    m = re.search(r"features to ([^\s:,;]+)[ \t]*[:,;]?[ \t]*(.*)", reason or "", re.I | re.S)
+    if not (reason or "").startswith("obsolete:") or not m:
+        return
+    try:
+        target = features_to(root)
+        if not target or target[0].lower() != m[1].lower():
+            return
+        dest = add_target(root, target[0])
+        if dest is None:
+            raise ValueError(f"no registered project {target[0]}")
+        lines = [ln for ln in Path(feature).read_text(encoding="utf-8", errors="replace").splitlines()
+                 if ln.strip() and not re.match(r"(#\s|Lane:|Complex:|Points:)", ln)]
+        repo = Path(root).resolve().parent.name
+        why = " ".join(m[2].split())
+        note = f" (from {repo} job {job_id}, moved at abort: {why})"
+        item = " ".join(" ".join(lines).split()) + note + (f" {{needs #{target[1]}}}" if target[1] else "")
+        cmd_backlog_add(dest, [item], unless_open=f"(from {repo} job {job_id},")
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"abort {job_id}: features-to backlog add failed: {e}", file=sys.stderr)
+
+
 def runall_child(board, job) -> bool:
     """True when job's parent on board is a Run-all job (lane runall); no parent, or one missing from the board, is
     False. Caller holds the board lock."""
@@ -1104,6 +1126,7 @@ def abort_job(root, job, requeue, reason):
     job.pop("queued_launch", None)
     job.pop("ram_hold", None)
     job.pop("machine_hold", None)  # job 1540: never a stale machine_ok reason on an aborted card
+    file_features_to(root, job["id"], feature, reason)
     if requeue:
         requeue_job(root, job, folder, feature)
     job["files"] = job_files(folder)  # after the spec move, so it never names a file that left the folder
@@ -2253,7 +2276,8 @@ PROCESSES = (
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
-    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime"), ()),
+    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+               "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
@@ -6604,8 +6628,10 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache
 
 
 # API-equivalent list prices, USD per million tokens, in TOKEN_KEYS order (input, output, cache read, cache creation; cache
-# read is 0.1x input, cache creation 1.25x). Keyed by a family substring of the transcript's model string; edit here.
-PRICES_USD_PER_MTOK = {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)}
+# read is 0.1x input, cache creation 1.25x; Fable's cache read is 0.025x). Keyed by a family substring of the transcript's model
+# string; the first match wins, so "fable-5-1" sits before "fable" (any other Fable row gets the 5.2 prices); edit here.
+PRICES_USD_PER_MTOK = {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25),
+                       "fable-5-1": (10, 50, 0.25, 12.5), "fable": (8, 40, 0.2, 10)}
 
 
 def row_cost(row):
@@ -7440,8 +7466,6 @@ def cmd_runall_start(root, match=None):
     childSpecs mark, as in cmd_plan_apply."""
     if cooling_down():
         raise SystemExit(COOLING_CLAIM)
-    if soft := soft_cap_reason():
-        raise SystemExit(f"{soft}: no new backlog claim.")
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         waits = {i["index"]: waiting_on(i, items, board) for i in items if not i["done"]}  # once: after refs read other boards
@@ -7649,9 +7673,10 @@ COOLING_CLAIM = f"{COOLING}: no new backlog claim. Fix: click Resume work in the
 
 def cooldown_path(worker=None):
     """Trevor's cool-down flag (the dashboard's Cool down button): while it exists no new work starts on its own (backlog
-    claims, Run-all and BigBoy child claims, wake-waiting, auto-continue, cloud-claim, the next roadmap step, the
-    bad-window digest); work already started finishes, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) is not held: it still claims and
-    launches work while cool-down is on. worker= (a shop.workers() alias) names that worker's own flag beside it,
+    claims, Run-all and BigBoy child claims, wake-waiting, auto-continue, the next roadmap step, the
+    bad-window digest); a running job finishes its agent step and parks at its next column (cmd_set, park_caller; job
+    1994) until the flag is gone, and Trevor's own clicks still start work. The shop Mac (serve.shop_tick) and the
+    cloud (cloud-claim, serve.offload_tick; Trevor 2026-12-05) are not held: they still claim and launch work while cool-down is on. worker= (a shop.workers() alias) names that worker's own flag beside it,
     cooldown-<alias> (its Cool down button in the meter): while it exists serve.shop_worker sends that worker no new work."""
     path = Path(os.environ.get("SCRUM_COOLDOWN") or Path.home() / ".claude" / "trevskills-scrum" / "cooldown")
     return path.with_name(f"cooldown-{worker}") if worker else path
@@ -7661,17 +7686,122 @@ def cooling_down(worker=None):
     return cooldown_path(worker).exists()
 
 
-SOFT_COOLING = "soft cool down"  # prefix of machine_ok's reason (claim=True) while soft cool down holds new work at its cap
-SOFT_COOLDOWN_SESSIONS = 4  # soft cool down (job 1308): while it is on, new work waits at this many sessions, this Mac plus the shop Macs; tune here
+BOOTTIME_RE = re.compile(r"\bsec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)")  # `sysctl -n kern.boottime`: { sec = N, usec = N } ...
 
 
-def soft_cooldown_path():
-    """The soft cool-down flag (the dashboard's Soft cool down button), beside the cool-down flag so SCRUM_COOLDOWN moves it."""
-    return cooldown_path().with_name("soft-cooldown")
+def parse_boottime(text):
+    """The boot time in epoch seconds from `sysctl -n kern.boottime` output (`{ sec = 1794958309, usec = 184855 } Tue
+    Nov 17 15:31:49 2026`), found anywhere in `text` (serve.py's shop stats command prints it among other lines); None
+    when no such line is there."""
+    m = BOOTTIME_RE.search(text or "")
+    return int(m[1]) + int(m[2]) / 1e6 if m else None
 
 
-def soft_cooling_down():
-    return soft_cooldown_path().exists()
+def boot_time():
+    """This Mac's last boot in epoch seconds (`sysctl -n kern.boottime`, parse_boottime), or None when sysctl fails or
+    its line does not parse."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_boottime(out)
+
+
+def cooldown_stale(worker=None, boot=None):
+    """True when the cool-down flag (worker's, else this Mac's) exists and its mtime is older than `boot`, the Mac's
+    last boot in epoch seconds (job 1994: a restart ends the cool down, serve.py cooldown_boot_end). With no boot, this
+    Mac's flag reads boot_time() (only once the flag exists, so no sysctl runs without one); a worker's flag never takes
+    this Mac's boot. No flag, no boot time or a flag at or after the boot is never stale."""
+    try:
+        at = cooldown_path(worker).stat().st_mtime
+    except OSError:
+        return False
+    if boot is None and worker is None:
+        boot = boot_time()
+    return boot is not None and at < boot
+
+
+STAGE_MEDIAN_JOBS = 50  # job 1994: each lane's newest done jobs whose stage spans stage_medians reads
+SHOP_ETA_WALK = ("spec", "build", "check", "review")  # job 1994: the columns a shop job runs before it comes home
+
+
+def _stage_spans(root, job_id, job):
+    """[(stage, secs)] of one done local job from its file times, as _timing_row reads them (job 1994): spec from
+    claimed-at.txt (when between feature.md and spec.md) else feature.md to spec.md; build from the latest of the last
+    mark, the build start log (_build_start) and the previous round's newest file to build.md (build.md is the last
+    round's); check to the last round's check.md; review to that round's newest review-*.md; approve to decision.md;
+    merging to the board's updatedAt. A missing file skips its stage, so the next one runs from the last mark; a
+    negative span is dropped and moves nothing."""
+    folder = Path(root) / "jobs" / job_id
+    spec_at = _mtime(folder / "spec.md")
+    created = _mtime(folder / "feature.md") or spec_at
+    try:  # cmd_ready's claim, sane only between feature.md and spec.md
+        claimed = float((folder / "claimed-at.txt").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        claimed = None
+    prev = claimed if claimed and created and created <= claimed <= (spec_at or claimed) else created
+    rounds = sorted((int(p.name[6:]), p) for p in folder.glob("round-*") if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+    last = rounds[-1][1] if rounds else None
+    before = max((t for q in rounds[-2][1].iterdir() if (t := _mtime(q))), default=None) if len(rounds) > 1 else None
+    out = []
+    for stage, end, starts in (("spec", spec_at, ()), ("build", _mtime(folder / "build.md"), (before, _build_start(root, job_id))),
+                               ("check", _mtime(last / "check.md") if last else None, ()),
+                               ("review", max((t for q in last.glob("review-*.md") if (t := _mtime(q))), default=None) if last else None, ()),
+                               ("approve", _mtime(folder / "decision.md"), ()), ("merging", _epoch(job.get("updatedAt")), ())):
+        start = max((t for t in (prev, *starts) if t is not None), default=None)
+        if start is None or end is None or end < start:
+            continue
+        out.append((stage, end - start))
+        prev = end
+    return out
+
+
+def stage_medians(root):
+    """{(lane, stage): median seconds} over each lane's STAGE_MEDIAN_JOBS newest done jobs (by updatedAt) on root's
+    board, from _stage_spans (job 1994: the history cooldown_eta reads). Shop and API runs (board `worker`, `shop` or
+    `runner` api) are skipped: their files are stamped when they come home, as _timing_row says. No lane is standard;
+    an unreadable board gives {}."""
+    try:
+        jobs = [j for j in read_board(root)["jobs"] if isinstance(j, dict)]
+    except (OSError, SystemExit, KeyError, TypeError):
+        return {}
+    picked = {}
+    for j in sorted(jobs, key=lambda j: _epoch(j.get("updatedAt")) or 0, reverse=True):
+        if j.get("stage") == "done" and isinstance(j.get("id"), str) and not (j.get("worker") or j.get("shop") or j.get("runner") == "api"):
+            lane = picked.setdefault(j.get("lane") or "standard", [])
+            if len(lane) < STAGE_MEDIAN_JOBS:
+                lane.append(j)
+    spans = {}
+    for lane, done in picked.items():
+        for j in done:
+            for stage, secs in _stage_spans(root, j["id"], j):
+                spans.setdefault((lane, stage), []).append(secs)
+    return {k: statistics.median(v) for k, v in spans.items()}
+
+
+def cooldown_eta(jobs, medians, now):
+    """Epoch seconds when the last of `jobs` (the running steps) should end (job 1994): each step's start (updatedAt)
+    plus medians[(lane, stage)] (stage_medians; no lane: standard), or now + 60 for a step already past it. A stage-cloud
+    shop job, whose column is not known here, walks SHOP_ETA_WALK's medians from its "shop_at" (the dispatch epoch in
+    jobs/<id>/shop-at.txt) to the first end after now, else now + 60. None when nothing runs, or any step has no start
+    or lacks a median it needs."""
+    ends = []
+    for j in jobs:
+        lane = j.get("lane") or "standard"
+        if j.get("stage") == "cloud":
+            end, walk = (j["shop_at"] if is_num(j.get("shop_at")) else None), SHOP_ETA_WALK
+        else:
+            end, walk = _epoch(j.get("updatedAt")), (j.get("stage"),)
+        if end is None:
+            return None
+        for stage in walk:
+            if (m := medians.get((lane, stage))) is None:
+                return None
+            end += m
+            if end > now:
+                break
+        ends.append(end if end > now else now + 60)
+    return max(ends, default=None)
 
 
 def shop_jobs_by_worker():
@@ -7679,27 +7809,6 @@ def shop_jobs_by_worker():
     with a `shop` field (no `worker` field: shopmac, the alias jobs ran under before workers.txt)."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values()
                                for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop"))
-
-
-def shop_jobs_running():
-    """How many jobs run on the shop Macs, all workers together."""
-    return sum(shop_jobs_by_worker().values())
-
-
-def soft_sessions():
-    """The count soft cool down compares with SOFT_COOLDOWN_SESSIONS: this Mac's live sessions plus the shop Macs' jobs."""
-    return live_sessions() + shop_jobs_running()
-
-
-def soft_cap_reason():
-    """None, or why soft cool down holds new work: it is on and soft_sessions() has reached SOFT_COOLDOWN_SESSIONS.
-    Started work is never held by it; manual clicks skip it."""
-    if not soft_cooling_down():
-        return None
-    n = soft_sessions()
-    if n < SOFT_COOLDOWN_SESSIONS:
-        return None
-    return f"{SOFT_COOLING}: {n} of {SOFT_COOLDOWN_SESSIONS} sessions running (this Mac + shop)"
 
 
 def swap_grew(swap):
@@ -7778,19 +7887,18 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
-    not-yet-started work, claim=True, and skipped for Trevor's manual clicks), then free RAM, then the kernel memory
+    not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
+    claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
     then the session ceiling.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
-    if claim and not manual and cooling_down():
+    if claim and not manual and cool and cooling_down():
         return COOLING
-    if claim and not manual and (soft := soft_cap_reason()):
-        return soft
     ram = free_ram_pct()
     if ram is not None and ram < MIN_FREE_RAM_PCT:
         return f"free RAM {ram:g}% (< {MIN_FREE_RAM_PCT}%)"
@@ -7996,7 +8104,7 @@ def heavy_count(root, skip=None) -> int:
 def heavy_cap_reason(root, job=None) -> str | None:
     """None, or why this Mac takes no more heavy work (job 1314): heavy_count(root), leaving out `job` itself, is
     HEAVY_PER_MAC or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
-    item) that is not heavy, None. Soft cool down counts both Macs together; this only places work."""
+    item) that is not heavy, None."""
     if job is not None and not heavy_job(root, job):
         return None
     ids, n = heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
@@ -8725,13 +8833,15 @@ def merge_refusal(job: dict) -> str | None:
     return f"not done: could not confirm PR {pr} is merged: {why}"
 
 
-def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None):
+def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
     while the job is still in that stage (checked under the lock), else raise SystemExit and write nothing.
     stage=needs-human is refused (a stop is a closed question: `ask`) unless internal, which only cmd_cloud_sync passes.
     Entering stage=merging is refused for a fast or standard job with no round-N/review-code.md, decision.md or
-    human-approval.md."""
+    human-approval.md. park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
+    headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
+    write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -8739,6 +8849,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     files, div = job_files(d), diverged(d)
     given = dict(pair.partition("=")[::2] for pair in pairs)
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
+    park_pid = feature_at = None
+    if park and "stage" in given and cooling_down():
+        park_pid = headless_caller_pid()  # ps before the lock, never under it
+        try:
+            feature_at = (d / "feature.md").stat().st_mtime
+        except OSError:
+            pass
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -8764,6 +8881,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
+        parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None else False
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -8791,8 +8909,15 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job.pop("stalled", None)  # so does a stall in that stage
             job.pop("soloRun", None)  # and a solo run's reservation (job 1361)
             job.pop("soloAt", None)
+        if parks:  # job 1994: parked at its next column; auto_resume restarts it here once cool down ends
+            job["stalled"], job["reason"] = True, STALL + COOLDOWN_PARK
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
+    if parks:
+        try:
+            os.kill(park_pid, signal.SIGTERM)  # after the lock: the session ends having written its new column
+        except OSError:
+            pass
     if job["stage"] != was and job["stage"] in ("done", "needs-human"):
         play(sound(job["stage"]))
 
@@ -9688,7 +9813,7 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                     cmd_set(root, job_id, pairs, expect="cloud", internal=True)
             elif abort:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
-                if reason.startswith("obsolete: needs Trevor"):  # newjob 3b's manual-add, lost on the cloud's own board
+                if reason.startswith("obsolete: needs Trevor") and "features to" not in reason.lower():  # newjob 3b's manual-add, lost on the cloud's own board
                     try:
                         cmd_manual_add(root, [f"{reason[len('obsolete: '):]} (from {job_id})"])
                     except (OSError, SystemExit) as e:  # never blocks the abort
@@ -9797,6 +9922,21 @@ def caller_headless() -> bool:
     except (OSError, subprocess.SubprocessError):
         return True
     return not toks or "-p" in toks or "--print" in toks
+
+
+def headless_caller_pid():
+    """The nearest claude ancestor's pid when its argv holds `-p`/`--print` (a headless lane session), else None: an
+    interactive chat, no claude ancestor, or a failed ps (job 1994: cmd_set's cool-down park never stops a session on a
+    guess, unlike caller_headless, which fails closed)."""
+    pid = caller_claude_pid()
+    if pid is None:
+        return None
+    try:
+        toks = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=2).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return pid if "-p" in toks or "--print" in toks else None
 
 
 def cmd_claude_paths(root, job_id: str) -> dict:
@@ -10233,6 +10373,23 @@ COOLDOWN_PARK = "parked for cool down; resumes when cool down ends"  # serve.py 
 PARK_STAGES = ("spec", "build")  # a job that has not reached its first Check gate (board round 0)
 
 
+def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
+    """True when cmd_set must park this job at new_stage for cool down (job 1994): the flag is on, the caller is a
+    headless session (caller_pid, from headless_caller_pid) and the job's own (its recorded `pid` is unset or that pid),
+    and the job moves from one WATCHED stage to another. Skipped: Trevor's Play / Run now (`manual_run`), a job he started
+    by hand after the flag went on (`started_by` hand, feature.md's mtime feature_at newer than the flag), and lane
+    lilguy (one short step). No I/O beyond the flag's stat."""
+    if caller_pid is None or new_stage not in WATCHED or job.get("stage") not in WATCHED or new_stage == job["stage"]:
+        return False
+    if job.get("manual_run") or job.get("lane") == "lilguy" or job.get("pid") not in (None, caller_pid):
+        return False
+    try:
+        flag_at = cooldown_path().stat().st_mtime
+    except OSError:
+        return False  # not cooling down
+    return not (job.get("started_by") == "hand" and feature_at is not None and feature_at > flag_at)
+
+
 def lock_rank(cwd) -> int:
     """buildlock.py's place in the cool-down queue for a waiter in cwd: 3 approved or merging (stage approve, merging,
     deploying, or an APPROVE round-*/decision.md: the Merge Conflicts re-check), 2 back from a review round (stage
@@ -10267,8 +10424,8 @@ def lock_rank(cwd) -> int:
 
 
 def cmd_cooldown_park(root, job_id) -> dict:
-    """cooldown-park: Never parks and writes nothing (job 1346): cool down holds only new claims, so a started job
-    carries on. Kept for sessions running an older lane copy that still calls it. Returns {"parked": False}."""
+    """cooldown-park: Never parks and writes nothing (job 1346). Kept for sessions running an older lane copy that still
+    calls it; the cool-down park is cmd_set's at the next column (park_caller, job 1994). Returns {"parked": False}."""
     return {"parked": False}
 
 
@@ -10661,7 +10818,7 @@ def cmd_roadmap_link(root, p, s, job_id):
 def cmd_roadmap_next(root, job_id):
     """Mark job_id's step done and return the next todo step. A job in no step (or no roadmap.md) changes nothing.
     Cool-down holds the next step: the step stays running and None is returned; Roadmap resume marks it done later."""
-    if cooling_down() or soft_cap_reason() or not (Path(root) / "roadmap.md").is_file():
+    if cooling_down() or not (Path(root) / "roadmap.md").is_file():
         return None
     with locked_board(root):
         lines, rm = roadmap_locked(root)
@@ -11148,7 +11305,7 @@ def main(argv=None):
     if a.cmd == "new":
         print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
     elif a.cmd == "set":
-        cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause)
+        cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
         print(json.dumps(cmd_sync(a.dir, a.id)))
     elif a.cmd == "ask":

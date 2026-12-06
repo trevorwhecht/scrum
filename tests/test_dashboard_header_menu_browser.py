@@ -2,7 +2,7 @@ import json, os, shutil, subprocess, unittest
 
 import test_dashboard_mobile_390_browser as base
 
-IDS = ("cooldown", "rankBtn", "volume", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "checksBtn")
+IDS = ("rankBtn", "volume", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "checksBtn")
 
 # Same real-serve.py harness as test_dashboard_mobile_390_browser.py; this script waits for the full header, then runs
 # the BODY snippet (an async function body given `page`) and prints what it returns as one JSON line.
@@ -17,8 +17,8 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
     page.setDefaultTimeout(120000);
     await page.goto(process.env.DASH_URL);
     await page.waitForSelector(".card[data-key]");
-    await page.waitForFunction(() => !document.getElementById("cooldown").hidden && !document.getElementById("checksBtn").hidden
-      && document.querySelectorAll("#aiUsage .grp").length === 2 && document.querySelectorAll("#machine .grp").length === 2);
+    await page.waitForFunction(() => document.querySelector("#machine #cooldown") && !document.getElementById("checksBtn").hidden
+      && document.querySelectorAll("#aiUsage .grp").length === 3 && document.querySelectorAll("#machine .grp").length >= 2);
     const out = await (new (Object.getPrototypeOf(async function () {}).constructor)("page", process.env.BODY))(page);
     console.log(JSON.stringify(out));
   } finally { await browser.close(); }
@@ -96,7 +96,10 @@ class HeaderMenu(unittest.TestCase):
             groups: [...document.querySelectorAll("#aiUsage .grp")].map(g => ({ttl: box(g.querySelector(".ttl")), reads: [...g.querySelectorAll(".rd")].map(box),
               firstBar: box(g.querySelector(".bar")), rows: [...g.querySelectorAll(".acct")].map(box)})),
             scroll: document.documentElement.scrollWidth}})""")
-        self.assertEqual(len(got["bars"]), 4, got)
+        # 6: Claude main's plan bar and its cloud credit bar (job 1916), Claude owa's plan bar and its API credit bar (two
+        # tiles since job 1994), Codex's 5h and week bars
+        self.assertEqual(len(got["bars"]), 6, got)
+        self.assertEqual([g["ttl"][1] > 0 for g in got["groups"]], [True] * 3, got)
         for b in got["bars"]:
             self.assertAlmostEqual(b[0], got["bars"][0][0], delta=1, msg=got)
             self.assertAlmostEqual(b[1], got["bars"][0][1], delta=1, msg=got)

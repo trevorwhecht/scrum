@@ -26,7 +26,7 @@ SUBMIT = ('{ const btn = {dataset: {}, disabled: false}; window.btn = btn; await
 
 # The real post() over a stubbed fetch, so a 500 with no JSON and a network error go through the dashboard's own code.
 _text = DASHBOARD.read_text()
-REAL_POST = _text[_text.index("const post = (url, body) =>"):_text.index("return data; });", _text.index("const post = (url, body) =>")) + len("return data; });")]
+REAL_POST = _text[_text.index("const post = (url, body, opts = {}) =>"):_text.index("return data; });", _text.index("const post = (url, body, opts = {}) =>")) + len("return data; });")]
 REAL_HARNESS = (stop.HARNESS
                 .replace(next(l for l in stop.HARNESS.splitlines() if l.startswith("const post = ")), REAL_POST)
                 .replace(next(l for l in stop.HARNESS.splitlines() if l.startswith("const fetch = ")),

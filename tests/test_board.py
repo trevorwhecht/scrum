@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -3516,47 +3516,6 @@ class BoardTest(unittest.TestCase):
             with self.machine("14", "1000"):
                 self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "free RAM 14% (< 20%)")
 
-    def soft(self, live, shop):
-        """Soft cool down on (soft-cooldown beside the cool-down flag), `live` headless sessions here, `shop` shop jobs."""
-        flag = Path(self.tmp.name) / "cooldown"
-        (Path(self.tmp.name) / "soft-cooldown").write_text("")
-        stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)))
-        stack.enter_context(mock.patch.object(board, "live_sessions", return_value=live))
-        stack.enter_context(mock.patch.object(board, "shop_jobs_running", return_value=shop))
-        return stack
-
-    def test_machine_ok_soft_cooldown(self):
-        """Job 1308: soft cool down refuses new claims once this Mac's sessions plus the shop jobs reach 4; 3 passes;
-        manual clicks and claim=False skip it; the real cool down's reason wins when both are on."""
-        self.assertEqual(board.SOFT_COOLDOWN_SESSIONS, 4)
-        with self.soft(2, 2):
-            self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "soft cool down: 4 of 4 sessions running (this Mac + shop)")
-            self.assertIsNone(board.machine_ok(self.tmp.name, manual=True, claim=True))
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=False))
-            (Path(self.tmp.name) / "cooldown").write_text("")
-            self.assertEqual(board.machine_ok(self.tmp.name, claim=True), "cooling down")
-            (Path(self.tmp.name) / "cooldown").unlink()
-        with self.soft(3, 0):
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True))
-        with self.soft(1, 2):
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True))
-        with self.soft(6, 0):
-            (Path(self.tmp.name) / "soft-cooldown").unlink()
-            self.assertIsNone(board.machine_ok(self.tmp.name, claim=True), "flag off: no cap")
-
-    def test_soft_cooldown_holds_only_new_claims(self):
-        """Job 1308: at the cap cmd_next (no index) and cmd_cloud_claim claim nothing, a hand-picked index still claims,
-        and soft cool down never parks a job."""
-        with self.soft(4, 0):
-            with self.assertRaises(SystemExit) as e:
-                board.cmd_next(self.tmp.name)
-            self.assertIn("soft cool down: 4 of 4", str(e.exception))
-            self.assertEqual(board.cmd_cloud_claim(self.tmp.name, 2), {"claimed": []})
-            self.assertEqual(board.cmd_roadmap_next(self.tmp.name, "1-a"), None)
-            self.assertFalse(board.cooling_down(), "the real flag stays off")
-            self.assertTrue(board.soft_cooling_down())
-
     def test_shop_jobs_by_worker(self):
         """Job 1308: shop_jobs_by_worker counts stage-cloud jobs with a shop field, per worker (none named: shopmac)."""
         root = Path(self.tmp.name) / "repo"
@@ -3566,7 +3525,6 @@ class BoardTest(unittest.TestCase):
             {"id": "3-c", "stage": "cloud"}, {"id": "4-d", "stage": "build", "shop": 4}]}))
         with mock.patch.object(board, "projects", return_value={"p": root}):
             self.assertEqual(dict(board.shop_jobs_by_worker()), {"shopmac": 1, "newmac": 1})
-            self.assertEqual(board.shop_jobs_running(), 2)
 
     def test_cooldown_path_default(self):
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=""):
@@ -3587,6 +3545,236 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.cmd_cooldown_park(self.root, job_id), {"parked": False}, name)
             job = board.find(board.read_board(self.root), job_id)
             self.assertEqual((job["play_queued"], job["queued_launch"]), (5.0, queued), name)
+
+    def park_set(self, job_id, pairs, caller=4242, cli=True, internal=False):
+        """`board.py set <id> <pairs>` (cli) or serve.py's in-process cmd_set, from a mocked headless caller pid
+        (job 1994); internal: cmd_set(internal=True, park=True), the only way to reach stage needs-human with the park
+        on. Returns (the job after it, the board as the SIGTERM saw it or None when none was sent)."""
+        seen = []
+        kill = mock.patch.object(board.os, "kill", side_effect=lambda pid, sig: seen.append(
+            (pid, sig, dict(board.find(board.read_board(self.root), job_id)))))
+        with mock.patch.object(board, "headless_caller_pid", return_value=caller, create=True), kill:
+            if cli:
+                r = run_board("--dir", str(self.root), "set", job_id, *pairs)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            else:
+                board.cmd_set(self.root, job_id, list(pairs), internal=internal, park=internal)  # internal: the CLI's park
+        return self.by_id()[job_id], (seen[0] if seen else None)
+
+    def test_set_parks_at_next_column_while_cooling(self):
+        """Job 1994: while cooling down, the job's own headless session moving it to its next WATCHED column parks it
+        there in the same locked write (stalled, COOLDOWN_PARK, new stage kept), then SIGTERMs that session."""
+        job_id = board.cmd_new(self.root, "a job", started_by="serve")
+        self.edit_jobs(**{job_id: {"stage": "spec", "pid": 4242}})
+        with self.cooling():
+            job, killed = self.park_set(job_id, ["stage=build", "reason="])
+        self.assertEqual((job["stage"], job.get("stalled"), job.get("reason")),
+                         ("build", True, "stalled: parked for cool down; resumes when cool down ends"))
+        self.assertIsNotNone(killed, "no SIGTERM sent to the caller")
+        pid, sig, at_kill = killed
+        self.assertEqual((pid, sig), (4242, signal.SIGTERM))
+        self.assertEqual((at_kill["stage"], at_kill.get("stalled")), ("build", True))  # written before the signal
+
+    def test_set_park_skips(self):
+        """Job 1994: the park skips every stage, job and caller below: no `stalled`, no signal. The first two rows park
+        (controls), so the table fails while the park is missing."""
+        future = time.time() + 600
+        rows = (  # name, board edits, pairs, mode (cli / needs-human / serve / chat / off), feature.md mtime, parks
+            ("control: spec to build", {}, ["stage=build"], "cli", None, True),
+            ("control: hand job, feature.md older than the flag", {"started_by": "hand"}, ["stage=build"], "cli",
+             time.time() - 600, True),
+            ("to done", {"stage": "merging"}, ["stage=done"], "cli", None, False),
+            ("to needs-human", {}, ["stage=needs-human"], "needs-human", None, False),
+            ("to cloud", {}, ["stage=cloud"], "cli", None, False),
+            ("to waiting (backlog is no board stage)", {}, ["stage=waiting"], "cli", None, False),
+            ("no stage change", {"stage": "build"}, ["stage=build"], "cli", None, False),
+            ("no stage pair", {}, ["reason=x"], "cli", None, False),
+            ("manual_run", {"manual_run": True}, ["stage=build"], "cli", None, False),
+            ("hand job, feature.md newer than the flag", {"started_by": "hand"}, ["stage=build"], "cli", future, False),
+            ("lilguy lane", {"lane": "lilguy"}, ["stage=build"], "cli", None, False),
+            ("another job's session", {"pid": 999}, ["stage=build"], "cli", None, False),
+            ("interactive chat (not claude -p)", {}, ["stage=build"], "chat", None, False),
+            ("serve.py itself (in-process cmd_set)", {}, ["stage=build"], "serve", None, False),
+            ("cool down off", {}, ["stage=build"], "off", None, False),
+        )
+        for name, edits, pairs, mode, feature_at, parks in rows:
+            with self.subTest(name):
+                job_id = board.cmd_new(self.root, name, started_by="serve")
+                self.edit_jobs(**{job_id: {"stage": "spec", "pid": 4242, **edits}})
+                with self.cooling() if mode != "off" else mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(
+                        Path(self.tmp.name) / "no-flag")):
+                    if feature_at is not None:
+                        feature = self.write(f"{job_id}/feature.md", "x")
+                        os.utime(feature, (feature_at, feature_at))
+                    job, killed = self.park_set(job_id, pairs, caller=None if mode == "chat" else 4242,
+                                                cli=mode not in ("serve", "needs-human"), internal=mode == "needs-human")
+                self.assertEqual((bool(job.get("stalled")), killed is not None), (parks, parks))
+                if not parks:
+                    self.assertNotEqual(job.get("reason"), board.STALL + board.COOLDOWN_PARK)
+
+    def test_headless_caller_pid_reads_print_flag(self):
+        """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
+        no claude ancestor, or a failed ps (no park on a guess)."""
+        def ps(out=None, err=None):
+            return mock.patch.object(board.subprocess, "run", side_effect=err,
+                                     return_value=subprocess.CompletedProcess([], 0, out or "", ""))
+        cases = (("claude -p prompt", 77, None, 77), ("/opt/bin/claude --print x", 77, None, 77),
+                 ("claude --resume abc", 77, None, None), ("", 77, None, None), ("claude -p x", None, None, None),
+                 ("claude -p x", 77, OSError("ps"), None))
+        for out, pid, err, want in cases:
+            with self.subTest(out=out, pid=pid, err=err), ps(out, err), \
+                    mock.patch.object(board, "caller_claude_pid", return_value=pid):
+                self.assertEqual(board.headless_caller_pid(), want)
+
+    def test_parse_boottime(self):
+        """Job 1994: `sysctl -n kern.boottime` seconds from its `{ sec = N, usec = N }` line, anywhere in a longer
+        output (the shop's stats command); None when no such line is there."""
+        line = "{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026"
+        cases = ((line, 1794958309.184855), (line + "\n", 1794958309.184855),
+                 ("{ 6.00 5.00 4.00 }\n4\n" + line + "\nSystem-wide memory free percentage: 41%\n", 1794958309.184855),
+                 ("{ sec = 1794958309, usec = 0 }", 1794958309.0), ("", None), (None, None), ("Tue Nov 17 15:31:49", None),
+                 ("{ usec = 184855 }", None), ("{ sec = abc, usec = 1 }", None))
+        for text, want in cases:
+            with self.subTest(text=text):
+                got = board.parse_boottime(text)
+                if want is None:
+                    self.assertIsNone(got)
+                else:
+                    self.assertAlmostEqual(got, want, places=5)
+
+    def test_cooldown_stale(self):
+        """Job 1994: a flag is stale only when its mtime is older than the boot; a fresh flag, no flag, no boot time
+        and an unparsable kern.boottime line are never stale. A worker's flag takes its boot from the caller (the shop
+        stats' boot_at) and never this Mac's."""
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        os.utime(flag, (5000, 5000))
+        worker = flag.with_name("cooldown-shopmac")
+        worker.write_text("")
+        os.utime(worker, (5000, 5000))
+
+        def sysctl(out):
+            return mock.patch.object(board.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, ""))
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            self.assertTrue(board.cooldown_stale(boot=6000.0))
+            self.assertFalse(board.cooldown_stale(boot=4000.0), "flag newer than the boot")
+            self.assertFalse(board.cooldown_stale(boot=5000.0), "same second: not older")
+            with sysctl("{ sec = 6000, usec = 5 } Tue Nov 17 15:31:49 2026\n") as run:
+                self.assertTrue(board.cooldown_stale())
+            self.assertEqual(run.call_args.args[0], ["sysctl", "-n", "kern.boottime"])
+            with sysctl("{ sec = 4000, usec = 5 } Tue Nov 17 15:31:49 2026\n"):
+                self.assertFalse(board.cooldown_stale())
+            with sysctl("kern.boottime: unknown oid\n"):
+                self.assertFalse(board.cooldown_stale(), "unparsable kern.boottime line")
+            with mock.patch.object(board.subprocess, "run", side_effect=OSError("no sysctl")):
+                self.assertFalse(board.cooldown_stale(), "no boot time")
+            with mock.patch.object(board, "boot_time", return_value=None):
+                self.assertFalse(board.cooldown_stale())
+            with mock.patch.object(board, "boot_time", return_value=9000.0) as boot:
+                self.assertTrue(board.cooldown_stale("shopmac", 6000.0))
+                self.assertFalse(board.cooldown_stale("shopmac", 4000.0))
+                self.assertFalse(board.cooldown_stale("shopmac"), "a worker never takes this Mac's boot")
+                self.assertFalse(board.cooldown_stale("mac2", 6000.0), "no flag")
+            boot.assert_not_called()
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag.with_name("absent"))), \
+                mock.patch.object(board.subprocess, "run", side_effect=AssertionError("sysctl with no flag")):
+            self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
+
+    def test_cooldown_eta(self):
+        """Job 1994: the latest expected end among the running steps: a step's start (updatedAt) plus its (lane, stage)
+        median (no lane: standard); now + 60 for a step already past it; a stage-cloud shop job walks spec, build,
+        check, review from its shop_at; None when nothing runs or any running step has no median or no start."""
+        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
+               ("standard", "review"): 100, ("fast", "spec"): 120}
+        no_review = {k: v for k, v in med.items() if k != ("standard", "review")}
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        build = {"stage": "build", "lane": "standard", "updatedAt": iso(9700)}
+        cases = (
+            ("nothing running", [], med, None),
+            ("one step", [build], med, 10300),
+            ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
+            ("past its median", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, 10060),
+            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, 10060),
+            ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
+            ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
+            ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
+            ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
+            ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
+            ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
+            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, 10060),
+            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, 10300),
+            ("shop lane with no history", [{"stage": "cloud", "lane": "odd", "shop_at": 9500}], med, None),
+            ("shop with no dispatch time", [{"stage": "cloud", "lane": "standard"}], med, None),
+            ("walk ends before a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], no_review, 10300),
+            ("walk reaches a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], no_review, None),
+        )
+        for name, jobs, medians, want in cases:
+            with self.subTest(name):
+                self.assertEqual(board.cooldown_eta(jobs, medians, 10000.0), want)
+
+    def test_stage_medians_from_done_jobs(self):
+        """Job 1994: per (lane, stage) the median seconds of the newest done local jobs' stage spans, read from their
+        file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
+        the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
+        check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
+        file skips its stage and a negative span is dropped; shop, API and unfinished jobs are skipped."""
+        T = 1_000_000
+        jobs = self.root / "jobs"
+
+        def put(job_id, rel, at, text=""):
+            p = jobs / job_id / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            os.utime(p, (T + at, T + at))
+
+        def run_log(job_id, at):
+            (self.root / "runs").mkdir(parents=True, exist_ok=True)
+            stamp = datetime.fromtimestamp(T + at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            (self.root / "runs" / f"{stamp}-start-{job_id}.log").write_text("", encoding="utf-8")
+
+        board_jobs = []
+
+        def job(job_id, done_at, **fields):
+            board_jobs.append({"id": job_id, "stage": "done",
+                               "updatedAt": datetime.fromtimestamp(T + done_at, timezone.utc).isoformat(), **fields})
+        # A: spec 300 (from the claim), build 500 (from the start log), check 350, review 100, approve 100, merging 200
+        put("a", "feature.md", 0); put("a", "claimed-at.txt", 0, str(T + 100)); put("a", "spec.md", 400)
+        run_log("a", 450); put("a", "build.md", 950); put("a", "round-1/check.md", 1300)
+        put("a", "round-1/review-code.md", 1350); put("a", "round-1/review-ui.md", 1400); put("a", "decision.md", 1500)
+        job("a", 1700)
+        # B: a claim after spec.md is not sane; two rounds: build 800 from round 1's newest file, check 300, review 50,
+        # approve 150, merging 100
+        put("b", "feature.md", 0); put("b", "claimed-at.txt", 0, str(T + 5000)); put("b", "spec.md", 200)
+        run_log("b", 150); put("b", "round-1/check.md", 500); put("b", "round-1/review-code.md", 600)
+        put("b", "build.md", 1400); put("b", "round-2/check.md", 1700); put("b", "round-2/review-code.md", 1750)
+        put("b", "decision.md", 1900)
+        job("b", 2000, lane="standard")
+        # C: spec 900, build 400, check 400, review 300, no decision.md (no approve), merging 250 from the review
+        put("c", "feature.md", 0); put("c", "spec.md", 900); put("c", "build.md", 1300); put("c", "round-1/check.md", 1700)
+        put("c", "round-1/review-ux.md", 2000)
+        job("c", 2250)
+        # D, E (fast): spec 60 and 100; D has no build.md and E's is older than its spec.md, so no build span;
+        # check 140 each from the last mark; merging 100 each
+        put("d", "feature.md", 0); put("d", "spec.md", 60); put("d", "round-1/check.md", 200)
+        job("d", 300, lane="fast")
+        put("e", "feature.md", 0); put("e", "spec.md", 100); put("e", "build.md", 50); put("e", "round-1/check.md", 240)
+        job("e", 340, lane="fast")
+        # skipped: a shop job, an API job, a shop pid with no worker field, and a job not done
+        for job_id, fields in (("f", {"worker": "shopmac"}), ("h", {"runner": "api"}), ("i", {"shop": "4242"}),
+                               ("g", {"stage": "build"})):
+            put(job_id, "feature.md", 0); put(job_id, "spec.md", 1)
+            job(job_id, 50, **fields)
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
+        self.assertEqual(board.stage_medians(self.root),
+                         {("standard", "spec"): 300, ("standard", "build"): 500, ("standard", "check"): 350,
+                          ("standard", "review"): 100, ("standard", "approve"): 125, ("standard", "merging"): 200,
+                          ("fast", "spec"): 80, ("fast", "check"): 140, ("fast", "merging"): 100})
+        with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
+            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], 550)
+        self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
+        (self.root / "board.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(board.stage_medians(self.root), {}, "an unreadable board")
 
     @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # heavy starts count 2 young: keep 2 per batch
     def test_ready_cooling_down_claims_nothing(self):
@@ -3636,7 +3824,8 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c, d], "claims once the flag is gone")
 
     def test_cooldown_refuses_new_backlog_claims(self):
-        """Job 421: cool-down refuses the automatic backlog claims; Trevor's Run now (an explicit index) still claims."""
+        """Job 421: cool-down refuses the automatic backlog claims; Trevor's Run now (an explicit index) still claims.
+        cloud-claim is never held by cool-down (Trevor 2026-12-05; test_serve_offload pins that claim)."""
         msg = "cooling down: no new backlog claim. Fix: click Resume work in the header."
         self.root.mkdir(parents=True, exist_ok=True)
         backlog = "# Backlog\n- [ ] Alpha\n- [ ] Beta\n"
@@ -3649,7 +3838,6 @@ class BoardTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     call()
                 self.assertEqual(str(e.exception), msg)
-            self.assertEqual(board.cmd_cloud_claim(self.root, 2), {"claimed": []})
             self.assertEqual((self.root / "backlog.md").read_text(), backlog)
             after = (self.root / "board.json").read_text() if (self.root / "board.json").exists() else None
             self.assertEqual(after, board_before, "no job created")
@@ -16001,6 +16189,12 @@ class RowCostTest(unittest.TestCase):
         # haiku: 1 / 5 / 0.1 / 1.25
         self.assertAlmostEqual(board.row_cost(self.row("claude-haiku-4-5", 0, 1_000_000, 1_000_000, 0)), 5.1)
 
+    def test_fable_rows_are_priced(self):
+        m = 1_000_000
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-1", m, m, m, m)), 72.75)
+        self.assertAlmostEqual(board.row_cost(self.row("claude-fable-5-2", m, m, m, m)), 58.20)
+        self.assertGreater(board.row_cost(self.row("claude-fable-1", 1, 1, 1, 1)), 0)
+
     def test_unknown_or_missing_model_is_free(self):
         for model in (None, "", "claude-x", "<synthetic>", 7):
             with self.subTest(model=model):
@@ -17222,6 +17416,68 @@ class BacklogUnlessOpenTest(unittest.TestCase):
         self.assertEqual(board.cmd_backlog_add(self.root, ["plain"]), ["plain"], "no unless_open adds as before")
 
 
+class ObsoleteFeaturesToTest(unittest.TestCase):
+    """Job 2016: an `obsolete:` abort naming `features to <folder>` files the request in that project's backlog."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.root, self.dest = tmp / "owa" / "scrum", tmp / "billmeez" / "scrum"
+        self.root.mkdir(parents=True)
+        self.dest.mkdir(parents=True)
+        (self.root / "project.md").write_text("- Features to: billmeez {needs #d14d}\n")
+        reg = tmp / "projects.json"
+        reg.write_text(json.dumps([str(tmp / "billmeez"), str(tmp / "owa")]))
+        patch = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, title, feature):
+        with board.locked_board(self.root) as b:
+            job_id = board.add_job(self.root, b, title)
+        (self.root / "jobs" / job_id / "feature.md").write_text(feature)
+        return job_id
+
+    def backlog(self):
+        path = self.dest / "backlog.md"
+        return path.read_text() if path.exists() else ""
+
+    def test_files_once_with_needs_marker_and_no_manual_line(self):
+        feature = "# Add a thing\nLane: fast\nComplex: no\nPoints: 2\n\nMake the thing\nwork better\n"
+        why = "obsolete: needs Trevor, Features To billmeez: OWA code stop, moved"
+        first = self.job("Add a thing", feature)
+        board.cmd_abort(self.root, first, False, why)
+        self.assertEqual(self.backlog().count("- [ ] "), 1)
+        self.assertIn("- [ ] Make the thing work better (from owa job " + first + ", moved at abort: OWA code stop, moved)"
+                      " {needs #d14d}", self.backlog())
+        self.assertNotIn("Lane:", self.backlog())
+        self.assertFalse((self.root / "manual-checks.md").exists())
+        with board.locked_board(self.root) as b:
+            self.assertEqual(board.find(b, first)["stage"], "aborted")
+
+    def test_same_job_never_files_twice(self):
+        job_id = self.job("Add a thing", "# T\nDo it\n")
+        feature = self.root / "jobs" / job_id / "feature.md"
+        board.file_features_to(self.root, job_id, feature, "obsolete: features to billmeez: x")
+        board.file_features_to(self.root, job_id, feature, "obsolete: features to billmeez: x")
+        self.assertEqual(self.backlog().count("- [ ] Do it"), 1)
+
+    def test_plain_needs_trevor_and_other_folder_file_nothing(self):
+        for why in ("obsolete: needs Trevor, nothing to change", "obsolete: features to elsewhere: x",
+                    "requeue: features to billmeez"):
+            board.cmd_abort(self.root, self.job("Add a thing", "# T\nDo it\n"), False, why)
+        self.assertEqual(self.backlog(), "")
+
+    def test_missing_feature_never_blocks_the_abort(self):
+        job_id = self.job("Add a thing", "# T\nDo it\n")
+        (self.root / "jobs" / job_id / "feature.md").unlink()
+        with redirect_stderr(io.StringIO()):
+            board.cmd_abort(self.root, job_id, False, "obsolete: features to billmeez: x")
+        self.assertEqual(self.backlog(), "")
+        with board.locked_board(self.root) as b:
+            self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
+
 class TestDbUp(unittest.TestCase):
     """board.db_up: the Check gate's local-database probe and start (job 761)."""
 
@@ -17374,7 +17630,7 @@ class HeavyCapBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         # job 1381: heavy_count stops at live_sessions(); 3 counts every job these fixtures start, under MAX_SESSIONS
-        # and SOFT_COOLDOWN_SESSIONS so no other gate holds
+        # so no other gate holds
         live = mock.patch.object(board, "live_sessions", return_value=3)
         self.live = live.start()
         self.addCleanup(live.stop)

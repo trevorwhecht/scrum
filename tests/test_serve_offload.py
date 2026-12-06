@@ -172,15 +172,15 @@ class OffloadTriggerTest(OffloadBase):
             self.tick()
         self.assert_offloaded()
 
-    def test_cooldown_never_offloads(self):
+    def test_cooldown_still_offloads(self):
+        """Cool down cools only this Mac: the cloud runner still claims under it (Trevor 2026-12-05); a disk refusal holds it."""
         self.project()
-        (self.base / "cooldown").write_text("")
-        self.tick()
-        self.assert_nothing()
-        (self.base / "cooldown").unlink()
-        with mock.patch.object(self.board, "machine_ok", return_value="soft cool down: 4 of 4 sessions"):
+        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
             self.tick()
         self.assert_nothing()
+        (self.base / "cooldown").write_text("")
+        self.tick()
+        self.assert_offloaded()
 
     def test_no_git_and_excluded_projects_skip(self):
         for n, profile in enumerate((AUTO + "- Git: none\n", AUTO + "- Base branch: dev\n", AUTO + "- Dev: docker compose up\n",
@@ -588,13 +588,17 @@ class OffloadWorkerTest(OffloadBase):
         job, = self.jobs()
         self.assertEqual((job["stage"], job["stopTitle"]), ("needs-human", "CLOUD_SETUP"))
 
+    def test_machine_room_offloads_under_cooldown(self):
+        """Cool down cools only this Mac: with room here the API runner still takes work (Trevor 2026-12-05)."""
+        self.project()
+        (self.base / "cooldown").write_text("")
+        self.tick_room()
+        self.assert_offloaded()
+
     def test_machine_room_keeps_every_other_hold(self):
         self.project()
         with mock.patch.object(self.board, "machine_ok", return_value="free disk 1.0 GB (< 20 GB)"):
             self.tick_room()
-        (self.base / "cooldown").write_text("")
-        self.tick_room()
-        (self.base / "cooldown").unlink()
         self.project("other", items=(), jobs=[{"id": f"10{i}-c", "stage": "cloud"} for i in range(4)])
         self.tick_room()
         self.assert_nothing()

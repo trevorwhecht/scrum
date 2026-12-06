@@ -38,10 +38,11 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
     await page.goto(process.env.DASH_URL);
     await page.waitForSelector(".card[data-key]");
     if (mode === "header") {
-      // The tallest header: both rows filled (This Mac and Shop, then Claude and Codex), Cool down and Checks shown.
-      await page.waitForFunction(() => !document.getElementById("machine").hidden && !document.getElementById("cooldown").hidden
-        && document.querySelectorAll("#machine .grp").length === 2 && document.querySelector("#machine .spark") && !document.getElementById("checksBtn").hidden
-        && !document.getElementById("aiUsage").hidden && document.querySelectorAll("#aiUsage .grp").length === 2);
+      // The tallest header: both rows filled (This Mac and Shop Mac, each with its Cool down line, then Claude main, Claude
+      // owa and Codex) and Checks shown.
+      await page.waitForFunction(() => !document.getElementById("machine").hidden && document.querySelector("#machine #cooldown")
+        && document.querySelectorAll("#machine .grp").length >= 2 && document.querySelector("#machine .spark") && !document.getElementById("checksBtn").hidden
+        && !document.getElementById("aiUsage").hidden && document.querySelectorAll("#aiUsage .grp").length === 3);
       const got = await page.evaluate(() => {
         const box = el => { const r = el.getBoundingClientRect(); return {id: el.id || el.tagName, left: r.left, right: r.right, top: r.top, bottom: r.bottom,
                                                                            width: r.width, height: r.height}; };
@@ -222,7 +223,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
 
     def test_header_fits_390px(self):
         got = self.browse("header")
-        self.assertRegex(" ".join(got["usage"].split()), r"^Claude main 49% resets \w{3} \d{1,2}(:\d\d)? [AP]M owa 90% resets .*Codex 5h 42% resets .* week 17% resets ", got)
+        self.assertRegex(" ".join(got["usage"].split()), r"^Claude main main 49% resets \w{3} \d{1,2}(:\d\d)? [AP]M .*Claude owa owa 90% resets .*Codex 5h 42% resets .* week 17% resets ", got)
         self.assertIn(PROJECT, got["options"], got)
         self.assertGreaterEqual(len(PROJECT), 30)
         self.assertLessEqual(got["scrollWidth"], 390, got)
@@ -243,7 +244,11 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         # was the rings' 32 px
         # 297 (measured 297.2) with job 1225: the buttons sit behind the hamburger (one 44 px row with both selects), while each
         # meter group is titled on its own line with one account or window per line
-        self.assertLessEqual(got["height"], 300, got)
+        # 387 (measured 387.2 on origin/main at job 1994's start: job 1916's credit lines and the TTD group); 440 (measured
+        # 425.2, and 439.2 when the resets fall on the hour: the shorter reset text narrows the tile, so the cloud
+        # placeholder wraps one more line) with job 1994: each Mac's 44 px Cool down line under its title, the rings beside
+        # its button, and the Claude owa tile's own title
+        self.assertLessEqual(got["height"], 440, got)
         by = {c["id"]: c for c in got["children"]}
         self.assertEqual(len({by[i]["top"] for i in ("menuBtn", "filter", "laneFilter")}), 1, got)
         self.assertGreaterEqual(by["menuBtn"]["height"], 44, got)
@@ -259,12 +264,12 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         with mock.patch.object(serve, "machine_usage", return_value=held):
             serve.MACHINE_CACHE.clear()
             got = self.browse("header")
-        self.assertLessEqual(got["height"], 337, got)
+        self.assertLessEqual(got["height"], 468, got)  # 415.2 on origin/main at job 1994's start; 453.2 (467.2 with on-the-hour resets) with job 1994's cool lines and Claude owa tile
         self.assertIn("held until", got["usage"], got)
         for i in ("filter", "laneFilter"):
             self.assertGreaterEqual(got["selects"][i]["clientWidth"], got["selects"][i]["labelWidth"], got)
 
-    CONTROLS = ("cooldown", "checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn")  # at 1440 px and up
+    CONTROLS = ("checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn")  # at 1440 px and up
     PHONE = ("menuBtn", "filter", "laneFilter")  # at 390 px (job 1225)
 
     def buttons_row(self, got, width):
@@ -279,10 +284,12 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         return by, controls
 
     def rows_stacked(self, got):
-        """Row 1's groups each sit on one line, row 2's on one line under them; returns the two rows' boxes."""
+        """Row 1's groups each sit on one line, row 2's on one line under them; returns the two rows' boxes. Row 1's groups
+        share their top (job 1994: a Mac's group is its title over its cool line, TTD one line, all top-aligned); row 2's
+        share their centre."""
         by = {c["id"]: c for c in got["children"]}
-        for row in (1, 2):
-            self.assertEqual(len({round(g["top"] + g["height"] / 2) for g in got["groups"] if g["row"] == row}), 1, got)
+        self.assertEqual(len({round(g["top"]) for g in got["groups"] if g["row"] == 1}), 1, got)
+        self.assertEqual(len({round(g["top"] + g["height"] / 2) for g in got["groups"] if g["row"] == 2}), 1, got)
         self.assertLessEqual(by["machine"]["bottom"], by["aiUsage"]["top"] + 0.5, got)
         return by["machine"], by["aiUsage"]
 
@@ -292,12 +299,15 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         own under the meters, flush right, 44 px tall with the same 8 px gap. The header measured 160 px."""
         got = self.browse("header", 1440)
         self.assertLessEqual(got["scrollWidth"], 1440, got)
-        self.assertEqual((got["sparks"], got["bars"]), (4, 4), got)
+        self.assertEqual((got["sparks"], got["bars"]), (4, 6), got)  # job 1916's credit lines add the cloud and API bars
         machine, ai = self.rows_stacked(got)
         by, controls = self.buttons_row(got, 1440)
         self.assertTrue(controls[0]["top"] >= ai["bottom"] - 0.5 or controls[0]["left"] >= got["meters"]["right"], got)
         self.assertGreaterEqual(ai["height"], 44, got)
-        self.assertLessEqual(got["height"], 200, got)
+        # 162.8 on origin/main at job 1994's start; 227.4 with job 1994: each Mac's group is its title over its 44 px cool
+        # line, and row 2 with the Claude owa tile's title (1328 px with this fixture's long cloud placeholder) no longer
+        # fits beside the page title, which takes its own line
+        self.assertLessEqual(got["height"], 228, got)
         self.shop_button_fits(got, controls)
 
     def shop_button_fits(self, got, controls):
@@ -309,12 +319,13 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
             self.assertLessEqual(b["bottom"], min(c["top"] for c in controls), (b, got))
 
     def test_header_one_row_wide(self):
-        """Job 1171: where everything fits (2200 px), the title and the two stacked meter rows sit on the left and the
-        buttons flush right on the same band, every item centred on it."""
-        got = self.browse("header", 2200)
-        self.assertLessEqual(got["scrollWidth"], 2200, got)
+        """Job 1171: where everything fits (2300 px), the title and the two stacked meter rows sit on the left and the
+        buttons flush right on the same band, every item centred on it. 2200 px before job 1994, whose Claude owa tile
+        title widens row 2 by about 137 px (1328 px with this fixture's long cloud placeholder)."""
+        got = self.browse("header", 2300)
+        self.assertLessEqual(got["scrollWidth"], 2300, got)
         self.rows_stacked(got)
-        by, controls = self.buttons_row(got, 2200)
+        by, controls = self.buttons_row(got, 2300)
         centre = got["meters"]["top"] + got["meters"]["height"] / 2
         for c in [by["H1"], controls[0]]:
             self.assertAlmostEqual(c["top"] + c["height"] / 2, centre, delta=1, msg=c)
@@ -326,7 +337,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         the sparklines hide so each row stays short."""
         got = self.browse("header", 390)
         self.assertLessEqual(got["scrollWidth"], 390, got)
-        self.assertEqual((got["sparks"], got["bars"]), (0, 4), got)
+        self.assertEqual((got["sparks"], got["bars"]), (0, 6), got)  # job 1916's credit lines add the cloud and API bars
         kids = [c for c in got["children"] if c["width"] and c["height"]]
         for i, a in enumerate(kids):
             for b in kids[i + 1:]:
@@ -334,7 +345,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
                 self.assertFalse(overlap, (a, b))
         one = [g for g in got["groups"] if g["row"] == 1]
         two = [g for g in got["groups"] if g["row"] == 2]
-        self.assertEqual((len(one), len(two)), (2, 2), got)
+        self.assertEqual((len(one), len(two)), (3, 3), got)  # This Mac, Shop Mac, TTD; Claude main, Claude owa, Codex (job 1994)
         self.assertLessEqual(max(g["bottom"] for g in one), min(g["top"] for g in two) + 0.5, got)
         by = {c["id"]: c for c in got["children"]}
         controls = [by[i] for i in self.PHONE]

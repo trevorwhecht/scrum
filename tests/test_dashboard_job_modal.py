@@ -195,7 +195,7 @@ class JobModal(unittest.TestCase):
                + text[text.index("function card(job)"):text.index("function render(")]
                + text[text.index("// Redraws only the open modal's stop box"):text.index("// answer() end")])
         src = src.replace("const $ = id => document.getElementById(id);", "const $ = id => stub;") \
-            .replace("const post = (url, body) =>", "const realPost = (url, body) =>")
+            .replace("const post = (url, body, opts = {}) =>", "const realPost = (url, body, opts = {}) =>")
         script = ("const window = {}, document = {activeElement: null};\nconst stub = {open: false, dataset: {}, "
                   "querySelector: () => null, querySelectorAll: () => []};\nDate.prototype.toLocaleTimeString = () => 'T';\n"
                   "const posted = [], polls = [];\nlet postFails = null;\n"
