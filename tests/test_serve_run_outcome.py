@@ -74,6 +74,7 @@ class RunOutcomeTest(unittest.TestCase):
         run["proc"].wait(10)
         os.utime(self.root / run["log"], (AT_4_21_PM, AT_4_21_PM))
         serve.watchdog_tick()
+        for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         job = self.job(job_id)
         self.assertEqual(job["outcome"],
                          "Approve refused at 4:21 PM: Can not merge: SKILL.md is over its size budget. Nothing changed.")

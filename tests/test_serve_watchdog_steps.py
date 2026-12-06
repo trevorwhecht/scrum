@@ -79,6 +79,7 @@ class PulseTimerTest(unittest.TestCase):
                                     hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT), \
                 mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         pulse.assert_not_called()
 
     def test_pulse_loop_runs_pulse_tick_with_the_published_busy(self):
@@ -121,6 +122,7 @@ class RenderReapTickTest(unittest.TestCase):
                 mock.patch.multiple(serve, **self.STEPS), \
                 mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()) as err:
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         return step, err.getvalue()
 
     def test_render_reap_tick_calls_reap(self):
@@ -141,6 +143,7 @@ class RenderReapTickTest(unittest.TestCase):
                         mock.patch.object(serve.board, "record_cpu_sample"), \
                         mock.patch("sys.stderr", new=io.StringIO()) as err:
                     serve.watchdog_tick()
+                    for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
                 self.assertIn(f"watchdog: render reap: {exc}\n", err.getvalue())
                 m["hot_stop_tick"].assert_called_once_with()
                 m["e2e_runaway_tick"].assert_called_once_with()
@@ -192,6 +195,7 @@ class PulseLockTest(unittest.TestCase):
                                     hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT), \
                 mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         publish.assert_called_once_with({})
 
     def test_pulse_snapshot_never_empty(self):

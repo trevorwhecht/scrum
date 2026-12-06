@@ -111,6 +111,7 @@ class NoGitProjectTest(unittest.TestCase):
             self.addCleanup(p.stop)
         with redirect_stderr(err):
             serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             serve.pulse_tick({"edit": True})
             serve.weekly_tick()
             data = serve.board_with_activity(root, "edit")

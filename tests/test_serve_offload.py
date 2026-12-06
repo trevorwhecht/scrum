@@ -527,6 +527,7 @@ class OffloadThreadTest(OffloadBase):
                 mock.patch.object(self.board.subprocess, "Popen", side_effect=no_session), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.assertTrue(started.wait(30), "the offload pass reached its start")
             self.assertFalse(release.is_set())  # watchdog_tick returned with the start still hanging
             self.assertTrue(any(t.is_alive() for t in self.serve.OFFLOAD_TICK_THREADS))
