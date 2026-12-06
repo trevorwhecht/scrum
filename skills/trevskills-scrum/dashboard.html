@@ -1114,10 +1114,14 @@ function reloadIfStale(m) {
   if (stamp !== reloadIfStale.loaded && !pageBusy()) location.reload();
 }
 
+// The meters have their own 2 s timer: single(poll) skips every tick while a poll awaits a slow board.json, which froze them (job 2089).
+// One api/machine request in flight per tab: a slow server never gets a new one stacked every 2 s.
+function pollMachine() {
+  (pollMachine.inFlight ||= getJson("api/machine", null).finally(() => { pollMachine.inFlight = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); });
+}
+
 async function poll() {
-  // One api/machine request in flight per tab (kept on poll itself so the function stays self-contained): a slow server never gets a new one stacked every 2 s.
-  (poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); });  // not awaited: memory_pressure never delays the board
-  getJson("api/closed-chats", []).then(renderClosedChats);  // not awaited, like api/machine
+  getJson("api/closed-chats", []).then(renderClosedChats);  // not awaited: a slow board never delays it
   missed = 0;
   try {
     const res = await timed("api/projects", {cache: "no-store"});
@@ -2676,6 +2680,8 @@ $("machine").addEventListener("click", async e => {
   }
 });
 
+pollMachine();
+setInterval(pollMachine, 2000);
 poll();
 setInterval(single(poll), 2000);
 loadRouting();
