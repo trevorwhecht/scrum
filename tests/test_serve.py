@@ -2688,7 +2688,7 @@ class ServeTest(unittest.TestCase):
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "eta_at", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
-                "restart_waiting", "sessions", "shop", "swap_pct", "ttd", "usage",
+                "restart_waiting", "restart_when_safe", "sessions", "shop", "swap_pct", "ttd", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
         cores.start()
@@ -2697,6 +2697,7 @@ class ServeTest(unittest.TestCase):
             code, out = self.req("GET", "/api/machine")
         self.assertEqual((code, sorted(out)), (200, keys))
         out.pop("restart_waiting")  # the fixture board's jobs; RestartBlockersTest pins the value
+        self.assertEqual(out.pop("restart_when_safe"), {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
         out.pop("shop")  # a background read; test_shop_stats_poll_never_runs_ssh pins it
         out.pop("history")  # earlier tests' samples; test_api_machine_sends_history_for_this_mac_and_each_shop pins it
         out.pop("ttd")  # the live rate and backlog; tests/test_ttd.py pins it
@@ -2709,7 +2710,7 @@ class ServeTest(unittest.TestCase):
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
-            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "ttd", "credits", "dashboard_stamp")},
+            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "restart_when_safe", "shop", "history", "ttd", "credits", "dashboard_stamp")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
                               "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
@@ -2730,6 +2731,7 @@ class ServeTest(unittest.TestCase):
                                   side_effect=lambda p: disk.append(p) or (_ for _ in ()).throw(OSError("gone"))):
             code, out = self.req("GET", "/api/machine")
         out.pop("restart_waiting")
+        out.pop("restart_when_safe")
         out.pop("shop")
         out.pop("history")
         out.pop("ttd")
@@ -2980,6 +2982,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(out["history"], {"free_ram_pct": [34.6], "cpu_load_pct": [12.0]})
         self.assertEqual(out["shop"], [{**cached[0], "cooldown": False,  # job 1185: shopmac's own flag is off
                                         "eta_at": None, "restart_waiting": [],  # job 1994: no ETA, no shop job running
+                                        "restart_when_safe": {"on": False, "restart_at": None, "blocked": None, "by_hand": False},  # job 2018
                                         "history": {"free_ram_pct": [41.0], "cpu_load_pct": [150.0]}}])
         self.assertNotIn("history", s.SHOP_STATS["value"][0], "the cached shop read is never changed")
 
