@@ -20458,7 +20458,7 @@ class DataRunTest(unittest.TestCase):
             self.serve.stop_data_run(self.root, "007-x")
         self.assertEqual(kill.call_args_list[0], mock.call(200, self.serve.signal.SIGTERM))
         self.assertEqual(killpg.call_args_list, [mock.call(300, self.serve.signal.SIGTERM)])
-        self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [200, 301])  # not 400 (other job) or 500 (other repo)
+        self.assertEqual(sorted(c.args[0] for c in kill.call_args_list), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
 
     def test_pause_and_abort_stop_the_data_run_before_the_stage_changes(self):
         order = []
