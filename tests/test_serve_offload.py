@@ -446,6 +446,9 @@ class OffloadFailTest(OffloadBase):
             self.assertNotIn(value, prompt)
 
     def test_settles_every_five_minutes(self):
+        prices = mock.patch.dict(self.board.PRICES_USD_PER_MTOK, {"opus": (5, 25, 0.5, 6.25), "sonnet": (3, 15, 0.3, 3.75), "haiku": (1, 5, 0.1, 1.25)})  # a reprice must not move these literals
+        prices.start()
+        self.addCleanup(prices.stop)
         self.project()
         self.tick()
         job = self.assert_offloaded()
