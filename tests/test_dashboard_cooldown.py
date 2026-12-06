@@ -298,7 +298,7 @@ class CooldownLayout(unittest.TestCase):
         self.assertIn("#machine .btn{min-height:44px;min-width:44px}", text, "a 44x44 tap target for every Mac's button")
         click = text[text.index('$("machine").addEventListener("click"'):]
         self.assertIn('e.target.closest("#cooldown, button[data-worker]")', click[:click.index("\n});\n")])
-        self.assertIn('act === "resume" ? {manual: true}', text, "the Play/Resume form still marks the click manual")
+        self.assertIn('act === "resume" ? {manual: true, cooldown_bypass: true}', text, "the Play/Resume form still marks the click manual")
 
     def test_hints_name_the_new_meaning(self):
         text = DASHBOARD.read_text()

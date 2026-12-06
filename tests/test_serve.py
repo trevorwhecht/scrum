@@ -859,8 +859,9 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "resume_refusal", return_value="waiting: free RAM 5% (< 20%)"), \
                 mock.patch.object(self.serve, "spawn"):
             self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {"manual": True})[0], 202)
-        with self.cooling(), mock.patch.object(self.serve, "spawn"):
-            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {})[0], 202)
+        with self.cooling(), mock.patch.object(self.serve, "spawn"):  # job 2021: only a click's bypass resumes in cool down
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {})[0], 409)
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{queued}/resume", {"cooldown_bypass": True})[0], 202)
         self.assertEqual(lines(queued), [], "a queued click and a cooling-down resume are not refused stops")
         for j in (stalled, held, asked, queued):
             b.cmd_abort(self.root, j, False)
@@ -2485,10 +2486,52 @@ class ServeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.panes, True)
         self.pane_marker("a", "ttys001", self.CLEARED, 1, cwd="/work/a")
         self.pane_marker("b", "ttys002", self.CLEARED, 2)
-        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes):
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=True), \
+                mock.patch.object(self.serve, "transcript_untouched", return_value=True):
             self.assertEqual(self.serve.take_free_pane("ttys001"), "/work/a")
             self.assertIsNone(self.serve.take_free_pane("ttys001"))  # second take is a no-op
         self.assertEqual([f.stem for f in self.panes.glob("*.json")], ["b"])
+
+    def test_take_free_pane_none_when_claude_gone(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        self.pane_marker("a", "ttys001", self.CLEARED, 1, cwd="/work/a")
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=False), \
+                mock.patch.object(self.serve, "transcript_untouched", return_value=True):
+            self.assertIsNone(self.serve.take_free_pane("ttys001"))
+        self.assertEqual(list(self.panes.glob("*.json")), [])
+
+    def test_take_free_pane_none_when_transcript_typed(self):
+        self.panes = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.panes, True)
+        typed = [*self.CLEARED, {"type": "user", "message": {"content": "fix the thing"}}]
+        self.pane_marker("a", "ttys001", typed, 1)
+        self.pane_marker("b", "ttys002", None, 2)  # transcript missing
+        with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
+                mock.patch.object(self.serve, "tty_runs_claude", return_value=True):
+            self.assertIsNone(self.serve.take_free_pane("ttys001"))
+            self.assertIsNone(self.serve.take_free_pane("ttys002"))
+        self.assertEqual(list(self.panes.glob("*.json")), [])
+
+    def test_job_window_script_pane_budget(self):
+        text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
+        for phrase in ("set startedAt to", "set budget to 10", "(current date) - startedAt"):
+            self.assertIn(phrase, text, phrase)
+        loop = text.index("repeat with tty in ttys")
+        self.assertLess(text.index("set startedAt to"), loop)
+        self.assertLess(text.index("(current date) - startedAt", loop), text.index("set winTitle", loop))
+        self.assertLess(text.index("(current date) - startedAt", text.index("repeat 20 times")), text.index("if gone then"))
+        self.assertLess(text.index("exit repeat", text.index("if gone then")), text.index("set cfg to new surface configuration"))
+
+    def test_job_window_script_frontmost_guarded(self):
+        text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
+        i = text.index("tell application \"System Events\"")
+        self.assertLess(text.index('set frontName to ""'), text.rindex("try", 0, i))
+        self.assertLess(text.rindex("try", 0, i), i)
+        self.assertLess(i, text.index("end try", i))
+        self.assertLess(text.index("end try", i), text.index('if frontName is "Ghostty"'))
 
     def test_answer_lilguy_terminal_failure_keeps_question(self):
         job_id = self.asked("lilguy 77", "abort 77 --cascade")
@@ -3118,7 +3161,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(job_id, stage="build", stalled=True, reason=b.STALL + b.COOLDOWN_PARK)
         with self.cooling(), mock.patch.object(self.serve, "spawn") as spawn:
             self.assertTrue(b.cooling_down())
-            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True, "cooldown_bypass": True}),
                              (202, {"id": job_id, "action": "resume"}))
         self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
         self.assertIs(spawn.call_args.kwargs.get("manual"), True)
@@ -3255,8 +3298,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual([f.exists() for f in flags], [True, True, True])
         self.assertEqual(out.getvalue(), "")
 
-    def test_cooldown_allows_automatic_resume_post(self):
-        """Job 421: continue.py POSTs {} to Resume; cool-down holds only new work, so a stalled or paused job resumes."""
+    def test_cooldown_holds_resume_post_without_bypass(self):
+        """Job 2021 (reverses job 421): a Resume POST with no cooldown_bypass (a chat's curl, continue.py's {}) starts
+        nothing while cooling down; with the dashboard's bypass a stalled or paused job resumes."""
         stalled = self.serve.board.cmd_new(self.root, "Cool stalled")
         self.edit_job(stalled, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
         self.addCleanup(self.serve.board.cmd_abort, self.root, stalled, False)
@@ -3265,7 +3309,9 @@ class ServeTest(unittest.TestCase):
             for job_id in (stalled, paused):
                 with self.subTest(job=job_id):
                     self.assertEqual(self.serve.resume_refusal("repo", self.root, self.stage_of(job_id)), None)
-                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {}),
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {}), (409, {
+                        "error": "Cool down is on: nothing started. Resume work first, or click it on the dashboard."}))
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"cooldown_bypass": True}),
                                      (202, {"id": job_id, "action": "resume"}))
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
 
@@ -3283,11 +3329,11 @@ class ServeTest(unittest.TestCase):
         with self.cooling():
             with mock.patch.object(self.serve, "spawn") as spawn:
                 for job_id in (stalled, paused):
-                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+                    self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True, "cooldown_bypass": True}),
                                      (202, {"id": job_id, "action": "resume"}))
             self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
             with mock.patch.object(self.serve, "spawn") as spawn:
-                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{parent}/resume", {"manual": True}),
+                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{parent}/resume", {"manual": True, "cooldown_bypass": True}),
                                  (202, {"id": parent, "action": "resume"}))
             self.assertEqual([c.args[2:] for c in spawn.call_args_list],
                              [(kid, "resume", f"/trevskills-scrum resume {kid}"), (wait, "start", f"/trevskills-scrum start {wait}")])
@@ -3300,12 +3346,12 @@ class ServeTest(unittest.TestCase):
             m["resume"].assert_called_once()
             with mock.patch.object(self.serve, "spawn") as spawn:
                 item = b.backlog_op(self.root, "add", text="Cool run now", points=1)[-1]
-                code, out = self.req("POST", "/api/p/repo/backlog/run", {"index": item["index"]})
+                code, out = self.req("POST", "/api/p/repo/backlog/run", {"index": item["index"], "cooldown_bypass": True})
             self.assertEqual(code, 202, out)
             self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(out["id"], "start")])
             low = self.paused_job("Cool low RAM")
             with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"), mock.patch.object(self.serve, "spawn") as spawn:
-                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{low}/resume", {"manual": True}),
+                self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{low}/resume", {"manual": True, "cooldown_bypass": True}),
                                  (202, {"id": low, "action": "resume", "queued": True, "message": "queued, starts next"}))
             spawn.assert_not_called()
         for j in (stalled, kid, wait, parent, out["id"], asked):
@@ -13977,6 +14023,109 @@ class HighUsageStartsTest(unittest.TestCase):
                 mock.patch.object(self.board, "machine_ok", return_value=None):
             self.serve.auto_continue_tick({"repo": False})
         self.assertEqual([c.args[2:4] for c in self.spawn.call_args_list], [("run-all", "run-all")])
+
+
+class ChatCooldownTest(unittest.TestCase):
+    """Job 2021: while this Mac cools down, a POST that starts a job (Run now, add Now, Resume, Rework, Reopen) starts
+    nothing unless it carries {"cooldown_bypass": true}, which only the dashboard's clicks send; a chat's curl is held
+    like an automatic claim. With no flag on, every one starts as before."""
+    REFUSAL = "Cool down is on: nothing started. Resume work first, or click it on the dashboard."
+    STALLED = "stalled in build: no live session"
+
+    def setUp(self):
+        import serve
+        self.serve, self.board = serve, serve.board
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.root = self.base / "repo" / "scrum"
+        (self.root / "jobs" / "003-done").mkdir(parents=True)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Open item\n")
+        self.flag = self.base / "cooldown"
+        self.flag.write_text("")
+        env = mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.flag), SCRUM_USAGE=str(self.base / "usage.json"))
+        env.start(); self.addCleanup(env.stop)
+        for name, value in (("spawn", "runs/x.log"), ("running", False), ("start_ready", {})):
+            p = mock.patch.object(serve, name, return_value=value)
+            setattr(self, name, p.start()); self.addCleanup(p.stop)
+        self.put()
+
+    def put(self):
+        cool = self.board.MACHINE_WAIT + self.board.COOLING
+        jobs = [{"id": "001-stall", "stage": "needs-human", "reason": self.STALLED, "lane": "standard"},
+                {"id": "002-ask", "stage": "needs-human", "reason": "approver says ok", "lane": "standard"},
+                {"id": "003-done", "stage": "done", "pr": "https://x/pull/3"},
+                {"id": "004-parent", "stage": "running", "lane": "runall", "children": ["005-kid"], "reason": cool},
+                {"id": "005-kid", "stage": "waiting", "parent": "004-parent"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"updatedAt": self.board.now(), **j} for j in jobs]}))
+
+    def ids(self):
+        return [j["id"] for j in json.loads((self.root / "board.json").read_text())["jobs"]]
+
+    def route(self, rest, body):
+        return self.serve.Handler.route(None, "repo", self.root, rest, body)
+
+    def index(self):
+        return self.board.backlog_items(self.root)[0]["index"]
+
+    # (name, path, body without the flag, spawn's (id, action) when it starts, or None for the parent's start_ready)
+    ACTIONS = (("resume", "/jobs/001-stall/resume", {}, ("001-stall", "resume")),
+               ("resume manual", "/jobs/001-stall/resume", {"manual": True}, ("001-stall", "resume")),
+               ("resume parent claim", "/jobs/004-parent/resume", {"manual": True}, None),
+               ("rework", "/jobs/002-ask/rework", {"feedback": "again"}, ("002-ask", "rework")),
+               ("reopen", "/jobs/003-done/reopen", {"note": "follow up"}, (None, "start")),
+               ("add now", "/backlog", {"op": "add", "text": "Ship it now", "urgency": "now"}, (None, "start")))
+
+    def test_cooldown_refuses_chat_backlog_run(self):
+        with mock.patch.object(self.board, "cmd_next", wraps=self.board.cmd_next) as nxt:
+            for body in ({}, {"index": self.index()}, {"index": self.index(), "cooldown_bypass": "true"}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.route("/backlog/run", body), (409, {"error": self.REFUSAL}))
+        nxt.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n- [ ] Open item\n")
+
+    def test_cooldown_bypass_backlog_run_starts(self):
+        code, out = self.route("/backlog/run", {"index": self.index(), "cooldown_bypass": True})
+        self.assertEqual(code, 202, out)
+        self.assertEqual([(c.args[2:4], c.kwargs) for c in self.spawn.call_args_list],
+                         [((out["id"], "start"), {"manual": True})])
+        self.assertIn("- [x] Open item", (self.root / "backlog.md").read_text())
+
+    def test_cooldown_refuses_chat_job_actions(self):
+        before = self.ids()
+        for name, rest, body, _ in self.ACTIONS:
+            for sent in (body, {**body, "cooldown_bypass": 1}):
+                with self.subTest(name, body=sent):
+                    self.assertEqual(self.route(rest, sent), (409, {"error": self.REFUSAL}))
+        self.spawn.assert_not_called()
+        self.start_ready.assert_not_called()
+        self.assertEqual(self.ids(), before, "no job made by reopen or add now")
+        self.assertEqual(sorted(p.name for p in (self.root / "jobs").iterdir()), ["003-done"])
+
+    def check_starts(self, extra):
+        for name, rest, body, started in self.ACTIONS:
+            with self.subTest(name):
+                self.put()
+                self.spawn.reset_mock(); self.start_ready.reset_mock()
+                code, out = self.route(rest, {**body, **extra})
+                self.assertEqual(code, 202, out)
+                if started is None:
+                    self.assertEqual([c.args[2] for c in self.start_ready.call_args_list], ["004-parent"])
+                    self.spawn.assert_not_called()
+                else:
+                    self.assertEqual([c.args[3] for c in self.spawn.call_args_list], [started[1]])
+                    if started[0]:
+                        self.assertEqual(self.spawn.call_args.args[2], started[0])
+
+    def test_cooldown_bypass_job_actions_start(self):
+        self.check_starts({"cooldown_bypass": True})
+
+    def test_no_cooldown_chat_post_starts(self):
+        self.flag.unlink()
+        self.check_starts({})
+        code, out = self.route("/backlog/run", {"index": self.index()})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.spawn.call_args.args[2:4], (out["id"], "start"))
 
 
 class DropMallocLoggingTest(unittest.TestCase):

@@ -1418,6 +1418,17 @@ def queued(started):
     return {} if started else {"queued": True, "message": PLAY_QUEUED}
 
 
+def cooldown_refusal(body):
+    """None, or board.COOLDOWN_CHAT when a POST that starts a job (Run now, add Now, Resume, Rework, Reopen) must start
+    nothing (job 2021): this Mac's cool-down flag is on and the body has no {"cooldown_bypass": true} (the JSON boolean
+    only). The dashboard's clicks send it, so Trevor's clicks still start work; a chat's curl does not, so cool down holds
+    it like an automatic claim. Not authentication: it only stops an accidental chat start. board.py
+    cooldown_spawn_refusal holds `B spawn` the same way."""
+    if board.cooling_down() and body.get("cooldown_bypass") is not True:
+        return board.COOLDOWN_CHAT
+    return None
+
+
 def refused(root, job_id, refusal):
     """The 409 for a resume_refusal text, logged to questions.log as a `refused` stop."""
     # the board's flock, not locked_board: that rewrites board.json and migrates a legacy paused job, and a refusal
@@ -10548,7 +10559,9 @@ def free_panes(now=None):
 
 
 def take_free_pane(tty):
-    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None."""
+    """Delete the marker of this tty and return its cwd ("" when it has none); a tty with no marker returns None.
+    The pane is re-checked as free_panes does (claude still runs, transcript untouched): when Trevor has used it since,
+    the marker is deleted and None returned."""
     for f in sorted(free_panes_dir().glob("*.json")):
         try:
             data = json.loads(f.read_text())
@@ -10556,6 +10569,9 @@ def take_free_pane(tty):
             continue
         if isinstance(data, dict) and str(data.get("tty", "")).removeprefix("/dev/") == tty:
             f.unlink(missing_ok=True)
+            tr = data.get("transcript")
+            if not tty_runs_claude(tty) or not isinstance(tr, str) or not transcript_untouched(tr):
+                return None
             return data["cwd"] if isinstance(data.get("cwd"), str) else ""
     return None
 
@@ -12367,6 +12383,8 @@ class Handler(BaseHTTPRequestHandler):
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
+                    if why := cooldown_refusal(body):
+                        return 409, {"error": why}
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
@@ -12406,6 +12424,8 @@ class Handler(BaseHTTPRequestHandler):
             if askme is not None and (type(askme) is not int or askme not in (1, 2, 3)):  # bool is an int subclass; reject it
                 raise SystemExit("askme must be 1, 2, 3 or null")
         if rest == "/backlog/run":
+            if why := cooldown_refusal(body):
+                return 409, {"error": why}
             cpu = board.cpu_load_pct() if body.get("index") is None else None  # read per request; the item stays open for the next try
             if cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT:
                 return 409, {"error": f"CPU load {cpu:.0f}% is over {board.MAX_LAUNCH_CPU_LOAD_PCT}%; nothing claimed, try again shortly"}
@@ -12443,6 +12463,8 @@ class Handler(BaseHTTPRequestHandler):
         job_id, action = board.check_id(rest.split("/")[2]), rest.split("/")[3]
         if action not in ("abort", "pause", "setup-done", "reopen", "answer", "resume", "approve", "discuss", "rework", "view"):
             return 404, {"error": "no such action"}  # else it would fall through to rework
+        if action in ("reopen", "resume", "rework") and (why := cooldown_refusal(body)):
+            return 409, {"error": why}  # before any lookup: a held start changes nothing (job 2021)
         if action == "abort" and not isinstance(body.get("cascade", False), bool):
             raise SystemExit("cascade must be true or false")
         if action == "answer" and body.get("note") is not None and not isinstance(body["note"], str):

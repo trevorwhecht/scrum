@@ -115,7 +115,7 @@ class DashboardBacklogUrgencyBrowserTest(unittest.TestCase):
         self.assertEqual(got["afterNext"], {"first": "Jump the queue", "urgency": "later", "open": True, "blError": ""}, got)
         self.assertEqual(got["afterNow"], {"blError": ""}, got)
         self.assertEqual(got["posts"], [{"op": "add", "text": "Jump the queue", "urgency": "next"},
-                                        {"op": "add", "text": "Start this now", "urgency": "now"}], got)
+                                        {"op": "add", "text": "Start this now", "urgency": "now", "cooldown_bypass": True}], got)
         scrum = self.repo / "scrum"
         text, tags = re.subn(r" \{#[a-z0-9]{4}\}", "", (scrum / "backlog.md").read_text())
         self.assertEqual(tags, 1, text)  # the random id tag is present; only its value is ignored
