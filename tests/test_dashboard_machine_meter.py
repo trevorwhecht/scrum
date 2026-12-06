@@ -19,8 +19,12 @@ def T(title, inner):
     return G(f'<span class="ttl">{title}</span> {inner}')
 
 
+COOL0 = ('<span class="cool"><button class="btn" type="button" id="cooldown" data-agent-hint="hint" aria-label="Cool down this Mac">'
+         'Cool down</button></span>')  # job 1994: This Mac's cool line right under its title, cool down off
+
+
 def MAC(inner):
-    return T("This Mac", inner)
+    return T("This Mac", COOL0 + " " + inner)
 
 
 def L(label="", line=""):
@@ -45,14 +49,20 @@ def fn_body(text, name):
 
 
 def meter_globals(text):
-    """renderMachine's globals: nothing focused, and no shop Mac's Cool down POST in flight (job 1185)."""
+    """renderMachine's globals: nothing focused, no Cool down POST in flight and no failed one (jobs 1185, 1994), and
+    each Mac's cool line (coolState, coolLine) with a stub hint."""
     line = lambda s: text[text.index(s):text.index("\n", text.index(s))]
-    return "const document = {activeElement: null};\n" + line("const shopCoolPending = ") + "\n" + line("let machineLast = ") + "\n" + line("const shopNoteOpen = ") + "\n"
+    return ("const document = {activeElement: null};\nconst COOL_HINT = 'hint';\n" + line("const coolPending = ") + "\n"
+            + line("let machineLast = ") + "\n" + line("const shopNoteOpen = ") + "\n"
+            + fn_body(text, "coolState") + "\n" + fn_body(text, "coolLine") + "\n")
 
 
-def cool(worker="shopmac"):
-    """A shop Mac's own Cool down button, at the end of its group."""
-    return f' <button class="btn" type="button" data-worker="{worker}" aria-label="Cool down {worker}">Cool down</button>'
+def SHOP(worker, inner):
+    """A shop Mac's group (job 1994): titled Shop Mac (alias shopmac) or Shop Mac <alias>, then its own Cool down button
+    on its cool line right under the title, then its readings."""
+    label = "Shop Mac" if worker == "shopmac" else f"Shop Mac {worker}"
+    return T(label, f'<span class="cool"><button class="btn" type="button" data-worker="{worker}" aria-label="Cool down {label}">'
+                    f'Cool down</button></span> {inner}')
 
 
 class MachineMeter(unittest.TestCase):
@@ -67,8 +77,9 @@ class MachineMeter(unittest.TestCase):
         self.assertIn("of all cores", meter.group(0))
         self.assertNotIn("usage.json", meter.group(0), "row 1 is the computers only: AI usage is row 2's hint")
         self.assertIn("read over ssh in the background at most every 30 s", meter.group(0), "the hint names the shop rings")
-        self.assertIn("a grey — ring after a Shop title means that shop Mac did not answer", meter.group(0))
-        self.assertIn("each group titled (This Mac, then Shop and the worker's name) and every ring labelled RAM or CPU", meter.group(0))
+        self.assertIn("a grey — ring after a Shop Mac title means that shop Mac did not answer", meter.group(0))
+        self.assertIn("each group titled (This Mac, then Shop Mac, with the worker's alias after it for any worker but shopmac) and "
+                      "every ring labelled RAM or CPU", meter.group(0))
         self.assertIn("a sparkline of its last 30 minutes", meter.group(0), "the hint names the sparklines")
         ai = re.search(r'<button class="btn" id="aiUsage" type="button" hidden aria-haspopup="dialog"[^>]*>', header)
         self.assertIsNotNone(ai, "row 2 is a static button in <header>, hidden until it has something to show")
@@ -91,7 +102,7 @@ class MachineMeter(unittest.TestCase):
         self.assertIn('<p class="error" role="alert"></p>', ra, "the empty error slot stays for failed clicks")
         self.assertNotRegex(ra, r'role="alert">[^<]*queued')
         poll = fn_body(text, "poll")
-        self.assertIn('(poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); renderCooldown(m); reloadIfStale(m); })', poll)
+        self.assertIn('(poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); })', poll)
         self.assertLess(poll.index('api/machine'), poll.index('timed("api/projects"'),
                         "fetched before anything that can return early, on every poll")
         render = fn_body(text, "renderMachine")
@@ -258,7 +269,8 @@ class MachineMeter(unittest.TestCase):
                                          env={**os.environ, "TZ": "UTC"}).stdout)
 
     def test_machine_meter_usage_per_account(self):
-        """Row 2's Claude group: each account's bar, then its name, % and visible reset day and time."""
+        """Row 2's Claude tiles: each account's bar, then its name, % and visible reset day and time; owa's in its own
+        Claude owa tile (job 1994)."""
         reset = NOW + 4 * 3600 + 300  # Tue 14:05
         main = {"name": "main", "seven_day_pct": 49, "resets_at": reset, "max_pct": 90}
         owa = {"name": "owa", "seven_day_pct": 90, "resets_at": NOW + 86000, "max_pct": 90}
@@ -270,14 +282,16 @@ class MachineMeter(unittest.TestCase):
                  {"accounts": [{**main, "seven_day_pct": 104.4}], "allowance": None}]
         out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(u => aiUsageHtml(u))));")
         main_r, owa_r = "resets Tue 2:05 PM", "resets Wed 9:53 AM"
-        self.assertEqual(out, [T("Claude", x) for x in (
+        main_t, owa_t = (lambda x: T("Claude main", x)), (lambda x: T("Claude owa", x))
+        self.assertEqual(out, [
             # Parts are joined by a space, never a "·", so no separator is left dangling at a line end when the group wraps.
-            acct("ok", 49, f"main 49% {main_r}", title="resets 14:05") + " " + acct("danger", 90, f"owa 90% {owa_r}", title="resets 09:53"),
-            acct("low", 80, f"main 80% {main_r}", title="resets 14:05") + " " + acct("ok", 79, f"owa 79% {owa_r}", title="resets 09:53"),
-            acct("danger", 95, f"main 95% {main_r}", title="resets 14:05") + " " + acct("ok", 0, "owa —")
-            + ' <span class="danger">held until 14:05</span> <span class="danger">Fable paused (main), using Opus</span>',
-            acct("low", 75, f"&lt;b&gt; 75% {main_r}", cap=85, title="resets 14:05") + ' <span class="low">allowance 2</span>',
-            acct("danger", 100, f"main 104% {main_r}", title="resets 14:05"))])
+            main_t(acct("ok", 49, f"main 49% {main_r}", title="resets 14:05")) + owa_t(acct("danger", 90, f"owa 90% {owa_r}", title="resets 09:53")),
+            main_t(acct("low", 80, f"main 80% {main_r}", title="resets 14:05")) + owa_t(acct("ok", 79, f"owa 79% {owa_r}", title="resets 09:53")),
+            main_t(acct("danger", 95, f"main 95% {main_r}", title="resets 14:05")
+                   + ' <span class="danger">held until 14:05</span> <span class="danger">Fable paused (main), using Opus</span>')
+            + owa_t(acct("ok", 0, "owa —")),
+            main_t(acct("low", 75, f"&lt;b&gt; 75% {main_r}", cap=85, title="resets 14:05") + ' <span class="low">allowance 2</span>'),
+            main_t(acct("danger", 100, f"main 104% {main_r}", title="resets 14:05"))])
 
     def test_machine_meter_shop_rings(self):
         at = NOW - 40
@@ -291,16 +305,16 @@ class MachineMeter(unittest.TestCase):
                               "  renderMachine(m); return el.innerHTML; })));")
         ring = lambda lvl, pct, text, tip: f'<span class="ring {lvl}" role="img" style="--pct:{pct}" aria-label="{tip}" title="{tip}">{text}</span>'
         mac = MAC(ring("ok", 60, "40%", "RAM 40% free · swap 1%") + L("RAM") + " " + CPU_NONE + ' <span class="ok">disk 100 GB</span>')
-        shop = T("Shop shopmac", ring("ok", 59, "41%", "Shop shopmac RAM 41% free · read 40s ago") + L("RAM") + " "
-                 + ring("ok", 63, "63%", "Shop shopmac CPU load 63% of 4 cores · read 40s ago") + L("CPU") + cool())
+        shop = SHOP("shopmac", ring("ok", 59, "41%", "Shop Mac RAM 41% free · read 40s ago") + L("RAM") + " "
+                 + ring("ok", 63, "63%", "Shop Mac CPU load 63% of 4 cores · read 40s ago") + L("CPU"))
         self.assertEqual(out, [
             mac + shop,
-            mac + T("Shop shopmac", ring("none", 0, "—", "Shop shopmac unreachable · checked 40s ago") + L() + cool()),
-            mac + T("Shop shopmac", ring("danger", 86, "14%", "Shop shopmac RAM 14% free · read 40s ago") + L("RAM") + " "
-                    + ring("danger", 100, "2x", "Shop shopmac CPU load 168% of 4 cores · read 40s ago") + L("CPU") + cool()),
-            mac + T("Shop shopmac", ring("none", 0, "—", "Shop shopmac RAM — · read 40s ago") + L("RAM") + " "
-                    + ring("ok", 63, "63%", "Shop shopmac CPU load 63% of 4 cores · read 40s ago") + L("CPU") + cool()),
-            mac + shop + T("Shop mac2", ring("none", 0, "—", "Shop mac2 unreachable · checked 40s ago") + L() + cool("mac2")),
+            mac + SHOP("shopmac", ring("none", 0, "—", "Shop Mac unreachable · checked 40s ago") + L()),
+            mac + SHOP("shopmac", ring("danger", 86, "14%", "Shop Mac RAM 14% free · read 40s ago") + L("RAM") + " "
+                    + ring("danger", 100, "2x", "Shop Mac CPU load 168% of 4 cores · read 40s ago") + L("CPU")),
+            mac + SHOP("shopmac", ring("none", 0, "—", "Shop Mac RAM — · read 40s ago") + L("RAM") + " "
+                    + ring("ok", 63, "63%", "Shop Mac CPU load 63% of 4 cores · read 40s ago") + L("CPU")),
+            mac + shop + SHOP("mac2", ring("none", 0, "—", "Shop Mac mac2 unreachable · checked 40s ago") + L()),
             mac, mac])
 
     def test_machine_meter_shop_disk(self):
@@ -315,9 +329,9 @@ class MachineMeter(unittest.TestCase):
                               "  return el.innerHTML; })));")
         ring = lambda lvl, pct, text, tip: f'<span class="ring {lvl}" role="img" style="--pct:{pct}" aria-label="{tip}" title="{tip}">{text}</span>'
         mac = MAC(ring("ok", 60, "40%", "RAM 40% free · swap 1%") + L("RAM") + " " + CPU_NONE + ' <span class="ok">disk 100 GB</span>')
-        rings = (ring("ok", 59, "41%", "Shop shopmac RAM 41% free · read 40s ago") + L("RAM") + " "
-                 + ring("ok", 63, "63%", "Shop shopmac CPU load 63% of 4 cores · read 40s ago") + L("CPU"))
-        shop = lambda disk: mac + T("Shop shopmac", rings + disk + cool())
+        rings = (ring("ok", 59, "41%", "Shop Mac RAM 41% free · read 40s ago") + L("RAM") + " "
+                 + ring("ok", 63, "63%", "Shop Mac CPU load 63% of 4 cores · read 40s ago") + L("CPU"))
+        shop = lambda disk: mac + SHOP("shopmac", rings + disk)
         self.assertEqual(out, [
             shop(' <span class="ok">disk 50 GB</span>'),
             shop(' <span class="low">disk 15 GB</span>'),
@@ -344,8 +358,8 @@ class MachineMeter(unittest.TestCase):
         plain = MAC(ram + L("RAM") + " " + cpu + L("CPU") + disk)
         self.assertEqual(out, [
             MAC(ram + L("RAM", spark("0,8.2 20,5.8 40,3.4")) + " " + cpu + L("CPU", spark("0,10.6 40,1")) + disk)
-            + T("Shop shopmac", ring("ok", 50, "50%", "Shop shopmac RAM 50% free · read 40s ago") + L("RAM", spark("0,7 40,7")) + " "
-                + ring("ok", 10, "10%", "Shop shopmac CPU load 10% of 4 cores · read 40s ago") + L("CPU") + cool()),
+            + SHOP("shopmac", ring("ok", 50, "50%", "Shop Mac RAM 50% free · read 40s ago") + L("RAM", spark("0,7 40,7")) + " "
+                + ring("ok", 10, "10%", "Shop Mac CPU load 10% of 4 cores · read 40s ago") + L("CPU")),
             plain, plain, plain])
 
     def hog_meter(self, cases):
@@ -433,12 +447,12 @@ class MachineMeter(unittest.TestCase):
         out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(shop => {{\n"
                               "  renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, "
                               f"shop, hogs: {json.dumps(hogs)}}}); return el.innerHTML; }})));")
-        ring = lambda name: T(f"Shop {name}", f'<span class="ring none" role="img" style="--pct:0" aria-label="Shop {name} '
-                              f'unreachable · checked 40s ago" title="Shop {name} unreachable · checked 40s ago">—</span>'
-                              + L() + cool(name))
+        label = lambda name: "Shop Mac" if name == "shopmac" else f"Shop Mac {name}"
+        ring = lambda name: SHOP(name, f'<span class="ring none" role="img" style="--pct:0" aria-label="{label(name)} '
+                                 f'unreachable · checked 40s ago" title="{label(name)} unreachable · checked 40s ago">—</span>' + L())
         hog = '<span class="hog"><span class="hogname" title="python3">python3</span> 180% CPU</span>'
-        shown = "Shop shopmac: onewitharts: 1882-x: clone failed on shopmac: error: Your local changes &lt;b&gt; &amp; more"
-        note2 = "Shop mac2: mm: 043-a: set aside a.ts on mac2 (git stash)"
+        shown = "Shop Mac: onewitharts: 1882-x: clone failed on shopmac: error: Your local changes &lt;b&gt; &amp; more"
+        note2 = "Shop Mac mac2: mm: 043-a: set aside a.ts on mac2 (git stash)"
         self.assertEqual(out, [
             self.METER + ring("shopmac") + ring("mac2") + f'<span class="shopnote danger" data-shop="shopmac" tabindex="0" role="button" aria-expanded="false" title="{shown}">{shown}</span>'
             + f'<span class="shopnote ok" data-shop="mac2" tabindex="0" role="button" aria-expanded="false" title="{note2}">{note2}</span>' + hog,
@@ -486,15 +500,16 @@ class MachineMeter(unittest.TestCase):
         self.assertEqual(starts, [cut(), opened, opened, cut(), opened, cut(), opened, cut(), cut()])
 
     def test_machine_meter_group_titles(self):
-        """Row 1's groups each start with a plain title: This Mac, then Shop and the worker's name (escaped), even with
-        one worker; the title is uppercased by CSS in the muted colour, so the markup keeps the name as configured."""
+        """Row 1's groups each start with a plain title: This Mac, then Shop Mac and the worker's alias (escaped), even with
+        one worker, then that Mac's cool line (job 1994); the title is uppercased by CSS in the muted colour, so the markup keeps the name as configured."""
         at = NOW - 40
         bad = {"name": "<b>", "free_ram_pct": 41, "cpu_load_pct": 62.5, "cpu_cores": 4, "at": at}
         out = self.node_meter("renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, "
                               f"shop: [{json.dumps(bad)}]}}); console.log(JSON.stringify(el.innerHTML));")
-        self.assertTrue(out.startswith('<span class="grp"><span class="ttl">This Mac</span> <span class="ring ok"'), out)
-        self.assertIn('<span class="grp"><span class="ttl">Shop &lt;b&gt;</span> <span class="ring ok" role="img" style="--pct:59" '
-                      'aria-label="Shop &lt;b&gt; RAM 41% free · read 40s ago"', out)
+        self.assertTrue(out.startswith('<span class="grp"><span class="ttl">This Mac</span> ' + COOL0 + ' <span class="ring ok"'), out)
+        self.assertIn('<span class="grp"><span class="ttl">Shop Mac &lt;b&gt;</span> <span class="cool"><button class="btn" type="button" '
+                      'data-worker="&lt;b&gt;" aria-label="Cool down Shop Mac &lt;b&gt;">Cool down</button></span> '
+                      '<span class="ring ok" role="img" style="--pct:59" aria-label="Shop Mac &lt;b&gt; RAM 41% free · read 40s ago"', out)
         self.assertNotIn("<b>", out)
         self.assertEqual(out.count('<span class="lbl">RAM</span>'), 2, out)
         self.assertEqual(out.count('<span class="lbl">CPU</span>'), 2, out)
@@ -504,6 +519,23 @@ class MachineMeter(unittest.TestCase):
         self.assertIn("text-transform:uppercase", ttl.group(0))
         self.assertIn("color:var(--muted)", ttl.group(0))
 
+    def test_shop_title_reads_shop_mac(self):
+        """Job 1994: alias shopmac reads Shop Mac and any other alias Shop Mac <alias>, in the title, the ring tips, the
+        Cool down button's aria-label and the notes line; never Shop shopmac."""
+        at = NOW - 40
+        note = {"text": "mm: 1-x: clone failed", "kind": "failed", "at": at}
+        up = {"name": "shopmac", "free_ram_pct": 41, "cpu_load_pct": 62.5, "cpu_cores": 4, "at": at, "note": note}
+        down = {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "at": at, "note": note}
+        out = self.node_meter("renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, "
+                              f"shop: [{json.dumps(up)}, {json.dumps(down)}]}}); console.log(JSON.stringify(el.innerHTML));")
+        self.assertNotIn("Shop shopmac", out)
+        for want in ('<span class="ttl">Shop Mac</span> <span class="cool">', 'aria-label="Shop Mac RAM 41% free · read 40s ago"',
+                     'aria-label="Shop Mac CPU load 63% of 4 cores · read 40s ago"', 'aria-label="Cool down Shop Mac"',
+                     'title="Shop Mac: mm: 1-x: clone failed">Shop Mac: mm: 1-x: clone failed</span>',
+                     '<span class="ttl">Shop Mac mac2</span> <span class="cool">', 'aria-label="Shop Mac mac2 unreachable · checked 40s ago"',
+                     'aria-label="Cool down Shop Mac mac2"', '>Shop Mac mac2: mm: 1-x: clone failed</span>'):
+            self.assertIn(want, out, want)
+
     def test_reset_text(self):
         """Weekday, 12-hour time (minutes only off the hour) and AM/PM from the local Date getters; "" for no reset."""
         out = self.node_meter("console.log(JSON.stringify([1763830800, 1763474700, 1763424000, 1763467200, null, undefined, "
@@ -511,7 +543,7 @@ class MachineMeter(unittest.TestCase):
         self.assertEqual(out, ["Sat 5 PM", "Tue 2:05 PM", "Tue 12 AM", "Tue 12 PM", "", "", "", ""])
 
     def test_ai_usage_row(self):
-        """Row 2: a Claude group (the per-account bars) then a Codex group (5h and week bars in the same markup, ticked at
+        """Row 2: a Claude main tile (the per-account bars; job 1994) then a Codex group (5h and week bars in the same markup, ticked at
         routing.json's limit); undefined status (first routing poll pending) has no Codex group, null shows its error."""
         main = {"name": "main", "seven_day_pct": 49, "resets_at": 1763830800, "max_pct": 90}
         claude = {"accounts": [main], "allowance": None, "fable": "ok", "hold_until": None}
@@ -524,18 +556,18 @@ class MachineMeter(unittest.TestCase):
                  [{**claude, "accounts": [{**main, "name": "<b>", "resets_at": None}]}, None], [None, None], [None, {}]]
         cases_js = json.dumps(cases).replace("[null, null]", "[null, undefined]")
         out = self.node_meter(f"console.log(JSON.stringify({cases_js}.map(([c, st]) => aiUsageHtml(c, st))));")
-        cl = T("Claude", acct("ok", 49, "main 49% resets Sat 5 PM", title="resets Sat 17:00"))
+        cl = T("Claude main", acct("ok", 49, "main 49% resets Sat 5 PM", title="resets Sat 17:00"))
         err = T("Codex", '<span class="danger" title="Couldn\'t load usage.">—</span>')
         self.assertEqual(out, [
             cl + T("Codex", acct("ok", 42, "5h 42% resets Tue 2:05 PM", cap=85) + " " + acct("ok", 17, "week 17% resets Sat 5 PM")),
-            T("Claude", acct("ok", 49, "main 49% resets Sat 5 PM", title="resets Sat 17:00")
+            T("Claude main", acct("ok", 49, "main 49% resets Sat 5 PM", title="resets Sat 17:00")
               + ' <span class="danger">held until 11:00</span> <span class="low">Fable near limit (main)</span>')
             + T("Codex", acct("danger", 85, "5h 85% resets Tue 2:05 PM", cap=85) + " " + acct("low", 76, "week 76% resets Sat 5 PM", cap=86)),
             T("Codex", acct("ok", 90, "5h 90% resets Tue 2:05 PM", cap=100) + " " + acct("ok", 30, "week 30% resets Sat 5 PM", cap=100)),
             T("Codex", acct("ok", 0, "5h —", cap=85) + " " + acct("ok", 13, "week 13% resets Sat 5 PM")),
             cl + err,
-            T("Claude", '<span class="ok">usage: unknown</span>') + err,
-            T("Claude", acct("ok", 49, "&lt;b&gt; 49%")) + err,
+            T("Claude main", '<span class="ok">usage: unknown</span>') + err,
+            T("Claude main", acct("ok", 49, "&lt;b&gt; 49%")) + err,
             "",
             T("Codex", acct("ok", 0, "5h —", cap=100) + " " + acct("ok", 0, "week —", cap=100))])
 

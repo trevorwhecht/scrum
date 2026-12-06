@@ -2580,9 +2580,9 @@ class ServeTest(unittest.TestCase):
         self.assertIsNone(self.serve.resume_refusal("repo", self.root, alone))
 
     def test_api_machine(self):
-        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "free_disk_gb", "free_ram_pct", "history",
+        keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "eta_at", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
-                "restart_waiting", "sessions", "shop", "soft_cap", "soft_cooldown", "soft_sessions", "swap_pct", "ttd", "usage",
+                "restart_waiting", "sessions", "shop", "swap_pct", "ttd", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
         cores.start()
@@ -2593,21 +2593,20 @@ class ServeTest(unittest.TestCase):
         out.pop("restart_waiting")  # the fixture board's jobs; RestartBlockersTest pins the value
         out.pop("shop")  # a background read; test_shop_stats_poll_never_runs_ssh pins it
         out.pop("history")  # earlier tests' samples; test_api_machine_sends_history_for_this_mac_and_each_shop pins it
-        out.pop("soft_sessions")  # live sessions plus the registry's shop jobs; BoardTest.test_shop_jobs_by_worker pins the count
         out.pop("ttd")  # the live rate and backlog; tests/test_ttd.py pins it
         out.pop("credits")  # the credit files; CreditTest pins them
         self.assertRegex(out.pop("dashboard_stamp"), r"^\d+-\d+$")  # dashboard.html's mtime and size; the page reloads on a change
         self.assertEqual(out, {"free_ram_pct": 14.0, "swap_pct": 3.0, "free_disk_gb": 50.0, "min_free_ram_pct": 20,
                                "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "free RAM 14% (< 20%)",
-                               "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
+                               "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                                "cpu_busy_pct": 1.0, "max_cpu_busy_pct": 90,
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
-            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "soft_sessions", "ttd", "credits", "dashboard_stamp")},
+            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "ttd", "credits", "dashboard_stamp")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
-                              "usage": "unknown", "cooldown": False, "sessions": 0, "soft_cooldown": False, "soft_cap": 4,
+                              "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                               "cpu_busy_pct": 42.6, "max_cpu_busy_pct": 90,
                               "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="95.04"):
@@ -2627,14 +2626,12 @@ class ServeTest(unittest.TestCase):
         out.pop("restart_waiting")
         out.pop("shop")
         out.pop("history")
-        out.pop("soft_sessions")
         out.pop("ttd")
         out.pop("credits")
         out.pop("dashboard_stamp")
         self.assertEqual((code, out), (200, {"free_ram_pct": None, "swap_pct": None, "free_disk_gb": None,
                                              "min_free_ram_pct": 20, "max_swap_pct": 25, "min_free_disk_gb": 10,
-                                             "verdict": None, "usage": "unknown", "cooldown": False, "sessions": 0,
-                                             "soft_cooldown": False, "soft_cap": 4,
+                                             "verdict": None, "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
                                              "cpu_busy_pct": None, "max_cpu_busy_pct": 90,
                                              "cpu_load_pct": None, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []}))
         self.assertEqual(set(disk), {ROOT / "skills" / "trevskills-scrum"}, "disk is read on serve.py's own volume")
@@ -2772,11 +2769,11 @@ class ServeTest(unittest.TestCase):
             s.refresh_shop_stats()
             self.assertEqual(s.SHOP_STATS["value"], [
                 {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "free_disk_gb": 12.5,
-                 "at": 1000.0},
+                 "boot_at": None, "at": 1000.0},
                 {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "free_disk_gb": None,
-                 "at": 1000.0}])
-            self.assertEqual(calls, [('sysctl -n vm.loadavg hw.ncpu; memory_pressure -Q; df -k "$HOME"', 10, "shopmac"),
-                                     ('sysctl -n vm.loadavg hw.ncpu; memory_pressure -Q; df -k "$HOME"', 10, "mac2")])
+                 "boot_at": None, "at": 1000.0}])
+            cmd = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'  # job 1994: kern.boottime
+            self.assertEqual(calls, [(cmd, 10, "shopmac"), (cmd, 10, "mac2")])
             self.assertFalse(s.SHOP_STATS["busy"])
             calls.clear()
             clock.return_value = 1299.0
@@ -2790,7 +2787,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual([c[2] for c in calls], ["shopmac", "mac2"])
             self.assertEqual(s.SHOP_STATS["value"][1],
                              {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "free_disk_gb": None,
-                              "at": 1300.0})
+                              "boot_at": None, "at": 1300.0})
         with mock.patch.object(s.shop, "workers", return_value=workers), \
                 mock.patch.object(s.shop, "run", side_effect=KeyError("boom")):
             with self.assertRaises(KeyError):
@@ -2842,7 +2839,7 @@ class ServeTest(unittest.TestCase):
                     break
                 time.sleep(0.01)
         self.assertEqual((code, [{k: v for k, v in e.items() if k != "history"} for e in out["shop"]]),
-                         (200, [{**e, "cooldown": False} for e in cached]))
+                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": []} for e in cached]))
         self.assertEqual((run.called, refresh.call_count), (False, 1), "the refresh runs on its own thread")
 
     def history_state(self):
@@ -2876,6 +2873,7 @@ class ServeTest(unittest.TestCase):
             out = self.req("GET", "/api/machine")[1]
         self.assertEqual(out["history"], {"free_ram_pct": [34.6], "cpu_load_pct": [12.0]})
         self.assertEqual(out["shop"], [{**cached[0], "cooldown": False,  # job 1185: shopmac's own flag is off
+                                        "eta_at": None, "restart_waiting": [],  # job 1994: no ETA, no shop job running
                                         "history": {"free_ram_pct": [41.0], "cpu_load_pct": [150.0]}}])
         self.assertNotIn("history", s.SHOP_STATS["value"][0], "the cached shop read is never changed")
 
@@ -2949,6 +2947,19 @@ class ServeTest(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(self.stage_of(job_id)["play_queued"], "2026-10-25T10:00:00+00:00")
 
+    def test_cooldown_parked_manual_resume_starts(self):
+        """Job 1994: Trevor's Resume click (manual) on a card parked for cool down starts it while the flag is on."""
+        b = self.serve.board
+        job_id = b.cmd_new(self.root, "Parked for cool down")
+        self.addCleanup(self.edit_job, job_id, stage="aborted", stalled=None, play_queued=None)
+        self.edit_job(job_id, stage="build", stalled=True, reason=b.STALL + b.COOLDOWN_PARK)
+        with self.cooling(), mock.patch.object(self.serve, "spawn") as spawn:
+            self.assertTrue(b.cooling_down())
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{job_id}/resume", {"manual": True}),
+                             (202, {"id": job_id, "action": "resume"}))
+        self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
+        self.assertIs(spawn.call_args.kwargs.get("manual"), True)
+
     def test_play_queue_tick_starts_new_shape_stalled(self):
         b = self.serve.board
         job_id = b.cmd_new(self.root, "Queued new-shape stall")
@@ -2992,21 +3003,94 @@ class ServeTest(unittest.TestCase):
         flag.write_text("")
         return mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag))
 
-    def test_soft_cooldown_api(self):
-        """Job 1308: POST /api/cooldown {"soft": bool} creates or removes soft-cooldown beside the cool-down flag; a
-        non-bool is a 400 that touches nothing; held_gate gives a soft refusal its own token."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, SCRUM_COOLDOWN=os.path.join(tmp, "cooldown")):
-                flag = Path(tmp) / "soft-cooldown"
-                self.assertEqual(self.serve.set_soft_cooldown(True), (200, {"soft": True}))
-                self.assertTrue(flag.exists())
-                self.assertFalse((Path(tmp) / "cooldown").exists())
-                self.assertEqual(self.serve.set_soft_cooldown("yes"), (400, {"error": "soft must be true or false"}))
-                self.assertTrue(flag.exists())
-                self.assertEqual(self.serve.set_soft_cooldown(False), (200, {"soft": False}))
-                self.assertFalse(flag.exists())
-        why = "soft cool down: 4 of 4 sessions running (this Mac + shop)"
-        self.assertEqual(self.serve.held_gate(why), "soft_cap(4/4)")
+    def test_cooldown_post_soft_is_400(self):
+        """Job 1994: soft cool down is gone. POST /api/cooldown {"soft": true} with no "on" is the plain cool-down 400
+        and writes no flag; with a valid "on" the soft key is ignored."""
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            for body in ({"soft": True}, {"soft": False}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.raw_post("/api/cooldown", body), (400, {"error": "on must be true or false"}))
+                    self.assertEqual(sorted(p.name for p in flag.parent.iterdir()), [], "no flag of any kind")
+            self.assertEqual(self.raw_post("/api/cooldown", {"soft": True, "on": True}), (200, {"cooldown": True}))
+            self.assertEqual(sorted(p.name for p in flag.parent.iterdir()), ["cooldown"])
+            self.assertEqual(self.raw_post("/api/cooldown", {"soft": True, "on": False}), (200, {"cooldown": False}))
+            self.assertFalse(flag.exists())
+
+    def test_leftover_soft_flag_removed_at_start(self):
+        """Job 1994: serve.py startup (main calls cooldown_start) deletes a soft-cooldown file a removed Soft cool down
+        button left beside the cool-down flag, and keeps the cool-down flag itself."""
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        flag.write_text("")
+        soft = flag.with_name("soft-cooldown")
+        soft.write_text("")
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(self.serve.board, "boot_time", return_value=None, create=True):
+            self.serve.cooldown_start()
+            self.assertFalse(soft.exists())
+            self.assertTrue(flag.exists())
+            self.serve.cooldown_start()  # nothing left to remove: no error
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag / "under-a-file")), \
+                mock.patch.object(self.serve.board, "boot_time", return_value=None, create=True):
+            self.serve.cooldown_start()  # the tests' os.devnull path: an unreadable folder never stops startup
+        self.assertIn("cooldown_start()", inspect.getsource(self.serve.main))
+
+    def stale_flags(self):
+        """This Mac's flag and shopmac's and mac2's, each touched at epoch 5000, in a fresh temp dir."""
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        flags = [flag, flag.with_name("cooldown-shopmac"), flag.with_name("cooldown-mac2")]
+        for f in flags:
+            f.write_text("")
+            os.utime(f, (5000, 5000))
+        return flags
+
+    def test_cooldown_boot_end_removes_stale_flag(self):
+        """Job 1994: a flag older than its Mac's last boot ends by itself, each logged: this Mac's (board.boot_time,
+        sysctl kern.boottime) and each shop Mac's (its SHOP_STATS boot_at). A shop Mac's ended flag drops its mirror
+        state, so the next background shop_cool_sync removes the shop's own copy. Startup and each watchdog tick run it."""
+        s = self.serve
+        flags = self.stale_flags()
+        self.shop_stats_state(value=[{"name": "shopmac", "boot_at": 6000.0}, {"name": "mac2", "boot_at": 4000.0}])
+        out = io.StringIO()
+        workers = [s.shop.Worker("shopmac", 2, ("owa", "main")), s.shop.Worker("mac2", 1, ("main",))]
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flags[0])), \
+                mock.patch.dict(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True}, clear=True), \
+                mock.patch.object(s.board, "boot_time", return_value=6000.0, create=True), \
+                mock.patch.object(s.shop, "workers", return_value=workers), contextlib.redirect_stdout(out):
+            self.assertEqual(s.cooldown_boot_end(), ["this Mac", "shopmac"])
+            self.assertEqual([f.exists() for f in flags], [False, False, True], "mac2's flag is newer than its boot")
+            self.assertEqual(out.getvalue().splitlines(), [
+                "cooldown: ended this Mac's cool down: its flag is older than the last boot",
+                "cooldown: ended shopmac's cool down: its flag is older than the last boot"])
+            self.assertEqual(s.cooldown_boot_end(), [], "nothing left to end")
+            with mock.patch.object(s.shop, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                s.shop_cool_sync()  # the background shop pass: shopmac's mirrored flag goes; mac2 is in sync already
+            self.assertEqual([(c.args[0], c.kwargs["alias"]) for c in run.call_args_list],
+                             [("rm -f ~/.claude/trevskills-scrum/cooldown", "shopmac")])
+            flags[0].write_text("")
+            os.utime(flags[0], (5000, 5000))
+            s.cooldown_start()  # startup runs it too
+            self.assertFalse(flags[0].exists())
+        self.assertIn("cooldown_boot_end()", inspect.getsource(s.watchdog_tick))
+
+    def test_cooldown_boot_end_keeps_fresh_flag(self):
+        """Job 1994: a flag newer than the boot, no boot time (sysctl failed or its kern.boottime line did not parse:
+        board.boot_time None) and a shop entry with no or a null boot_at end nothing and log nothing."""
+        s = self.serve
+        flags = self.stale_flags()
+        out = io.StringIO()
+        for boot, entries in ((4000.0, [{"name": "shopmac", "boot_at": 4000.0}, {"name": "mac2", "boot_at": 5000.0}]),
+                              (None, [{"name": "shopmac", "boot_at": None}, {"name": "mac2"}])):
+            with self.subTest(boot=boot):
+                self.shop_stats_state(value=entries)
+                with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flags[0])), \
+                        mock.patch.dict(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True}, clear=True), \
+                        mock.patch.object(s.board, "boot_time", return_value=boot, create=True), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(s.cooldown_boot_end(), [])
+                    self.assertEqual(s.SHOP_COOL_SYNCED, {"shopmac": True, "mac2": True})
+                self.assertEqual([f.exists() for f in flags], [True, True, True])
+        self.assertEqual(out.getvalue(), "")
 
     def test_cooldown_allows_automatic_resume_post(self):
         """Job 421: continue.py POSTs {} to Resume; cool-down holds only new work, so a stalled or paused job resumes."""
@@ -3460,7 +3544,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Cache added"})[0], 200)
         self.assertEqual([i["text"] for i in self.req("GET", "/api/p/repo/backlog")[1]][-1], "Cache added")
 
-    def test_api_machine_cached_and_cleared_by_cooldown(self):
+    def test_api_machine_cached_and_cooldown_overlaid(self):
         self.assertEqual(self.serve.MACHINE_TTL, 0, "ServeTest.setUp turns the cache off")
         ttl = mock.patch.object(self.serve, "MACHINE_TTL", 5)
         ttl.start()
@@ -3475,11 +3559,54 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual((ram.call_count, swap.call_count), (0, 0))
                 self.assertEqual(self.raw_post("/api/cooldown", {"on": True}), (200, {"cooldown": True}))
                 m = self.req("GET", "/api/machine")[1]
-                self.assertEqual((m["cooldown"], m["free_ram_pct"]), (True, 11.0), "Cool down cleared the cache")
+                self.assertEqual((m["cooldown"], m["free_ram_pct"]), (True, 50.0),
+                                 "job 1994: the flag shows at once over the cached reading")
+                self.assertEqual((ram.call_count, swap.call_count), (0, 0), "Cool down read nothing again")
                 self.serve.MACHINE_CACHE["at"] -= 6  # older than MACHINE_TTL
                 ram.return_value = 12.0
                 self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 12.0)
             self.assertEqual(self.raw_post("/api/cooldown", {"on": False}), (200, {"cooldown": False}))
+
+    def test_set_cooldown_answers_while_machine_read_is_slow(self):
+        """Job 1994 bug 1a: a slow machine_status() holds MACHINE_LOCK; set_cooldown still answers within 1 s, writes
+        the flag, and the next cached_machine_status shows the new cooldown even from a reading older than the click."""
+        s = self.serve
+        flag = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "cooldown"
+        ttl = mock.patch.object(s, "MACHINE_TTL", 60)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        s.MACHINE_CACHE.update(at=time.monotonic() - 1, value={
+            "cooldown": False, "free_ram_pct": 50.0, "shop": [{"name": "shopmac", "cooldown": False}]})
+        held, release = threading.Event(), threading.Event()
+
+        def slow_read():
+            with s.MACHINE_LOCK:
+                held.set()
+                release.wait(30)
+
+        reader = threading.Thread(target=slow_read, daemon=True)
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(s.shop, "workers", return_value=[s.shop.Worker("shopmac", 2, ("main",))]):
+            reader.start()
+            self.assertTrue(held.wait(30))
+            try:
+                for worker in (None, "shopmac"):
+                    got = []
+                    click = threading.Thread(target=lambda: got.append(s.set_cooldown(True, worker)), daemon=True)
+                    click.start()
+                    click.join(1)
+                    self.assertEqual(len(got), 1, f"set_cooldown(True, {worker!r}) answered within 1 s")
+            finally:
+                release.set()
+                reader.join(30)
+            self.assertTrue(flag.exists())
+            self.assertTrue(flag.with_name("cooldown-shopmac").exists())
+            m = s.cached_machine_status()
+        self.assertIs(m["cooldown"], True)
+        self.assertEqual([(e["name"], e["cooldown"]) for e in m["shop"]], [("shopmac", True)])
+        self.assertEqual(m["free_ram_pct"], 50.0, "the cached reading is reused, not read again")
 
     def test_board_json_refusal_only_for_resumable_jobs(self):
         b = self.serve.board
@@ -8555,7 +8682,7 @@ class AutoResumeTest(unittest.TestCase):
             ("room", plain, {"room": 0}, [], "resume_room\n"),
             ("e2e", f"stalled: {s.E2E_WAIT}", {}, [checking], "e2e_queue\n"),
             ("check", f"stalled: {s.CHECK_WAIT}", {"check_free": False}, [], "check_queue\n"),
-            ("cool", f"stalled: {b.COOLDOWN_PARK}", {"cooling": True}, [], None),  # job 1346: resumed while cooling
+            ("cool", f"stalled: {b.COOLDOWN_PARK}", {"cooling": True}, [], "cool_down\n"),  # job 1994: held while cooling
             ("resumed", plain, {}, [], None))
         for name, reason, p, extra, want in cases:
             with self.subTest(name):
@@ -9144,31 +9271,35 @@ class AutoResumeTest(unittest.TestCase):
 
     PARKED = "stalled: parked for cool down; resumes when cool down ends"
 
-    def test_cooldown_parked_resumes_while_cooling(self):
-        """Job 1346: a park left over from job 622 resumes while cooling down, writing no cool_down stall hold."""
+    def test_cooldown_parked_held_while_cooling(self):
+        """Job 1994 (reverses job 1346): a job parked at its next column for cool down starts no session while the flag
+        is on, spends no try, is not busy (claims run and name their own cool-down hold) and notes cool_down."""
         s = self.serve
         flag = self.root / "cooldown"
         flag.write_text("")
         (self.root / "jobs" / "far").mkdir(parents=True, exist_ok=True)
         self.jobs = [{"id": "far", "stage": "build", "stalled": True, "reason": self.PARKED}]
-        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), mock.patch.object(s, "resume_refusal", return_value=None), \
                 mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "running", return_value=False):
             self.assertTrue(s.board.cooling_down())
-            self.assertIs(s.auto_resume("p", self.root, self.jobs), True)
-        resume.assert_called_once()
-        self.assertEqual(resume.call_args.args[2]["id"], "far")
-        self.assertEqual(s.AUTO_RESUME["p/far"][0], 1)
-        self.assertFalse((self.root / "jobs" / "far" / "stall-holds.txt").exists())
+            self.assertIs(s.auto_resume("p", self.root, self.jobs), False)
+            self.assertIs(s.auto_resume("p", self.root, self.jobs), False)
+        self.assertEqual(resume.call_args_list, [])
+        self.assertNotIn("p/far", s.AUTO_RESUME)
+        self.assertEqual((self.root / "jobs" / "far" / "stall-holds.txt").read_text(), "cool_down\n")
 
     def test_cooldown_parked_resumes_after(self):
+        """Held while the flag is on, then resumed on the first pass after it is gone, whatever its parent and its spent
+        per-stage resume."""
         s = self.serve
         flag = self.root / "cooldown"
         flag.write_text("")
         self.jobs = [{"id": "far", "stage": "build", "stalled": True, "reason": self.PARKED, "parent": "ra"},
                      {"id": "ra", "stage": "running", "lane": "runall"}]
         s.STALL_RESUMED.add("p/far/build")  # its one non-limit resume in build is already spent
-        flag.unlink()
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            self.assertEqual(self.sweep(), [], "held while cooling")
+            flag.unlink()
             self.assertEqual(self.sweep(), ["far"])
         self.assertEqual(s.AUTO_RESUME["p/far"][0], 1)
 
@@ -15242,9 +15373,109 @@ class RestartBlockersTest(unittest.TestCase):
         self.serve.E2E_FULL["running"] = "proj"
         self.assertEqual(self.blockers(quiet), ["proj/E2E full run"])
 
+    def test_parked_job_not_a_restart_blocker(self):
+        """Job 1994: a job parked at its next column for cool down never keeps a restart unsafe, and respawn_exited
+        never respawns its ended session."""
+        s, b = self.serve, self.serve.board
+        parked = {"id": "010-parked", "stage": "check", "stalled": True, "reason": b.STALL + b.COOLDOWN_PARK}
+        self.assertEqual(self.blockers([parked, {"id": "011-run", "stage": "review"}]), ["proj/011"])
+        proc = mock.Mock(); proc.poll.return_value = 0
+        with s.RUNS_LOCK:
+            s.RUNS["proj/010-parked"] = {"action": "start", "started": time.time() - 30, "proc": proc, "log": "runs/x.log"}
+        self.addCleanup(s.RUNS.pop, "proj/010-parked", None)
+        with mock.patch.object(s, "resume_job") as resume, mock.patch.object(b, "session_alive_fn", return_value=lambda j: False):
+            self.assertEqual(s.respawn_exited("proj", self.root), [])
+        self.assertEqual(resume.call_args_list, [])
+        self.assertTrue(s.RUNS["proj/010-parked"]["handled"])
+
     def test_machine_status_lists_them(self):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "618-a", "stage": "check"}]}))
         self.assertEqual(self.serve.machine_status()["restart_waiting"], ["proj/618"])
+
+    def test_machine_status_eta_fields(self):
+        """Job 1994: machine_status carries "eta_at" for this Mac and each shop entry from COOLDOWN_ETA (the watchdog's
+        cooldown_eta_tick cache) and each shop entry's "restart_waiting": its worker's stage-cloud shop jobs not parked
+        for cool down (no worker field: shop.ALIAS). The request computes no ETA, and cached_machine_status overlays the
+        live cache on a reading taken before it changed."""
+        s, b = self.serve, self.serve.board
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "620-run", "stage": "build"}, {"id": "621-shop", "stage": "cloud", "shop": "4242"},
+            {"id": "622-mac2", "stage": "cloud", "shop": "5151", "worker": "mac2"},
+            {"id": "623-parked", "stage": "cloud", "shop": "6161", "worker": "mac2", "reason": b.COOLDOWN_PARK},
+            {"id": "624-api", "stage": "cloud", "runner": "api"}]}))
+        stats = [{"name": n, "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "at": 1000.0}
+                 for n in ("shopmac", "mac2")]
+        with mock.patch.object(s, "shop_stats", return_value=stats), \
+                mock.patch.dict(s.COOLDOWN_ETA, {None: 12345.0, "mac2": 23456.0}, clear=True), \
+                mock.patch.object(b, "stage_medians", side_effect=AssertionError("stage medians read in the request")), \
+                mock.patch.object(b, "cooldown_eta", side_effect=AssertionError("an ETA computed in the request")):
+            out = s.machine_status()
+        self.assertEqual((out["eta_at"], out["restart_waiting"]), (12345.0, ["proj/620"]))
+        self.assertEqual([(e["name"], e["eta_at"], e["restart_waiting"]) for e in out["shop"]],
+                         [("shopmac", None, ["proj/621"]), ("mac2", 23456.0, ["proj/622"])])
+        with mock.patch.dict(s.MACHINE_CACHE, {"at": time.monotonic(), "value": out}, clear=True), \
+                mock.patch.dict(s.COOLDOWN_ETA, {None: 99.0, "shopmac": 77.0}, clear=True):
+            got = s.cached_machine_status()
+        self.assertEqual((got["eta_at"], [e["eta_at"] for e in got["shop"]]), (99.0, [77.0, None]))
+
+    def test_cooldown_eta_tick_fills_cache(self):
+        """Job 1994: cooldown_eta_tick computes an ETA only for a Mac whose flag exists: this Mac's from its restart-
+        blocking jobs, each cooled worker's from its unparked stage-cloud shop jobs walked from jobs/<id>/shop-at.txt,
+        each with the project's board.stage_medians (read once per ETA_MEDIANS_EVERY). A step with no median, a shop
+        job with no shop-at.txt or a full E2E run in flight makes that Mac's ETA None; a Mac with nothing running has
+        None; a Mac whose flag is gone has no entry. set_cooldown(True) starts one tick, so the ETA shows at once."""
+        s, b = self.serve, self.serve.board
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        flag = Path(self.tmp.name) / "flags" / "cooldown"
+        flag.parent.mkdir()
+        flag.touch()
+        flag.with_name("cooldown-shopmac").touch()
+        jobs = [{"id": "630-build", "stage": "build", "lane": "standard", "updatedAt": iso(9700)},
+                {"id": "631-check", "stage": "check", "lane": "fast", "updatedAt": iso(9950)},
+                {"id": "632-parked", "stage": "build", "lane": "odd", "stalled": True, "reason": b.STALL + b.COOLDOWN_PARK,
+                 "updatedAt": iso(9999)},
+                {"id": "633-shop", "stage": "cloud", "lane": "standard", "shop": "4242"},
+                {"id": "634-mac2", "stage": "cloud", "lane": "standard", "shop": "5151", "worker": "mac2"},
+                {"id": "635-shop-parked", "stage": "cloud", "lane": "odd", "shop": "6161", "reason": b.COOLDOWN_PARK}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job_id, at in (("633-shop", "9800"), ("634-mac2", "9800"), ("635-shop-parked", "9000")):
+            (self.root / "jobs" / job_id).mkdir(parents=True)
+            (self.root / "jobs" / job_id / "shop-at.txt").write_text(at + "\n")
+        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
+               ("standard", "review"): 100, ("fast", "check"): 100}
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
+                mock.patch.object(s.shop, "workers", return_value=[mock.Mock(alias="shopmac"), mock.Mock(alias="mac2")]), \
+                mock.patch.object(b, "stage_medians", return_value=med) as medians, \
+                mock.patch.dict(s.COOLDOWN_ETA, clear=True), mock.patch.dict(s.ETA_MEDIANS, clear=True):
+            s.COOLDOWN_ETA["mac2"] = 1.0  # an entry left from before mac2's flag went
+            s.cooldown_eta_tick(10000.0)
+            # this Mac: 630 ends 9700 + 600, 631 at 9950 + 100; shopmac: 633 walks 9800 + 200 (not past now) + 600
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: 10300.0, "shopmac": 10600.0})
+            jobs.append({"id": "636-plan", "stage": "plan", "lane": "standard", "updatedAt": iso(9990)})
+            (self.root / "jobs" / "633-shop" / "shop-at.txt").unlink()
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: None, "shopmac": None}, "a step with no median, no shop-at.txt")
+            self.assertEqual([c.args for c in medians.call_args_list], [(self.root,)], "medians read once per window")
+            jobs[:] = [j for j in jobs if j["stage"] != "plan"]
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            s.E2E_FULL["running"] = "proj"
+            s.cooldown_eta_tick(10000.0)
+            self.assertIsNone(s.COOLDOWN_ETA[None], "a full E2E run has no median")
+            s.E2E_FULL["running"] = None
+            (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+            flag.with_name("cooldown-shopmac").unlink()
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {None: None}, "nothing running; shopmac's flag is gone")
+            (self.root / "board.json").write_text(json.dumps({"jobs": jobs[:1]}))
+            flag.unlink()
+            s.cooldown_eta_tick(10000.0)
+            self.assertEqual(dict(s.COOLDOWN_ETA), {})
+            self.assertEqual(s.set_cooldown(True), (200, {"cooldown": True}))
+            deadline = time.monotonic() + 30
+            while s.COOLDOWN_ETA.get(None) is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreater(s.COOLDOWN_ETA.get(None) or 0, time.time(), "the click's own tick: 630 is past, now + 60")
 
 
 class E2eFullTest(unittest.TestCase):
@@ -19011,7 +19242,7 @@ if __name__ == "__main__":
 
 class SpawnCooldownTest(unittest.TestCase):
     """Job 842 refused an automatic start of a serve or runall job while cooling down; since job 1346 cool down never
-    parks a started job, so every start launches."""
+    refuses a started job's own launch, so every direct start launches (job 1994: a queued start nobody clicked waits)."""
 
     def setUp(self):
         import serve
@@ -19077,7 +19308,9 @@ class SpawnCooldownTest(unittest.TestCase):
             self.assertEqual((job["stage"], job.get("stalled")), ("spec", None), by)
             self.assertNotIn("cool down: refused start", err)
 
-    def test_queued_start_launches_in_cool_down(self):
+    def test_queued_start_held_in_cool_down(self):
+        """Job 1994: a queued start Trevor did not queue is new work, so launch_queued holds it while cooling down; it
+        stays queued (it launched here before, job 1346)."""
         job_id = self.job("runall")
         with self.board.locked_board(self.root) as board:
             job = self.board.find(board, job_id)
@@ -19086,13 +19319,11 @@ class SpawnCooldownTest(unittest.TestCase):
         with mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-start.log")) as bspawn, \
                 mock.patch("sys.stderr", new=err):
             self.serve.play_queue_tick("repo", self.root, self.board.read_board(self.root)["jobs"])
-        bspawn.assert_called_once()
-        self.assertEqual(bspawn.call_args.args[1:3], (job_id, "start"))
+        self.assertEqual(bspawn.call_args_list, [], "no session started")
         job = self.get(job_id)
         self.assertFalse(job.get("stalled"))
-        self.assertNotIn("play_queued", job)
-        self.assertNotIn("queued_launch", job)
-        self.assertNotIn("cool down: refused start", err.getvalue())
+        self.assertIn("play_queued", job)
+        self.assertEqual(job["queued_launch"]["action"], "start")
 
     def test_wake_and_hand_start_in_cool_down(self):
         for by in ("wake", "hand"):
