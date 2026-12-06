@@ -1637,12 +1637,14 @@ def note_terminal_open(root, job_id):
         pass  # timing.md only: an open never fails on its note
 
 
-def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False):
+def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text; other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
-    auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true."""
+    auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
+    cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
+    (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
@@ -1650,6 +1652,9 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if not option_command(opt.get("command")):
         return 409, {"error": f"unknown option command: {opt.get('command')}"}
     job_id = job["id"]
+    if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
+            and board.cooling_down():
+        return 409, {"error": board.COOLDOWN_CHAT}
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     if option_command(opt.get("command"))[0] == "resume" and (refusal := resume_refusal(project, root, job, manual=True)):
@@ -12539,7 +12544,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == "view":
             return view_job(root, job)
         if action == "answer":
-            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True)
+            return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
+                              cooldown_bypass=body.get("cooldown_bypass") is True)
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):

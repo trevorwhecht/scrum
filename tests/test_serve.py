@@ -3338,6 +3338,34 @@ class ServeTest(unittest.TestCase):
                                      (202, {"id": job_id, "action": "resume"}))
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
 
+    def test_cooldown_holds_answer_without_bypass(self):
+        """Job 2041: while cooling down, an /answer pick that starts work (resume, rework, approve, lilguy, datafix, shell)
+        is refused 409 with the cool-down text and records no pick; abort still runs; the bypass flag lets the pick through."""
+        text = {"error": self.serve.board.COOLDOWN_CHAT}
+        for command in ("resume 77", 'rework 77 "x"', "approve 77", "lilguy 77", "datafix 77", "shell: ls"):
+            with self.subTest(command), self.cooling():
+                job_id = self.asked(command)
+                code, out, m = self.answer(job_id, {"key": "a", "manual": True})
+                self.assertEqual((code, out), (409, text))
+                self.assert_nothing_ran(m)
+                self.assertEqual(self.answer(job_id, {"key": "a", "cooldown_bypass": "true"})[:2], (409, text))
+        with self.cooling():
+            job_id = self.asked("resume 77")
+            code, out, m = self.answer(job_id, {"key": "a", "cooldown_bypass": True},
+                                       {"key": "a", "label": "Carry on", "command": "resume 77"})
+            self.assertEqual((code, out), (202, {"id": job_id, "action": "answer", "command": "resume"}))
+            self.assertEqual(m["resume"].call_count, 1)
+
+    def test_cooldown_answer_abort_not_held(self):
+        with self.cooling():
+            job_id = self.asked("abort 77")
+            with mock.patch.object(self.serve.board, "cmd_answer", create=True,
+                                   return_value={"key": "a", "label": "Drop", "command": "abort 77"}), \
+                    mock.patch.object(self.serve, "stop"), \
+                    mock.patch.object(self.serve.board, "cmd_abort", return_value=[job_id]):
+                code, _ = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+        self.assertEqual(code, 200)
+
     def test_cooldown_manual_play_allowed(self):
         b = self.serve.board
         self.settle_board()
@@ -3364,7 +3392,7 @@ class ServeTest(unittest.TestCase):
             # resumed (its session is mocked, so it still reads paused) runs alone and holds nothing (job 951)
             self.assertEqual(self.stage_of(wait)["stage"], "spec")
             asked = self.asked("resume 1")
-            code, out, m = self.answer(asked, {"key": "a"}, {"key": "a", "label": "Go", "command": "resume 1"})
+            code, out, m = self.answer(asked, {"key": "a", "cooldown_bypass": True}, {"key": "a", "label": "Go", "command": "resume 1"})
             self.assertEqual((code, out), (202, {"id": asked, "action": "answer", "command": "resume"}))
             m["resume"].assert_called_once()
             with mock.patch.object(self.serve, "spawn") as spawn:
