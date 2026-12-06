@@ -19869,6 +19869,40 @@ class RestartMacTest(unittest.TestCase):
         self.assertIn("System Events", run.call_args.args[0])
 
 
+class WatchdogSlowLogTest(unittest.TestCase):
+    """Job 2047: a slow step or tick is written to processes.log so processes.md names the stretch."""
+
+    def test_slow_step_logs_process(self):
+        ticks = iter([0.0, 31.4])
+        with mock.patch.object(serve.board, "log_process") as lp, mock.patch("sys.stderr", new=io.StringIO()):
+            serve.timed_step("cloud_tick", lambda: None, clock=lambda: next(ticks))
+        lp.assert_called_once_with("Watchdog", "slow step", step="cloud_tick", secs=31)
+
+    def test_fast_step_logs_no_process(self):
+        ticks = iter([0.0, 30.0])
+        with mock.patch.object(serve.board, "log_process") as lp:
+            serve.timed_step("cloud_tick", lambda: None, clock=lambda: next(ticks))
+        lp.assert_not_called()
+
+    def _loop(self, seconds):
+        ticks = iter([10.0, 10.0 + seconds])
+
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(serve, "watchdog_tick"), mock.patch.object(serve.board, "log_process") as lp, \
+                mock.patch.object(serve, "reload_if_changed", side_effect=Stop):
+            with self.assertRaises(Stop):
+                serve.watchdog_loop(clock=lambda: next(ticks))
+        return lp
+
+    def test_slow_tick_logs_process(self):
+        self._loop(301).assert_called_once_with("Watchdog", "slow tick", secs=301)
+
+    def test_five_minute_tick_logs_nothing(self):
+        self._loop(300).assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 
