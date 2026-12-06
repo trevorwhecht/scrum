@@ -51,7 +51,7 @@ def run(scenario):
     text = DASHBOARD.read_text()
     esc = text[text.index("const esc = "):text.index("\n", text.index("const esc = "))] + "\n"
     # Through the shared dialog click handler, which holds the ✕ / backdrop exit.
-    src = text[text.index("const AI_GROUPS"):text.index("\npoll();")]
+    src = text[text.index("const AI_GROUPS"):text.index("\npollMachine();")]
     script = HARNESS + EXTRA + esc + src + "\n(async () => {\n" + CATEGORY + scenario \
         + "\n})().catch(e => { console.log(JSON.stringify({error: String(e.stack)})); });"
     out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
