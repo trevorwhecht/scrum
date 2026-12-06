@@ -12225,6 +12225,72 @@ class RelatedTestsTest(unittest.TestCase):
         self.assertIn("board.py related-tests <id>", board.__doc__)
 
 
+class LilguyTestsTest(unittest.TestCase):
+    """board.py lilguy-tests: the test files a lilguy Check runs, mechanically (job 2073)."""
+
+    FILES = {"app/store.py": "x = 1\n", "app/dashboard.html": "<p>\n", "README.md": "doc\n",
+             "tests/test_a.py": "import store\n", "tests/test_b.py": "reads dashboard.html\n",
+             "tests/test_dashboard_parses.py": "parses\n", "tests/test_none.py": "nothing\n",
+             "src/store.test.ts": "store.py\n", "tests/helpers.py": "store.py\n"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.repo, self.wt = base / "repo", base / "wt"
+        self.root = self.repo / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(base / "no-projects.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        for f, text in self.FILES.items():
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text(text)
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "base")
+        self.job = board.cmd_new(self.root, "Lilguy tests")
+        self.git(self.repo, "worktree", "add", "-q", "-b", f"scrum/{self.job}", str(self.wt))
+        board.cmd_set(self.root, self.job, [f"worktree={self.wt}", "base=main"])
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, *edits):
+        for f in edits:
+            (self.wt / f).write_text("changed\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+
+    def listed(self):
+        r = run_board("--dir", str(self.root), "lilguy-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_lists_every_test_file_naming_a_changed_file_colocated_ones_included(self):
+        self.commit("app/store.py")
+        self.assertEqual(self.listed(), "src/store.test.ts\ntests/helpers.py\n")
+
+    def test_dashboard_change_always_adds_the_parse_test(self):
+        self.commit("app/dashboard.html")
+        self.assertEqual(self.listed(), "tests/test_b.py\ntests/test_dashboard_parses.py\n")
+
+    def test_changed_test_file_is_listed(self):
+        self.commit("tests/test_none.py")
+        self.assertEqual(self.listed(), "tests/test_none.py\n")
+
+    def test_md_only_diff_prints_nothing(self):
+        self.commit("README.md")
+        self.assertEqual(self.listed(), "")
+
+    def test_base_starting_with_a_dash_is_refused(self):
+        with self.assertRaises(SystemExit):
+            board.lilguy_tests(self.wt, "-x")
+
+    def test_usage_names_the_command(self):
+        self.assertIn("board.py lilguy-tests <id>", board.__doc__)
+
+
 class MoveRatioTest(unittest.TestCase):
     """board.py move-ratio: the share of a job's added lines that git marks as moved (SKILL.md Review MOVE_ONLY)."""
 
