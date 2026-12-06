@@ -5889,7 +5889,9 @@ def feature_text(text: str, points: int | None = None) -> str:
     written on its own header line after the first line, where header_value reads it. The last valid clause of each key wins.
     A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
-    board has no backlog item for lilguy-fit to read it from)."""
+    board has no backlog item for lilguy-fit to read it from). A leading `Kind: <edit-*|ops-*|knowledge>` (then a space,
+    `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and ops_kind match whole lines
+    (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2:  # inside a backtick span
@@ -5898,8 +5900,12 @@ def feature_text(text: str, points: int | None = None) -> str:
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         if re.match(r"\w+", rest)[0].lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
             hdr[key] = rest
-    first, _, more = text.rstrip("\n").partition("\n")
-    return first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else "")
+    kind = LEADING_KIND_RE.match(text)
+    first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
+    lead = f"Kind: {kind[1]}\n" if kind else ""
+    if lead and not first:  # nothing after the kind on its line (`Kind: edit-photo.`): the kind line is the first line
+        lead, first = "", lead.rstrip("\n")
+    return lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else "")
 
 
 def job_complex(root: Path, job_id: str) -> bool:
@@ -5990,8 +5996,11 @@ def shop_room_path() -> Path:
 
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
 RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
-EDIT_KIND_RE = re.compile(r"^Kind: (edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery)\s*$", re.M)
-OPS_KIND_RE = re.compile(r"^Kind: (ops-data|ops-content)\s*$", re.M)
+EDIT_KINDS = "edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery"
+OPS_KINDS = "ops-data|ops-content"
+EDIT_KIND_RE = re.compile(rf"^Kind: ({EDIT_KINDS})\s*$", re.M)
+OPS_KIND_RE = re.compile(rf"^Kind: ({OPS_KINDS})\s*$", re.M)
+LEADING_KIND_RE = re.compile(rf"Kind: ({EDIT_KINDS}|{OPS_KINDS}|knowledge)[.: \t][ \t]*")  # feature_text's split (job 2010)
 
 
 def no_git(root) -> bool:
