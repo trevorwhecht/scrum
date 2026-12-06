@@ -2551,7 +2551,8 @@ E2E_FULL_PRISMA = ["npx", "prisma", "generate"]  # run in the e2e worktree after
 def e2e_full_worktree(repo, root, head) -> Path:
     """The detached worktree <repo>/.claude/worktrees/e2e-full at head, where e2e_full_run runs, so a dev server in the
     main checkout never holds its Next dev lock. Created once with `git worktree add --detach`, later moved with
-    `git checkout --detach` run inside it. Every top-level <repo>/.env* regular file git does not track
+    `git checkout --detach` run inside it; when git refuses that checkout (a build rewrote a tracked file) the
+    worktree is removed (`worktree remove --force`, else shutil.rmtree) and created again as new. Every top-level <repo>/.env* regular file git does not track
     (`git ls-files --error-unmatch`, as lanes/newjob.md links them) is copied in on every call. PROJECT's
     Install command runs in it when it was just created or a lockfile differs between its old HEAD and head
     (`git diff --name-only`); an empty or `none` Install runs nothing. Then, when E2E_FULL_SCHEMA exists in it,
@@ -2566,8 +2567,15 @@ def e2e_full_worktree(repo, root, head) -> Path:
     old = None
     if (wt / ".git").exists():
         old = board._git(wt, "rev-parse", "HEAD").decode().strip()
-        board._git(wt, "checkout", "--detach", head, "--")
-    else:
+        try:
+            board._git(wt, "checkout", "--detach", head, "--")
+        except ValueError:  # git refused (a build rewrote a tracked file): drop it and create it again, old stays None
+            old = None
+            try:
+                board._git(repo, "worktree", "remove", "--force", str(wt))
+            except ValueError:
+                shutil.rmtree(wt, ignore_errors=True)
+    if old is None:
         wt.parent.mkdir(parents=True, exist_ok=True)
         board._git(repo, "worktree", "prune")
         board._git(repo, "worktree", "add", "--detach", "--force", str(wt), head)
