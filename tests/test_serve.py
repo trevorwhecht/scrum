@@ -17820,7 +17820,9 @@ class PulseTest(unittest.TestCase):
                                   SCRUM_FREE_RAM="40", SCRUM_SWAP_PCT="3", SCRUM_CPU_LOAD_PCT="350",
                                   SCRUM_FREE_DISK_GB="500", SCRUM_CPU_BUSY_PCT="10",  # real disk and CPU busy gate under load
                                   SCRUM_COOLDOWN=str(self.base / "cooldown")),
-                  mock.patch.object(serve.board, "read_usage", lambda: usage)):
+                  mock.patch.object(serve.board, "read_usage", lambda: usage),
+                  # a spawn thread another test left running appends to the global PULSE_STARTS under full-suite load
+                  mock.patch.object(serve, "PULSE_STARTS", [])):
             p.start()
             self.addCleanup(p.stop)
 
