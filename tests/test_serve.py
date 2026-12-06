@@ -2947,7 +2947,8 @@ class ServeTest(unittest.TestCase):
                     break
                 time.sleep(0.01)
         self.assertEqual((code, [{k: v for k, v in e.items() if k != "history"} for e in out["shop"]]),
-                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": []} for e in cached]))
+                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": [],
+                                         "restart_when_safe": {"on": False, "restart_at": None, "blocked": None, "by_hand": False}} for e in cached]))
         self.assertEqual((run.called, refresh.call_count), (False, 1), "the refresh runs on its own thread")
 
     def history_state(self):
