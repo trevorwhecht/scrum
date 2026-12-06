@@ -8106,6 +8106,7 @@ def cooldown_eta_kick():
 
 RESTART_WHEN_SAFE: dict = {}  # job 2018: None (this Mac) or a shop alias -> {"on", "restart_at", "blocked", "by_hand", "check"}; only "on" survives a serve.py restart (restart_state_save / restart_state_load)
 RESTART_WHEN_SAFE_LOCK = threading.Lock()
+RESTART_STATE_SAVE_LOCK = threading.Lock()  # one around restart_state_save's snapshot and file write, so the later snapshot is always the later write
 RESTART_COMMITTED: set = set()  # keys (None: this Mac) restart_when_safe_tick called restart_mac for in the current watchdog tick; e2e_full_tick starts nothing on None
 RESTART_COUNTDOWN_S = 60  # seconds from the first safe tick to the restart call
 RESTART_STILL_UP_S = 300  # a call that succeeded but left the boot time unmoved this long after is reported
@@ -8161,18 +8162,19 @@ def restart_state_path() -> Path:
 def restart_state_save() -> None:
     """Write which Macs have Restart when safe armed (`on`) to restart_state_path(), so a serve.py restart keeps the option
     (the countdown, outcome and blocked reason are not kept). Never raises; under unittest the real path is never written."""
-    with RESTART_WHEN_SAFE_LOCK:
-        armed = [k for k, st in RESTART_WHEN_SAFE.items() if st.get("on")]
-    path = restart_state_path()
-    if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
-        return
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}))
-        os.replace(tmp, path)
-    except OSError as e:
-        print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
+    with RESTART_STATE_SAVE_LOCK:
+        with RESTART_WHEN_SAFE_LOCK:
+            armed = [k for k, st in RESTART_WHEN_SAFE.items() if st.get("on")]
+        path = restart_state_path()
+        if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
+            return
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps({"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}))
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
 
 
 def restart_state_load() -> None:

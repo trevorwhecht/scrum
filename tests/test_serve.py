@@ -19674,6 +19674,37 @@ class RestartWhenSafeTest(unittest.TestCase):
             self.assertEqual(s.restart_when_safe_tick(1060.0), [None, "shopmac"])
             self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": []})
 
+    def test_two_interleaved_saves_leave_the_later_snapshot(self):
+        """Job 2034 round 1: a save paused after its snapshot never overwrites a later save's file with its older snapshot."""
+        s = self.s
+        path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        paused, release, b_done = threading.Event(), threading.Event(), threading.Event()
+        real, calls = os.replace, []
+
+        def replace(src, dst):
+            calls.append(1)
+            if len(calls) == 1:  # thread A, snapshot taken: pause before the file is replaced
+                paused.set()
+                release.wait(30)
+            real(src, dst)
+            if len(calls) > 1:
+                b_done.set()
+
+        with mock.patch.object(s, "restart_state_path", return_value=path), mock.patch.object(s.os, "replace", replace):
+            s._restart_state(None).update(on=True)
+            a = threading.Thread(target=s.restart_state_save)
+            a.start()
+            self.assertTrue(paused.wait(30))
+            s._restart_state(None).update(on=False)  # the cancel lands after A's snapshot
+            b = threading.Thread(target=s.restart_state_save)
+            b.start()
+            b_done.wait(1)  # without the save lock B finishes here; with it B waits for A
+            release.set()
+            a.join(30)
+            b.join(30)
+        self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": []})
+
     def test_state_load_rearms_only_what_was_saved_and_still_exists(self):
         s = self.s
         path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
