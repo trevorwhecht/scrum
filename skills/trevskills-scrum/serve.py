@@ -5385,18 +5385,8 @@ def stop_dev_servers(idle: dict[str, Path], listening: list[tuple[int, int, str]
 
 
 def processes() -> list[tuple[int, int, str]]:
-    """(pid, ppid, command line) of every process, from one `ps -axo pid=,ppid=,command=`. ps missing, failing or
-    timing out (5 s) gives [], so nothing is killed."""
-    try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    procs = []
-    for line in out.stdout.splitlines() if out.returncode == 0 else []:
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            procs.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ""))
-    return procs
+    """(pid, ppid, command line) of every process, from process_scan(); ps missing, failing or timing out gives []."""
+    return [(p, pp, cmd) for p, pp, _, cmd in process_scan()]
 
 
 def cpu_minutes(text: str) -> float:
@@ -5418,7 +5408,7 @@ def cpu_minutes(text: str) -> float:
 
 def process_scan() -> list[tuple[int, int, float, str]]:
     """(pid, ppid, CPU minutes (cpu_minutes), command line) of every process, from one
-    `ps -axo pid=,ppid=,time=,command=`, processes()'s sibling for the waste detectors. ps missing, failing, exiting
+    `ps -axo pid=,ppid=,time=,command=`. ps missing, failing, exiting
     non-zero or timing out (5 s) gives [], so nothing is stopped."""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,time=,command="], capture_output=True, text=True, timeout=5)
