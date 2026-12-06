@@ -87,6 +87,19 @@ class MemoryHoldersTest(unittest.TestCase):
                          [{"name": "scrum sessions", "gb": 11.0}, {"name": "other", "gb": 5.0, "top": "node 3.0 GB",
                                                                               "pids": [40], "cmds": ["node other.js"]}])
 
+    def test_a_command_naming_a_scrum_worktree_and_its_children_count_as_scrum_sessions(self):
+        out = ("PID    MEM    COMMAND\n"
+               "70     3G     node\n"
+               "71     6G     next-server (v1\n"
+               "72     2G     node\n")
+        procs = [(70, 1, 1.0, "node /Users/x/repo/.claude/worktrees/scrum-347-fix/node_modules/.bin/tsc --noEmit"),
+                 (71, 73, 1.0, "next-server (v15)"),
+                 (73, 1, 1.0, "node /Users/x/repo/.claude/worktrees/scrum-347-fix/node_modules/.bin/next dev"),
+                 (72, 1, 1.0, "node /Users/x/repo/.claude/worktrees/feature-x/node_modules/.bin/tsc")]
+        self.assertEqual(self.holders(out, procs)[0],
+                         [{"name": "scrum sessions", "gb": 9.0}, {"name": "other", "gb": 2.0, "top": "node 2.0 GB",
+                                                                    "pids": [72], "cmds": [procs[3][3]]}])
+
     def test_children_of_a_codex_session_count_and_ppid_cycles_end(self):
         out = "PID    MEM    COMMAND\n61     2G     node\n62     1G     node\n"
         procs = [(60, 1, 1.0, "node /opt/homebrew/bin/codex exec --json"), (61, 60, 1.0, "node t.js"),
