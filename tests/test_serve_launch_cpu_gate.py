@@ -253,6 +253,17 @@ class LaunchCpuGate(ServeBase):
                 with mock.patch.object(b, "ram_room", side_effect=lambda floor=0, light=False: light_room if light else std_room):
                     self.assertEqual(tuple(self.serve.cpu_first()), ("repo", want))
 
+    def test_cpu_first_skips_leader_held_by_other_gates(self):
+        """A leader whose fresh gates include runs_alone, overlap:, depends_on: or hard_stop cannot start on CPU room alone."""
+        old = self.cpu_held_job("Blind old", "standard", "2020-01-01T00:00:00+00:00")
+        new = self.cpu_held_job("Blind new", "standard", "2021-01-01T00:00:00+00:00")
+        path = self.root / "jobs" / old / "queue-gates.txt"
+        for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop"):
+            path.write_text(f"cpu_load(600%) {extra}\n")
+            self.assertEqual(tuple(self.cpu_first_here()), ("repo", new), extra)
+        path.write_text("cpu_load(600%) shop_full:shopmac\n")
+        self.assertEqual(tuple(self.cpu_first_here()), ("repo", old))
+
     def test_cpu_first_none_when_all_ram_blocked(self):
         _, _, projects = self.ram_blocked_setup()
         with projects, mock.patch.object(self.serve.board, "ram_room", return_value=0):
