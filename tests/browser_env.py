@@ -12,7 +12,9 @@ from pathlib import Path
 MODULE_CAP_S = 300
 SCRIPT_CAP_S = 120
 FALLBACK_ROOTS = ("/Users/trevorhecht/Developer/repos/onewitharts/node_modules", "/opt/node22/lib/node_modules")
-PROBE = ('const {chromium} = require("playwright"); chromium.launch().then(b => b.close())'
+# Bundled Chromium, else system Chrome: the fallback the backlog attach and urgency scripts take.
+PROBE = ('const {chromium} = require("playwright"); chromium.launch().catch(e => chromium.launch({channel: "chrome"})'
+         '.catch(() => { throw e; })).then(b => b.close())'
          '.then(() => process.exit(0), e => { console.log(String(e.message).split("\\n")[0]); process.exit(1); });')
 SPENT = {}  # test module -> seconds its browser scripts took in this process
 ROOTS = {}  # (node, NODE_PATH, PATH) -> playwright_root's answer, probed once per process
@@ -25,7 +27,9 @@ def probe(node, root):
                            env=dict(os.environ, NODE_PATH=root))
     except subprocess.TimeoutExpired:
         return "chromium launch timed out"
-    return None if p.returncode == 0 else (p.stdout.strip() or p.stderr.strip().splitlines()[-1:] or ["failed"])[0]
+    if p.returncode == 0:
+        return None
+    return (p.stdout.strip().splitlines() or p.stderr.strip().splitlines()[-1:] or ["failed"])[0]
 
 
 def playwright_root(node, env, fallbacks=FALLBACK_ROOTS):

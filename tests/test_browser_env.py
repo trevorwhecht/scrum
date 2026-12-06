@@ -1,4 +1,4 @@
-import os, subprocess, tempfile, unittest
+import os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -44,6 +44,22 @@ class PlaywrightRootTest(unittest.TestCase):
         self.assertIsNone(root)
         self.assertIn(cli_only + ": no playwright module", why)
         self.assertIn(no_chromium + ": Executable doesn't exist", why)
+
+    def fake_playwright(self, name, launch):
+        """A node_modules root whose `playwright` module's chromium.launch(opts) runs the JS body `launch`."""
+        root = self.root(name)
+        (Path(root) / "playwright" / "index.js").write_text(
+            "exports.chromium = {launch: async opts => { %s return {close: async () => {}}; }};\n" % launch)
+        return root
+
+    def test_probe_falls_back_to_system_chrome(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not on PATH")
+        chrome_only = self.fake_playwright("chrome", 'if (!(opts && opts.channel === "chrome")) throw new Error("Executable doesn\'t exist");')
+        neither = self.fake_playwright("none", 'throw new Error("Executable doesn\'t exist");')
+        self.assertIsNone(browser_env.probe(node, chrome_only))
+        self.assertEqual(browser_env.probe(node, neither), "Executable doesn't exist")
 
     def test_npm_global_root_is_tried(self):
         bin_dir = self.base / "bin"
