@@ -5888,11 +5888,16 @@ def in_quote(text: str, pos: int) -> bool:
     """True when pos lies inside a single or double quoted span of text. A `"` toggles; a `'` opens only before a word
     character after a non-word one and closes only after a non-space character before a non-word one, so an apostrophe
     (`don't`, `users' `) is no quote."""
-    dq = sq = False
+    dq = sq = bt = False
     for i in range(min(pos, len(text))):
         c, prev, nxt = text[i], text[i - 1] if i else " ", text[i + 1] if i + 1 < len(text) else " "
-        if c == '"':
-            dq = not dq
+        if c == "`":
+            bt = not bt
+        elif bt:
+            continue  # a quote character inside a backtick span is code, not a quote
+        elif c == '"':
+            if dq or not prev.isdigit():  # a `"` right after a digit is an inch mark, never an opening quote
+                dq = not dq
         elif c == "'" and not dq:
             if not sq and not prev.isalnum() and nxt.isalnum():
                 sq = True

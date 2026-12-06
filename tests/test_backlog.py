@@ -212,6 +212,13 @@ class BacklogTest(unittest.TestCase):
                            ("Fix 'x' now. Lane: debug.", "Lane: debug"), ("Say \"hi\". Runs on: main.", "Runs on: main")):
             self.assertEqual(board.feature_text(item).splitlines()[1], line, item)
 
+    def test_quote_char_in_backticks_or_inch_mark_does_not_swallow_clause(self):
+        """Job 2056 round 1: a lone quote inside a backtick span, or an inch mark after a digit, opens no quote."""
+        for item, line in (("Fix parsing of `\"`. Lane: fast.", "Lane: fast"), ("Fix parsing of `'x`. Lane: fast.", "Lane: fast"),
+                           ("Fix 12\" shirt. Lane: fast.", "Lane: fast"), ("Print shirts' art. Lane: fast.", "Lane: fast"),
+                           ("Add rock 'n' roll. Lane: fast.", "Lane: fast")):
+            self.assertEqual(board.feature_text(item).splitlines()[1], line, item)
+
     def test_lane_dash_qualifier_cut_before_trailing_source_note(self):
         """Job 2056: `Lane: fast — x (from 1-a)` has no closing period; the trailing `(from ..)` is no qualifier."""
         out = board.feature_text("Fix it. Lane: fast — x (from 1-a)")
