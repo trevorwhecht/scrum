@@ -16707,6 +16707,19 @@ class FableTest(unittest.TestCase):
         self.usage_file.unlink()
         self.assertEqual(self.cli("008-bigboy", "planner").stdout, "none\n", "no usage.json: Opus")
 
+    def test_fable_ok_spec_writer_none_when_fully_specified(self):
+        """A spec-model score under 0.5 in jev.log sends the spec writer to the Jev pick; the planner keeps Fable."""
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        log = self.root / "jobs" / "001-std" / "jev.log"
+        row = lambda score: f"2026-12-05T14:16:53\tspec-model\tq\t{json.dumps({'type': 'score', 'score': score})}\tsonnet\t0.1\n"
+        for score, want in ((0.09, "none"), (0.49, "none"), (0.5, "fable"), (2.0, "fable")):
+            log.write_text("junk line\n" + row(score))
+            self.assertEqual(self.cli("001-std", "spec-writer").stdout.strip(), want, score)
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), "fable", score)
+        log.write_text("2026-12-05T14:16:53\tspec-model\tq\tnot json\tsonnet\t0.1\n")
+        self.assertEqual(self.cli("001-std", "spec-writer").stdout.strip(), "fable", "unreadable score")
+
     def test_fable_ok_counts_stale_usage(self):
         """A usage.json hours old still counts: the cli gate passes written_at through as fresh (a missing one stays unknown)."""
         self.setup_jobs()

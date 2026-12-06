@@ -11529,9 +11529,30 @@ def big_ticket(root: Path, job_id: str) -> bool:
     return any(i.get("job") == job_id and (i.get("points") or 0) >= BIG_POINTS for i in items)
 
 
+SPEC_FULLY_SPECIFIED_BELOW = 0.5  # jev-gate.py spec-model score under this = "fully specified" (also its sonnet cut)
+
+
+def _spec_model_score(root: Path, job_id: str) -> float:
+    """The score of the last spec-model line in jobs/<id>/jev.log, else 1.0 (no log or no readable score: not fully specified)."""
+    try:
+        lines = (Path(root) / "jobs" / job_id / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 1.0
+    for line in reversed(lines):
+        f = line.split("\t")
+        if len(f) > 3 and f[1] == "spec-model":
+            try:
+                score = json.loads(f[3]).get("score")
+            except (ValueError, AttributeError):
+                return 1.0
+            return float(score) if is_num(score) else 1.0
+    return 1.0
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner or spec-writer spawn. Only a job_complex job on the board is
-    eligible, and its spec-writer only when the board lane is missing, empty or standard. An eligible call gets Fable
+    eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
+    not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
     if role not in ("planner", "spec-writer"):
@@ -11543,6 +11564,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         return "none"
     if not job_complex(root, job_id) or role == "spec-writer" and lane not in (None, "", "standard"):
         return "none"
+    if role == "spec-writer" and _spec_model_score(root, job_id) < SPEC_FULLY_SPECIFIED_BELOW:
+        return "none"  # the feature text already names the files and the fix: the Jev sonnet/opus pick writes the spec
     now = time.time()
     usage = read_usage()
     if isinstance(usage, dict) and is_num(usage.get("written_at")):
