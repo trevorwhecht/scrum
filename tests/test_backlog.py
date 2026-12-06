@@ -219,6 +219,11 @@ class BacklogTest(unittest.TestCase):
                            ("Add rock 'n' roll. Lane: fast.", "Lane: fast")):
             self.assertEqual(board.feature_text(item).splitlines()[1], line, item)
 
+    def test_double_quote_inside_single_quoted_span_swallows_no_clause(self):
+        """Job 2061: a double quote inside a single-quoted span is text, so the real Lane and Runs on clauses after it pin."""
+        out = board.feature_text("Fix 'the \" character' parsing. Lane: fast. Runs on: main.")
+        self.assertEqual(out.splitlines()[1:], ["Lane: fast", "Runs on: main"])
+
     def test_lane_dash_qualifier_cut_before_trailing_source_note(self):
         """Job 2056: `Lane: fast — x (from 1-a)` has no closing period; the trailing `(from ..)` is no qualifier."""
         out = board.feature_text("Fix it. Lane: fast — x (from 1-a)")
