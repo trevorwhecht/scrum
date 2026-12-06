@@ -5468,6 +5468,7 @@ def stop_tree(pid: int, procs: list[tuple[int, int, float, str]]) -> tuple[list[
     return signalled, round(sum(cpu.get(p, 0.0) for p in signalled), 1)
 
 
+STOP_ORPHAN_TOKEN_RE = re.compile(r"\.claude/worktrees/scrum-([\w.-]+)|scrum/jobs/([\w.-]+)|/tmp/scrum-([\w.-]+)")
 SNAPSHOT_WRAP_RE = re.compile(r"^\S*zsh -c source \S*/shell-snapshots/\S+\.sh(?: 2>/dev/null)?(?: \|\| true)? && (?:eval )?")
 
 
@@ -5486,40 +5487,52 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     kill; 0.0 when ps no longer lists it). Returns the pids."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=LEFTOVER_GRACE_MIN)
     owners = [(n, r, False) for n, r in idle.items()] + [(n, r, True) for n, r in (busy or {}).items() if n not in idle]
-    strict, scratch, live = {}, {}, []  # key -> (project, job); strict ends at a non-id character, scratch may take -<name>
+    # Job 2083: tables keyed by job id, never one regex alternation of every finished job's paths (18,858 alternatives
+    # took 11 s per search and starved the request threads of the GIL). strict/scratch/live hold (worktree, jobs, tmp).
+    strict, scratch, live = ({}, {}, {}), ({}, {}, {}), ({}, {}, {})
     late = set()  # ids of finished jobs unchanged since cutoff: only these reap a process whose ppid is not 1
     for name, repo, graced in owners:
+        bases = [str(repo), os.path.realpath(repo)]  # once per repo, never a stat per job
         for job in jobs_by_project.get(name) or []:
             if not isinstance(job, dict) or not job.get("id"):
                 continue
             i = str(job["id"])
-            wts = [f"{base}/.claude/worktrees/scrum-{i}" for base in (str(repo), os.path.realpath(repo))]
             if job.get("stage") not in ("done", "aborted"):
-                live += wts + [f"scrum/jobs/{i}", f"/tmp/scrum-{i}"]
+                live[0].setdefault(i, {}).update({b: True for b in bases})
+                live[1][i] = live[2][i] = True
             elif not graced or board.stalled_since(job, cutoff):
                 if board.stalled_since(job, cutoff):
                     late.add((name, i))
-                strict.update({k: (name, job) for k in wts + [f"scrum/jobs/{i}"]})
-                scratch[f"/tmp/scrum-{i}"] = (name, job)
-    if not strict:
+                strict[0].setdefault(i, {}).update({b: (name, job) for b in bases})
+                strict[1][i] = scratch[2][i] = (name, job)
+    if not strict[1]:
         return []
-    def regex(keys, tail):
-        if not keys:
-            return None
-        return re.compile("(?:/private)?(" + "|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)) + ")" + tail)
-    rx_strict, rx_scratch = regex(strict, r"(?![\w.-])"), regex(scratch, r"(?![\w.])")
-    rx_live = regex([k for k in live if k.startswith("/tmp/")], r"(?![\w.])")
-    rx_live_strict = regex([k for k in live if not k.startswith("/tmp/")], r"(?![\w.-])")
+
+    def find(text, wts, jobs, tmps):
+        """First of the worktree, scrum/jobs and /tmp tokens in text that names a job in the tables, else None."""
+        tmp_hit = None
+        for m in STOP_ORPHAN_TOKEN_RE.finditer(text or ""):
+            if m[1] is not None:  # <repo>/.claude/worktrees/scrum-<id>: the whole run is the id, <repo>/ right before
+                for base, val in (wts.get(m[1]) or {}).items():
+                    if text.endswith(base + "/", 0, m.start()):
+                        return val
+            elif m[2] is not None:  # scrum/jobs/<id>: the whole run is the id
+                if m[2] in jobs:
+                    return jobs[m[2]]
+            elif tmp_hit is None:  # /tmp/scrum-<id>[-<name>]: the whole run or a prefix ending right before a `-`
+                run = m[3]
+                for k in [len(run)] + [x for x in range(len(run) - 1, 0, -1) if run[x] == "-"]:
+                    if run[:k] in tmps:
+                        tmp_hit = tmps[run[:k]]
+                        break
+        return tmp_hit
 
     def match(text):
-        for rx, table in ((rx_strict, strict), (rx_scratch, scratch)):
-            m = rx.search(text or "") if rx else None
-            if m:
-                return table[m[1]]
-        return None
+        # strict tables (worktree, jobs) win over scratch (/tmp) as before
+        return find(text, strict[0], strict[1], {}) or find(text, {}, {}, scratch[2])
 
     def lived(text):
-        return any(rx and rx.search(text or "") for rx in (rx_live, rx_live_strict))
+        return bool(find(text, live[0], live[1], {}) or find(text, {}, {}, live[2]))
     orphans = [(pid, cmd) for pid, ppid, cmd in procs if ppid == 1 and pid != os.getpid()]
     hits = {pid: match(cmd) for pid, cmd in orphans}
     cwds = proc_cwds([pid for pid, _ in orphans]) if orphans else {}
