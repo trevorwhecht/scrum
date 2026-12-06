@@ -9,8 +9,12 @@
 -- it skips Ghostty's focused terminal while Ghostty is frontmost, takes the pane, sends Ctrl+C twice, waits for claude to
 -- exit, then types the command (no `&& exit`, so the pane returns to a shell and then to a fresh claude chat: "reused <id>").
 -- With no free pane a new window opens and focus goes back to the terminal that was focused before.
+-- The pane loop has a 10 s budget from script start (run_terminal times out at 15 s): no new pane and no further waiting once
+-- it is spent, and the loop stops after the first pane that fails, so the new-window code below is always reached.
 -- Each word is shell-quoted, as in serve.py's NEW_WINDOW_SCRIPT, so nothing in them runs as shell.
 on run argv
+  set startedAt to current date
+  set budget to 10
   set wanted to item 4 of argv
   set cmd to "cd -- " & quoted form of item 1 of argv
   set sep to " && "
@@ -22,7 +26,10 @@ on run argv
   set serveCmd to "PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH python3 " & quoted form of ((do shell script "dirname " & quoted form of (POSIX path of (path to me))) & "/serve.py")
   set prevId to ""
   if not doRaise then
-    tell application "System Events" to set frontName to name of first application process whose frontmost is true
+    set frontName to ""
+    try
+      tell application "System Events" to set frontName to name of first application process whose frontmost is true
+    end try
     if frontName is "Ghostty" then
       try
         tell application "Ghostty"
@@ -45,7 +52,9 @@ on run argv
       try
         set ttys to paragraphs of (do shell script serveCmd & " --free-panes")
       end try
+      set stopLoop to false
       repeat with tty in ttys
+        if (current date) - startedAt > budget then exit repeat
         set ttyName to tty as text
         if ttyName is not "" then
           set winTitle to "scrum-free-" & ttyName & "-" & (random number from 1000 to 9999)
@@ -58,10 +67,12 @@ on run argv
             end repeat
             if pane is not missing value then
               set paneCwd to do shell script serveCmd & " --take-free-pane " & quoted form of ttyName
+              set stopLoop to true
               send key "c" modifiers "control" to pane
               send key "c" modifiers "control" to pane
               set gone to false
               repeat 20 times
+                if (current date) - startedAt > budget then exit repeat
                 delay 0.5
                 if (do shell script "ps -t " & quoted form of ttyName & " -o command= | grep -c claude; true") is "0" then
                   set gone to true
@@ -77,6 +88,7 @@ on run argv
             end if
           end try
         end if
+        if stopLoop then exit repeat
       end repeat
     end if
     set cfg to new surface configuration

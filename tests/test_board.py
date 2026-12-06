@@ -5906,8 +5906,28 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(text, "- 200-bug ← 100-origin · 2 lines in a.py, b.ts · passed by: code\n")
 
     def test_digest_start_escapes_ui_scope_ui_file_keeps_ui(self):
-        text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n"), "b.scss": ("a\nb\n", "a\nB\n")}, ["code", "ui"])
+        text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n"), "b.scss": ("a\nb\n", "a\nB\n")}, ["code", "ui"],
+                                "Button overlaps the footer\n")
         self.assertEqual(text, "- 200-bug ← 100-origin · 2 lines in a.py, b.scss · passed by: code, ui\n")
+
+    def test_digest_start_escapes_ui_scope_logic_title(self):
+        """Bug 2755: a .tsx logic bug (white ink default) does not charge ui."""
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"], "White ink default is wrong\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_no_feature(self):
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_title_only(self):
+        """Bug 2755: a visual word below the title leaves ui out."""
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"],
+                                "Wrong total\nThe row is cut off on mobile\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_visual_title(self):
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"], "Total not showing on mobile\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code, ui\n")
 
     def test_digest_start_escapes_ux_scope(self):
         text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n")}, ["code", "ux"])
@@ -12881,6 +12901,63 @@ class LilguyPromptTest(unittest.TestCase):
         self.assertIn("never read SKILL.md", prompts[0])
         self.assertIn(f"ID={job_id}; ", prompts[0])
         self.assertEqual(prompts[1:], ["custom prompt", None])
+
+
+class SpawnCooldownTest(unittest.TestCase):
+    """Job 2021: `B spawn <id> start|resume|rework` from a chat launches nothing while this Mac cools down; a running job
+    session's own hand-off (its claude pid is a board job's recorded pid) and --cooldown-bypass still launch, and
+    approve and run-all are never held."""
+    REFUSAL = "Cool down is on: nothing started. Resume work first, or click it on the dashboard."
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.flag = Path(self.tmp.name) / "cooldown"
+        self.flag.write_text("")
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"),
+                                           "SCRUM_COOLDOWN": str(self.flag)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.parent = board.cmd_new(self.root, "Cool parent session")
+        self.job_id = board.cmd_new(self.root, "Cool chat start")
+        with board.locked_board(self.root) as data:
+            board.find(data, self.parent)["pid"] = 4242
+
+    def spawn_cli(self, *args, caller=9999):
+        with mock.patch.object(board, "spawn", return_value=(mock.Mock(pid=1), "runs/x.log")) as sp, \
+                mock.patch.object(board, "caller_claude_pid", return_value=caller), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                board.main(["--dir", str(self.root), "spawn", *args])
+            except SystemExit as e:
+                return sp, e
+        return sp, None
+
+    def test_spawn_cli_cooldown_refuses_chat(self):
+        for action in ("start", "resume", "rework"):
+            for caller in (9999, None):
+                with self.subTest(action=action, caller=caller):
+                    sp, err = self.spawn_cli(self.job_id, action, "p", caller=caller)
+                    self.assertEqual(str(err), self.REFUSAL)
+                    sp.assert_not_called()
+        for job_id, action in ((self.job_id, "approve"), ("run-all", "run-all")):
+            with self.subTest(action=action):
+                sp, err = self.spawn_cli(job_id, action, "p")
+                self.assertIsNone(err)
+                self.assertEqual([c.args[1:3] for c in sp.call_args_list], [(job_id, action)])
+
+    def test_spawn_cli_cooldown_bypass_and_job_caller(self):
+        for action in ("start", "resume", "rework"):
+            for args, caller in (((self.job_id, action, "p", "--cooldown-bypass"), 9999), ((self.job_id, action, "p"), 4242)):
+                with self.subTest(action=action, caller=caller):
+                    sp, err = self.spawn_cli(*args, caller=caller)
+                    self.assertIsNone(err)
+                    self.assertEqual([c.args[1:3] for c in sp.call_args_list], [(self.job_id, action)])
+        self.flag.unlink()  # no cool down: a chat's start launches as before
+        sp, err = self.spawn_cli(self.job_id, "start", "p")
+        self.assertIsNone(err)
+        self.assertEqual(len(sp.call_args_list), 1)
 
 
 class LilguyFitTest(unittest.TestCase):

@@ -1529,8 +1529,10 @@ $("actions").addEventListener("submit", async e => {
   btn.disabled = true;
   if (act === "approve") { merging[key] = true; btn.textContent = "Merging…"; }
   try {
+    // cooldown_bypass: Trevor's click starts work while cool down holds a chat's curl (job 2021)
     const body = act === "approve" ? {migrated: !!form.migrated?.checked} : act === "abort" ? {requeue: form.requeue.checked}
-      : act === "reopen" ? {note: form.note.value} : act === "resume" ? {manual: true} : act === "pause" || act === "setup-done" ? {} : {feedback: form.feedback.value};
+      : act === "reopen" ? {note: form.note.value, cooldown_bypass: true} : act === "resume" ? {manual: true, cooldown_bypass: true}
+      : act === "pause" || act === "setup-done" ? {} : {feedback: form.feedback.value, cooldown_bypass: true};
     const out = await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/${act}`, body);
     delete actionError[key];
     if (act === "discuss") { btn.disabled = false; btn.textContent = "Opened in Terminal"; return; }
@@ -1740,7 +1742,7 @@ $("blAdd").addEventListener("submit", e => {
   if (add.getAttribute("aria-busy") === "true") return;  // a second Enter while the add is pending adds nothing
   add.disabled = true; add.setAttribute("aria-busy", "true");
   backlogCall(async url => {
-    await post(url, {op: "add", text: form.text.value, urgency, ...(points && {points: +points})});
+    await post(url, {op: "add", text: form.text.value, urgency, ...(points && {points: +points}), ...(urgency === "now" && {cooldown_bypass: true})});
     form.reset(); paintPts(form.points);
     if (urgency === "now") $("backlog").close();
   }).finally(() => { add.removeAttribute("aria-busy"); add.disabled = uploads > 0; });
@@ -1788,7 +1790,7 @@ $("blList").addEventListener("click", e => {
     return;
   }
   b.disabled = true;
-  backlogCall(url => act === "run" ? post(`${url}/run`, {index}).then(() => $("backlog").close())
+  backlogCall(url => act === "run" ? post(`${url}/run`, {index, cooldown_bypass: true}).then(() => $("backlog").close())
     : post(url, act === "delete" ? {op: "delete", index} : act === "setup-done" ? {op: "setup-done", index}
       : {op: "move", index, to: openIndexes().at(act === "up" ? 0 : -1)}));
 });

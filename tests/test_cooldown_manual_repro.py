@@ -124,7 +124,7 @@ class CooldownManualReproTest(unittest.TestCase):
         self.assertEqual(self.get(ready)["stage"], "waiting", "an automatic Resume claims nothing")
 
         with mock.patch.object(self.serve, "spawn") as spawn:
-            code, out = route({"manual": True})  # the dashboard's Play/Resume click
+            code, out = route({"manual": True, "cooldown_bypass": True})  # the dashboard's Play/Resume click (job 2021: with the bypass)
         self.assertEqual(code, 202, out)
         self.assertEqual(self.get(ready)["stage"], "spec")
         self.assertEqual(self.get(setup)["stage"], "waiting")
