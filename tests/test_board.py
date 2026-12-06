@@ -17574,6 +17574,14 @@ class ObsoleteFeaturesToTest(unittest.TestCase):
             board.cmd_abort(self.root, self.job("Add a thing", "# T\nDo it\n"), False, why)
         self.assertEqual(self.backlog(), "")
 
+    def test_features_to_own_folder_files_nothing_and_never_hangs(self):
+        (self.root / "project.md").write_text("- Features to: owa\n")
+        job_id = self.job("Add a thing", "# T\nDo it\n")
+        board.cmd_abort(self.root, job_id, False, "obsolete: features to owa: x")
+        self.assertFalse((self.root / "backlog.md").exists())
+        with board.locked_board(self.root) as b:
+            self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
     def test_missing_feature_never_blocks_the_abort(self):
         job_id = self.job("Add a thing", "# T\nDo it\n")
         (self.root / "jobs" / job_id / "feature.md").unlink()
