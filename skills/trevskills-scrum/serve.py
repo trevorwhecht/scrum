@@ -3663,7 +3663,7 @@ def offload_tick(project, repo, root, jobs, now=None):
             return pinned == "lilguy"
         request = board._request_text(item["text"])
         files, lines = board.lilguy_estimate(request, root.parent)
-        return (item["points"] in (1, 2) and not board.LILGUY_HARD_STOP_RE.search(request)
+        return ((item["points"] in (1, 2) or files) and not board.LILGUY_HARD_STOP_RE.search(request)  # a named file fits unpointed too (job 1986)
                 and lines <= board.LILGUY_MAX_LINES and files <= board.LILGUY_MAX_FILES)
 
     dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
