@@ -143,10 +143,10 @@ class StopBox(unittest.TestCase):
         self.assertEqual(opened[0], 0)  # the rework option does not post at once
         self.assertIn('<textarea name="note" maxlength="2000"', opened[1])
         self.assertIn('data-send="b">Send back</button>', opened[1])
-        self.assertEqual(sent, [[ANSWER, {"key": "b", "note": "keep <the> column"}]])
-        self.assertEqual(empty, [[ANSWER, {"key": "b", "note": ""}]])
+        self.assertEqual(sent, [[ANSWER, {"key": "b", "note": "keep <the> column", "manual": True}]])
+        self.assertEqual(empty, [[ANSWER, {"key": "b", "note": "", "manual": True}]])
         plain, = js(setup + ' await handlers.click({target: {closest: () => ({dataset: {answer: "a"}})}}); out(posted);')
-        self.assertEqual(plain, [[ANSWER, {"key": "a"}]])
+        self.assertEqual(plain, [[ANSWER, {"key": "a", "manual": True}]])
 
     def test_pending_answer_labels_clicked_button(self):
         job = {**ASKED, "options": OPTIONS}
@@ -180,7 +180,7 @@ class StopBox(unittest.TestCase):
                          ' await answer("p/020-q", "c"); out(posted);')
         self.assertEqual(armed[0], 0)
         self.assertIn('<button class="btn tall danger" type="button" data-answer="c">Confirm: Drop it</button>', armed[1])
-        self.assertEqual(done, [[ANSWER, {"key": "c"}]])
+        self.assertEqual(done, [[ANSWER, {"key": "c", "manual": True}]])
 
     def test_abort_only_in_more(self):
         more = re.compile(r'<details class="more" data-key="p/020-q"><summary>More</summary><form data-act="abort">.*?Abort job</button></form></details>', re.S)
