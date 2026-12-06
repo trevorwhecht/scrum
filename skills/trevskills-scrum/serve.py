@@ -1742,10 +1742,11 @@ def terminal_env():
     non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`."""
     name = board.pick_account(time.time())[0]
     acc = next((a for a in board.accounts() if a.name == name), None)
-    first = board.accounts()[0]
-    # The first account (main) reads ~/.claude.json, which CLAUDE_CONFIG_DIR=~/.claude would swap for ~/.claude/.claude.json
-    # (a fresh install), so it gets `-u` instead: a launching process that carries the variable can't land on another account.
-    config = (f"CLAUDE_CONFIG_DIR={acc.dir}",) if acc and acc != first else ()
+    # board.account_env holds the rule: the first account (main) reads ~/.claude.json, which CLAUDE_CONFIG_DIR=~/.claude would
+    # swap for ~/.claude/.claude.json (a fresh install), so it gets `-u` instead: a launching process that carries the
+    # variable can't land on another account.
+    cfg = board.account_env(acc or board.accounts()[0], {}).get("CLAUDE_CONFIG_DIR")
+    config = (f"CLAUDE_CONFIG_DIR={cfg}",) if cfg else ()
     return ("env", *(() if config else ("-u", "CLAUDE_CONFIG_DIR")), "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV, *config)
 
 
