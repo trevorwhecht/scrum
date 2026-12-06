@@ -19352,6 +19352,206 @@ class ViewRouteTest(unittest.TestCase):
         self.assertNotIn("view", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
 
 
+class RestartWhenSafeTest(unittest.TestCase):
+    """serve.py restart_when_safe_tick / set_restart_when_safe (job 2018): restart_mac, the notification, cool down and
+    the blockers are all mocked, so no test restarts or notifies anything."""
+
+    def setUp(self):
+        import serve
+        self.s = serve
+        self.state = mock.patch.dict(serve.RESTART_WHEN_SAFE, clear=True)
+        self.state.start()
+        self.addCleanup(self.state.stop)
+        self.cool = {None: True, "shopmac": True}
+        self.blockers = {None: [], "shopmac": []}
+        self.boot = {None: 1000.0}
+        self.restart = mock.Mock(return_value=(True, ""))
+        self.notify = mock.Mock()
+        self.shop_stats = {"value": [{"name": "shopmac", "boot_at": 2000.0}]}
+        for p in (mock.patch.object(serve.board, "cooling_down", lambda w=None: self.cool[w]),
+                  mock.patch.object(serve, "restart_blockers", lambda only=None, worker=None: self.blockers[worker]),
+                  mock.patch.object(serve, "restart_mac", self.restart),
+                  mock.patch.object(serve, "restart_notify", self.notify),
+                  mock.patch.object(serve.board, "boot_time", lambda: self.boot[None]),
+                  mock.patch.dict(serve.SHOP_STATS, self.shop_stats),
+                  mock.patch.object(serve.shop, "workers", return_value=[mock.Mock(alias="shopmac")])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def view(self, key=None):
+        return self.s.restart_when_safe_view(key)
+
+    def test_counts_down_then_restarts_once(self):
+        s = self.s
+        self.assertEqual(s.set_restart_when_safe(True), (200, {"on": True}))
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view(), {"on": True, "restart_at": 1060.0, "blocked": None, "by_hand": False})
+        self.notify.assert_called_once()
+        self.restart.assert_not_called()
+        s.restart_when_safe_tick(1059.0)
+        self.restart.assert_not_called()
+        s.restart_when_safe_tick(1060.0)
+        self.restart.assert_called_once_with(None)
+        self.assertFalse(self.view()["on"])
+        s.restart_when_safe_tick(1100.0)
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_called_once()
+        self.notify.assert_called_once()
+
+    def test_no_restart_unless_option_cooling_and_safe(self):
+        s = self.s
+        s.restart_when_safe_tick(1000.0)  # option off
+        s.set_restart_when_safe(True)
+        self.cool[None] = False
+        s.restart_when_safe_tick(1000.0)
+        self.cool[None] = True
+        self.blockers[None] = ["p/1"]
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(5000.0)
+        self.restart.assert_not_called()
+        self.notify.assert_not_called()
+        self.assertIsNone(self.view()["restart_at"])
+        self.assertTrue(self.view()["on"])
+
+    def test_blocker_during_countdown_cancels_countdown(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view()["restart_at"], 1060.0)
+        self.blockers[None] = ["p/2"]
+        s.restart_when_safe_tick(1030.0)
+        self.assertEqual(self.view(), {"on": True, "restart_at": None, "blocked": None, "by_hand": False})
+        s.restart_when_safe_tick(1100.0)
+        self.restart.assert_not_called()
+        self.blockers[None] = []
+        s.restart_when_safe_tick(1200.0)
+        self.assertEqual(self.view()["restart_at"], 1260.0)
+
+    def test_cancel_stops_restart(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(s.set_restart_when_safe(False), (200, {"on": False}))
+        self.assertIsNone(self.view()["restart_at"])
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_not_called()
+
+    def test_bad_post_is_400(self):
+        s = self.s
+        for on in ("true", 1, None):
+            self.assertEqual(s.set_restart_when_safe(on)[0], 400)
+        self.assertEqual(s.set_restart_when_safe(True, "nope")[0], 400)
+        self.assertEqual(s.set_restart_when_safe(True, "-oProxy=x")[0], 400)
+        self.assertEqual(self.s.RESTART_WHEN_SAFE, {})
+
+    def test_shop_mac_uses_its_own_state_and_ssh(self):
+        s = self.s
+        s.set_restart_when_safe(True, "shopmac")
+        self.assertFalse(self.view()["on"])
+        self.blockers[None] = ["p/9"]  # this Mac's blocker never holds the shop Mac
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view("shopmac")["restart_at"], 1060.0)
+        self.blockers["shopmac"] = ["p/3"]
+        s.restart_when_safe_tick(1010.0)
+        self.assertIsNone(self.view("shopmac")["restart_at"])
+        self.blockers["shopmac"] = []
+        s.restart_when_safe_tick(1020.0)
+        s.restart_when_safe_tick(1080.0)
+        self.restart.assert_called_once_with("shopmac")
+
+    def test_failed_restart_shows_reason(self):
+        s = self.s
+        self.restart.return_value = (False, "System Events got an error")
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": "System Events got an error", "by_hand": False})
+        self.assertTrue(self.cool[None])
+        s.restart_when_safe_tick(2000.0)
+        self.restart.assert_called_once()
+        self.restart.return_value = (False, "")
+        s.set_restart_when_safe(True)
+        self.assertIsNone(self.view()["blocked"])
+        s.restart_when_safe_tick(3000.0)
+        s.restart_when_safe_tick(3060.0)
+        self.assertEqual(self.view()["blocked"], "Restart command failed")
+
+    def test_still_up_after_5_min_is_blocked(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1359.0)
+        self.assertIsNone(self.view()["blocked"])
+        s.restart_when_safe_tick(1360.0)
+        self.assertEqual(self.view()["blocked"], "Restart command ran but the Mac was still up 5 min after restart")
+        self.assertIn("still up 5 min after restart", self.view()["blocked"])
+        s.restart_when_safe_tick(1500.0)
+        self.restart.assert_called_once()
+        self.assertTrue(self.cool[None])
+
+    def test_boot_moved_is_not_blocked(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.boot[None] = 1200.0
+        s.restart_when_safe_tick(1400.0)
+        self.assertIsNone(self.view()["blocked"])
+
+    def test_shop_still_up_uses_boot_at_and_unreachable_counts_as_restarting(self):
+        s = self.s
+        s.set_restart_when_safe(True, "shopmac")
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1400.0)
+        self.assertIn("still up 5 min", self.view("shopmac")["blocked"])
+        s.set_restart_when_safe(True, "shopmac")
+        s.restart_when_safe_tick(2000.0)
+        s.restart_when_safe_tick(2060.0)
+        self.shop_stats["value"][0]["boot_at"] = None
+        s.restart_when_safe_tick(2400.0)
+        self.assertIsNone(self.view("shopmac")["blocked"])
+
+    def test_permission_error_means_by_hand(self):
+        s = self.s
+        self.restart.return_value = (False, "execution error: Not authorized to send Apple events to System Events. (-1743)")
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": None, "by_hand": True})
+        self.assertFalse(self.view("shopmac")["by_hand"])
+
+    def test_machine_status_overlay_has_the_object_for_each_mac(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        over = s.restart_when_safe_overlay({"shop": [{"name": "shopmac"}]})
+        self.assertEqual(over["restart_when_safe"], {"on": True, "restart_at": None, "blocked": None, "by_hand": False})
+        self.assertEqual(over["shop"][0]["restart_when_safe"], {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
+
+
+class RestartMacTest(unittest.TestCase):
+    """serve.py restart_mac: one graceful osascript restart, here or over shop.run; both calls mocked."""
+
+    def test_this_mac_runs_osascript_and_returns_error_text(self):
+        import serve
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "boom\n"))
+        with mock.patch.object(serve.subprocess, "run", run):
+            self.assertEqual(serve.restart_mac(), (False, "boom"))
+        self.assertEqual(run.call_args.args[0], ["osascript", "-e", 'tell application "System Events" to restart'])
+        with mock.patch.object(serve.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertEqual(serve.restart_mac(), (True, ""))
+
+    def test_shop_mac_goes_through_shop_run_with_its_alias(self):
+        import serve
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "not allowed (-1743)"))
+        with mock.patch.object(serve.shop, "run", run), mock.patch.object(serve.subprocess, "run", side_effect=AssertionError):
+            self.assertEqual(serve.restart_mac("shopmac"), (False, "not allowed (-1743)"))
+        self.assertEqual(run.call_args.kwargs["alias"], "shopmac")
+        self.assertIn("System Events", run.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
 

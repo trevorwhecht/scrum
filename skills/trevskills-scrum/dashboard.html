@@ -27,7 +27,7 @@ h1{font-size:16px;margin:0}
 #meters .ring{position:relative;display:inline-grid;place-items:center;width:32px;height:32px;vertical-align:middle;font-size:9px;letter-spacing:-.5px;font-weight:600;color:var(--ink)}#meters .ring::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(var(--ring) calc(var(--pct) * 1%),var(--pending) 0);mask:radial-gradient(circle,transparent 12px,black 12.5px)}
 #meters .acct.ok,#meters .ring.ok{--ring:var(--pass)}#meters .acct.low,#meters .ring.low{--ring:var(--p5)}#meters .acct.danger,#meters .ring.danger{--ring:var(--human)}#meters .ring.none{--ring:var(--pending)}
 #meters .grp{display:inline-block;vertical-align:middle;margin-right:14px}#meters .grp>span:not(.ring,.lbl){display:inline-block}  /* This Mac, each shop Mac, Claude, Codex: each wraps as a whole, and a reading inside one never breaks mid-text */
-#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cst>span{display:inline-block;max-width:100%}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
+#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cst>span{display:inline-block;max-width:100%}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}#meters .rws{display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer}#meters .rws input{width:20px;height:20px;margin:0}#meters .rws-note{overflow-wrap:anywhere}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
 #meters{display:flex;flex-direction:column;align-items:flex-start}#meters .ttl{text-transform:uppercase;color:var(--muted);font-weight:600;letter-spacing:.03em}  /* row 1 (#machine) over row 2 (#aiUsage); each group starts with its plain title */
 #meters .lbl{display:inline-grid;vertical-align:middle;margin:0 4px;line-height:14px}  /* a ring's label over its sparkline */
 #meters .bar{position:relative;display:inline-block;width:40px;height:6px;border-radius:3px;vertical-align:middle;background:linear-gradient(90deg,var(--ring) calc(var(--pct) * 1%),var(--pending) 0)}#meters .bar::after{content:"";position:absolute;top:-2px;bottom:-2px;left:calc(var(--cap) * 1%);width:1px;background:var(--ink)}  /* the tick: the account's reserve */
@@ -883,7 +883,26 @@ function coolLine(key, name, m) {
   return `<span class="cool"><button class="btn" type="button"${key ? ` data-worker="${esc(key)}"` : ` id="cooldown" data-agent-hint="${esc(COOL_HINT)}"`}`
     + `${on ? ' data-on="1"' : ""}${pending ? ' disabled aria-busy="true"' : ""} aria-label="${on ? "Resume work on" : "Cool down"} ${name}">${on ? "Resume work" : "Cool down"}</button>`
     + (fail ? ` <span class="error"${fail.fresh ? ' role="alert"' : ""}>Cool down didn't save. Try again.</span>` : "")
+    + (on ? restartLine(key, name, m.restart_when_safe) : "")
     + (state ? ` <span class="cst">${state}</span>` : "") + "</span>";
+}
+// Job 2018: a cooling Mac's Restart when safe part of its cool line (r is the Mac's restart_when_safe reading; nothing from
+// a serve.py too old to send it): "Restart by hand" when osascript was refused, else "Restarting in N s" with a Cancel
+// button during the countdown (N rounded up, 0 at the deadline), else the checkbox and a blocked or failed restart's
+// reason. rwsPending (key -> the asked state) keeps a click through the 2 s redraw until its POST answers; rwsError holds a
+// failed POST's sentence until the next click; rwsSeq numbers each Mac's POSTs so only the newest answer applies.
+const rwsPending = new Map(), rwsError = new Map(), rwsSeq = new Map();
+function restartLine(key, name, r) {
+  if (!r || typeof r !== "object") return "";
+  if (r.by_hand) return ` <span class="rws-note">Restart by hand</span>`;
+  const asked = rwsPending.has(key), on = asked ? rwsPending.get(key) : !!r.on, fail = rwsError.get(key);
+  const err = fail ? ` <span class="error"${fail.fresh ? ' role="alert"' : ""}>Restart when safe didn't save. Try again.</span>` : "";
+  if (!asked && on && typeof r.restart_at === "number") {
+    const secs = Math.max(0, Math.ceil(r.restart_at - Date.now() / 1000));
+    return ` <span class="rws-note">Restarting in ${secs} s</span> <button class="btn" type="button" data-rws="${esc(key)}" data-cancel="1" aria-label="Cancel restart of ${name}">Cancel</button>` + err;
+  }
+  return ` <label class="rws"><input type="checkbox" data-rws="${esc(key)}"${on ? " checked" : ""} aria-label="Restart when safe on ${name}"> Restart when safe</label>`
+    + (!on && r.blocked ? ` <span class="error">${esc(r.blocked)}</span>` : "") + err;
 }
 const shopNoteOpen = new Map();  // shop name -> the note text its tap opened; another text for that shop renders cut again
 function renderMachine(m) {
@@ -978,12 +997,15 @@ function renderMachine(m) {
     const open = shopNoteOpen.get(s.name) === s.note.text;
     return `<span class="shopnote ${s.note.kind === "failed" ? "danger" : "ok"}${open ? " open" : ""}" data-shop="${esc(s.name)}" tabindex="0" role="button" aria-expanded="${open}" title="${line}">${line}</span>`;
   });
-  const focusedCool = document.activeElement?.matches?.("#machine .cool .btn") ? document.activeElement.dataset.worker || "" : null;
+  const focusedRws = document.activeElement?.matches?.("#machine [data-rws]") ? document.activeElement.dataset.rws : null;  // job 2018
+  const focusedCool = focusedRws == null && document.activeElement?.matches?.("#machine .cool .btn") ? document.activeElement.dataset.worker || "" : null;
   const focusedNote = document.activeElement?.matches?.("#machine .shopnote") && document.activeElement.dataset.shop;
   el.innerHTML = [thisMac, ...shopRings, ttdGroup].filter(Boolean).map(g => `<span class="grp">${g}</span>`).join("") + notes.join("") + memLine + hogs.join("");
   coolError.forEach(f => { f.fresh = false; });
   // preventScroll: the poll runs every 2 s, and a plain focus() would scroll the page back up to the header each time
-  if (focusedCool != null) [...el.querySelectorAll(".cool .btn")].find(b => (b.dataset.worker || "") === focusedCool)?.focus({preventScroll: true});
+  rwsError.forEach(f => { f.fresh = false; });
+  if (focusedRws != null) [...el.querySelectorAll("[data-rws]")].find(b => b.dataset.rws === focusedRws)?.focus({preventScroll: true});
+  else if (focusedCool != null) [...el.querySelectorAll(".cool .btn")].find(b => (b.dataset.worker || "") === focusedCool)?.focus({preventScroll: true});
   else if (focusedNote) [...el.querySelectorAll(".shopnote")].find(b => b.dataset.shop === focusedNote)?.focus({preventScroll: true});
 }
 // A tap, Enter or Space on a shop Mac's cut note opens its full text, and again cuts it back. Delegated on #meters because
@@ -2596,7 +2618,36 @@ $("rankList").addEventListener("click", async e => {
 // so a hung one fails. Its answer sets only that Mac's flag in the last reading, so two answers arriving out of order each
 // land on their own button, and the next poll redraws from the server anyway. A failed or unanswered POST reverts the
 // label, with one plain sentence beside it (coolError), never the browser's own error text.
+// Job 2018: the Restart when safe checkbox and Cancel button (restartLine): POST /api/restart-when-safe with the asked
+// state, shown at once through rwsPending; a failed POST reverts with one sentence (rwsError). Only a Mac's newest POST
+// applies (rwsSeq), so a slow older answer never overwrites a newer click.
+async function restartClick(el) {
+  const key = el.dataset.rws, on = el.dataset.cancel ? false : !!el.checked, n = (rwsSeq.get(key) || 0) + 1;
+  const focused = document.activeElement === el;
+  rwsSeq.set(key, n);
+  rwsPending.set(key, on);
+  rwsError.delete(key);
+  renderMachine(machineLast);
+  const put = v => {
+    const set = s => ({...s, restart_when_safe: {...(s.restart_when_safe || {}), on: v, restart_at: null, blocked: null}});
+    if (machineLast) machineLast = key ? {...machineLast, shop: (machineLast.shop || []).map(s => s.name === key ? set(s) : s)} : set(machineLast);
+  };
+  let failed = false;
+  try {
+    const out = await post("api/restart-when-safe", key ? {worker: key, on} : {on}, {signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)});
+    if (rwsSeq.get(key) === n) put(!!out.on);
+  } catch {
+    failed = true;
+  }
+  if (rwsSeq.get(key) !== n) return;  // a newer click owns the state now
+  if (failed) rwsError.set(key, {fresh: true});
+  rwsPending.delete(key);
+  renderMachine(machineLast);
+  if (focused) [...$("machine").querySelectorAll("[data-rws]")].find(b => b.dataset.rws === key)?.focus({preventScroll: true});
+}
 $("machine").addEventListener("click", async e => {
+  const rws = e.target.closest("[data-rws]");
+  if (rws && rws.dataset.rws !== undefined) return restartClick(rws);
   const btn = e.target.closest("#cooldown, button[data-worker]");
   if (!btn) return;
   const key = btn.dataset.worker || "";

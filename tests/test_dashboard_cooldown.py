@@ -57,8 +57,9 @@ def run_node(body, now=NOW):
               "const posts = [], post = (url, body, opts) => new Promise((ok, fail) => posts.push({url, body, opts, ok, fail}));\n"
               "const COOL_HINT = 'hint';\n"
               + "\n".join(line(s) for s in ("const esc = ", "const FETCH_TIMEOUT_MS = ", "const coolPending = ",
-                                            "let machineLast = ", "const shopNoteOpen = "))
-              + f"\n{ago}\n" + "".join(fn_body(text, f) + "\n" for f in ("machineLevel", "coolState", "coolLine", "renderMachine"))
+                                            "let machineLast = ", "const shopNoteOpen = ", "const rwsPending = "))
+              + f"\n{ago}\n" + "".join(fn_body(text, f) + "\n" for f in ("machineLevel", "coolState", "coolLine", "restartLine", "renderMachine"))
+              + "async " + fn_body(text, "restartClick")
               + click + "\n" + HARNESS + f"(async () => {{ {body} }})();")
     return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True,
                                      env={**os.environ, "TZ": "UTC"}).stdout)
@@ -107,6 +108,75 @@ class CoolStateText(unittest.TestCase):
         """Each waiting job name (its comma with it) is its own span, an inline block no wider than the state text, so a
         name such as trevskills-scrum/2001 wraps whole onto the next line, never split at its hyphen."""
         self.assertIn("#meters .cst>span{display:inline-block;max-width:100%}", DASHBOARD.read_text())
+
+
+RWS = {"on": False, "restart_at": None, "blocked": None, "by_hand": False}
+
+
+def rws_box(key="", name="this Mac", checked=False):
+    return (f' <label class="rws"><input type="checkbox" data-rws="{key}"{" checked" if checked else ""} '
+            f'aria-label="Restart when safe on {name}"> Restart when safe</label>')
+
+
+class RestartWhenSafeLine(unittest.TestCase):
+    """Job 2018: the Restart when safe part of each cooling Mac's cool line."""
+
+    def test_checkbox_beside_button_only_while_cooling(self):
+        out = run_node(
+            "const R = {on: false, restart_at: null, blocked: null, by_hand: false};\n"
+            "renderMachine({...M, cooldown: true, restart_when_safe: R, shop: [shop('shopmac', true, {restart_when_safe: {...R, on: true}}),\n"
+            "  shop('mac2', false, {restart_when_safe: R}), shop('old', true)]});\n"
+            "console.log(JSON.stringify(cools()));")
+        btn = lambda c: c[:c.index("</button>") + 9]
+        self.assertEqual(out[0], cool(on=True, state=SAFE).replace("</button>", "</button>" + rws_box(), 1))
+        self.assertEqual(out[1], cool("shopmac", on=True, state="Safe to restart: yes").replace(
+            "</button>", "</button>" + rws_box("shopmac", "Shop Mac", True), 1))
+        self.assertEqual(out[2], cool("mac2"), "cool down off: no option")
+        self.assertEqual(out[3], cool("old", on=True, state="Safe to restart: yes"), "an older serve.py sends none: unchanged")
+
+    def test_countdown_blocked_and_by_hand(self):
+        out = run_node(
+            "const R = {on: true, restart_at: 1796392441, blocked: null, by_hand: false};\n"
+            "renderMachine({...M, cooldown: true, restart_when_safe: R, shop: [shop('a', true, {restart_when_safe: {...R, on: false, restart_at: null, blocked: 'Restart command failed'}}),\n"
+            "  shop('b', true, {restart_when_safe: {...R, on: false, restart_at: null, by_hand: true}}),\n"
+            "  shop('c', true, {restart_when_safe: {...R, restart_at: 1796392380}})]});\n"
+            "console.log(JSON.stringify(cools()));")
+        self.assertIn('<span class="rws-note">Restarting in 61 s</span> <button class="btn" type="button" data-rws="" data-cancel="1" '
+                      'aria-label="Cancel restart of this Mac">Cancel</button>', out[0])
+        self.assertNotIn("<input", out[0])
+        self.assertIn(rws_box("a", "Shop Mac a") + ' <span class="error">Restart command failed</span>', out[1])
+        self.assertIn('</button> <span class="rws-note">Restart by hand</span>', out[2])
+        self.assertNotIn("<input", out[2])
+        self.assertIn("Restarting in 0 s", out[3])
+
+    def test_click_posts_and_cancel_posts_off(self):
+        out = run_node(
+            "const R = {on: false, restart_at: null, blocked: null, by_hand: false};\n"
+            "renderMachine({...M, cooldown: true, restart_when_safe: R, shop: [shop('shopmac', true, {restart_when_safe: R})]}); const out = {};\n"
+            "els.machine.on({target: {dataset: {rws: ''}, checked: true, closest() { return this; }}}); out.asked = cools()[0].includes(' checked');\n"
+            "out.post = [posts[0].url, posts[0].body, posts[0].opts.signal instanceof AbortSignal];\n"
+            "posts[0].ok({on: true}); await settle();\n"
+            "renderMachine({...machineLast, restart_when_safe: {...R, on: true, restart_at: 1796392441}});\n"
+            "els.machine.on({target: {dataset: {rws: 'shopmac', cancel: '1'}, closest() { return this; }}});\n"
+            "out.cancel = [posts[1].url, posts[1].body];\n"
+            "console.log(JSON.stringify(out));")
+        self.assertTrue(out["asked"], "the ticked box shows at once")
+        self.assertEqual(out["post"], ["api/restart-when-safe", {"on": True}, True])
+        self.assertEqual(out["cancel"], ["api/restart-when-safe", {"worker": "shopmac", "on": False}])
+
+    def test_failed_post_reverts_with_sentence_and_old_answer_is_dropped(self):
+        out = run_node(
+            "const R = {on: false, restart_at: null, blocked: null, by_hand: false};\n"
+            "renderMachine({...M, cooldown: true, restart_when_safe: R}); const out = {};\n"
+            "const click = checked => els.machine.on({target: {dataset: {rws: ''}, checked, closest() { return this; }}});\n"
+            "click(true); click(false);\n"
+            "posts[1].ok({on: false}); await settle(); posts[0].ok({on: true}); await settle();\n"
+            "out.late = [machineLast.restart_when_safe.on, cools()[0].includes(' checked')];\n"
+            "click(true); posts[2].fail(new Error('x')); await settle();\n"
+            "out.fail = [cools()[0].includes(' checked'), cools()[0].includes('Restart when safe didn\\'t save. Try again.')];\n"
+            "console.log(JSON.stringify(out));")
+        self.assertEqual(out["late"], [False, False], "the older answer never overwrites the newer click")
+        self.assertEqual(out["fail"], [False, True])
 
 
 class CooldownClicks(unittest.TestCase):
