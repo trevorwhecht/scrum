@@ -15628,6 +15628,18 @@ class IdleCleanupTest(unittest.TestCase):
                                (6, 1, f"sleep 9 {a}/.claude/worktrees/scrum-7-x")])
         self.assertEqual(got, [5, 6], "followed by / or end of string")
 
+    def test_stop_orphans_matching_is_fast_with_thousands_of_done_jobs(self):
+        """Job 2083: 6,000 done jobs and a 2,000 character command line match in well under 0.2 s (no giant regex)."""
+        a = self.repo("a")
+        jobs = {"a": [{"id": f"{n}-x", "stage": "done"} for n in range(6000)]}
+        cmd = "node " + "y" * 1900 + f" {a}/.claude/worktrees/scrum-5999-x/server.js"
+        procs = [(4000 + n, 1, cmd if n == 0 else "y" * 2000) for n in range(20)]
+        t = time.perf_counter()
+        got, kills = self.orphans({"a": a}, jobs, procs)
+        took = time.perf_counter() - t
+        self.assertEqual((got, kills), ([4000], [(4000, 15)]))
+        self.assertLess(took, 0.2)
+
     def test_stop_orphans_spares_live_nonorphan_and_prefix_ids(self):
         a = self.repo("a")
         wt = lambda i: f"{a}/.claude/worktrees/scrum-{i}"
