@@ -16118,6 +16118,32 @@ class E2eFullTest(unittest.TestCase):
         self.serve.e2e_full_worktree(self.repo, self.root, self.git("rev-parse", "HEAD"))
         self.assertEqual((wt / "installs.txt").read_text(), "x\nx\n", "Install none runs nothing")
 
+    def test_e2e_worktree_dirty_checkout_recreated(self):
+        """Job 2042: git refusing the checkout drops the worktree and creates it again, Install included."""
+        log = self.root / "installs.txt"
+        (self.root / "project.md").write_text(f"- E2E: sh run-e2e.sh\n- Install: echo x >> {log}\n")
+        self.fresh_worktree()
+        wt = self.serve.e2e_full_worktree(self.repo, self.root, self.base)
+        real = self.serve.board._git
+        for rm_fails in (False, True):
+            (wt / "a.txt").write_text("dirty\n")
+            head = self.merge("three" if rm_fails else "two")
+
+            def fake(w, *args):
+                if args[:2] == ("worktree", "remove") and rm_fails:
+                    raise ValueError("remove failed")
+                return real(w, *args)
+
+            with mock.patch.object(self.serve.board, "_git", side_effect=fake):
+                got = self.serve.e2e_full_worktree(self.repo, self.root, head)
+            self.assertEqual(got, wt)
+            self.assertEqual(self.git("-C", str(wt), "rev-parse", "HEAD"), head)
+            self.assertEqual(subprocess.run(["git", "-C", str(wt), "symbolic-ref", "-q", "HEAD"],
+                                            capture_output=True).returncode, 1, "detached")
+            self.assertEqual((wt / "a.txt").read_text(), (self.repo / "a.txt").read_text())
+            self.assertNotIn("dirty", (wt / "a.txt").read_text())
+        self.assertEqual(log.read_text(), "x\n" * 3)  # created once, then recreated by each refused checkout
+
     def commit_schema(self, body):
         """Commit prisma/schema.prisma with body; return the new head."""
         (self.repo / "prisma").mkdir(exist_ok=True)
@@ -16246,7 +16272,7 @@ class E2eFullTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text()),
                          {"at": 123.0, "head": "f" * 40, "result": "error", "exit": None, "failed": [],
                           "lastGreen": "lg"})
-        self.fresh_worktree()  # git worktree add fails too
+        self.fresh_worktree() if self.wt.exists() else None  # the refused checkout already dropped it; git worktree add fails too
         with self.assertRaises(ValueError):
             self.serve.e2e_full_run(self.repo, self.root, "sh run-e2e.sh", "f" * 40, 123.0, "lg")
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], "error")
