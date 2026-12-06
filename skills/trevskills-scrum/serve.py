@@ -7128,7 +7128,8 @@ def memory_holders() -> list[dict]:
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
     characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
-    process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
+    process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882;
+    a command naming a /.claude/worktrees/scrum- path counts too, with its children; job 2029),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
     (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
@@ -7147,7 +7148,8 @@ def memory_holders() -> list[dict]:
     ppids = {pid: ppid for pid, ppid, _, _ in scan}
 
     def scrum_session(cmd: str) -> bool:
-        return (board._is_claude(cmd) and ("-p" in cmd.split() or "--print" in cmd.split())) or is_codex(cmd)
+        return ((board._is_claude(cmd) and ("-p" in cmd.split() or "--print" in cmd.split())) or is_codex(cmd)
+                or "/.claude/worktrees/scrum-" in cmd)  # a job worktree's own tsc or next dev (job 2029)
 
     def under_session(pid: int) -> bool:
         seen = set()
