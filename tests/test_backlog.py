@@ -189,7 +189,7 @@ class BacklogTest(unittest.TestCase):
         out = board.feature_text("Fix X with 'Lane: fast).' inside it into a malformed Lane header line. "
                                  "Points: 1 (from 2010-a)")
         lane_lines = [ln for ln in out.splitlines() if ln.startswith("Lane:")]
-        self.assertEqual(lane_lines, ["Lane: fast"])
+        self.assertEqual(lane_lines, [])  # the quoted `Lane: fast` pins nothing (job 2056)
         out = board.feature_text("Fix the thing. Complex: no — one file. Runs on: main.")
         self.assertEqual(out.splitlines()[1:], ["Complex: no", "Runs on: main"])
         self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
@@ -203,6 +203,26 @@ class BacklogTest(unittest.TestCase):
         out = board.feature_text("Fix z. Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates. More text")
         self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates"])
         self.assertEqual(board.feature_text("Fix it. Lane: fast — one file").splitlines()[1:], ["Lane: fast — one file"])
+
+    def test_quoted_clause_key_pins_nothing(self):
+        """Job 2056: a Lane/Complex/Runs on key inside single or double quotes pins nothing; an apostrophe is no quote."""
+        for item in ('Fix "Lane: fast" parsing.', "Fix 'Lane: fast' parsing.", "Fix the 'Complex: no.' text and \"Runs on: main\"."):
+            self.assertEqual(board.feature_text(item), item + "\n", item)
+        for item, line in (("It doesn't matter. Lane: fast.", "Lane: fast"), ("The users' view. Complex: no.", "Complex: no"),
+                           ("Fix 'x' now. Lane: debug.", "Lane: debug"), ("Say \"hi\". Runs on: main.", "Runs on: main")):
+            self.assertEqual(board.feature_text(item).splitlines()[1], line, item)
+
+    def test_quote_char_in_backticks_or_inch_mark_does_not_swallow_clause(self):
+        """Job 2056 round 1: a lone quote inside a backtick span, or an inch mark after a digit, opens no quote."""
+        for item, line in (("Fix parsing of `\"`. Lane: fast.", "Lane: fast"), ("Fix parsing of `'x`. Lane: fast.", "Lane: fast"),
+                           ("Fix 12\" shirt. Lane: fast.", "Lane: fast"), ("Print shirts' art. Lane: fast.", "Lane: fast"),
+                           ("Add rock 'n' roll. Lane: fast.", "Lane: fast")):
+            self.assertEqual(board.feature_text(item).splitlines()[1], line, item)
+
+    def test_lane_dash_qualifier_cut_before_trailing_source_note(self):
+        """Job 2056: `Lane: fast — x (from 1-a)` has no closing period; the trailing `(from ..)` is no qualifier."""
+        out = board.feature_text("Fix it. Lane: fast — x (from 1-a)")
+        self.assertEqual(out.splitlines()[1:], ["Lane: fast — x"])
 
     def test_backticked_clause_key_pins_nothing(self):
         quoted = ("Builder runs on Opus: 1x, job 1570 (fit lilguy; lilguy-fit said `feature.md Lane: fast` against its "
