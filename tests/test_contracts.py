@@ -4891,6 +4891,25 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        '- Scrum map: replace "<old line>" with "<new line>"', "never edit the map"):
             self.assertIn(phrase, text, phrase)
 
+    def test_builder_saves_context_in_big_files_and_browser_tests(self):
+        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        first = self.section(text, "**First run:**", "4. Run the focused tests")
+        self.assertIn("In a file over 2,000 lines, find what you need with `grep -n` and read only the function it names, "
+                      "never a fixed window of 100 or more lines", first)
+        focused = self.section(text, "4. Run the focused tests", "5. Commit on your branch")
+        self.assertIn("Leave a browser test module (`tests/*_browser.py`) to the Check gate's `Test` command unless your diff "
+                      "changes that test file", focused)
+        commit = self.section(text, "5. Commit on your branch", "6. Write `JOB_DIR/build.md`")
+        self.assertIn("After each acceptance criterion's commit, append one line to `JOB_DIR/build-progress.md`: "
+                      "`<criterion> | <commit> | <next step>`", commit)
+        resumed = self.section(text, "**Resumed runs.**", "**Hard limits:**")
+        self.assertIn("After a compaction or a fresh resume, read `JOB_DIR/build-progress.md` and only the spec.md criteria "
+                      "it does not list yet, never the whole spec.md", resumed)
+        self.assertIn("The exceptions are `JOB_DIR/build.md` and `JOB_DIR/build-progress.md`.", text)
+        resume = self.h2(self.lane("merge"), "## Resuming the builder")
+        self.assertIn("`You are resuming this job. Read build-progress.md, build.md, only the spec.md criteria "
+                      "build-progress.md does not list yet, and <the file(s) above>, then continue.`", resume)
+
     def test_skill_merge_applies_scrum_map(self):
         text = skill_text()
         merge = self.h2(text, "## Merge (APPROVE, or /trevskills-scrum approve)")
