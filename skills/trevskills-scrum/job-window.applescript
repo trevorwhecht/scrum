@@ -41,7 +41,10 @@ on run argv
       end repeat
     end if
     if not doRaise then
-      set ttys to paragraphs of (do shell script serveCmd & " --free-panes")
+      set ttys to {}
+      try
+        set ttys to paragraphs of (do shell script serveCmd & " --free-panes")
+      end try
       repeat with tty in ttys
         set ttyName to tty as text
         if ttyName is not "" then
