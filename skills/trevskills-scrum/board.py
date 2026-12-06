@@ -6133,14 +6133,18 @@ def runs_on_main(root) -> bool:
         return False
 
 
-def shop_project_excluded(root) -> bool:
+SHOP_DATABASE_RE = re.compile(r"^- Shop database:[ \t]*ready[ \t]*$", re.M)  # the shop Mac has the project's own Postgres
+
+
+def shop_project_excluded(root, shop=False) -> bool:
     """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), marks a
-    no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main)."""
+    no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
+    shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
-    return bool(re.search(r"^- Base branch:", profile, re.M) or "docker" in profile.lower()  # docker: as docker_projects reads it
+    return bool(re.search(r"^- Base branch:", profile, re.M) or ("docker" in profile.lower() and not (shop and SHOP_DATABASE_RE.search(profile)))  # docker: as docker_projects reads it
                 or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
 
 
@@ -6156,7 +6160,7 @@ def shop_room(root) -> bool:
         workers = room["workers"]
     except (OSError, ValueError, TypeError, KeyError):
         return False
-    return fresh and isinstance(workers, list) and bool(workers) and not shop_project_excluded(root)
+    return fresh and isinstance(workers, list) and bool(workers) and not shop_project_excluded(root, shop=True)
 
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
