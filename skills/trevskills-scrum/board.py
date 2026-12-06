@@ -1098,6 +1098,8 @@ def file_features_to(root, job_id, feature, reason):
         dest = add_target(root, target[0])
         if dest is None:
             raise ValueError(f"no registered project {target[0]}")
+        if Path(dest).resolve() == Path(root).resolve():
+            return  # Features to names this repo's own folder: filing here would wait on the lock the abort holds
         lines = [ln for ln in Path(feature).read_text(encoding="utf-8", errors="replace").splitlines()
                  if ln.strip() and not re.match(r"(#\s|Lane:|Complex:|Points:)", ln)]
         repo = Path(root).resolve().parent.name
