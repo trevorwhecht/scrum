@@ -11,8 +11,8 @@ class AnswerPostsManual(unittest.TestCase):
         html = DASHBOARD.read_text()
         body = html[html.index("async function answer(key, k, note)"):html.index("// answer() end")]
         post = re.search(r"await post\(`api/p/\$\{enc\(job\.project\)\}/jobs/\$\{enc\(job\.id\)\}/answer`, (.*)\);", body).group(1)
-        self.assertIn("{key: k, manual: true}", post)  # without a note
-        self.assertIn("{key: k, note, manual: true}", post)  # with a note
+        self.assertIn("{key: k, manual: true, cooldown_bypass: true}", post)  # without a note
+        self.assertIn("{key: k, note, manual: true, cooldown_bypass: true}", post)  # with a note
 
 
 if __name__ == "__main__":
