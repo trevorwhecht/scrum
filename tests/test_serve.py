@@ -19466,11 +19466,11 @@ class RestartWhenSafeTest(unittest.TestCase):
         self.assertEqual((thread.call_args.kwargs["daemon"], thread.call_args.kwargs["target"]), (True, print))
         thread.return_value.start.assert_called_once()
         seen = []
-        with mock.patch.object(s, "restart_async", lambda fn, *a: seen.append(fn.__name__)):
+        with mock.patch.object(s, "restart_async", lambda fn, *a: seen.append(fn)):
             s.set_restart_when_safe(True)
             s.restart_when_safe_tick(1000.0)
             s.restart_when_safe_tick(1060.0)
-        self.assertEqual(seen, ["restart_notify", "restart_fire"])
+        self.assertEqual(seen, [self.notify, s.restart_fire])
         self.restart.assert_not_called()  # the tick itself never ran the command
 
     def test_bad_post_is_400(self):
