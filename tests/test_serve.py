@@ -10857,7 +10857,7 @@ class BillingHoldTest(unittest.TestCase):
                            ("alert_argv", {"side_effect": lambda t: ["send", "h", t]}),
                            ("alert_dispatch", {"side_effect": lambda *a, **k: real(*a[:5], send=self.send)}),
                            ("resume_refusal", {"return_value": None}), ("take_room", {"return_value": True})):
-            p = mock.patch.object(self.serve, target, **kw)
+            p = mock.patch.object(serve, target, **kw)
             p.start(); self.addCleanup(p.stop)
         alive = mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: False)
         alive.start(); self.addCleanup(alive.stop)
@@ -11524,7 +11524,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear()
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("idle/")])
-        ic = mock.patch.object(self.serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
+        ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
 
     def write(self, parent, kids, lane="runall"):
@@ -12744,7 +12744,7 @@ class AutoContinueTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.usage))
         env.start(); self.addCleanup(env.stop)
         self.projects = {}
-        ic = mock.patch.object(self.serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
+        ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
         serve.SWEEP_SEEN.clear(); serve.SWEEP_HELD.clear()
 
@@ -13238,8 +13238,8 @@ class MainFocusMigrationTest(unittest.TestCase):
         thread = mock.Mock(start=lambda: calls.append("watchdog"))
         server = mock.Mock(serve_forever=lambda: calls.append("serve"))
         with mock.patch.object(sys, "argv", ["serve.py", "--port", "0"]), \
-                mock.patch.object(self.serve, "make_server", return_value=server), \
-                mock.patch.object(self.serve, "tailnet_host", return_value=""), \
+                mock.patch.object(serve, "make_server", return_value=server), \
+                mock.patch.object(serve, "tailnet_host", return_value=""), \
                 mock.patch.object(serve.threading, "Thread", side_effect=lambda **kw: thread
                                   if kw.get("target") is serve.watchdog_loop else mock.Mock()), \
                 mock.patch.object(serve.board, "projects", return_value={}), \
@@ -13658,7 +13658,7 @@ class QueuedLaunchHoldTest(unittest.TestCase):
                   mock.patch.object(self.board, "projects", return_value={"qh": self.repo}),
                   mock.patch.object(self.board, "pulse_path", return_value=self.pulse),
                   mock.patch.object(self.board, "pick_account", return_value=("main", None)),
-                  mock.patch.object(self.serve, "RESUME_ROOM", None)):
+                  mock.patch.object(serve, "RESUME_ROOM", None)):
             p.start()
             self.addCleanup(p.stop)
         serve.PULSE_HOLDS.clear()
@@ -13782,8 +13782,8 @@ class WatchdogResilienceTest(unittest.TestCase):
             sleeps.append(1)
             if len(sleeps) == 2:
                 raise KeyboardInterrupt
-        with mock.patch.object(self.serve, "watchdog_tick", side_effect=tick), \
-                mock.patch.object(self.serve, "reload_if_changed"), mock.patch.object(serve.time, "sleep", side_effect=sleep), \
+        with mock.patch.object(serve, "watchdog_tick", side_effect=tick), \
+                mock.patch.object(serve, "reload_if_changed"), mock.patch.object(serve.time, "sleep", side_effect=sleep), \
                 mock.patch("sys.stderr", new=io.StringIO()) as err, self.assertRaises(KeyboardInterrupt):
             serve.watchdog_loop()
         self.assertEqual(len(ticks), 2)
@@ -13794,8 +13794,8 @@ class WatchdogResilienceTest(unittest.TestCase):
         import serve
         threads = []
         with mock.patch.object(sys, "argv", ["serve.py", "--port", "8799"]), \
-                mock.patch.object(self.serve, "make_server", side_effect=exc), \
-                mock.patch.object(self.serve, "tailnet_host", return_value=""), \
+                mock.patch.object(serve, "make_server", side_effect=exc), \
+                mock.patch.object(serve, "tailnet_host", return_value=""), \
                 mock.patch.object(serve.threading, "Thread", side_effect=lambda **kw: threads.append(kw) or mock.Mock()), \
                 mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as err:
             with self.assertRaises(BaseException) as cm:
@@ -13824,7 +13824,7 @@ class ParkedParentTest(unittest.TestCase):
         self.base = Path(tempfile.mkdtemp())
         env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.base / "no-usage.json"))
         env.start(); self.addCleanup(env.stop)
-        ic = mock.patch.object(self.serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
+        ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
         for s in (serve.ORPHAN_RESPAWN, serve.STALL_RESUMED, serve.AUTO_RESUME):
             s.clear(); self.addCleanup(s.clear)
@@ -13971,7 +13971,7 @@ class HighUsageStartsTest(unittest.TestCase):
         hold = mock.patch.object(serve.board, "USAGE_HOLD_PCT", 101)  # the 90 % hold has its own tests: here the taper alone
         hold.start(); self.addCleanup(hold.stop)
         for name, value in (("spawn", "runs/001-std.log"), ("running", False)):  # spawn's log path: the launch started
-            p = mock.patch.object(self.serve, name, return_value=value)
+            p = mock.patch.object(serve, name, return_value=value)
             setattr(self, name, p.start()); self.addCleanup(p.stop)
 
     def high(self):  # 7d 92% used, 5h low, reset a day away (86% elapsed: no pace hold)
@@ -14096,7 +14096,7 @@ class ChatCooldownTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.flag), SCRUM_USAGE=str(self.base / "usage.json"))
         env.start(); self.addCleanup(env.stop)
         for name, value in (("spawn", "runs/x.log"), ("running", False), ("start_ready", {})):
-            p = mock.patch.object(self.serve, name, return_value=value)
+            p = mock.patch.object(serve, name, return_value=value)
             setattr(self, name, p.start()); self.addCleanup(p.stop)
         self.put()
 
@@ -14290,8 +14290,8 @@ class HogAlertTest(unittest.TestCase):
         (self.tmp / "projects.json").write_text(json.dumps([str(self.tmp / "app")]))
         for patch in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.tmp / "projects.json"),
                                       SCRUM_PULSE=str(self.tmp / "pulse.log")),
-                      mock.patch.object(self.serve, "HOGS", [{"name": "Spotify Helper", "pid": 93334, "pct": 110, "minutes": 20}]),
-                      mock.patch.object(self.serve, "HOG_CAUGHT", set())):
+                      mock.patch.object(serve, "HOGS", [{"name": "Spotify Helper", "pid": 93334, "pct": 110, "minutes": 20}]),
+                      mock.patch.object(serve, "HOG_CAUGHT", set())):
             patch.start()
             self.addCleanup(patch.stop)
         serve.BOARD_CACHE.clear()
@@ -15886,7 +15886,7 @@ class E2eFullTest(unittest.TestCase):
         p = mock.patch.object(serve.board, "listeners", return_value=[])  # e2e_full_run never signals a real process
         p.start()
         self.addCleanup(p.stop)
-        p = mock.patch.object(self.serve, "E2E_FULL_DEV_LOG", str(base / "e2e-next-dev-{}.log"))  # never the real /tmp logs
+        p = mock.patch.object(serve, "E2E_FULL_DEV_LOG", str(base / "e2e-next-dev-{}.log"))  # never the real /tmp logs
         p.start()
         self.addCleanup(p.stop)
 
@@ -16966,8 +16966,8 @@ class HotStopTest(unittest.TestCase):
         self.root.mkdir(parents=True)
         (base / "projects.json").write_text(json.dumps([str(self.repo)]))
         for p in (mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(base / "projects.json")}),
-                  mock.patch.object(self.serve, "HOT_STOP_WAIT", 1),
-                  mock.patch.object(self.serve, "e2e_full_worktree", return_value=self.repo),  # a plain dir: no git here
+                  mock.patch.object(serve, "HOT_STOP_WAIT", 1),
+                  mock.patch.object(serve, "e2e_full_worktree", return_value=self.repo),  # a plain dir: no git here
                   mock.patch.object(serve.board, "listeners", return_value=[])):
             p.start()
             self.addCleanup(p.stop)
@@ -18048,7 +18048,7 @@ class PulseTest(unittest.TestCase):
                                   SCRUM_COOLDOWN=str(self.base / "cooldown")),
                   mock.patch.object(serve.board, "read_usage", lambda: usage),
                   # a spawn thread another test left running appends to the global PULSE_STARTS under full-suite load
-                  mock.patch.object(self.serve, "PULSE_STARTS", [])):
+                  mock.patch.object(serve, "PULSE_STARTS", [])):
             p.start()
             self.addCleanup(p.stop)
 
@@ -19151,7 +19151,7 @@ class StallHoldTest(unittest.TestCase):
             ([], None, job, None))
         for cwds, cpu, j, want in cases:
             with self.subTest(cwds=cwds, cpu=cpu, job=j["id"]), \
-                    mock.patch.object(self.serve, "e2e_waiters", return_value=[(c, 60.0) for c in cwds]), \
+                    mock.patch.object(serve, "e2e_waiters", return_value=[(c, 60.0) for c in cwds]), \
                     mock.patch.object(b, "cpu_load_pct", return_value=cpu):
                 self.assertEqual(serve.stall_hold(j), want)
 
@@ -19655,10 +19655,10 @@ class RestartWhenSafeTest(unittest.TestCase):
         self.notify = mock.Mock()
         self.shop_stats = {"value": [{"name": "shopmac", "boot_at": 2000.0}]}
         for p in (mock.patch.object(serve.board, "cooling_down", lambda w=None: self.cool[w]),
-                  mock.patch.object(self.serve, "restart_blockers", lambda only=None, worker=None: self.blockers[worker]),
-                  mock.patch.object(self.serve, "restart_mac", self.restart),
-                  mock.patch.object(self.serve, "restart_notify", self.notify),
-                  mock.patch.object(self.serve, "restart_async", lambda fn, *a: fn(*a)),  # inline: deterministic
+                  mock.patch.object(serve, "restart_blockers", lambda only=None, worker=None: self.blockers[worker]),
+                  mock.patch.object(serve, "restart_mac", self.restart),
+                  mock.patch.object(serve, "restart_notify", self.notify),
+                  mock.patch.object(serve, "restart_async", lambda fn, *a: fn(*a)),  # inline: deterministic
                   mock.patch.object(serve.board, "boot_time", lambda: self.boot[None]),
                   mock.patch.dict(serve.SHOP_STATS, self.shop_stats),
                   mock.patch.object(serve.shop, "workers", return_value=[mock.Mock(alias="shopmac")])):
@@ -20839,7 +20839,7 @@ class MachineHoldTest(unittest.TestCase):
         reg = Path(tmp.name) / "projects.json"
         reg.write_text(json.dumps([str(repo)]))
         for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg)),
-                  mock.patch.object(self.serve, "run_terminal", side_effect=AssertionError("no Terminal under test"))):
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test"))):
             p.start()
             self.addCleanup(p.stop)
         for name in ("RESUME_ROOM", "RESUME_ONLY", "MACHINE_WHY"):
