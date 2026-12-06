@@ -9489,12 +9489,27 @@ print("stub err", file=sys.stderr)
         self.assertNotIn("queued_launch", self.job_row(job_id))
 
     def test_spawn_log_name_is_utc(self):
-        before = datetime.now(timezone.utc).replace(microsecond=0)
-        line = json.loads(self.cli("123-some-job", "start").stdout)
-        after = datetime.now(timezone.utc)
-        stamp = re.match(r"^runs/(\d{8}-\d{6})-", line["log"]).group(1)
-        got = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
-        self.assertTrue(before <= got <= after, (before, got, after))
+        frozen = datetime(2026, 12, 6, 17, 46, 5, tzinfo=timezone.utc)
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen.astimezone(tz) if tz else frozen.astimezone().replace(tzinfo=None)
+
+        old_tz = os.environ.get("TZ")
+        def restore_tz():
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            getattr(time, "tzset", lambda: None)()  # this Python build may lack tzset
+        self.addCleanup(restore_tz)
+        os.environ["TZ"] = "America/Los_Angeles"
+        getattr(time, "tzset", lambda: None)()
+        with mock.patch.object(board, "datetime", FrozenDatetime):
+            proc, log = board.spawn(self.root, "999-not-a-job", "start", "/p")
+        proc.wait(timeout=10)
+        self.assertEqual(str(log), "runs/20261206-174605-start-999-not-a-job.log")
 
     def test_spawn_that_never_started_leaves_no_log(self):
         with mock.patch.object(board, "CLAUDE", str(Path(self.tmp.name) / "missing-claude")):
