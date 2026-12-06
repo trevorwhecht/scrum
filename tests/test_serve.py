@@ -15728,10 +15728,12 @@ class IdleCleanupTest(unittest.TestCase):
         wrap = "/bin/zsh -c source /Users/t/.claude/shell-snapshots/snapshot-zsh-1-ab.sh 2>/dev/null || true && "
         procs = [(71, 1, f"{wrap}eval 'cd {a}/.claude/worktrees/scrum-1779-x && sleep 99'"),
                  (72, 1, f"{wrap}cd {a}/.claude/worktrees/scrum-1779-x && sleep 98"),
-                 (73, 1, f"/bin/zsh -c cd {a}/.claude/worktrees/scrum-1779-x && sleep 97")]
+                 (73, 1, f"/bin/zsh -c cd {a}/.claude/worktrees/scrum-1779-x && sleep 97"),
+                 (74, 1, f"\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null; cd {a}/.claude/worktrees/scrum-1779-x && sleep 96"),
+                 (75, 1, f"\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null && cd {a}/.claude/worktrees/scrum-1779-x && sleep 95")]
         _, lines = self.reap({"a": a}, jobs, procs)
-        self.assertEqual([l["command"].split(" ")[0] for l in lines], ["'cd", "cd", "/bin/zsh"])
-        self.assertTrue(all("shell-snapshots" not in l["command"] for l in lines))
+        self.assertEqual([l["command"].split(" ")[0] for l in lines], ["'cd", "cd", "/bin/zsh", "cd", "cd"])
+        self.assertTrue(all("shell-snapshots" not in l["command"] and "setopt" not in l["command"] for l in lines))
 
     def test_proc_times_reads_etime_and_time_from_one_ps_call(self):
         out = "  7  1-02:03:04  1:02:03\n  8  05:30  0:01.50\nbad line\n"
