@@ -10409,6 +10409,75 @@ def cached_board_with_activity(root, project):
         return data
 
 
+FINISHED = ("done", "aborted")
+DONE_PAGE_MAX = 100  # the most main rows one GET /api/done may ask for
+DONE_PAGE_DEFAULT = 10  # the dashboard's DONE_STEP
+
+
+def active_board(data, root):
+    """GET /p/<project>/board.json?active=1 (job 2090): a shallow copy of the cached board holding only jobs not done or
+    aborted, plus each finished job an active parent lists in `children` (its kid rows and T n/m merged) and the finished
+    job of board.roadmap_show's current step (the roadmap card's waiting line). Every other top-level key is kept, and
+    `doneCount` (done plus aborted jobs on the board) and `doneByLane` ({lane or "standard": n}) are added."""
+    jobs = data.get("jobs", [])
+    keep = {c for j in jobs if j.get("stage") not in FINISHED for c in j.get("children") or []}
+    try:
+        rm = board.roadmap_show(root)
+    except SystemExit:  # a malformed roadmap.md: the roadmap card shows the error from /api/p/<p>/roadmap
+        rm = None
+    if cur := rm and rm.get("current"):
+        steps = next((ph["steps"] for ph in rm["phases"] if ph["n"] == cur["p"]), [])
+        keep.update(st["job"] for st in steps if st["n"] == cur["s"] and st["job"])
+    by_lane = {}
+    for j in jobs:
+        if j.get("stage") in FINISHED:
+            by_lane[j.get("lane") or "standard"] = by_lane.get(j.get("lane") or "standard", 0) + 1
+    return {**data, "jobs": [j for j in jobs if j.get("stage") not in FINISHED or j.get("id") in keep],
+            "doneCount": sum(by_lane.values()), "doneByLane": by_lane}
+
+
+def done_page(limit, before, project, lane, ids):
+    """GET /api/done (job 2090): {"jobs", "more", "next"}. Main rows are the finished (done or aborted) jobs of every
+    registered project, or of `project`, whose `job.lane or "standard"` is `lane` when given, each with `project` and
+    `key`, sorted newest first by (updatedAt, key); `limit` of them after the `before` cursor ("<updatedAt>|<key>", the
+    last main row of the previous page, which `next` carries while `more`). The finished children of each parent on the
+    page that are not main rows on it follow, flagged `kid: True` and not counted in `limit`. `ids` (with a project)
+    returns exactly those finished jobs and ignores paging. Read through cached_board_with_activity; a project whose
+    board is missing or unreadable is skipped."""
+    rows, by_key = [], {}
+    for name, repo in board.projects().items():
+        if project and name != project:
+            continue
+        try:
+            jobs = cached_board_with_activity(repo / "scrum", name).get("jobs", [])
+        except (OSError, ValueError):
+            continue
+        for j in jobs:
+            if j.get("stage") in FINISHED:
+                row = {**j, "project": name, "key": f"{name}/{j.get('id')}"}
+                by_key[row["key"]] = row
+                rows.append(row)
+    if ids is not None:
+        want = set(ids)
+        return {"jobs": [r for r in rows if r.get("id") in want], "more": False, "next": None}
+    rows = [r for r in rows if not lane or (r.get("lane") or "standard") == lane]
+    rows.sort(key=lambda r: (str(r.get("updatedAt") or ""), r["key"]), reverse=True)
+    if before is not None:
+        rows = [r for r in rows if (str(r.get("updatedAt") or ""), r["key"]) < before]
+    page, more = rows[:limit], len(rows) > limit
+    keys = {r["key"] for r in page}
+    kids = []
+    for r in page:
+        for c in r.get("children") or []:
+            kid = by_key.get(f"{r['project']}/{c}")
+            if kid and kid["key"] not in keys:
+                keys.add(kid["key"])
+                kids.append({**kid, "kid": True})
+    last = page[-1] if page else None
+    return {"jobs": page + kids, "more": more,
+            "next": f"{last.get('updatedAt') or ''}|{last['key']}" if more and last else None}
+
+
 JOB_STATES_MAX = 200  # ids one GET /api/p/<project>/job-states may ask for
 
 
@@ -12312,6 +12381,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/projects":
             return self.send_json(200, [{"name": name, "colour": project_colour(repo / "scrum")}
                                         for name, repo in board.projects().items()])
+        if path == "/api/done":
+            return self.send_done(parse_qs(urlparse(self.path).query))
         if path == "/api/routing-status":  # the header spans every project, so no scrum dir
             t = time.time()
             s = route.status()  # only the keys the dashboard shows: route.py may still report its local model server
@@ -12415,6 +12486,32 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):  # Safari drops a range request it no longer needs
                 self.close_connection = True
 
+    def send_done(self, q):
+        """GET /api/done: done_page from the query, a 400 for a limit that is not a whole number from 1 to
+        DONE_PAGE_MAX, a malformed `before` or `ids` without a project, a 404 for an unknown project. With `ids`,
+        limit and before are ignored, as done_page ignores paging."""
+        one = lambda k: q.get(k, [""])[0]
+        project = one("project") or None
+        if project and project not in board.projects():
+            return self.send_json(404, {"error": "no such project"})
+        if "ids" in q:
+            ids = [i for v in q["ids"] for i in v.split(",") if i]
+            if not project:
+                return self.send_json(400, {"error": "ids needs a project"})
+            if len(ids) > DONE_PAGE_MAX:
+                return self.send_json(400, {"error": f"at most {DONE_PAGE_MAX} ids"})
+            return self.send_json(200, done_page(DONE_PAGE_MAX, None, project, None, ids))
+        limit = one("limit") or str(DONE_PAGE_DEFAULT)
+        if not (limit.isascii() and limit.isdigit() and 1 <= int(limit) <= DONE_PAGE_MAX):
+            return self.send_json(400, {"error": f"limit must be a whole number from 1 to {DONE_PAGE_MAX}"})
+        before = None
+        if "before" in q:
+            at, bar, key = one("before").partition("|")
+            if not bar or not key:
+                return self.send_json(400, {"error": "before must be the next value of the previous page"})
+            before = (at, key)
+        return self.send_json(200, done_page(int(limit), before, project, one("lane") or None, None))
+
     def send_project_file(self, project, rel):
         """Only .json/.md/.log files that really sit inside that project's scrum/ folder."""
         root = scrum_dir(project)
@@ -12424,8 +12521,10 @@ class Handler(BaseHTTPRequestHandler):
                     and os.path.isfile(target):
                 if target == os.path.realpath(root / "board.json"):
                     record_outcomes(project, root)
+                    active = parse_qs(urlparse(self.path).query).get("active", [""])[0] == "1"
                     try:
-                        return self.send_json(200, cached_board_with_activity(root, project))
+                        data = cached_board_with_activity(root, project)
+                        return self.send_json(200, active_board(data, root) if active else data)
                     except ValueError:
                         pass  # mid-write or hand-broken: serve the raw bytes as before
                 return self.send(200, Path(target).read_bytes(), TYPES[Path(target).suffix])
