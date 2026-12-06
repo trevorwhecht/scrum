@@ -1,7 +1,7 @@
 """Job 1363: a needs-human edit job with stopTitle EDIT_APPROVE is green; when serve.py found its View line (`view`) the
 stop box has a View button beside the Approve option. VIDEO_REVIEW stays green with no View; View posts once, is
 disabled while pending, shows a refusal in the modal's error line, and Approve still posts the `approve` answer."""
-import json, re, unittest
+import json, unittest
 
 from test_dashboard_edit_preview import ASK as PREVIEW_ASK
 from test_dashboard_play_queued import run

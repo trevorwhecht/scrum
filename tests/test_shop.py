@@ -1801,12 +1801,24 @@ class MdSyncTest(SetupCase):
         self.write(h / "code", {"scrum-multi-machine-spec.md": b"draft\n"})
         self.write(h / "scrum-probe", {"package.json": b"{}\n"})
         before = tree(h)
-        h.chmod(0o555)  # the backup folder cannot be made
-        self.addCleanup(h.chmod, 0o755)
+        stubs = Path(tempfile.mkdtemp())  # outside h, so tree(h) is unchanged; root ignores a chmod 555 on h
+        self.addCleanup(shutil.rmtree, stubs)
+        (stubs / "mkdir").write_text('#!/bin/sh\ncase "$*" in *md-sync-backup*) exit 1;; *) exec /bin/mkdir "$@";; esac\n')
+        (stubs / "mkdir").chmod(0o755)
+        real_run = REAL_RUN
+
+        def stubbed(argv, **kw):
+            kw["env"] = {**kw["env"], "PATH": f"{stubs}:{kw['env']['PATH']}"}
+            return real_run(argv, **kw)
+        patcher = mock.patch.object(sys.modules[__name__], "REAL_RUN", stubbed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.shop(*SYNC)
         self.assertIs(self.sync(), False)
         self.assertEqual(tree(h), before)
         self.assertEqual(self.cmds("tar -xf"), [])
+        self.assertEqual(real_run([str(stubs / "mkdir"), "-p", str(stubs / "a" / "b")]).returncode, 0)  # other mkdirs run
+        self.assertTrue((stubs / "a" / "b").is_dir())
 
     def test_cleanup_runs_once(self):
         h = self.sh

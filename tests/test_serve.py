@@ -11277,7 +11277,7 @@ class ExitedRunSweepTest(unittest.TestCase):
         old = "blocked: this job changes files in the project .claude folder, and Claude Code refuses those edits"
         self.write([{"id": "010-mixed", "title": "Mixed", "stage": "needs-human", "reason": old},
                     {"id": "011-only", "title": "Only", "stage": "needs-human", "reason": old}])
-        for jid, likely in (("010-mixed", "- `src/a.py`\n- `.claude/rules/c.md`\n"), ("011-only", "- `.claude/rules/d.md`\n")):
+        for jid, likely in (("010-mixed", "- `src/a.py`\n- `.claude/hooks/c.md`\n"), ("011-only", "- `.claude/hooks/d.md`\n")):
             (self.root / "jobs" / jid).mkdir()
             (self.root / "jobs" / jid / "spec.md").write_text(f"# {jid}\n## Likely files\n{likely}")
         err = io.StringIO()
@@ -20972,6 +20972,15 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual(kill.call_args_list[:3], [mock.call(200, sg.SIGSTOP), mock.call(200, sg.SIGTERM), mock.call(200, sg.SIGCONT)])
         self.assertEqual(killpg.call_args_list, [mock.call(300, sg.SIGTERM)])
         self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
+
+    def test_stop_data_run_matches_a_runner_by_its_dir_outside_the_repo(self):
+        ps = (f"200 1 200 python3 serve.py --data-run 007-x --dir {self.root}\n"
+              f"300 1 300 python3 serve.py --data-run 007-x --dir=/elsewhere/scrum\n")
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=ps)), \
+                mock.patch.object(self.serve, "proc_cwds", return_value={200: "/elsewhere", 300: "/elsewhere"}), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg"):
+            self.serve.stop_data_run(self.root, "007-x")
+        self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200])
 
     def test_a_step_started_during_the_scan_gap_is_stopped_too(self):
         first = "200 1 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"

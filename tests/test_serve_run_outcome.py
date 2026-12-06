@@ -154,10 +154,20 @@ class BoardGetAndDiscussTest(unittest.TestCase):
         others.start()
         self.addCleanup(others.stop)
         real_run = subprocess.run
-        with mock.patch.object(serve.subprocess, "run", wraps=real_run) as run:
+        ps_calls = []
+
+        def counting_run(*args, **kwargs):  # count only ps calls made while this test's own server handles a request
+            frame = sys._getframe(1)
+            while frame:
+                if getattr(frame.f_locals.get("self"), "server", None) is self.server and args and args[0][0] == "ps":
+                    ps_calls.append(args[0])
+                    break
+                frame = frame.f_back
+            return real_run(*args, **kwargs)
+
+        with mock.patch.object(serve.subprocess, "run", side_effect=counting_run):
             self.get("/api/runs")
-            self.assertFalse([c for c in run.call_args_list if c.args and c.args[0][0] == "ps"],
-                             "no discuss entry: no ps scan")
+        self.assertFalse(ps_calls, "no discuss entry: no ps scan")
         before = time.time()
         r = urllib.request.Request(f"{self.base}/api/p/repo/jobs/{job_id}/discuss", method="POST", data=b"{}",
                                    headers={"Content-Type": "application/json"})
