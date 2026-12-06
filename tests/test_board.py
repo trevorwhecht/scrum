@@ -5906,8 +5906,28 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(text, "- 200-bug ← 100-origin · 2 lines in a.py, b.ts · passed by: code\n")
 
     def test_digest_start_escapes_ui_scope_ui_file_keeps_ui(self):
-        text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n"), "b.scss": ("a\nb\n", "a\nB\n")}, ["code", "ui"])
+        text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n"), "b.scss": ("a\nb\n", "a\nB\n")}, ["code", "ui"],
+                                "Button overlaps the footer\n")
         self.assertEqual(text, "- 200-bug ← 100-origin · 2 lines in a.py, b.scss · passed by: code, ui\n")
+
+    def test_digest_start_escapes_ui_scope_logic_title(self):
+        """Bug 2755: a .tsx logic bug (white ink default) does not charge ui."""
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"], "White ink default is wrong\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_no_feature(self):
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"])
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_title_only(self):
+        """Bug 2755: a visual word below the title leaves ui out."""
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"],
+                                "Wrong total\nThe row is cut off on mobile\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code\n")
+
+    def test_digest_start_escapes_ui_scope_visual_title(self):
+        text = self.escape_pair({"b.tsx": ("a\nb\n", "a\nB\n")}, ["code", "ui"], "Total not showing on mobile\n")
+        self.assertEqual(text, "- 200-bug ← 100-origin · 1 lines in b.tsx · passed by: code, ui\n")
 
     def test_digest_start_escapes_ux_scope(self):
         text = self.escape_pair({"a.py": ("a\nb\n", "a\nB\n")}, ["code", "ux"])
