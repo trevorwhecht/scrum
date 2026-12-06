@@ -2339,6 +2339,14 @@ class ContractTest(unittest.TestCase):
                                      "| a | 1 | j | resume 1 | no |\n"), [("a", 1, ["j"], {"resume": 1}, False)])
         self.assertEqual(parse_stops("DIGEST NOTES\n## Stops\nNone\n## Pipeline fit\nNone\n"), [])
 
+    def test_digest_reader_idle_cleanup_slow_step_flags_none(self):
+        """Job 2069: idle_cleanup runs on idle_cleanup_bg's own thread, so its Watchdog slow step is flags: none,
+        named in the same rule as shop_tick's."""
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        line = next(l for l in reader.splitlines() if "a Watchdog `slow step` for `shop_tick`" in l)
+        self.assertIn("idle_cleanup_bg", line)
+        self.assertIn("is `flags: none`", line)
+
     def test_dashboard_has_digest_dialog(self):
         text = DASHBOARD.read_text()
         for phrase in ('id="digest"', "Digest now", "Digesting…", "No digests", 'id="dgError" role="alert"', "data-revert"):

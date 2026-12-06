@@ -5797,6 +5797,37 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
                           **extra)
 
 
+
+IDLE_CLEANUP_LOCK = threading.Lock()  # job 2069: held while idle_cleanup_bg's thread runs idle_cleanup; one at a time
+IDLE_CLEANUP_THREADS: list[threading.Thread] = []  # idle_cleanup_bg's threads still alive at the last start (tests join them)
+
+
+def idle_cleanup_bg(busy: dict[str, bool]) -> bool:
+    """Job 2069: run idle_cleanup on one daemon thread with a copy of `busy`, so its lsof, ps, docker and shop ssh calls
+    (30 to 278 s in digest 171) never hold the watchdog thread and the steps after it, as shop_tick_bg does. One thread
+    at a time (IDLE_CLEANUP_LOCK, non-blocking): while the last one runs this returns False at once and starts nothing.
+    A failure prints `watchdog: idle cleanup: <e>`. idle_cleanup is the one in place at the call (timed_step's wrapper
+    once time_steps ran, so a slow pass still logs its slow step). True when it started the thread."""
+    if not IDLE_CLEANUP_LOCK.acquire(blocking=False):
+        return False
+    clean, snapshot = idle_cleanup, dict(busy)
+
+    def run():
+        try:
+            clean(snapshot)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: idle cleanup: {e}", file=sys.stderr, flush=True)
+        finally:
+            IDLE_CLEANUP_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="idle-cleanup", daemon=True)
+        t.start()
+    except BaseException:
+        IDLE_CLEANUP_LOCK.release()
+        raise
+    IDLE_CLEANUP_THREADS[:] = [x for x in IDLE_CLEANUP_THREADS if x.is_alive()] + [t]
+    return True
+
 LEFTOVER_GRACE_MIN = 10  # minutes a finished job's session may keep running before stop_leftovers stops it
 LEFTOVER_SESSION_RE = re.compile(r"/trevskills-scrum \S+ ([\w.-]+)(\s|$)")  # a scrum session's command: group 1 = job id
 # a test run, dev server or build in a session's tree: only a session still running one is a leftover
@@ -6598,7 +6629,8 @@ def watchdog_tick():
     Then reply_tick_bg starts one thread that runs each project's reply_tick (Gmail replies to {reply: …} manual
     checks, at most once per REPLY_EVERY per project; job 1922).
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
-    Then idle_cleanup stops leaked dev servers of idle projects and quits Docker Desktop once its projects idle 10 min.
+    Then idle_cleanup_bg starts one thread (none while the last still runs; job 2069) whose idle_cleanup stops leaked
+    dev servers of idle projects and quits Docker Desktop once its projects idle 10 min.
     Then stop_leftovers stops claude sessions still running a test, server or build after their job family finished.
     Then stop_two_sessions keeps one owner when two claude sessions work one job and stops the rest (asks when unclear).
     Then stop_same_tests stops the newer of two identical full Test or E2E runs on one clean commit and logs a full E2E rerun of a head e2e-full.json already holds.
@@ -6822,8 +6854,8 @@ def watchdog_tick():
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
         print(f"watchdog: live checks: {e}", file=sys.stderr, flush=True)
-    try:
-        idle_cleanup(busy)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        idle_cleanup_bg(busy)  # job 2069: on its own thread with a copy of busy; none while the last still runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: idle cleanup: {e}", file=sys.stderr, flush=True)
     try:
