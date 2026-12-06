@@ -5889,9 +5889,9 @@ def feature_text(text: str, points: int | None = None) -> str:
     written on its own header line after the first line, where header_value reads it. The last valid clause of each key wins.
     A key inside a backtick span is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
-    board has no backlog item for lilguy-fit to read it from). A leading `Kind: <edit-*|ops-*|knowledge>` (then a space,
-    `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and ops_kind match whole lines
-    (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
+    board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
+    `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
+    ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2:  # inside a backtick span
