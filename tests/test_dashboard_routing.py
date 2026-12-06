@@ -174,12 +174,17 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
               header: document.querySelector('[data-col="done"] h2').textContent,
               focus: document.activeElement?.matches("[data-more]") ? "more" : document.activeElement?.querySelector?.(".id")?.textContent || ""};
     });
+    const more = async () => {  // Load more fetches the next page: wait for its cards before looking
+      const n = (await look()).done.length;
+      await page.click('[data-col="done"] [data-more]');
+      await page.waitForFunction(n => document.querySelectorAll('[data-col="done"] .card').length > n, n);
+    };
     const first = await look();
-    await page.click('[data-col="done"] [data-more]');
+    await more();
     const second = await look();
     await page.waitForTimeout(2600);  // past one 2 s poll re-render
     const polled = await look();
-    await page.click('[data-col="done"] [data-more]');
+    await more();
     const third = await look();
     console.log(JSON.stringify({first, second, polled, third}));
   } finally { await browser.close(); }
