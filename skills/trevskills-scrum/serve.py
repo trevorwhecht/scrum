@@ -6432,10 +6432,12 @@ def weekly_reset_play(project, root, jobs) -> list[str]:
         if not (job.get("paused") and job["stage"] not in ("done", "aborted") and not running(project, job["id"])
                 and not job.get("holdPause") and not by_id.get(job.get("parent"), {}).get("paused")):
             continue
-        mark_auto_played(root, job)
-        with board.locked_board(root) as b:
+        with board.locked_board(root) as b:  # re-read the live job: it may have finished or resumed since the jobs list was read
             live = board.find(b, job["id"])
+            if not live or not live.get("paused") or live.get("stage") in ("done", "aborted") or live.get("holdPause"):
+                continue
             live.setdefault("play_queued", board.now())
+        mark_auto_played(root, job)
         played.append(job["id"])
         print(f"watchdog: {project}: weekly reset: auto-played {job['id']}", file=sys.stderr, flush=True)
     return played
