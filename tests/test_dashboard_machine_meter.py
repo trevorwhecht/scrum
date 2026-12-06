@@ -67,6 +67,14 @@ def SHOP(worker, inner):
 
 
 class MachineMeter(unittest.TestCase):
+    def test_meters_poll_on_their_own_timer(self):
+        """Job 2089: setInterval(single(poll)) skips every tick while a poll awaits a slow board.json, so api/machine has
+        its own 2 s timer, first run before the first poll, with one request in flight."""
+        text = DASHBOARD.read_text()
+        self.assertIn("setInterval(pollMachine, 2000);", text)
+        self.assertLess(text.index("pollMachine();"), text.index("\npoll();\n"), "meters fetch before the first poll")
+        self.assertIn('getJson("api/closed-chats", []).then(renderClosedChats)', fn_body(text, "poll"))
+
     def test_machine_meter_markup_and_poll(self):
         text = DASHBOARD.read_text()
         header = text[text.index("<header>"):text.index("</header>")]
@@ -103,9 +111,9 @@ class MachineMeter(unittest.TestCase):
         self.assertIn('<p class="error" role="alert"></p>', ra, "the empty error slot stays for failed clicks")
         self.assertNotRegex(ra, r'role="alert">[^<]*queued')
         poll = fn_body(text, "poll")
-        self.assertIn('(poll.machine ||= getJson("api/machine", null).finally(() => { poll.machine = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); })', poll)
-        self.assertLess(poll.index('api/machine'), poll.index('timed("api/projects"'),
-                        "fetched before anything that can return early, on every poll")
+        self.assertNotIn("api/machine", poll, "job 2089: a poll awaiting a slow board never holds the meters")
+        pm = fn_body(text, "pollMachine")
+        self.assertIn('(pollMachine.inFlight ||= getJson("api/machine", null).finally(() => { pollMachine.inFlight = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); })', pm)
         render = fn_body(text, "renderMachine")
         self.assertIn("el.hidden = false", render, "a failed or 404 fetch (null) keeps the meter, showing —")
         self.assertIn("if (!el) return", render, "tolerates a missing element")
