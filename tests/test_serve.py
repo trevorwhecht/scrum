@@ -16682,6 +16682,22 @@ class E2eFullTest(unittest.TestCase):
             self.serve.e2e_full_tick("p", self.repo, self.root)
         self.assertEqual(thread.call_args.kwargs["kwargs"], {"retried": False})
 
+    def test_no_run_starts_for_a_restart_committed_this_tick(self):
+        """Job 2034: restart_when_safe_tick committed this Mac's restart, so a run started now would die with the reboot."""
+        head = self.base
+        busy = {"at": time.time() - 60, "head": head, "result": "busy", "exit": 1, "failed": [], "lastGreen": None}
+        (self.root / "e2e-full.json").write_text(json.dumps({**busy, "head": "0" * 40}))
+        with mock.patch.object(self.serve, "e2e_queue_free", return_value=True), \
+                mock.patch.object(self.serve.threading, "Thread") as thread, \
+                mock.patch.object(self.serve, "RESTART_COMMITTED", {None}):
+            self.serve.e2e_full_tick("p", self.repo, self.root)
+            thread.assert_not_called()
+        with mock.patch.object(self.serve, "e2e_queue_free", return_value=True), \
+                mock.patch.object(self.serve.threading, "Thread") as thread, \
+                mock.patch.object(self.serve, "RESTART_COMMITTED", {"shopmac"}):  # a shop Mac's restart never stops this Mac's run
+            self.serve.e2e_full_tick("p", self.repo, self.root)
+            thread.assert_called_once()
+
     def orphan_tick(self, rec, log_age=None):
         """Write rec as the `running` record, optionally an e2e-full.log log_age seconds before rec's `at`, and run one
         tick with no child found; returns (the record on disk, the processes.log lines)."""
@@ -18053,12 +18069,23 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s, "sweep_parents"), mock.patch.object(s, "auto_resume", return_value=False), \
                 mock.patch.object(s, "cloud_tick"), mock.patch.object(s, "prune_worktrees"), \
                 mock.patch.object(s, "actions_alert"), mock.patch.object(s.board, "record_cpu_sample"), \
+                mock.patch.multiple(  # real-machine passes (ssh, relinks, a usage refresh) that run long or flake under load
+                    s, shop_stats=mock.DEFAULT, cooldown_boot_end=mock.DEFAULT, cooldown_eta_tick=mock.DEFAULT,
+                    restart_when_safe_tick=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
+                    write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT,
+                    e2e_runaway_tick=mock.DEFAULT, usage_refresh_tick=mock.DEFAULT, hard_stop_tick=mock.DEFAULT), \
+                mock.patch.object(s, "pulse_tick", wraps=s.pulse_tick) as spy, \
                 mock.patch("sys.stderr", new=io.StringIO()):
             s.watchdog_tick()
+            self.assertEqual(spy.call_count, 0, "job 1429: the pulse runs on its own timer, not inside the tick")
             with mock.patch.object(s.time, "sleep", side_effect=StopIteration), self.assertRaises(StopIteration):
-                s.pulse_loop()  # job 1429: the pulse runs on its own timer, not inside the tick
-        (line,) = self.lines()  # one watchdog tick, one line
-        self.assertEqual(sorted(line["projects"]), ["app", "lib"])
+                s.pulse_loop()
+            self.assertEqual(spy.call_count, 1)
+        # a daemon thread another test left running can append its own tick to this patched log under load: judge the
+        # call this thread made (spy) and that every line is a whole tick of these two projects, never a count of lines
+        self.assertTrue(self.lines())
+        for line in self.lines():
+            self.assertEqual(sorted(line["projects"]), ["app", "lib"])
 
     HEALTHY = {"SCRUM_FREE_RAM": "80", "SCRUM_SWAP_PCT": "0", "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_BUSY_PCT": "10",
                "SCRUM_CPU_LOAD_PCT": "10"}
@@ -19634,6 +19661,32 @@ class RestartWhenSafeTest(unittest.TestCase):
         self.restart.assert_called_once()
         self.notify.assert_called_once()
 
+    def test_committed_restart_is_returned_and_the_option_persisted(self):
+        """Job 2034: the keys restart_mac was called for come back for e2e_full_tick, and arming or the restart rewrites the file."""
+        s = self.s
+        path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with mock.patch.object(s, "restart_state_path", return_value=path):
+            s.set_restart_when_safe(True)
+            s.set_restart_when_safe(True, "shopmac")
+            self.assertEqual(json.loads(path.read_text()), {"this_mac": True, "workers": ["shopmac"]})
+            s.restart_when_safe_tick(1000.0)
+            self.assertEqual(s.restart_when_safe_tick(1060.0), [None, "shopmac"])
+            self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": []})
+
+    def test_state_load_rearms_only_what_was_saved_and_still_exists(self):
+        s = self.s
+        path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with mock.patch.object(s, "restart_state_path", return_value=path):
+            s.restart_state_load()  # no file: nothing armed
+            self.assertEqual((self.view()["on"], self.view("shopmac")["on"]), (False, False))
+            path.write_text(json.dumps({"this_mac": True, "workers": ["shopmac", "gone"]}))
+            s.restart_state_load()
+            self.assertEqual((self.view()["on"], self.view("shopmac")["on"], self.view("gone")["on"]), (True, True, False))
+            path.write_text("not json")
+            s.restart_state_load()  # malformed: keeps what is armed, raises nothing
+
     def test_no_restart_unless_option_cooling_and_safe(self):
         s = self.s
         s.restart_when_safe_tick(1000.0)  # option off
@@ -19812,10 +19865,42 @@ class RestartMacTest(unittest.TestCase):
     def test_shop_mac_goes_through_shop_run_with_its_alias(self):
         import serve
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "not allowed (-1743)"))
-        with mock.patch.object(serve.shop, "run", run), mock.patch.object(serve.subprocess, "run", side_effect=AssertionError):
+        with mock.patch.object(serve.shop, "run", run), mock.patch.object(serve.subprocess, "run", side_effect=AssertionError), \
+                mock.patch.object(serve.board, "cmd_manual_add"):  # the refusal also tries the fallback (job 2034's own test)
             self.assertEqual(serve.restart_mac("shopmac"), (False, "not allowed (-1743)"))
         self.assertEqual(run.call_args.kwargs["alias"], "shopmac")
-        self.assertIn("System Events", run.call_args.args[0])
+        self.assertIn("System Events", run.call_args_list[0].args[0])
+
+    def test_shop_mac_refused_osascript_files_sudoers_item_and_falls_back_to_shutdown(self):
+        """Job 2034: osascript refused over ssh adds one manual check and tries sudo -n /sbin/shutdown -r now."""
+        import serve
+        calls = []
+
+        def shop_run(cmd, timeout, alias=None):
+            calls.append(cmd)
+            return subprocess.CompletedProcess([], 1 if "System Events" in cmd else self.fallback_rc, "", "not allowed (-1743)")
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for self.fallback_rc, want in ((0, (True, "")), (1, (False, "not allowed (-1743)"))):
+            calls.clear()
+            with mock.patch.object(serve.shop, "run", shop_run), mock.patch.object(serve, "RESTART_MANUAL_ROOT", root):
+                self.assertEqual(serve.restart_mac("shopmac"), want)
+            self.assertEqual(calls[1], "sudo -n /sbin/shutdown -r now")
+        manual = (root / "manual-checks.md").read_text()
+        self.assertEqual(manual.count("/sbin/shutdown -r now"), 1, "the same open item is added once")
+
+    def test_other_shop_errors_and_this_mac_never_fall_back(self):
+        import serve
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 255, "", "ssh: connection refused"))
+        with mock.patch.object(serve.shop, "run", run), mock.patch.object(serve.board, "cmd_manual_add") as add:
+            self.assertEqual(serve.restart_mac("shopmac"), (False, "ssh: connection refused"))
+        run.assert_called_once()
+        add.assert_not_called()
+        denied = subprocess.CompletedProcess([], 1, "", "not allowed (-1743)")
+        with mock.patch.object(serve.subprocess, "run", return_value=denied) as local, mock.patch.object(serve.board, "cmd_manual_add") as add:
+            self.assertEqual(serve.restart_mac(), (False, "not allowed (-1743)"))
+        local.assert_called_once()
+        add.assert_not_called()
 
 
 if __name__ == "__main__":
