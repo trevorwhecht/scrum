@@ -20534,6 +20534,69 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual((self.job / "prod.md").read_text().count("- run: npm run frame:cc-tee"), 5)
         self.assertIn("- run: npm run frame:cc-tee:prod -- --limit 5 --apply exit 0\n    done 3 rows\n", (self.job / "prod.md").read_text())
 
+    def test_a_step_killed_by_a_signal_is_a_failure_never_exit_0(self):
+        self.codes = [-15]
+        self.assertEqual(self.run_it(), 143)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.resumed, ["007-x"])
+        self.assertIn("- run: npm run frame:cc-tee -- --limit 5 exit 143 (killed by signal 15)\n", (self.job / "prod.md").read_text())
+        self.assertNotIn("exit 0", (self.job / "runs.md").read_text())
+
+    def test_a_paused_or_aborted_job_runs_no_next_step(self):
+        for state in ({"stage": "needs-human", "paused": True}, {"stage": "aborted"}):
+            self.calls.clear()
+            (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", **state}]}))
+            self.assertEqual(self.run_it(), 1)
+            self.assertEqual(self.calls, [], state)
+            self.assertIn("not run: job is", (self.job / "runs.md").read_text())
+
+    def test_the_stage_is_checked_before_every_step(self):
+        def popen(argv, **kw):
+            self.calls.append(argv)
+            kw["stdout"].write("ok\n")
+            (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", "stage": "aborted"}]}))  # Abort lands mid-run
+            return mock.Mock(wait=lambda: 0)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", "stage": "needs-human"}]}))
+        self.assertEqual(self.serve.data_run(self.root, "007-x", popen=popen, resume=self.resumed.append), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_stop_data_run_kills_the_runner_then_its_children(self):
+        ps = ("100 1 100 /bin/zsh\n"
+              "200 100 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
+              "300 200 300 npm run frame:cc-tee -- --all-types\n"
+              "301 300 300 node frame.js\n"
+              "400 1 400 python3 skills/trevskills-scrum/serve.py --data-run 007-xy\n"
+              "500 1 500 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n")
+        cwds = {200: str(self.repo.resolve()), 500: "/elsewhere"}
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=ps)), \
+                mock.patch.object(self.serve, "proc_cwds", return_value=cwds), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
+            self.serve.stop_data_run(self.root, "007-x")
+        sg = self.serve.signal
+        self.assertEqual(kill.call_args_list[:3], [mock.call(200, sg.SIGSTOP), mock.call(200, sg.SIGTERM), mock.call(200, sg.SIGCONT)])
+        self.assertEqual(killpg.call_args_list, [mock.call(300, sg.SIGTERM)])
+        self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
+
+    def test_a_step_started_during_the_scan_gap_is_stopped_too(self):
+        first = "200 1 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
+        second = first + "300 200 300 npm run frame:cc-tee -- --apply\n"
+        with mock.patch.object(self.serve.subprocess, "run", side_effect=[mock.Mock(stdout=first), mock.Mock(stdout=second)]), \
+                mock.patch.object(self.serve, "proc_cwds", return_value={200: str(self.repo.resolve())}), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
+            self.serve.stop_data_run(self.root, "007-x")
+        self.assertEqual(kill.call_args_list[0], mock.call(200, self.serve.signal.SIGSTOP))
+        self.assertEqual(killpg.call_args_list, [mock.call(300, self.serve.signal.SIGTERM)])
+
+    def test_pause_and_abort_stop_the_data_run_before_the_stage_changes(self):
+        order = []
+        with mock.patch.object(self.serve, "stop_data_run", side_effect=lambda r, i: order.append(("stop", i))), \
+                mock.patch.object(self.serve, "stop"), mock.patch.object(self.serve, "stop_job_servers"), \
+                mock.patch.object(self.serve.board, "cmd_abort", side_effect=lambda *a, **k: order.append("abort") or ["007-x"]):
+            self.serve.abort_job("p", self.root, "007-x", False)
+        self.assertEqual(order, [("stop", "007-x"), "abort"])
+        src = Path(self.serve.__file__).read_text()
+        self.assertRegex(src, r"stop_data_run\(root, job_id\)[^\n]*\n\s+ids = board\.cmd_pause\(root, job_id\)")
+
     def test_a_failed_dev_run_stops_and_prod_never_starts(self):
         self.codes = [0, 2]
         self.assertEqual(self.run_it(), 2)
