@@ -2156,6 +2156,59 @@ class ServeTest(unittest.TestCase):
         run.assert_not_called()
         popen.assert_not_called()
 
+    def dead_blocker(self, job_id, blocker_stage="aborted"):
+        """A blocker with this stage (reason "Aborted by Trevor") that job_id depends on. Returns its id."""
+        dep = self.serve.board.cmd_new(self.root, "Blocker")
+        self.edit_job(dep, stage=blocker_stage, reason="Aborted by Trevor")
+        self.edit_job(job_id, depends_on=[dep])
+        return dep
+
+    def test_answer_rework_drops_aborted_blocker(self):
+        job_id = self.asked('rework 77 "go"')
+        self.dead_blocker(job_id)
+        code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it now", "command": 'rework 77 "go"'})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+
+    def test_answer_resume_queued_drops_aborted_blocker(self):
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                job_id = self.asked("resume 77")
+                self.dead_blocker(job_id)
+                refusal = self.serve.board.MACHINE_WAIT + " busy" if queued else None
+                with mock.patch.object(self.serve, "resume_refusal", return_value=refusal):
+                    code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Go", "command": "resume 77"})
+                self.assertEqual(code, 202, out)
+                self.assertEqual(out.get("queued", False), queued)
+                self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+                self.assertEqual("play_queued_manual" in self.stage_of(job_id), queued)
+
+    def test_answer_approve_drops_aborted_blocker(self):
+        job_id = self.asked("approve 77")
+        self.dead_blocker(job_id)
+        code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Ship", "command": "approve 77"})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [])
+
+    def test_answer_abort_keeps_depends_on(self):
+        job_id = self.asked("abort 77 --requeue")
+        dep = self.dead_blocker(job_id)
+        b = self.serve.board
+        with mock.patch.object(b, "cmd_answer", create=True, return_value={"key": "a", "label": "Drop", "command": "abort 77 --requeue"}), \
+                mock.patch.object(self.serve, "stop"), mock.patch.object(b, "cmd_abort", return_value=[job_id]):
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.stage_of(job_id)["depends_on"], [dep])
+
+    def test_answer_keeps_live_blocker(self):
+        for stage in ("waiting", "build"):
+            with self.subTest(stage=stage):
+                job_id = self.asked("approve 77")
+                dep = self.dead_blocker(job_id, stage)
+                code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Ship", "command": "approve 77"})
+                self.assertEqual(code, 202, out)
+                self.assertEqual(self.stage_of(job_id)["depends_on"], [dep])
+
     def test_option_command_followup(self):
         self.assertEqual(self.serve.option_command('followup 5 "fix it"'), ("followup", "fix it"))
         for bad in ("followup 5", 'followup 5 ""', 'followup 5 "  "', "followup 5 fix it", 'followup "fix it"'):
@@ -2688,7 +2741,7 @@ class ServeTest(unittest.TestCase):
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "eta_at", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
-                "restart_waiting", "sessions", "shop", "swap_pct", "ttd", "usage",
+                "restart_waiting", "restart_when_safe", "sessions", "shop", "swap_pct", "ttd", "usage",
                 "verdict"]
         cores = mock.patch.object(self.serve.os, "cpu_count", return_value=8)
         cores.start()
@@ -2697,6 +2750,7 @@ class ServeTest(unittest.TestCase):
             code, out = self.req("GET", "/api/machine")
         self.assertEqual((code, sorted(out)), (200, keys))
         out.pop("restart_waiting")  # the fixture board's jobs; RestartBlockersTest pins the value
+        self.assertEqual(out.pop("restart_when_safe"), {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
         out.pop("shop")  # a background read; test_shop_stats_poll_never_runs_ssh pins it
         out.pop("history")  # earlier tests' samples; test_api_machine_sends_history_for_this_mac_and_each_shop pins it
         out.pop("ttd")  # the live rate and backlog; tests/test_ttd.py pins it
@@ -2709,7 +2763,7 @@ class ServeTest(unittest.TestCase):
                                "cpu_load_pct": 1.0, "cpu_cores": 8, "max_cpu_load_pct": 300, "hogs": [], "memory_holders": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="34.56", SCRUM_SWAP_PCT="30.04", SCRUM_FREE_DISK_GB="120.25",
                              SCRUM_CPU_BUSY_PCT="42.56"):
-            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "shop", "history", "ttd", "credits", "dashboard_stamp")},
+            self.assertEqual({k: v for k, v in self.req("GET", "/api/machine")[1].items() if k not in ("restart_waiting", "restart_when_safe", "shop", "history", "ttd", "credits", "dashboard_stamp")},
                              {"free_ram_pct": 34.6, "swap_pct": 30.0, "free_disk_gb": 120.2, "min_free_ram_pct": 20,
                               "max_swap_pct": 25, "min_free_disk_gb": 10, "verdict": "swap used 30.0% of RAM (> 25%)",
                               "usage": "unknown", "cooldown": False, "eta_at": None, "sessions": 0,
@@ -2730,6 +2784,7 @@ class ServeTest(unittest.TestCase):
                                   side_effect=lambda p: disk.append(p) or (_ for _ in ()).throw(OSError("gone"))):
             code, out = self.req("GET", "/api/machine")
         out.pop("restart_waiting")
+        out.pop("restart_when_safe")
         out.pop("shop")
         out.pop("history")
         out.pop("ttd")
@@ -2945,7 +3000,8 @@ class ServeTest(unittest.TestCase):
                     break
                 time.sleep(0.01)
         self.assertEqual((code, [{k: v for k, v in e.items() if k != "history"} for e in out["shop"]]),
-                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": []} for e in cached]))
+                         (200, [{**e, "cooldown": False, "eta_at": None, "restart_waiting": [],
+                                         "restart_when_safe": {"on": False, "restart_at": None, "blocked": None, "by_hand": False}} for e in cached]))
         self.assertEqual((run.called, refresh.call_count), (False, 1), "the refresh runs on its own thread")
 
     def history_state(self):
@@ -2980,6 +3036,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(out["history"], {"free_ram_pct": [34.6], "cpu_load_pct": [12.0]})
         self.assertEqual(out["shop"], [{**cached[0], "cooldown": False,  # job 1185: shopmac's own flag is off
                                         "eta_at": None, "restart_waiting": [],  # job 1994: no ETA, no shop job running
+                                        "restart_when_safe": {"on": False, "restart_at": None, "blocked": None, "by_hand": False},  # job 2018
                                         "history": {"free_ram_pct": [41.0], "cpu_load_pct": [150.0]}}])
         self.assertNotIn("history", s.SHOP_STATS["value"][0], "the cached shop read is never changed")
 
@@ -14107,6 +14164,16 @@ class MemAlertTest(HogAlertTest):
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
                          [("node", [41, 42], ["node /wt/scrum-1-a/node_modules/.bin/next dev", "node /Users/x/tool.js"])])
 
+    def test_claude_chats_logs_pids_and_full_commands(self):
+        self.holders = [{"name": "claude chats", "gb": 4.0, "pids": [77, 78],
+                         "cmds": ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"]},
+                        {"name": "other", "gb": 3.5, "top": "node 3.5 GB", "pids": [9], "cmds": ["node"]}]
+        self.put(("1-a", "swap"))
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "claude chats holds 4.0 GB while 1-a wait for memory. Quit it.")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
+
     def test_named_app_holder_logs_no_pids(self):
         self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]
         self.put(("1-a", "swap"))
@@ -19342,6 +19409,238 @@ class ViewRouteTest(unittest.TestCase):
         self.assertNotIn("view", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
 
 
+class RestartWhenSafeTest(unittest.TestCase):
+    """serve.py restart_when_safe_tick / set_restart_when_safe (job 2018): restart_mac, the notification, cool down and
+    the blockers are all mocked, so no test restarts or notifies anything."""
+
+    def setUp(self):
+        import serve
+        self.s = serve
+        self.real_async = serve.restart_async
+        self.state = mock.patch.dict(serve.RESTART_WHEN_SAFE, clear=True)
+        self.state.start()
+        self.addCleanup(self.state.stop)
+        self.cool = {None: True, "shopmac": True}
+        self.blockers = {None: [], "shopmac": []}
+        self.boot = {None: 1000.0}
+        self.restart = mock.Mock(return_value=(True, ""))
+        self.notify = mock.Mock()
+        self.shop_stats = {"value": [{"name": "shopmac", "boot_at": 2000.0}]}
+        for p in (mock.patch.object(serve.board, "cooling_down", lambda w=None: self.cool[w]),
+                  mock.patch.object(serve, "restart_blockers", lambda only=None, worker=None: self.blockers[worker]),
+                  mock.patch.object(serve, "restart_mac", self.restart),
+                  mock.patch.object(serve, "restart_notify", self.notify),
+                  mock.patch.object(serve, "restart_async", lambda fn, *a: fn(*a)),  # inline: deterministic
+                  mock.patch.object(serve.board, "boot_time", lambda: self.boot[None]),
+                  mock.patch.dict(serve.SHOP_STATS, self.shop_stats),
+                  mock.patch.object(serve.shop, "workers", return_value=[mock.Mock(alias="shopmac")])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def view(self, key=None):
+        return self.s.restart_when_safe_view(key)
+
+    def test_counts_down_then_restarts_once(self):
+        s = self.s
+        self.assertEqual(s.set_restart_when_safe(True), (200, {"on": True}))
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view(), {"on": True, "restart_at": 1060.0, "blocked": None, "by_hand": False})
+        self.notify.assert_called_once()
+        self.restart.assert_not_called()
+        s.restart_when_safe_tick(1059.0)
+        self.restart.assert_not_called()
+        s.restart_when_safe_tick(1060.0)
+        self.restart.assert_called_once_with(None)
+        self.assertFalse(self.view()["on"])
+        s.restart_when_safe_tick(1100.0)
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_called_once()
+        self.notify.assert_called_once()
+
+    def test_no_restart_unless_option_cooling_and_safe(self):
+        s = self.s
+        s.restart_when_safe_tick(1000.0)  # option off
+        s.set_restart_when_safe(True)
+        self.cool[None] = False
+        s.restart_when_safe_tick(1000.0)
+        self.cool[None] = True
+        self.blockers[None] = ["p/1"]
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(5000.0)
+        self.restart.assert_not_called()
+        self.notify.assert_not_called()
+        self.assertIsNone(self.view()["restart_at"])
+        self.assertTrue(self.view()["on"])
+
+    def test_blocker_during_countdown_cancels_countdown(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view()["restart_at"], 1060.0)
+        self.blockers[None] = ["p/2"]
+        s.restart_when_safe_tick(1030.0)
+        self.assertEqual(self.view(), {"on": True, "restart_at": None, "blocked": None, "by_hand": False})
+        s.restart_when_safe_tick(1100.0)
+        self.restart.assert_not_called()
+        self.blockers[None] = []
+        s.restart_when_safe_tick(1200.0)
+        self.assertEqual(self.view()["restart_at"], 1260.0)
+
+    def test_cancel_stops_restart(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(s.set_restart_when_safe(False), (200, {"on": False}))
+        self.assertIsNone(self.view()["restart_at"])
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_not_called()
+
+    def test_cancel_landing_after_deadline_check_skips_the_call(self):
+        """Cancel lands after the tick's reads but before it commits (restart_blockers posts it): no restart call."""
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+
+        def cancel_during_read(only=None, worker=None):
+            s.set_restart_when_safe(False)
+            return []
+        with mock.patch.object(s, "restart_blockers", cancel_during_read):
+            self.assertEqual(s.restart_when_safe_tick(1060.0), [])
+        self.restart.assert_not_called()
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
+        s.restart_when_safe_tick(1200.0)
+        self.restart.assert_not_called()
+
+    def test_restart_and_notification_run_off_the_watchdog_thread(self):
+        s = self.s
+        with mock.patch.object(s.threading, "Thread") as thread:
+            self.real_async(print, "x")
+        self.assertEqual((thread.call_args.kwargs["daemon"], thread.call_args.kwargs["target"]), (True, print))
+        thread.return_value.start.assert_called_once()
+        seen = []
+        with mock.patch.object(s, "restart_async", lambda fn, *a: seen.append(fn)):
+            s.set_restart_when_safe(True)
+            s.restart_when_safe_tick(1000.0)
+            s.restart_when_safe_tick(1060.0)
+        self.assertEqual(seen, [self.notify, s.restart_fire])
+        self.restart.assert_not_called()  # the tick itself never ran the command
+
+    def test_bad_post_is_400(self):
+        s = self.s
+        for on in ("true", 1, None):
+            self.assertEqual(s.set_restart_when_safe(on)[0], 400)
+        self.assertEqual(s.set_restart_when_safe(True, "nope")[0], 400)
+        self.assertEqual(s.set_restart_when_safe(True, "-oProxy=x")[0], 400)
+        self.assertEqual(self.s.RESTART_WHEN_SAFE, {})
+
+    def test_shop_mac_uses_its_own_state_and_ssh(self):
+        s = self.s
+        s.set_restart_when_safe(True, "shopmac")
+        self.assertFalse(self.view()["on"])
+        self.blockers[None] = ["p/9"]  # this Mac's blocker never holds the shop Mac
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual(self.view("shopmac")["restart_at"], 1060.0)
+        self.blockers["shopmac"] = ["p/3"]
+        s.restart_when_safe_tick(1010.0)
+        self.assertIsNone(self.view("shopmac")["restart_at"])
+        self.blockers["shopmac"] = []
+        s.restart_when_safe_tick(1020.0)
+        s.restart_when_safe_tick(1080.0)
+        self.restart.assert_called_once_with("shopmac")
+
+    def test_failed_restart_shows_reason(self):
+        s = self.s
+        self.restart.return_value = (False, "System Events got an error")
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": "System Events got an error", "by_hand": False})
+        self.assertTrue(self.cool[None])
+        s.restart_when_safe_tick(2000.0)
+        self.restart.assert_called_once()
+        self.restart.return_value = (False, "")
+        s.set_restart_when_safe(True)
+        self.assertIsNone(self.view()["blocked"])
+        s.restart_when_safe_tick(3000.0)
+        s.restart_when_safe_tick(3060.0)
+        self.assertEqual(self.view()["blocked"], "Restart command failed")
+
+    def test_still_up_after_5_min_is_blocked(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1359.0)
+        self.assertIsNone(self.view()["blocked"])
+        s.restart_when_safe_tick(1360.0)
+        self.assertEqual(self.view()["blocked"], "Restart command ran but the Mac was still up 5 min after restart")
+        self.assertIn("still up 5 min after restart", self.view()["blocked"])
+        s.restart_when_safe_tick(1500.0)
+        self.restart.assert_called_once()
+        self.assertTrue(self.cool[None])
+
+    def test_boot_moved_is_not_blocked(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.boot[None] = 1200.0
+        s.restart_when_safe_tick(1400.0)
+        self.assertIsNone(self.view()["blocked"])
+
+    def test_shop_still_up_uses_boot_at_and_unreachable_counts_as_restarting(self):
+        s = self.s
+        s.set_restart_when_safe(True, "shopmac")
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        s.restart_when_safe_tick(1400.0)
+        self.assertIn("still up 5 min", self.view("shopmac")["blocked"])
+        s.set_restart_when_safe(True, "shopmac")
+        s.restart_when_safe_tick(2000.0)
+        s.restart_when_safe_tick(2060.0)
+        self.shop_stats["value"][0]["boot_at"] = None
+        s.restart_when_safe_tick(2400.0)
+        self.assertIsNone(self.view("shopmac")["blocked"])
+
+    def test_permission_error_means_by_hand(self):
+        s = self.s
+        self.restart.return_value = (False, "execution error: Not authorized to send Apple events to System Events. (-1743)")
+        s.set_restart_when_safe(True)
+        s.restart_when_safe_tick(1000.0)
+        s.restart_when_safe_tick(1060.0)
+        self.assertEqual(self.view(), {"on": False, "restart_at": None, "blocked": None, "by_hand": True})
+        self.assertFalse(self.view("shopmac")["by_hand"])
+
+    def test_machine_status_overlay_has_the_object_for_each_mac(self):
+        s = self.s
+        s.set_restart_when_safe(True)
+        over = s.restart_when_safe_overlay({"shop": [{"name": "shopmac"}]})
+        self.assertEqual(over["restart_when_safe"], {"on": True, "restart_at": None, "blocked": None, "by_hand": False})
+        self.assertEqual(over["shop"][0]["restart_when_safe"], {"on": False, "restart_at": None, "blocked": None, "by_hand": False})
+
+
+class RestartMacTest(unittest.TestCase):
+    """serve.py restart_mac: one graceful osascript restart, here or over shop.run; both calls mocked."""
+
+    def test_this_mac_runs_osascript_and_returns_error_text(self):
+        import serve
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "boom\n"))
+        with mock.patch.object(serve.subprocess, "run", run):
+            self.assertEqual(serve.restart_mac(), (False, "boom"))
+        self.assertEqual(run.call_args.args[0], ["osascript", "-e", 'tell application "System Events" to restart'])
+        with mock.patch.object(serve.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertEqual(serve.restart_mac(), (True, ""))
+
+    def test_shop_mac_goes_through_shop_run_with_its_alias(self):
+        import serve
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "not allowed (-1743)"))
+        with mock.patch.object(serve.shop, "run", run), mock.patch.object(serve.subprocess, "run", side_effect=AssertionError):
+            self.assertEqual(serve.restart_mac("shopmac"), (False, "not allowed (-1743)"))
+        self.assertEqual(run.call_args.kwargs["alias"], "shopmac")
+        self.assertIn("System Events", run.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -20523,6 +20822,69 @@ class DataRunTest(unittest.TestCase):
         self.assertEqual((self.job / "dev-output.md").read_text().count("done 3 rows"), 5)
         self.assertEqual((self.job / "prod.md").read_text().count("- run: npm run frame:cc-tee"), 5)
         self.assertIn("- run: npm run frame:cc-tee:prod -- --limit 5 --apply exit 0\n    done 3 rows\n", (self.job / "prod.md").read_text())
+
+    def test_a_step_killed_by_a_signal_is_a_failure_never_exit_0(self):
+        self.codes = [-15]
+        self.assertEqual(self.run_it(), 143)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.resumed, ["007-x"])
+        self.assertIn("- run: npm run frame:cc-tee -- --limit 5 exit 143 (killed by signal 15)\n", (self.job / "prod.md").read_text())
+        self.assertNotIn("exit 0", (self.job / "runs.md").read_text())
+
+    def test_a_paused_or_aborted_job_runs_no_next_step(self):
+        for state in ({"stage": "needs-human", "paused": True}, {"stage": "aborted"}):
+            self.calls.clear()
+            (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", **state}]}))
+            self.assertEqual(self.run_it(), 1)
+            self.assertEqual(self.calls, [], state)
+            self.assertIn("not run: job is", (self.job / "runs.md").read_text())
+
+    def test_the_stage_is_checked_before_every_step(self):
+        def popen(argv, **kw):
+            self.calls.append(argv)
+            kw["stdout"].write("ok\n")
+            (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", "stage": "aborted"}]}))  # Abort lands mid-run
+            return mock.Mock(wait=lambda: 0)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "007-x", "stage": "needs-human"}]}))
+        self.assertEqual(self.serve.data_run(self.root, "007-x", popen=popen, resume=self.resumed.append), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_stop_data_run_kills_the_runner_then_its_children(self):
+        ps = ("100 1 100 /bin/zsh\n"
+              "200 100 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
+              "300 200 300 npm run frame:cc-tee -- --all-types\n"
+              "301 300 300 node frame.js\n"
+              "400 1 400 python3 skills/trevskills-scrum/serve.py --data-run 007-xy\n"
+              "500 1 500 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n")
+        cwds = {200: str(self.repo.resolve()), 500: "/elsewhere"}
+        with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(stdout=ps)), \
+                mock.patch.object(self.serve, "proc_cwds", return_value=cwds), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
+            self.serve.stop_data_run(self.root, "007-x")
+        sg = self.serve.signal
+        self.assertEqual(kill.call_args_list[:3], [mock.call(200, sg.SIGSTOP), mock.call(200, sg.SIGTERM), mock.call(200, sg.SIGCONT)])
+        self.assertEqual(killpg.call_args_list, [mock.call(300, sg.SIGTERM)])
+        self.assertEqual(sorted({c.args[0] for c in kill.call_args_list}), [200, 300, 301])  # not 400 (other job) or 500 (other repo)
+
+    def test_a_step_started_during_the_scan_gap_is_stopped_too(self):
+        first = "200 1 200 python3 skills/trevskills-scrum/serve.py --data-run 007-x\n"
+        second = first + "300 200 300 npm run frame:cc-tee -- --apply\n"
+        with mock.patch.object(self.serve.subprocess, "run", side_effect=[mock.Mock(stdout=first), mock.Mock(stdout=second)]), \
+                mock.patch.object(self.serve, "proc_cwds", return_value={200: str(self.repo.resolve())}), \
+                mock.patch.object(self.serve.os, "kill") as kill, mock.patch.object(self.serve.os, "killpg") as killpg:
+            self.serve.stop_data_run(self.root, "007-x")
+        self.assertEqual(kill.call_args_list[0], mock.call(200, self.serve.signal.SIGSTOP))
+        self.assertEqual(killpg.call_args_list, [mock.call(300, self.serve.signal.SIGTERM)])
+
+    def test_pause_and_abort_stop_the_data_run_before_the_stage_changes(self):
+        order = []
+        with mock.patch.object(self.serve, "stop_data_run", side_effect=lambda r, i: order.append(("stop", i))), \
+                mock.patch.object(self.serve, "stop"), mock.patch.object(self.serve, "stop_job_servers"), \
+                mock.patch.object(self.serve.board, "cmd_abort", side_effect=lambda *a, **k: order.append("abort") or ["007-x"]):
+            self.serve.abort_job("p", self.root, "007-x", False)
+        self.assertEqual(order, [("stop", "007-x"), "abort"])
+        src = Path(self.serve.__file__).read_text()
+        self.assertRegex(src, r"stop_data_run\(root, job_id\)[^\n]*\n\s+ids = board\.cmd_pause\(root, job_id\)")
 
     def test_a_failed_dev_run_stops_and_prod_never_starts(self):
         self.codes = [0, 2]

@@ -34,6 +34,8 @@ class NoGitAutoClaimTest(unittest.TestCase):
             self.assertTrue(board.auto_claim_ok(none, text), text)
         for text in (EDIT, PLAIN, KNOW):
             self.assertTrue(board.auto_claim_ok(git, text), text)
+        self.assertTrue(board.auto_claim_ok(none, EDIT + ". Go: Trevor 2026-12-05"))
+        self.assertFalse(board.auto_claim_ok(none, EDIT + ". Go: Trevorish"))
 
     def test_next_auto_skips_edit_and_takes_knowledge(self):
         root = self.make(True, [EDIT, PLAIN, KNOW])

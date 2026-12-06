@@ -2277,6 +2277,7 @@ PROCESSES = (
                     "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+               "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
@@ -5996,13 +5997,16 @@ def no_git(root) -> bool:
 
 
 KNOWLEDGE_ITEM_RE = re.compile(r"Kind: knowledge(?:[.\s]|$)")
+GO_ITEM_RE = re.compile(r"(?:^|\s)Go: Trevor\b")  # he already said go in chat; the item only waited out cool down
 
 
 def auto_claim_ok(root, text: str) -> bool:
     """True when an automatic claim (cmd_next with no index, cmd_runall_start, serve.claimable_count) may take the backlog
     item `text` (job 1750): always in a project with git; in a `- Git: none` project only an item whose text starts with
-    `Kind: knowledge` (then `.`, a space or the end), since edit work there starts only when Trevor says go."""
-    return not no_git(root) or bool(KNOWLEDGE_ITEM_RE.match((text or "").lstrip()))
+    `Kind: knowledge` (then `.`, a space or the end), since edit work there starts only when Trevor says go, or one
+    carrying `Go: Trevor` (he said go in chat while cool down held it, Trevor 2026-12-05: "VERY uncomplete")."""
+    text = text or ""
+    return not no_git(root) or bool(KNOWLEDGE_ITEM_RE.match(text.lstrip()) or GO_ITEM_RE.search(text))
 
 
 def edit_kind(text: str) -> str | None:
@@ -8331,6 +8335,19 @@ def dep_met(job) -> bool:
     already done, so a BigBoy child that closed itself that way never blocks its siblings)."""
     return bool(job) and (job.get("stage") == "done"
                           or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
+
+
+def drop_dead_deps(root, job_id) -> list[str]:
+    """Remove from the job's depends_on each id that is missing from the board or aborted without dep_met (the "gone"
+    test of wake_waiting); Trevor's answer that runs the job is the decision to go without it. Returns the dropped ids."""
+    with locked_board(root) as board:
+        by_id = {j["id"]: j for j in board["jobs"]}
+        job = by_id.get(job_id)
+        deps = (job or {}).get("depends_on") or []
+        gone = [d for d in deps if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))]
+        if gone:
+            job["depends_on"] = [d for d in deps if d not in gone]
+        return gone
 
 
 def parked_bigboy(k, by_id, live, root) -> bool:
@@ -11529,9 +11546,30 @@ def big_ticket(root: Path, job_id: str) -> bool:
     return any(i.get("job") == job_id and (i.get("points") or 0) >= BIG_POINTS for i in items)
 
 
+SPEC_FULLY_SPECIFIED_BELOW = 0.5  # jev-gate.py spec-model score under this = "fully specified" (also its sonnet cut)
+
+
+def _spec_model_score(root: Path, job_id: str) -> float:
+    """The score of the last spec-model line in jobs/<id>/jev.log, else 1.0 (no log or no readable score: not fully specified)."""
+    try:
+        lines = (Path(root) / "jobs" / job_id / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 1.0
+    for line in reversed(lines):
+        f = line.split("\t")
+        if len(f) > 3 and f[1] == "spec-model":
+            try:
+                score = json.loads(f[3]).get("score")
+            except (ValueError, AttributeError):
+                return 1.0
+            return float(score) if is_num(score) else 1.0
+    return 1.0
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner or spec-writer spawn. Only a job_complex job on the board is
-    eligible, and its spec-writer only when the board lane is missing, empty or standard. An eligible call gets Fable
+    eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
+    not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
     if role not in ("planner", "spec-writer"):
@@ -11543,6 +11581,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         return "none"
     if not job_complex(root, job_id) or role == "spec-writer" and lane not in (None, "", "standard"):
         return "none"
+    if role == "spec-writer" and _spec_model_score(root, job_id) < SPEC_FULLY_SPECIFIED_BELOW:
+        return "none"  # the feature text already names the files and the fix: the Jev sonnet/opus pick writes the spec
     now = time.time()
     usage = read_usage()
     if isinstance(usage, dict) and is_num(usage.get("written_at")):

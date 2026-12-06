@@ -107,6 +107,72 @@ def stop(project, job_id):
             pass
 
 
+def stop_data_run(root, job_id):
+    """Job 1999: SIGTERM the job's `serve.py --data-run <id>` runner and everything under it. One `ps` scan finds the
+    runner (its command line names `--data-run <id>`; only one whose cwd is inside this project's repo counts, as
+    job ids are per project) and every descendant by parent pid. The runner dies first so it starts no next step,
+    then each process group a step runs in (each is its own session) gets SIGTERM. Pause and Abort call it
+    before the stage changes. No match, no signal. Returns the pids it signalled."""
+    def scan():
+        try:
+            out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True, timeout=5).stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        found = {}
+        for l in out.splitlines():
+            f = l.split(None, 3)
+            if len(f) == 4 and all(x.isdigit() for x in f[:3]):
+                found[int(f[0])] = (int(f[1]), int(f[2]), f[3])
+        return found
+
+    rows = scan()
+    match = re.compile(rf"serve\.py\b.*--data-run {re.escape(job_id)}(\s|$)")
+    runners = [pid for pid, (_, _, cmd) in rows.items() if match.search(cmd)]
+    cwds = proc_cwds(runners)
+    repo = os.path.realpath(root.parent)
+    runners = [pid for pid in runners if pid in cwds and (cwds[pid] == repo or cwds[pid].startswith(repo + os.sep))]
+    if not runners:
+        return []
+    me = {os.getpid()}
+    runners = [pid for pid in runners if pid not in me]
+    frozen = []
+    for pid in runners:  # freeze the runner so it starts no next step while the tree is read
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            frozen.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    rows = scan() or rows  # re-read: a step that started during the first scan is a child now
+    tree, todo = set(runners), list(runners)
+    while todo:
+        parent = todo.pop()
+        for pid, (ppid, _, _) in rows.items():
+            if ppid == parent and pid not in tree:
+                tree.add(pid)
+                todo.append(pid)
+    signalled = []
+    for pid in frozen:  # the runner first; SIGCONT lets the pending SIGTERM end it
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGCONT)
+            signalled.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    kids = tree - set(runners) - me
+    for pgid in sorted({rows[pid][1] for pid in kids} - {os.getpgrp()}):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for pid in kids:  # a child that left its group
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signalled.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return signalled
+
+
 def stop_job_servers(root, job_id):
     """SIGTERM the dev servers listening from inside the job's worktree, its -base sibling or /tmp/scrum-base-<id>
     (board.stop_worktree_servers, no wait so the HTTP handler never blocks). A job missing from the board or with no
@@ -1299,9 +1365,11 @@ def abort_job(project, root, job_id, requeue, cascade=False):
     dependents are aborted too (board.cmd_abort) and each one's run is stopped. Every aborted job's worktree dev
     servers get SIGTERM (stop_job_servers)."""
     stop(project, job_id)
+    stop_data_run(root, job_id)  # before the stage changes: a runner alive after Abort would start its next step
     ids = board.cmd_abort(root, job_id, requeue, cascade=True) if cascade else board.cmd_abort(root, job_id, requeue)
     for i in ids[1:]:
         stop(project, i)
+        stop_data_run(root, i)
     for i in ids:
         stop_job_servers(root, i)
     return 200, {"id": job_id, "stage": "aborted", "aborted": ids}
@@ -1379,6 +1447,20 @@ def data_run_bullets(line):
     return [(dev, base), (dev, base + ["--apply"]), (script, prod), (script, prod + ["--apply"]), (script, prod)]
 
 
+def data_run_halted(root, job_id):
+    """Why the data run must stop, or None: the job is paused or aborted on the board (job 1999). A missing board or
+    job, or an unreadable board.json, reads as not halted."""
+    try:
+        job = board.find(board.read_board(root), job_id)
+    except (SystemExit, OSError, ValueError, KeyError):
+        return None
+    if not isinstance(job, dict):
+        return None
+    if job.get("stage") == "aborted":
+        return "job is aborted"
+    return "job is paused" if job.get("paused") else None
+
+
 def data_run_text(script, args):
     return "npm run " + script + (" -- " + " ".join(args) if args else "")
 
@@ -1434,6 +1516,10 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
         (jdir / "prod.md").write_text("## Runs\n")  # a restarted run re-runs the dev pair: prod-ok counts only this file
         for script, args in bullets:
             text = data_run_text(script, args)
+            if why := data_run_halted(root, job_id):  # before every step: Pause or Abort may have landed
+                note("runs.md", f"- {text} not run: {why}\n")
+                code = 1
+                break
             if script.endswith(":prod"):
                 try:
                     board.cmd_prod_ok(root, job_id, text)
@@ -1449,6 +1535,11 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
                 proc = popen(["npm", "run", script, *(["--", *args] if args else [])], cwd=root.parent, stdin=subprocess.DEVNULL,
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
+                if code < 0:  # killed by a signal (Pause, Abort): a failure whatever the output says, never exit 0
+                    code = 128 - code
+                    note("prod.md", f"- run: {text} exit {code} (killed by signal {code - 128})\n")
+                    note("runs.md", f"- {text} exit {code} (killed by signal {code - 128})\n")
+                    break
                 f.seek(start)
                 tail, bad, hits, nhits = collections.deque(maxlen=DATA_RUN_TAIL), None, [], 0
                 for t in f:  # the whole run's output, line by line: a long run's file never sits in memory
@@ -1535,6 +1626,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
         board.cmd_answer(root, job_id, key, **typed)
+        board.drop_dead_deps(root, job_id)  # the pick runs the job without an aborted blocker
         with board.locked_board(root) as b:  # the machine guard or a sibling queues the pick like a Play; play_queue_tick starts it
             if (live := board.find(b, job_id))["stage"] == "needs-human":
                 live.setdefault("play_queued", board.now())
@@ -1561,6 +1653,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if verb == "followup":  # files the fix on the backlog and marks the job done; no session
         board.cmd_followup(root, job_id, arg)
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
+    board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
         started = approve_job(project, root, job_id, migrated=arg == "migrated")
     elif verb == "rework":
@@ -5705,8 +5798,8 @@ def leftover_job(root, by_id, job_id, cutoff) -> dict | None:
 def stop_leftovers(procs=None) -> list[int]:
     """Stop leftover sessions: a claude line (board._is_claude) running /trevskills-scrum <cmd> <id> whose cwd
     (proc_cwds, one lsof call) is a registered project's repo or inside it, whose job and hand-off family are finished
-    (leftover_job, LEFTOVER_GRACE_MIN), and with a descendant still running a test, server or build (LEFTOVER_WORK_RE).
-    Each one gets stop_tree, then board.stop_worktree_servers on its job's worktree and base copies, and one
+    (leftover_job, LEFTOVER_GRACE_MIN), and with a descendant still running a test, server or build (LEFTOVER_WORK_RE);
+    a session with a descendant running --digest-auto (Merge's in-session Digest apply) is skipped. Each one gets stop_tree, then board.stop_worktree_servers on its job's worktree and base copies, and one
     board.log_waste("leftover") line (once per session pid: LEFTOVER_LOGGED) that also names the session's
     /trevskills-scrum command, each stopped command (120 chars), the job's stage and the minutes since it finished. procs defaults to process_scan(). Returns
     every pid signalled. SCRUM_IDLE_CLEANUP=0 turns it off, as idle_cleanup."""
@@ -5748,6 +5841,8 @@ def stop_leftovers(procs=None) -> list[int]:
                 below.append(p)
                 todo += kids.get(p, [])
         if not job or not any(LEFTOVER_WORK_RE.search(cmds.get(p, "")) for p in below):
+            continue
+        if any("--digest-auto" in cmds.get(p, "") for p in below):  # Merge's in-session Digest, mid-apply
             continue
         pids, _ = stop_tree(spid, procs)
         pids += [p for p in board.stop_worktree_servers(repo, job.get("worktree"), job_id=job_id) if p not in pids]
@@ -6483,7 +6578,7 @@ def watchdog_tick():
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
-    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
+    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
@@ -6510,6 +6605,10 @@ def watchdog_tick():
         cooldown_eta_tick()
     except (Exception, SystemExit) as e:
         print(f"watchdog: cool down eta: {e}", file=sys.stderr, flush=True)
+    try:  # job 2018: Restart when safe: countdown and restart of an armed Mac whose cool down has parked everything
+        restart_when_safe_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: restart when safe: {e}", file=sys.stderr, flush=True)
     try:
         e2e_lock_reap(time.time())  # frees e2e.lock (dead, out-of-check, orphaned holder), stops orphaned E2E dev servers
     except Exception as e:
@@ -6952,7 +7051,7 @@ TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?
 MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
 MEMORY_HOLDERS_LOCK = threading.Lock()
 MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
-MEMORY_HOLDER_PIDS = 10  # memory_holders: the other group's "pids" keeps this many of its top program's largest processes
+MEMORY_HOLDER_PIDS = 10  # memory_holders: "pids" keeps this many of the other group's top program's (or claude chats') largest processes
 DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
 
 
@@ -6988,8 +7087,10 @@ def memory_holders() -> list[dict]:
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882),
     Docker VM (DOCKER_VM_MARKS), other. gb is rounded to 1 place. The other group also has "top": its largest program
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
-    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). top missing, failing,
-    timing out or printing no row gives []."""
+    (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
+    claude chats group has "pids" and "cmds" too (its own largest MEMORY_HOLDER_PIDS, largest first; job 2006), so a
+    mem-hog line tells a dashboard-opened job window from Trevor's own chat. top missing, failing, timing out or
+    printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -7015,7 +7116,7 @@ def memory_holders() -> list[dict]:
 
     groups: dict[str, float] = {}
     others: dict[str, float] = {}
-    other_rows: dict[str, list[tuple[float, int, str]]] = {}
+    named_rows: dict[tuple[str, str], list[tuple[float, int, str]]] = {}  # (group, other's program or "") -> (GB, pid, cmd)
     for m in rows:
         cmd = cmds.get(int(m.group(1))) or m.group(4) or ""
         name = ("Chrome" if "Google Chrome" in cmd
@@ -7024,19 +7125,22 @@ def memory_holders() -> list[dict]:
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
                 else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
-        if name == "other":
-            prog = hog_name(cmd) or "?"
-            others[prog] = others.get(prog, 0.0) + top_gb(m)
-            other_rows.setdefault(prog, []).append((top_gb(m), int(m.group(1)), cmd))
+        if name in ("other", "claude chats"):
+            prog = (hog_name(cmd) or "?") if name == "other" else ""
+            if name == "other":
+                others[prog] = others.get(prog, 0.0) + top_gb(m)
+            named_rows.setdefault((name, prog), []).append((top_gb(m), int(m.group(1)), cmd))
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
-    if others:
-        prog, gb = max(others.items(), key=lambda g: g[1])
-        for h in out:
-            if h["name"] == "other":
-                h["top"] = f"{prog} {gb:.1f} GB"
-                big = sorted(other_rows[prog], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
-                h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
+    for h in out:
+        key = ("claude chats", "") if h["name"] == "claude chats" else None
+        if h["name"] == "other" and others:
+            prog, gb = max(others.items(), key=lambda g: g[1])
+            h["top"] = f"{prog} {gb:.1f} GB"
+            key = ("other", prog)
+        if key in named_rows:
+            big = sorted(named_rows[key], key=lambda r: -r[0])[:MEMORY_HOLDER_PIDS]
+            h["pids"], h["cmds"] = [r[1] for r in big], [r[2] for r in big]
     return out
 
 
@@ -7961,6 +8065,150 @@ def cooldown_eta_kick():
         print(f"cooldown: eta: {e}", file=sys.stderr, flush=True)
 
 
+RESTART_WHEN_SAFE: dict = {}  # job 2018: None (this Mac) or a shop alias -> {"on", "restart_at", "blocked", "by_hand", "check"}; ponytail: in memory, a serve.py restart clears it
+RESTART_WHEN_SAFE_LOCK = threading.Lock()
+RESTART_COUNTDOWN_S = 60  # seconds from the first safe tick to the restart call
+RESTART_STILL_UP_S = 300  # a call that succeeded but left the boot time unmoved this long after is reported
+RESTART_CMD = ["osascript", "-e", 'tell application "System Events" to restart']
+RESTART_DENIED_RE = re.compile(r"-1743|not allowed|not authori[sz]ed", re.I)  # osascript refused: restart by hand
+
+
+def restart_mac(worker=None) -> tuple[bool, str]:
+    """The single restart command (job 2018; tests mock it): this Mac's graceful, no-root osascript System Events
+    restart, or the same command on a shop Mac through shop.run(alias=worker). (ok, the command's own error text)."""
+    try:
+        if worker is None:
+            done = subprocess.run(RESTART_CMD, capture_output=True, text=True, timeout=30)
+        else:
+            done = shop.run(shlex.join(RESTART_CMD), 30, alias=worker)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e).strip()
+    return done.returncode == 0, "" if done.returncode == 0 else (done.stderr or done.stdout or "").strip()
+
+
+def restart_notify(text: str) -> None:
+    """A macOS notification on this Mac (also for a shop Mac's countdown); never raises."""
+    try:
+        subprocess.run(["osascript", "-e", f"display notification {json.dumps(text)} with title \"Scrum\""],
+                       capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _restart_state(key) -> dict:
+    return RESTART_WHEN_SAFE.setdefault(key, {"on": False, "restart_at": None, "blocked": None, "by_hand": False, "check": None})
+
+
+def restart_when_safe_view(key=None) -> dict:
+    """The {"on", "restart_at", "blocked", "by_hand"} object /api/machine sends for this Mac (key None) or a shop alias."""
+    with RESTART_WHEN_SAFE_LOCK:
+        st = RESTART_WHEN_SAFE.get(key) or {}
+    return {"on": bool(st.get("on")), "restart_at": st.get("restart_at"), "blocked": st.get("blocked"),
+            "by_hand": bool(st.get("by_hand"))}
+
+
+def restart_when_safe_overlay(value: dict) -> dict:
+    """A copy of a machine_status value with "restart_when_safe" on it and on each shop entry."""
+    return {**value, "restart_when_safe": restart_when_safe_view(None),
+            "shop": [{**e, "restart_when_safe": restart_when_safe_view(e["name"])} for e in value.get("shop") or []]}
+
+
+def set_restart_when_safe(on, worker=None):
+    """POST /api/restart-when-safe {"on": bool, "worker": alias|absent} (job 2018): arm or disarm one Mac's restart. Same
+    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason."""
+    if type(on) is not bool:
+        return 400, {"error": "on must be true or false"}
+    if worker is not None and worker not in [w.alias for w in shop.workers()]:
+        return 400, {"error": "worker must be a current shop Mac"}
+    with RESTART_WHEN_SAFE_LOCK:
+        st = _restart_state(worker)
+        st.update(on=on, restart_at=None)
+        if on:
+            st["blocked"] = None
+    return 200, {"on": on} if worker is None else {"on": on, "worker": worker}
+
+
+def _restart_boot(key):
+    """That Mac's last boot in epoch seconds: kern.boottime here, SHOP_STATS boot_at for a shop Mac; None when unread."""
+    if key is None:
+        return board.boot_time()
+    with SHOP_STATS_LOCK:
+        return next((e.get("boot_at") for e in SHOP_STATS["value"] if e["name"] == key), None)
+
+
+def restart_async(fn, *args) -> None:
+    """Run fn(*args) on its own daemon thread, so an ssh or osascript call never holds the watchdog thread (tests patch
+    this to run inline)."""
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def restart_fire(key, now) -> None:
+    """The thread restart_when_safe_tick starts once a deadline passed and the option was cleared under the lock: read the
+    Mac's boot time, run restart_mac(key), and write the outcome back under the lock (check, by_hand or blocked)."""
+    try:
+        boot0 = _restart_boot(key)
+        ok, err = restart_mac(key)
+    except Exception as e:
+        boot0, ok, err = None, False, str(e)
+    with RESTART_WHEN_SAFE_LOCK:
+        st = _restart_state(key)
+        if ok:
+            st["check"] = (now + RESTART_STILL_UP_S, boot0)
+        elif RESTART_DENIED_RE.search(err):
+            st["by_hand"] = True
+        else:
+            st["blocked"] = err or "Restart command failed"
+
+
+def restart_when_safe_tick(now=None) -> list:
+    """Watchdog pass (job 2018, after cooldown_boot_end and cooldown_eta_tick). For this Mac and each shop.workers()
+    alias: a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
+    time counts as restarting). With the option on, the Mac's cool down on and its restart_blockers empty, the first tick
+    sets restart_at = now + RESTART_COUNTDOWN_S and notifies; a blocker or a cool down that goes drops the countdown and
+    the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
+    that landed wins) and cleared, and restart_fire runs restart_mac once on a daemon thread (restart_async; so does the
+    notification), which writes the outcome back. A failure sets "blocked" to its error text ("Restart command failed" with none), an osascript refusal sets
+    "by_hand"; neither retries. Returns the keys it called restart_mac for."""
+    now = time.time() if now is None else now
+    called = []
+    for key in [None] + [w.alias for w in shop.workers()]:
+        with RESTART_WHEN_SAFE_LOCK:
+            st = RESTART_WHEN_SAFE.get(key)
+            if not st:
+                continue
+            check = st.get("check")
+        if check and now >= check[0]:
+            boot = _restart_boot(key)
+            with RESTART_WHEN_SAFE_LOCK:
+                st["check"] = None
+                if boot is not None and boot == check[1]:
+                    st["blocked"] = "Restart command ran but the Mac was still up 5 min after restart"
+        if not st["on"]:
+            continue
+        safe = board.cooling_down(key) and not restart_blockers(worker=key)
+        if not safe:
+            with RESTART_WHEN_SAFE_LOCK:
+                st["restart_at"] = None
+            continue
+        with RESTART_WHEN_SAFE_LOCK:  # re-read under the lock: a Cancel that landed since the reads above wins
+            if not st["on"]:
+                continue
+            if st["restart_at"] is None:
+                st["restart_at"] = now + RESTART_COUNTDOWN_S
+                start = True
+            elif now < st["restart_at"]:
+                continue
+            else:
+                st.update(on=False, restart_at=None)
+                start = False
+        if start:
+            restart_async(restart_notify, "Restarting in 60 s")
+        else:
+            called.append(key)
+            restart_async(restart_fire, key, now)
+    return called
+
+
 SHOP_COOL_SYNCED: dict[str, bool | None] = {}  # worker alias -> its shop-side flag as the last ssh left it (None: failed)
 SHOP_COOL_ON = "mkdir -p ~/.claude/trevskills-scrum && touch ~/.claude/trevskills-scrum/cooldown"
 SHOP_COOL_OFF = "rm -f ~/.claude/trevskills-scrum/cooldown"
@@ -8498,9 +8746,10 @@ def cached_machine_status():
         if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
         value = MACHINE_CACHE["value"]
-    return {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
-            "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
-                     for e in value.get("shop") or []]}
+    return restart_when_safe_overlay(
+        {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
+         "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
+                  for e in value.get("shop") or []]})
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
@@ -8588,7 +8837,7 @@ def machine_status():
     list (top runs in the background, never on this poll); "credits" is credit_status()."""
     r = lambda v: None if v is None else round(v, 1)
     now, ram, cpu = time.time(), r(board.free_ram_pct()), r(board.cpu_load_pct())
-    return {"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
+    return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
             "free_disk_gb": r(board.free_disk_gb(HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
             "verdict": board.machine_ok(HERE, claim=True), "usage": machine_usage(now), "cooldown": board.cooling_down(),
@@ -8601,7 +8850,7 @@ def machine_status():
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
                      for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),
-            "ttd": ttd_status(), "credits": credit_status()}
+            "ttd": ttd_status(), "credits": credit_status()})
 
 
 def machine_usage(now):
@@ -9714,7 +9963,8 @@ def mem_alert(today: str | None = None) -> str | None:
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
-    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987); never
+    group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
+    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
@@ -9724,6 +9974,7 @@ def mem_alert(today: str | None = None) -> str | None:
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
+        if (h["name"] == "other" and found) or name == "claude chats":
             pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
         holders.append((gb, name, pids, cmds))
     if not holders:
@@ -12047,6 +12298,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = ai_research(body.get("id"))
             elif path == "/api/cooldown":
                 code, obj = set_cooldown(body.get("on"), body.get("worker"))
+            elif path == "/api/restart-when-safe":
+                code, obj = set_restart_when_safe(body.get("on"), body.get("worker"))
             elif path == "/api/credit":
                 code, obj = set_credit(body.get("kind"), body.get("usd"))
             elif path == "/api/closed-chats":
@@ -12183,8 +12436,10 @@ class Handler(BaseHTTPRequestHandler):
         if action == "abort":
             return abort_job(project, root, job_id, bool(body.get("requeue")), cascade=body.get("cascade") is True)
         if action == "pause":  # record first, so a session that outlives the kill is refused on its next write
+            stop_data_run(root, job_id)  # before the stage changes (job 1999)
             ids = board.cmd_pause(root, job_id)
             for i in ids:
+                stop_data_run(root, i)
                 kill_session(project, root, i)
             return 200, {"id": job_id, "paused": ids}
         if action == "setup-done":
