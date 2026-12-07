@@ -9,7 +9,8 @@
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--ink:#1c1b19;--muted:#76736b;--line:#e3e0d8;--accent:#2457d6;
   --pass:#1e8449;--changes:#c4520f;--invalid:#7a3fd6;--human:#d32f2f;--pending:#c8c4ba;
-  --p1:#1e8449;--p2:#2f9e6a;--p3:#1f8fa6;--p5:#d4a514;--p8:#d9661a;--p13:#c0392b;--roadmap:var(--p5)}
+  --p1:#1e8449;--p2:#2f9e6a;--p3:#1f8fa6;--p5:#d4a514;--p8:#d9661a;--p13:#c0392b;--roadmap:var(--p5);
+  --gh0:#ebedf0;--gh1:#9be9a8;--gh2:#40c463;--gh3:#30a14e;--gh4:#216e39}  /* GitHub's contribution greens (job 2167); dark mode sets its own below */
 @media (prefers-color-scheme:dark){:root{--bg:#131312;--card:#1d1c1a;--ink:#ecebe6;--muted:#9b978e;--line:#2f2d2a;--pending:#55524c;--gh0:#2f2d2a;--gh1:#0e4429;--gh2:#006d32;--gh3:#26a641;--gh4:#39d353}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -42,16 +43,15 @@ h1{font-size:16px;margin:0}
 #credits,#freeResets{margin-top:16px}#credits h3,#freeResets h3{font-size:13px;margin:0 0 8px}form.credit{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}form.credit label{flex:0 0 18ch}form.credit input{width:12ch;font-size:16px;min-height:44px}form.credit .btn{min-height:44px;min-width:44px}form.freereset input{width:24ch;max-width:100%;color-scheme:light dark}form.credit .error{flex-basis:100%}  /* the Usage dialog's Credit section (job 1888): 16 px text so a phone never zooms, 44 px targets */
 #rank{width:min(480px,94vw);overscroll-behavior:contain}#rank .close,#rankBtn,#rankList .btn{min-height:44px;min-width:44px}
 #checks{width:min(560px,94vw);overscroll-behavior:contain}#checks .close,#checksBtn{min-height:44px;min-width:44px}
-:root{--gh0:#ebedf0;--gh1:#9be9a8;--gh2:#40c463;--gh3:#30a14e;--gh4:#216e39}  /* GitHub's contribution greens (job 2167); dark mode sets its own in the prefers-color-scheme block */
-#github{width:min(1160px,94vw);overscroll-behavior:contain}#github .close,#githubBtn{min-height:44px;min-width:44px}
-.ghwrap{display:flex;gap:20px;align-items:flex-start}.ghmap{flex:0 1 auto;min-width:0;overflow-x:auto;padding-bottom:4px}.ghgraph{flex:1 1 220px;min-width:200px;margin:0}
+#github{width:min(1280px,94vw);overscroll-behavior:contain}#github .close,#githubBtn{min-height:44px;min-width:44px}
+.ghwrap{display:flex;gap:20px;align-items:flex-start}.ghheat{flex:0 1 auto;min-width:0}.ghmap{overflow-x:auto;padding-bottom:4px}.ghgraph{flex:1 1 220px;min-width:200px;margin:0}
 .ghgrid{display:grid;grid-template-columns:28px repeat(53,11px);grid-auto-columns:11px;grid-template-rows:16px repeat(7,11px);gap:3px;width:max-content;padding-right:24px}
 .ghcell,.ghkey{display:inline-block;width:11px;height:11px;border-radius:2px;background:var(--gh0);outline-offset:1px}.ghcell.l1,.ghkey.l1{background:var(--gh1)}.ghcell.l2,.ghkey.l2{background:var(--gh2)}.ghcell.l3,.ghkey.l3{background:var(--gh3)}.ghcell.l4,.ghkey.l4{background:var(--gh4)}
 .ghmon,.ghday{font-size:11px;line-height:11px;color:var(--muted);white-space:nowrap}.ghmon{align-self:end}
 .ghlegend{display:flex;align-items:center;justify-content:flex-end;gap:3px;font-size:11px;color:var(--muted);margin:8px 0 0}.ghlegend .ghkey:first-of-type{margin-left:4px}.ghlegend .ghkey:last-of-type{margin-right:4px}
 .ghgraph figcaption,.ghsum{font-size:12px;color:var(--muted);margin:0}.ghgraph svg{display:block;width:100%;height:100px;margin:6px 0;border-bottom:1px solid var(--line)}.ghgraph polyline{fill:none;stroke:var(--gh3);stroke-width:2;stroke-linejoin:round}
 #ghTip{position:fixed;z-index:2;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;white-space:nowrap;pointer-events:none;box-shadow:0 2px 8px #0003}#ghTip[hidden]{display:none}
-@media (max-width:640px){.ghwrap{flex-direction:column}.ghmap{max-width:100%}.ghgraph{flex:none;width:100%}}
+@media (max-width:640px){.ghwrap{flex-direction:column;align-items:stretch}.ghgraph{flex:none;width:100%}}
 #checksList{list-style:none;margin:0;padding:0;display:grid;gap:6px}#checksList li{overflow-wrap:anywhere}#checksList .danger{color:var(--human)}
 #rankList{list-style:none;margin:0;padding:0;display:grid;gap:6px}#rankList li{display:flex;align-items:center;gap:8px;min-width:0}
 #colour{width:min(480px,94vw);overscroll-behavior:contain}#colour .close,#colourInput,#colourReset{min-height:44px;min-width:44px}
@@ -270,7 +270,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 .prop .id{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-weight:600}
 .prop .chip{background:transparent;color:var(--muted);border:1px solid var(--line)}.prop .chip.applied{color:var(--pass);border-color:var(--pass)}.prop .chip.skipped{color:var(--changes);border-color:var(--changes)}
 .prop .diff div:first-child pre{text-decoration:line-through;color:var(--human)}.prop .diff div:last-child pre{color:var(--pass)}
-@media (max-width:640px){#colour,#agents,#aiSettings,#digest,#backlog,#viewer,#checks,#usage,#rank,#github{width:100%;max-width:none;max-height:100dvh;border-radius:0;border-inline:0}#viewer{height:100dvh}#agents article,#aiSettings article,#digest article,#backlog article,#viewer article,#usage article,#rank article,#checks article,#colour article,#github article{padding-inline:12px}
+@media (max-width:640px){#colour,#agents,#aiSettings,#digest,#backlog,#viewer,#checks,#github,#usage,#rank{width:100%;max-width:none;max-height:100dvh;border-radius:0;border-inline:0}#viewer{height:100dvh}#agents article,#aiSettings article,#digest article,#backlog article,#viewer article,#usage article,#rank article,#checks article,#colour article,#github article{padding-inline:12px}
   #tabs{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior:contain}#tabs>*{flex:none}#tabs .close{position:sticky;right:0;background:var(--card)}
   #tabs{padding-right:0}#tabs .close{min-height:44px;min-width:44px}
   header>*,#controls>*{min-width:0}#filter,#laneFilter{max-width:100%}#filter{margin-left:0}
@@ -2925,7 +2925,7 @@ function renderGithubBtn(data) {
   let label = "GitHub";
   if (ghOk(data)) {
     const t = githubTrend(data.weeks);
-    label += ` ${t.last7}${t.avg && t.last7 > t.avg ? " ▲" : t.avg && t.last7 < t.avg ? " ▼" : ""}`;
+    label += ` ${t.last7.toLocaleString("en-US")}${t.avg && t.last7 > t.avg ? " ▲" : t.avg && t.last7 < t.avg ? " ▼" : ""}`;
   }
   if (btn.textContent !== label) btn.textContent = label;
 }
@@ -2949,7 +2949,7 @@ function githubMap(weeks) {
   const mons = months.filter(([i], k) => k === months.length - 1 || months[k + 1][0] - i >= 3)
     .map(([i, m]) => `<span class="ghmon" style="grid-row:1;grid-column:${i + 2}">${GH_MONTHS[m].slice(0, 3)}</span>`);
   const days = [["Mon", 3], ["Wed", 5], ["Fri", 7]].map(([t, r]) => `<span class="ghday" style="grid-row:${r};grid-column:1">${t}</span>`);
-  return `<div class="ghmap"><div class="ghgrid">${mons.join("")}${days.join("")}${cells.join("")}</div>`
+  return `<div class="ghheat"><div class="ghmap"><div class="ghgrid">${mons.join("")}${days.join("")}${cells.join("")}</div></div>`
     + `<p class="ghlegend">Less${[0, 1, 2, 3, 4].map(l => `<span class="ghkey l${l}"></span>`).join("")}More</p></div>`;
 }
 function githubGraph(weeks) {
@@ -2971,7 +2971,10 @@ function renderGithub(data) {
   if (!body) return;
   const html = ghOk(data) ? `<div class="ghwrap">${githubMap(data.weeks)}${githubGraph(data.weeks)}</div>`
     : `<p class="error">${esc(data && data.error || "Couldn't read GitHub contributions: the dashboard server did not answer")}</p>`;
-  if (body.innerHTML !== html) body.innerHTML = html;  // rewritten only on change, so focus and scroll stay put
+  if (body.innerHTML === html) return;  // rewritten only on change, so focus and scroll stay put
+  body.innerHTML = html;
+  const map = body.querySelector?.(".ghmap");
+  if (map) map.scrollLeft = map.scrollWidth;  // a phone's sideways-scrolling heatmap opens on the newest weeks, as GitHub's does
 }
 // Only the newest request's reply is drawn: a slow earlier one never overwrites a later one.
 async function loadGithub() {
@@ -2991,9 +2994,11 @@ $("githubBtn").addEventListener("click", () => { $("github").showModal(); loadGi
 (() => {
   const dlg = $("github"), tip = $("ghTip");
   if (!dlg || !tip) return;
+  let at = null;
   const show = e => {
     const cell = e.target.closest && e.target.closest(".ghcell");
     if (!cell) return;
+    at = cell;
     tip.textContent = cell.getAttribute("aria-label");
     tip.hidden = false;
     const b = cell.getBoundingClientRect(), w = tip.offsetWidth;
@@ -3006,7 +3011,8 @@ $("githubBtn").addEventListener("click", () => { $("github").showModal(); loadGi
   dlg.addEventListener("mouseout", hide);
   dlg.addEventListener("focusout", hide);
   dlg.addEventListener("close", () => { tip.hidden = true; });
-  $("githubBody")?.addEventListener("scroll", () => { tip.hidden = true; }, true);
+  // Focusing a cell scrolls the heatmap to it: the tooltip follows the focused cell, and a hover one hides.
+  $("githubBody")?.addEventListener("scroll", () => { if (at && at === document.activeElement) show({target: at}); else tip.hidden = true; }, true);
 })();
 loadGithub();
 // Phone header menu (640 px or less): #menuBtn opens #menu; a second click, Escape or a click on a button in it closes it.

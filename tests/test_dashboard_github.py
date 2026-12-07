@@ -83,7 +83,7 @@ class GithubButtonTest(unittest.TestCase):
         menu = text[text.index('<div id="menu">'):text.index("</div>", text.index('<div id="menu">'))]
         self.assertIn('id="githubBtn"', menu)
         self.assertIn("#githubBtn{order:13}", text)
-        self.assertIn("#checks,#usage,#rank,#github{width:100%", text)
+        self.assertIn("#checks,#github,#usage,#rank{width:100%", text)
 
 
 class GithubHeatmapTest(unittest.TestCase):
