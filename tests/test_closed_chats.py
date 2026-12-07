@@ -1,6 +1,6 @@
 """Closed chats (job 1832): serve.py stores unresolved idle chats the closer reports, lists them, resumes or dismisses
 them; dashboard.html shows them in a header block."""
-import json, shlex, shutil, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
+import json, os, shlex, shutil, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -70,6 +70,18 @@ class Resume(Base):
     """Resume opens a 2x2 Ghostty grid (ghostty-grid.applescript); an entry leaves the list only once its pane printed ok."""
     ALL_OK = "ok 1\nok 2\nok 3\nok 4"
 
+    def setUp(self):
+        super().setUp()
+        rows = [[name, str(self.home / d), None] for name, d in (("main", ".claude"), ("owa", ".claude-owa"))]
+        for _, d, _ in rows:
+            Path(d).mkdir(exist_ok=True)
+        env = mock.patch.dict(os.environ, {"SCRUM_ACCOUNTS": json.dumps(rows)})
+        env.start()
+        self.addCleanup(env.stop)
+        pick = mock.patch.object(serve.board, "pick_account", return_value=(None, None))  # no room: the chat's own
+        self.pick = pick.start()
+        self.addCleanup(pick.stop)
+
     def grid(self, outs):
         """Patches run_terminal; each call answers with the next of outs (a stdout string, or a (code, obj) failure)."""
         calls, outs = [], iter(outs)
@@ -81,7 +93,8 @@ class Resume(Base):
         return mock.patch.object(serve, "run_terminal", side_effect=run), calls
 
     def chat_line(self, cwd, session, config=None):
-        env = ["env", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", *([f"CLAUDE_CONFIG_DIR={config}"] if config else [])]
+        env = ["env", *([] if config else ["-u", "CLAUDE_CONFIG_DIR"]), "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2",
+               "COLORTERM=", *([f"CLAUDE_CONFIG_DIR={config}"] if config else [])]
         return ["cd", "--", str(cwd), "&&", *env, serve.CLAUDE, "--resume", session]
 
     def shells(self, n):
@@ -112,6 +125,16 @@ class Resume(Base):
             self.assertEqual(serve.resume_closed_chat(S1)[0], 200)
         self.assert_grid(calls[0], [(self.cwd, S1, owa)], 3)
         self.assertEqual(serve.read_closed_chats(), [])
+
+    def test_resume_takes_the_account_with_room(self):
+        owa = str(self.home / ".claude-owa")
+        for last_ran, picked, want in ((owa, "main", None), (str(self.home / ".claude"), "owa", owa)):
+            self.pick.return_value = (picked, None)
+            serve.add_closed_chat(self.body(configDir=last_ran))
+            patch, calls = self.grid(["ok 1"])
+            with patch:
+                self.assertEqual(serve.resume_closed_chat(S1)[0], 200)
+            self.assert_grid(calls[0], [(self.cwd, S1, want)], 3)
 
     def test_resume_quotes_odd_cwd(self):
         odd = self.home / "it's $(x) -n"
