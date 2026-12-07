@@ -5324,6 +5324,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "`B spawn $ID approve --model sonnet`", "as **Schema auto-migrate** does",
                        "No other reason starts it"):
             self.assertIn(phrase, rule, phrase)
+        self.assertIn("B late-clash $ID", rule)  # job 2139: a cloudSpec job waits on jobs started after its claim
         self.assertLess(tail.index("- **Follow-ups.**"), tail.index("- **API merge.**"))
         self.assertIn('API_READY = "API job ready to merge"', BOARD_PY.read_text())  # the reason board.py comments
 
