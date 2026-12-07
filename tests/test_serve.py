@@ -3963,7 +3963,9 @@ class ServeTest(unittest.TestCase):
         queued, unqueued = (b.cmd_new(self.root, t) for t in ("Queued stalled", "Plain stalled"))
         for job_id in (queued, unqueued):
             self.addCleanup(self.edit_job, job_id, stage="aborted", play_queued=None)  # the shared board: no later tick resumes it
-            self.edit_job(job_id, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
+            # job 2140: a RESUMABLE needs-human reason that is not the legacy "stalled in <stage>:" shape, which every
+            # locked board write (migrate_paused) rewrites to stage build + stalled, so the job never stayed needs-human
+            self.edit_job(job_id, stage="needs-human", reason="bigboy off track: fixture. Fix: click Resume.")
         self.edit_job(queued, play_queued="2026-10-26T10:00:00+00:00")
         cpu_busy = "waiting: CPU busy 95% (> 90%). Fix: click Resume once memory or disk frees up."
         # job 2093: pin the other machine readings, and let no tick another test left running start either job
