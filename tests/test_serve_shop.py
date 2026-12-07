@@ -630,6 +630,16 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.job(root, "090-b")["stage"], "cloud")
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
 
+    def test_heavy_job_only_for_pool_jobs(self):
+        """Job 2114: many done children on the board cost no heavy_job call, and each pool child gets its parent's lane."""
+        done = [{"id": f"{100 + n}-d", "stage": "done", "parent": PAR, "lane": "standard"} for n in range(30)]
+        self.project("mm", self.runall({"id": "043-a", "lane": "standard"}) + done)
+        real = self.board.heavy_job
+        with mock.patch.object(self.board, "heavy_job", side_effect=real) as hj:
+            self.tick()
+        self.assertEqual([c.args[1]["id"] for c in hj.mock_calls], ["043-a"])
+        self.assertEqual(hj.mock_calls[0].kwargs["parent_lane"], "runall")
+
     def test_two_job_cap_across_boards(self):
         self.assertEqual(self.serve.shop.workers(), [("shopmac", 2, ("owa", "main"))])
         root = self.project("mm", self.runall({"id": "043-a"}))
