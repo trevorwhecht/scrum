@@ -4001,7 +4001,7 @@ def shop_tick_bg(shops) -> bool:
             except (Exception, SystemExit) as e:
                 print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
             for project, repo, root in shops:
-                for name, step in (("shop park", park), ("shop resume", resume)):  # job 1994: each in its own guard
+                for name, step in (("shop park", park), ("shop hard stop", shop_hard_stop), ("shop resume", resume)):  # job 1994: each in its own guard
                     try:
                         step(project, repo, root)
                     except (Exception, SystemExit) as e:
@@ -8509,6 +8509,45 @@ def shop_park_ended(project, repo, root) -> int:
     return marked
 
 
+def shop_hard_stop(project, repo, root) -> int:
+    """Job 2147: hard_stop_tick's twin for shop sessions, which run on a shop Mac and have no local pid. For each of the
+    project's stage-cloud jobs with a shop pid, not yet marked board.COOLDOWN_PARK, whose account (none: the first)
+    board.hard_stop holds, send shop.stop (TERM while the pid still runs claude), then, under the board lock that
+    re-checks stage cloud, the same shop pid and no mark, set reason=board.COOLDOWN_PARK and limitResetAt to that 7d
+    window's reset less board.FINAL_HOUR_SECS, so cloud_tick leaves it and shop_resume_parked restarts it after
+    that, exactly as a local job hold_limited holds. A failed shop.stop leaves the job for the next pass. One
+    processes.log `stopped` line per job (reason as hard_stop_tick's). Returns the jobs parked. Runs on shop_tick_bg's thread
+    (ssh)."""
+    now = time.time()
+    first = board.accounts()[0].name
+    held = {a.name: (board.hard_stop(a.name, now), int(board.effective_reset(a.name, board.seven_day_window(a.name)["resets_at"], now)) - board.FINAL_HOUR_SECS)
+            for a in board.accounts() if board.hard_stop(a.name, now)}
+    if not held:
+        return 0
+    parked = 0
+    for job in board.read_board(root)["jobs"]:
+        acc, alias = job.get("account") or first, job.get("worker") or shop.ALIAS
+        if job.get("stage") != "cloud" or not job.get("shop") or acc not in held or job.get("reason") == board.COOLDOWN_PARK:
+            continue
+        try:
+            if not shop.stop(Path(repo).name, job["id"], int(job["shop"]), alias=alias):
+                continue
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        with board.locked_board(root) as b:
+            live = board.find(b, job["id"])
+            ok = live is not None and live.get("stage") == "cloud" and live.get("shop") == job["shop"] \
+                and live.get("reason") != board.COOLDOWN_PARK
+            if ok:
+                live.update(reason=board.COOLDOWN_PARK, limitResetAt=held[acc][1], updatedAt=board.now())
+                board.note_limit(acc, held[acc][1])
+        if ok:
+            parked += 1
+            board.log_process("Usage windows", "stopped", repo=str(repo), reason=held[acc][0], job=job["id"])
+            print(f"shop: {project}: {job['id']}: stopped on {alias} at the hard stop", flush=True)
+    return parked
+
+
 def shop_resume_parked(project, repo, root) -> int:
     """Job 1994: restart each of the project's stage-cloud jobs marked reason=board.COOLDOWN_PARK (shop_park_ended) on
     its own worker once that worker's flag is gone here (board.cooling_down(alias) false) and shop_cool_sync has removed
@@ -8521,7 +8560,8 @@ def shop_resume_parked(project, repo, root) -> int:
     for job in board.read_board(root)["jobs"]:
         alias = job.get("worker") or shop.ALIAS
         if job.get("stage") != "cloud" or not job.get("shop") or job.get("reason") != board.COOLDOWN_PARK \
-                or board.cooling_down(alias) or SHOP_COOL_SYNCED.get(alias) is not False:
+                or board.cooling_down(alias) or SHOP_COOL_SYNCED.get(alias) is not False \
+                or time.time() < (job.get("limitResetAt") or 0):  # job 2147: a hard-stopped job waits for its reset
             continue
         job_id = job["id"]
         pid = shop.start(Path(repo).name, job_id, f"/trevskills-scrum resume {job_id}",
@@ -8537,6 +8577,7 @@ def shop_resume_parked(project, repo, root) -> int:
                         or live.get("reason") != board.COOLDOWN_PARK:
                     raise SystemExit(f"it is now {(live or {}).get('stage') or 'gone'}")
                 live.update(shop=str(pid), reason=None, updatedAt=board.now())
+                live.pop("limitResetAt", None)
         except SystemExit as e:
             shop.run(f"kill {pid}", shop.STEP_TIMEOUT, alias=alias)
             print(f"shop: {project}: {job_id}: not resumed ({e}); stopped shop pid {pid}", file=sys.stderr, flush=True)

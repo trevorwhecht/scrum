@@ -27,7 +27,7 @@ READY = {"ready": True, "up": True, "gh": True, "node": True, "claude": True, "a
 SETUP = {"node": "ok", "gh": "ok", "gh login": "ok", "gh git": "ok", "owa links": "ok", "permissions": "ok",
          "account main": "ok", "account owa": "ok", "jev key": "ok"}
 SHOP_FNS = ("probe", "ready", "md_sync", "setup", "clone", "stash_dirty", "env_copy", "profile_copy", "start", "run",
-            "ended")
+            "ended", "stop")
 PAR = "041-run-all"
 AUTO = "# Project\n- Test: x\n- Auto continue: 1\n"
 
@@ -532,6 +532,52 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.serve.shop_park_ended("mm", self.projects["mm"], root), 0)
             job = self.job(root, "051-y")
             self.assertEqual((job["stage"], job["reason"]), ("spec", None), "a job that moved meanwhile is not marked")
+
+    def test_shop_hard_stop_parks_shop_jobs_until_reset(self):
+        """Job 2147: serve.py hard_stop_tick only stopped local pids. shop_hard_stop sends shop.stop for each stage-cloud
+        shop job on an account board.hard_stop holds, then marks it COOLDOWN_PARK with limitResetAt at that 7d reset less
+        the final hour, so shop_resume_parked leaves it until then. Other accounts, parked jobs and finished jobs are
+        untouched, and a failed stop leaves the job for the next pass."""
+        s = self.serve
+        self.workers("shopmac 2 owa,main\n")
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        reset = int(time.time()) + 3 * 86400
+        (self.main / "usage.json").write_text(json.dumps({"written_at": time.time(), "rate_limits": {"seven_day": {
+            "used_percentage": 99, "resets_at": reset}}}))  # main is hard stopped; owa (setUp's week) is not
+        root = self.project("mm", [
+            {"id": "050-x", "stage": "cloud", "shop": "4242", "account": "main", "worker": "shopmac"},
+            {"id": "051-y", "stage": "cloud", "shop": "4343", "account": "owa", "worker": "shopmac"},
+            {"id": "052-z", "stage": "cloud", "shop": "4444", "account": "main", "worker": "shopmac", "reason": self.PARK},
+            {"id": "053-d", "stage": "done", "shop": "4545", "account": "main", "worker": "shopmac"},
+            {"id": "054-f", "stage": "cloud", "shop": "4646", "account": "main"}])  # no worker: shopmac
+        self.sh.stop.side_effect = lambda project, job_id, pid, alias: job_id != "054-f"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(self.board, "log_process") as log:
+            self.assertEqual(s.shop_hard_stop("mm", self.projects["mm"], root), 1)
+        self.assertEqual(self.sh.stop.call_args_list, [mock.call("mm", "050-x", 4242, alias="shopmac"),
+                                                       mock.call("mm", "054-f", 4646, alias="shopmac")])
+        job = self.job(root, "050-x")
+        self.assertEqual((job["stage"], job["shop"], job["reason"]), ("cloud", "4242", self.PARK))
+        self.assertEqual(job["limitResetAt"], reset - self.board.FINAL_HOUR_SECS)
+        for job_id in ("051-y", "052-z", "053-d", "054-f"):
+            self.assertNotIn("limitResetAt", self.job(root, job_id), job_id)
+        self.assertEqual(self.job(root, "054-f").get("reason"), None, "a failed stop retries next pass")
+        self.assertEqual(log.call_args.args[:2], ("Usage windows", "stopped"))
+        self.assertEqual(out.getvalue(), "shop: mm: 050-x: stopped on shopmac at the hard stop\n")
+        s.SHOP_COOL_SYNCED["shopmac"] = False  # cool down is off, but the job waits for its reset
+        with mock.patch.object(self.board, "orchestrator_model", return_value="m"):
+            self.sh.start.return_value = 7777
+            with contextlib.redirect_stdout(io.StringIO()):  # only 052-z, parked for cool down alone, restarts
+                self.assertEqual(s.shop_resume_parked("mm", self.projects["mm"], root), 1)
+            self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["052-z"])
+            self.assertEqual(self.job(root, "050-x")["reason"], self.PARK)
+            with self.board.locked_board(root) as b:
+                self.board.find(b, "050-x")["limitResetAt"] = int(time.time()) - 1
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(s.shop_resume_parked("mm", self.projects["mm"], root), 1)
+        job = self.job(root, "050-x")
+        self.assertEqual((job["shop"], job["reason"], job.get("limitResetAt")), ("7777", None, None))
 
     def test_shop_resume_parked_restarts_after_cooldown(self):
         """Job 1994: shop_resume_parked restarts each stage-cloud job marked COOLDOWN_PARK on its own worker (no worker
