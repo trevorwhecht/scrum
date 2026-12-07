@@ -1650,6 +1650,19 @@ class MdSyncTest(SetupCase):
         self.assertIs(self.sync(), False)
         self.assertEqual(self.argv, [])  # not even the probe
 
+    def test_scrum_map_copied_when_present(self):
+        claude = self.sh / ".claude"
+        self.shop(*SYNC)
+        self.assertIs(self.sync(), True)
+        with tarfile.open(fileobj=io.BytesIO(self.cmds("tar -xf")[-1][2])) as tar:
+            self.assertNotIn("scrum-map.md", tar.getnames())
+        self.assertFalse((claude / "scrum-map.md").exists())
+        (self.mac / ".claude" / "scrum-map.md").write_bytes(b"map 2150\n")
+        self.assertIs(self.sync(), True)
+        with tarfile.open(fileobj=io.BytesIO(self.cmds("tar -xf")[-1][2])) as tar:
+            self.assertEqual(tar.extractfile("scrum-map.md").read(), b"map 2150\n")
+        self.assertEqual((claude / "scrum-map.md").read_bytes(), b"map 2150\n")
+
     def test_memory_mapped_and_replaced(self):
         self.assertEqual(shop.memory_key("/Users/a.b_c/scrum-work/my_app.web"), "-Users-a-b-c-scrum-work-my-app-web")
         self.repo("web/my_app.web", memory={"MEMORY.md": b"index 963\n", "note_a.md": b"fact a\n"})

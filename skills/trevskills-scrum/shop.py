@@ -261,6 +261,7 @@ touch "{CLEANUP_MARKER}"''')
 # ponytail: no remote lock; two syncs at once can nest a memory dir. Add a mkdir lock if dispatch ever syncs in parallel.
 MD_COPY = "/bin/sh -c " + shlex.quote('mkdir -p "$HOME/.claude/projects" && export TMPDIR="$HOME/.claude" || exit 1; '
                                       + IN_TMP.format('''tar -xf - && mv -f CLAUDE.md "$HOME/.claude/CLAUDE.md" || exit 1
+if [ -f scrum-map.md ]; then mv -f scrum-map.md "$HOME/.claude/scrum-map.md" || exit 1; fi
 for m in "$HOME"/.claude/projects/*/memory; do
   if [ -e "$m" ] || [ -L "$m" ]; then rm -rf "$m" || exit 1; fi
 done
@@ -729,7 +730,7 @@ def _projects() -> dict[str, Path]:
 
 def _md_tar(alias: str = ALIAS) -> bytes:
     """The copy step's stdin: CLAUDE.md (this Mac's bytes, a newline when they lack one, then notes_import(alias), left
-    out when this repo has no notes file for that worker), memory/<name>/ for each _projects() entry that has a memory
+    out when this repo has no notes file for that worker), scrum-map.md when this Mac has ~/.claude/scrum-map.md, memory/<name>/ for each _projects() entry that has a memory
     dir here, and skills/<name>/ for each plain folder in ~/.claude/skills (not a link, not `synced`, a PROJECT_RE name;
     jobs read files there, e.g. trevskills-email's ai-tells.md), its links copied as files (a directory link is walked, once per real path) and a broken one skipped.
     Raises OSError (no CLAUDE.md, a bad read)."""
@@ -742,6 +743,8 @@ def _md_tar(alias: str = ALIAS) -> bytes:
         info = tar.gettarinfo(claude / "CLAUDE.md", "CLAUDE.md")
         info.size = len(text)
         tar.addfile(info, io.BytesIO(text))
+        if (claude / "scrum-map.md").is_file():  # shop builders quote it for `- Scrum map:` lines
+            tar.add(claude / "scrum-map.md", "scrum-map.md")
         for name, repo in _projects().items():
             mem = claude / "projects" / memory_key(str(repo)) / "memory"
             if mem.is_dir():
