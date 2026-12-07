@@ -7514,10 +7514,11 @@ def repo_path(p):
 
 
 def child_files(jobs_dir, job_id):
-    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec."""
+    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec.
+    Its own `## Held files` list (other jobs' files, held_section) is dropped first (job 2170)."""
     for name in ("spec.md", "feature.md"):
         if (f := Path(jobs_dir) / job_id / name).is_file():
-            return text_files(Path(jobs_dir).parent.parent, f.read_text(encoding="utf-8", errors="replace"),
+            return text_files(Path(jobs_dir).parent.parent, drop_held(f.read_text(encoding="utf-8", errors="replace")),
                               spec=name == "spec.md")
     return set()
 

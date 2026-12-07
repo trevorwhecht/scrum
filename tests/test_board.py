@@ -2449,6 +2449,16 @@ class BoardTest(unittest.TestCase):
         self.write("j1/spec.md", "# x\nEdit `src/a.py` only.\n## Assumptions\n- none\n")
         self.assertEqual(board.child_files(self.root / "jobs", "j1"), {"src/a.py"})
 
+    def test_child_files_skips_own_held_files_section(self):
+        # job 2170: a cloud job's `## Held files` list names other jobs' files, never its own
+        held = "## Held files\n\nFiles other jobs held.\n\n- `CLAUDE.md` (job 174)\n- `src/held.py` (job 174)\n"
+        self.write("j1/spec.md", "# x\n## Likely files\n- `src/q.py`\n" + held + "## Acceptance criteria\n- ok\n")
+        self.assertEqual(board.child_files(self.root / "jobs", "j1"), {"src/q.py"})
+        self.write("j2/spec.md", "# x\nEdit `src/a.py` only.\n" + held)
+        self.assertEqual(board.child_files(self.root / "jobs", "j2"), {"src/a.py"})
+        self.write("j3/feature.md", "# x\nEdit `src/b.py`.\n\n" + held)
+        self.assertEqual(board.child_files(self.root / "jobs", "j3"), {"src/b.py"})
+
     def test_child_files_bare_name_needs_single_git_match(self):
         repo = Path(self.tmp.name)
         sh = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
