@@ -18,12 +18,17 @@ def line(pct, text):
 ACCT = {"seven_day_pct": 20, "resets_at": None, "max_pct": 90}
 USAGE = {"accounts": [{**ACCT, "name": "main"}, {**ACCT, "name": "owa"}, {**ACCT, "name": "other"}], "allowance": None}
 
-FRESH = {"cloud": {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 2, "left": 140, "grant_usd": 250},
-         "api": {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z", "left": 67.5, "expired": False}}
+OWA = {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z", "left": 135.2, "expired": False}
+MAIN = {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z", "left": 200, "expired": False}
+CLOUD = {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 2, "left": 140, "grant_usd": 250}
+FRESH = {"cloud": CLOUD, "api": {"owa": OWA, "main": MAIN}}
+MAIN_LINE, OWA_LINE = line(0, "API 0% · $200.00 left · expires Dec 27"), line(32, "API 32% · $135.20 left · expires Dec 13")
+ASK = line(0, "API: type the balance")
 
 
 class CreditGroupTest(unittest.TestCase):
-    """Job 1916: aiUsageHtml's third argument, serve.py credit_status(), draws a credit bar under main and owa."""
+    """Job 1916: aiUsageHtml's third argument, serve.py credit_status(), draws a credit bar under main and owa. Job 2132:
+    each is that account's Console API credit (credits.api.main, credits.api.owa); the cloud credit has no line."""
 
     def node(self, body):
         """Runs `body` after row 2's functions, with the clock at NOW in TZ=UTC; returns its JSON output."""
@@ -44,29 +49,40 @@ class CreditGroupTest(unittest.TestCase):
         out = self.node(f"console.log(JSON.stringify({json.dumps(cases)}.map(c => usagePart({json.dumps(USAGE)}, c))));")
         return [re.findall(r'<span class="crl">.*?</span></span>', h) for h in out]
 
-    def test_percent_lines_stacked_under_main_and_owa(self):
+    def test_api_line_under_main_and_owa(self):
         cases = [FRESH,
-                 {"cloud": None, "api": None},
-                 {"cloud": None, "api": {**FRESH["api"], "left": 0, "expired": True}},
-                 {"cloud": {**FRESH["cloud"], "left": 250}, "api": {**FRESH["api"], "left": 80, "expires_at": "<b>"}},
-                 {"cloud": {**FRESH["cloud"], "left": -15}, "api": {**FRESH["api"], "left": 90}},
-                 {"cloud": {**FRESH["cloud"], "left": "12"}, "api": {**FRESH["api"], "left": None}},
-                 {"cloud": {**FRESH["cloud"], "grant_usd": 0}, "api": None}]
+                 {"cloud": None, "api": {"owa": None, "main": None}},
+                 {"cloud": CLOUD, "api": {"owa": OWA, "main": {**MAIN, "left": 0, "expired": True}}},
+                 {"cloud": CLOUD, "api": {"owa": {**OWA, "left": 200, "expires_at": "<b>"}, "main": {**MAIN, "left": -15}}},
+                 {"cloud": CLOUD, "api": {"owa": {**OWA, "left": "12"}, "main": {**MAIN, "grant_usd": 0}}},
+                 {"cloud": CLOUD, "api": OWA},
+                 {"cloud": CLOUD, "api": None},
+                 {"cloud": CLOUD}]
         self.assertEqual(self.lines(cases), [
-            [line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")],
-            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")],
-            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(100, "API expired")],
-            [line(0, "cloud 0% · $250.00 left · typed Dec 1"), line(0, "API 0% · $80.00 left · expires &lt;b&gt;")],
-            [line(100, "cloud 100% · $-15.00 left · typed Dec 1"), line(0, "API 0% · $90.00 left · expires Dec 13")],
-            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")],
-            [line(0, "cloud: type the balance from claude.ai/settings/usage"), line(0, "API: type the balance")]])
+            [MAIN_LINE, OWA_LINE],
+            [ASK, ASK],
+            [line(100, "API expired"), OWA_LINE],
+            [line(100, "API 100% · $-15.00 left · expires Dec 27"), line(0, "API 0% · $200.00 left · expires &lt;b&gt;")],
+            [ASK, ASK],
+            [ASK, ASK],
+            [ASK, ASK],
+            [ASK, ASK]])
+
+    def test_no_cloud_kind_on_the_meter(self):
+        out = self.node(f"console.log(JSON.stringify([usagePart({json.dumps(USAGE)}, {json.dumps(FRESH)}), usagePart('unknown', {json.dumps({'cloud': CLOUD})})]));")
+        for html in out:
+            self.assertNotIn("cloud", html)
+            self.assertNotIn("claude.ai/settings/usage", html)
+        fn = fn_body(DASHBOARD.read_text(), "creditLine")
+        self.assertNotIn("cloud", fn)
+        self.assertNotIn("checked_at", fn)
 
     def test_credit_line_sits_inside_its_account_after_the_plan_line(self):
         out = self.node(f"console.log(JSON.stringify(usagePart({json.dumps(USAGE)}, {json.dumps(FRESH)})));")
         accts = ['<span class="acct ' + x for x in out.split('<span class="acct ')[1:]]
         self.assertEqual(len(accts), 3)
-        self.assertRegex(accts[0], r'^<span class="acct ok"><span class="bar" style="--pct:20;--cap:90"></span> <span class="rd">main 20%</span><span class="crl">.*cloud 44%')
-        self.assertRegex(accts[1], r'owa 20%</span><span class="crl">.*API 16%')
+        self.assertRegex(accts[0], r'^<span class="acct ok"><span class="bar" style="--pct:20;--cap:90"></span> <span class="rd">main 20%</span><span class="crl">.*API 0% · \$200\.00 left · expires Dec 27')
+        self.assertRegex(accts[1], r'owa 20%</span><span class="crl">.*API 32%')
         self.assertNotIn("crl", accts[2], "an account that is neither main nor owa has no credit line")
 
     def test_no_credit_group_and_no_credits_unchanged(self):
@@ -77,9 +93,9 @@ class CreditGroupTest(unittest.TestCase):
         self.assertEqual(out[0].count('class="crl"'), 2)
 
     def test_claude_main_and_owa_tiles(self):
-        """Job 1994: row 2's Claude group is two tiles. Claude main holds main's row with its cloud credit, any account
-        named neither main nor owa, and the allowance, hold and Fable text; Claude owa holds owa's row with its API
-        credit. Each tile is drawn only when it has something; Codex is unchanged."""
+        """Job 1994: row 2's Claude group is two tiles. Claude main holds main's row with its API credit (job 2132),
+        any account named neither main nor owa, and the allowance, hold and Fable text; Claude owa holds owa's row with
+        its API credit. Each tile is drawn only when it has something; Codex is unchanged."""
         held = {**USAGE, "allowance": 1, "fable": "warn"}
         only = lambda names: {**USAGE, "accounts": [a for a in USAGE["accounts"] if a["name"] in names]}
         out = self.node("console.log(JSON.stringify([" + ", ".join((
@@ -94,14 +110,13 @@ class CreditGroupTest(unittest.TestCase):
                  for h in out]
         row = lambda name, credit="": (f'<span class="acct ok"><span class="bar" style="--pct:20;--cap:90"></span> '
                                        f'<span class="rd">{name} 20%</span>{credit}</span>')
-        cloud, api = line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")
-        self.assertEqual(tiles[0], [("Claude main", row("main", cloud) + " " + row("other") + ' <span class="low">allowance 1</span>'
+        self.assertEqual(tiles[0], [("Claude main", row("main", MAIN_LINE) + " " + row("other") + ' <span class="low">allowance 1</span>'
                                      ' <span class="low">Fable near limit (main)</span>'),
-                                    ("Claude owa", row("owa", api))])
+                                    ("Claude owa", row("owa", OWA_LINE))])
         self.assertEqual(tiles[1], [("Claude main", row("main"))])
         self.assertEqual(tiles[2], [("Claude owa", row("owa"))], "no empty Claude main tile")
-        self.assertEqual(tiles[3], [("Claude main", f'<span class="ok">usage: unknown</span> <span class="acct ok">{cloud}</span>'),
-                                    ("Claude owa", f'<span class="acct ok">{api}</span>')])
+        self.assertEqual(tiles[3], [("Claude main", f'<span class="ok">usage: unknown</span> <span class="acct ok">{MAIN_LINE}</span>'),
+                                    ("Claude owa", f'<span class="acct ok">{OWA_LINE}</span>')])
         self.assertEqual(tiles[4], [("Claude main", '<span class="ok">usage: unknown</span>')])
         self.assertEqual([t for t, _ in tiles[5]], ["Claude main", "Codex"])
 
@@ -115,25 +130,65 @@ class CreditGroupTest(unittest.TestCase):
     def test_credit_lines_still_show_when_usage_is_unknown(self):
         out = self.node(f"console.log(JSON.stringify([usagePart('unknown', {json.dumps(FRESH)}), usagePart('unknown')]));")
         self.assertTrue(out[0].startswith('<span class="ok">usage: unknown</span>'))
-        self.assertEqual(re.findall(r'<span class="crl">.*?</span></span>', out[0]),
-                         [line(44, "cloud 44% · $140.00 left · typed Dec 1"), line(16, "API 16% · $67.50 left · expires Dec 13")])
+        self.assertEqual(re.findall(r'<span class="crl">.*?</span></span>', out[0]), [MAIN_LINE, OWA_LINE])
         self.assertEqual(out[1], '<span class="ok">usage: unknown</span>')
 
     def test_usage_dialog_credit_inputs(self):
         text = DASHBOARD.read_text()
         dialog = text[text.index('<dialog id="usage"'):text.index("</dialog>", text.index('<dialog id="usage"'))]
-        for kind, label in (("cloud", "Cloud credit left"), ("api", "owa API credit left")):
-            form = re.search(rf'<form class="credit" data-kind="{kind}"[^>]*>(.*?)</form>', dialog, re.S)
-            self.assertIsNotNone(form, kind)
-            self.assertRegex(form.group(1), rf'<label[^>]*>{label} \(\$\)</label>', kind)
-            self.assertRegex(form.group(1), r'<input [^>]*type="number"', kind)
-            self.assertRegex(form.group(1), r'<p class="error" role="alert"', kind)
-            self.assertIn('type="submit">Save</button>', form.group(1), kind)
+        for account in ("main", "owa"):
+            form = re.search(rf'<form class="credit" data-kind="api" data-account="{account}"[^>]*>(.*?)</form>', dialog, re.S)
+            self.assertIsNotNone(form, account)
+            self.assertRegex(form.group(1), rf'<label[^>]*>{account} API credit left \(\$\)</label>', account)
+            self.assertRegex(form.group(1), r'<input [^>]*type="number"', account)
+            self.assertRegex(form.group(1), r'<p class="error" role="alert"', account)
+            self.assertIn('type="submit">Save</button>', form.group(1), account)
+        self.assertNotIn('data-kind="cloud"', dialog, "job 2132: no cloud credit field")
+        self.assertNotIn("Cloud credit left", dialog)
         self.assertIn("form.credit input{", text)
         css = text[text.index("form.credit input{"):text.index("}", text.index("form.credit input{"))]
         self.assertIn("font-size:16px", css)
         self.assertIn("min-height:44px", css)
         self.assertIn("if (usage || aiCredits)", text, "the meter opens the dialog once credits loaded, routing status or not")
+
+
+class CreditSaveTest(unittest.TestCase):
+    """Job 2132: saveCredit posts one account's typed grant, and only the newest save's reply redraws row 2: an older
+    reply that lands later is dropped (the 2 s machine poll re-reads both)."""
+
+    def test_older_reply_landing_last_is_dropped(self):
+        node = shutil.which("node")
+        if not node:
+            raise unittest.SkipTest("node not on PATH")
+        text = DASHBOARD.read_text()
+        script = (r"""
+const posts = [], drawn = [];
+const post = (url, body) => new Promise((ok, fail) => posts.push({url, body, ok, fail}));
+const renderAiUsage = m => drawn.push(m.credits);
+const STALE = "stale"; let aiClaude = {accounts: []};
+const form = (account, value) => {
+  const input = {value}, button = {disabled: false}, error = {textContent: ""};
+  return {dataset: {kind: "api", account}, querySelector: s => s === "input" ? input : s === "button" ? button : error, input, button, error};
+};
+""" + text[text.index("let creditSeq"):text.index("\n", text.index("let creditSeq"))] + "\nasync " + fn_body(text, "saveCredit") + r"""
+(async () => {
+  const main = form("main", " 200 "), owa = form("owa", "150");
+  const a = saveCredit(main), b = saveCredit(owa);
+  const busy = [main.button.disabled, owa.button.disabled];
+  posts[1].ok({api: {main: "m1", owa: "o2"}}); await b;
+  posts[0].ok({api: {main: "m1", owa: "o1"}}); await a;
+  const c = saveCredit(owa); posts[2].fail(Object.assign(new Error("account must be main or owa"), {status: 400})); await c;
+  console.log(JSON.stringify({bodies: posts.map(p => [p.url, p.body]), busy, drawn,
+    after: [main.button.disabled, owa.button.disabled, main.input.value, owa.input.value, owa.error.textContent]}));
+})();
+""")
+        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out["bodies"], [["api/credit", {"kind": "api", "account": "main", "usd": 200}],
+                                         ["api/credit", {"kind": "api", "account": "owa", "usd": 150}],
+                                         ["api/credit", {"kind": "api", "account": "owa", "usd": None}]])
+        self.assertEqual(out["busy"], [True, True])
+        self.assertEqual(out["drawn"], [{"api": {"main": "m1", "owa": "o2"}}], "the older main reply landing last is dropped")
+        self.assertEqual(out["after"], [False, False, "", "", "account must be main or owa"])
 
 
 if __name__ == "__main__":
