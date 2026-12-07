@@ -2480,9 +2480,7 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
             count = old["count"] if board.is_num(old.get("count")) else 0
             try:
                 marker.parent.mkdir(parents=True, exist_ok=True)
-                tmp = marker.with_name("e2e-stopped.json.tmp")
-                tmp.write_text(json.dumps({"reason": reason, "count": int(count) + 1, "at": now}))
-                os.replace(tmp, marker)
+                board._write_json(marker, {"reason": reason, "count": int(count) + 1, "at": now}, indent=None)
             except OSError as e:
                 print(f"watchdog: e2e runaway: marker: {e}", file=sys.stderr, flush=True)
         if stop_group(pid):
@@ -3929,9 +3927,7 @@ def write_shop_room():
         workers = []
     with SHOP_WORKER_LOCK:
         path = board.shop_room_path()
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"at": time.time(), "workers": workers}))
-        os.replace(tmp, path)
+        board._write_json(path, {"at": time.time(), "workers": workers}, indent=None)
 
 
 def hold_start(root, job_id):
@@ -5176,9 +5172,7 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         seen[sig] = {"route": g["route"], "message": g["message"], "first": g["first"],
                      "last": max(g["last"], num(prev.get("last")) or 0), "fullMessage": g["full"],
                      "errorCode": g["code"] if isinstance(g["code"], str) else None}
-    tmp = root / "prod-errors.json.tmp"  # written before the backlog, so a backlog failure never re-fetches each tick
-    tmp.write_text(json.dumps(state, indent=1) + "\n")
-    os.replace(tmp, root / "prod-errors.json")
+    board._write_json(root / "prod-errors.json", state, indent=1)  # written before the backlog, so a backlog failure never re-fetches each tick
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     added = over = 0
     open_text = [i["text"] for i in board.read_backlog(root)[1] if not i["done"]]
@@ -5299,9 +5293,7 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
             hits = []
         hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
                      "from": " ".join(heads.get("from", "").split())[:300], "at": at})
-        tmp = root / "reply-hits.json.tmp"
-        tmp.write_text(json.dumps(hits, indent=1) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, hits, indent=1)
         board.log_process("Vendor replies", "hit", repo=str(repo), domain=domain)
     return True
 
@@ -7426,12 +7418,10 @@ STUCK_SEND: threading.Thread | None = None  # the one send in flight, else None 
 
 
 def stuck_write_to(path: Path, state: dict, old: dict) -> None:
-    """Write state to path (tmp + os.replace, the tmp named <name>.tmp beside it) only when state differs from old. The caller holds STUCK_LOCK."""
+    """Write state to path (board._write_json) only when state differs from old. The caller holds STUCK_LOCK."""
     if state != old:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(state))
-        os.replace(tmp, path)
+        board._write_json(path, state, indent=None)
 
 
 def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
@@ -7760,9 +7750,7 @@ def claude_missing_note(now: float) -> None:
         with STUCK_LOCK:
             if claude_missing_read() is None:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name("claude-missing.json.tmp")
-                tmp.write_text(json.dumps({"since": now, "sent": None}))
-                os.replace(tmp, path)
+                board._write_json(path, {"since": now, "sent": None}, indent=None)
     except OSError as e:
         print(f"watchdog: claude missing: {e}", file=sys.stderr, flush=True)
 
@@ -7848,9 +7836,7 @@ def tailnet_down_tick(now: float, state=None, up=None, send=None, background=Non
         (up or tailnet_up)()
         with STUCK_LOCK:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name("tailnet-down.json.tmp")
-            tmp.write_text(json.dumps({"up": now}))
-            os.replace(tmp, path)
+            board._write_json(path, {"up": now}, indent=None)
         return None
     if rec.get("sent") is not None:
         return None
@@ -8291,11 +8277,9 @@ def restart_state_save() -> None:
         path = restart_state_path()
         if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
             return
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps({"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}))
-            os.replace(tmp, path)
+            board._write_json(path, {"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}, indent=None)
         except OSError as e:
             print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
 
@@ -8586,9 +8570,7 @@ def set_credit(kind, usd):
             path = folder / "api-credit.json"
             old = board._health_file(path, dict).get("expires_at")
             obj = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(obj) + "\n")
-        os.replace(tmp, path)
+        board._write_json(path, obj, indent=None)
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new balance
     return 200, credit_status()
@@ -8719,14 +8701,11 @@ def set_volume(level, muted) -> tuple[int, dict]:
     if type(muted) is not bool:
         return 400, {"error": "muted must be true or false"}
     path = board.volume_path()
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"level": level, "muted": muted}))
-        os.replace(tmp, path)
+        board._write_json(path, {"level": level, "muted": muted}, indent=None)
     except OSError as e:
         print(f"set_volume: {path}: {e!r}", file=sys.stderr)
-        tmp.unlink(missing_ok=True)
         return 500, {"error": "could not save the volume"}
     return 200, {"level": level, "muted": muted}
 
