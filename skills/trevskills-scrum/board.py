@@ -2677,10 +2677,10 @@ def _model_family(model):
     return next((f for f in MODEL_RANK if f in model.lower()), None) if isinstance(model, str) else None
 
 
-def _token_reasons(job, usd, groups, lane_median, top):
+def _token_reasons(job, usd, groups, lane_median, top, scale=1.0):
     """write_tokens' ## Flagged reasons for one job, in the fixed order: pricier model than the agent's pin, over
     TOKENS_FLAG median_x its lane median, a top-cost job costing at least top_cost_min_usd, one of 2 or more agents over agent_share of a job costing at least agent_share_min_usd, a
-    reviewer's later round at round_share or more of its round 1. (write_tokens adds _two_sessions and _two_agents after them.)"""
+    reviewer's later round at round_share or more of its round 1. A scale over 1 (write_tokens: the job's changed files over the lane's median file count) multiplies lane_median first and shows as `, N.Nx files`. (write_tokens adds _two_sessions and _two_agents after them.)"""
     out, by_agent, by_round = [], {}, {}
     for (agent, rnd, model), (_, a) in groups.items():
         by_agent[agent] = by_agent.get(agent, 0) + a
@@ -2690,8 +2690,11 @@ def _token_reasons(job, usd, groups, lane_median, top):
         reason = f"{agent} ran on {model}, pinned {pin}"
         if pin in ("sonnet", "haiku") and fam and MODEL_RANK[fam] > MODEL_RANK[pin] and reason not in out:
             out.append(reason)
+    note = ""
+    if lane_median and scale > 1:
+        lane_median, note = lane_median * scale, f", {scale:.1f}x files"
     if lane_median and usd > TOKENS_FLAG["median_x"] * lane_median:
-        out.append(f"{usd / lane_median:.1f}x lane median (${lane_median:.2f})")
+        out.append(f"{usd / lane_median:.1f}x lane median (${lane_median:.2f}{note})")
     if job in top and usd >= TOKENS_FLAG["top_cost_min_usd"]:
         out.append("top 3 cost")
     for agent, a in sorted(by_agent.items(), key=lambda x: -x[1]):  # a one-agent job is always 100% that agent
@@ -2787,7 +2790,7 @@ def write_tokens(root, digest_id):
     per job with rows, costliest first (lane, added lines from _fit_diff, usd, tokens, tokens per added line or `-`) and
     one indented line per (agent, round, model), costliest first; then each job with no rows, in listed order, which
     says so and never reads its diff. `## Flagged`: the jobs _token_reasons flags, costliest first, each with
-    _costliest_detail. A lane's median leaves out jobs whose board entry has shop, worker or cloud (None when the lane
+    _costliest_detail. A job's lane median is scaled up by its changed files over the lane's median file count (never down; unscaled when either is unknown). A lane's median leaves out jobs whose board entry has shop, worker or cloud (None when the lane
     has no other job). Under unittest with no SCRUM_TRANSCRIPTS it reads no transcripts (job_costs' guard), and an
     unregistered root reads none. Overwrites the file on every run."""
     d = Path(root) / "digests" / digest_id
@@ -2823,13 +2826,17 @@ def write_tokens(root, digest_id):
         tok, usd = g.get((r["agent"], r["round"], r["model"]), (0, 0))
         g[r["agent"], r["round"], r["model"]] = (tok + sum(r[k] for k in TOKEN_KEYS), usd + row_cost(r))
     lane = {j: board.get(j, {}).get("lane") or "standard" for j in costs}
+    files = {}  # job -> changed-file count from _fit_diff, when readable
     out = [f"# Tokens: digest {digest_id}", "", f"Window: {_iso(start, 'minutes')} to {_iso(now, 'minutes')}", "", "## Jobs"]
     for j in sorted((j for j in listed if j in costs), key=lambda j: -costs[j][1]) + [j for j in listed if j not in costs]:
         if j not in costs:
             out.append(f"- {j} · no transcript rows")
             continue
         try:
-            added = _fit_diff(Path(root), board[j])[0] if j in board else None
+            fit = _fit_diff(Path(root), board[j]) if j in board else (None,) * 4
+            added = fit[0]
+            if type(fit[2]) is int and fit[2] > 0:
+                files[j] = fit[2]
         except (OSError, ValueError, SystemExit, subprocess.SubprocessError):
             added = None
         tok, usd = costs[j]
@@ -2846,9 +2853,14 @@ def write_tokens(root, digest_id):
                       and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud")))
         mid = len(vals) // 2
         medians[ln] = None if not vals else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    file_medians = {ln: statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
+                    and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))]) else None
+                    for ln in set(lane.values())}
     out += ["", "## Flagged"]
     for j in ranked:
-        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j]], top) + _two_sessions(by_job[j]) \
+        fm = file_medians[lane[j]]
+        scale = files[j] / fm if j in files and fm else 1.0  # size-driven cost is not waste: only scaled up
+        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j]], top, scale) + _two_sessions(by_job[j]) \
             + _two_agents(by_job[j])
         if reasons:
             out.append(f"- {j} · ${costs[j][1]:.2f} · " + "; ".join(reasons))
