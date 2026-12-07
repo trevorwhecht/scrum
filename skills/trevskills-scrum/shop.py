@@ -219,6 +219,8 @@ START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.pro
 # ponytail: liveness is `ps -p` showing claude; a reused pid of another claude keeps a dead job alive until it ends
 ENDED = ('ps -p {pid} -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/{p}/{d}/{j}.log"; [ -f "$f" ] || exit 0;'
          ' tail -c 8192 "$f"')
+# stop(): TERM the pid only while `ps -p` shows claude (ENDED's check); exit 3 when it is not claude (already ended).
+STOP = 'ps -p {pid} -o command= | grep -q claude || exit 3; kill {pid}'
 # reclaim(): each stdin `<id> <pid>` line removes the clone's .claude/worktrees/scrum-<id> unless it is no folder, a
 # symlink, or its pid still runs claude (ENDED's check); then one prune. Never a branch, a reset or a clean.
 RECLAIM = ('d="$HOME/scrum-work/{p}"; if [ ! -d "$d/.git" ]; then echo RECLAIMED 0; exit 0; fi; cd "$d" || exit 1;'
@@ -651,6 +653,15 @@ def ended(project: str, job_id: str, pid: int, alias: str = ALIAS) -> str | None
         return None
     r = run(ENDED.format(pid=int(pid), p=project, d=SHOP_LOGS, j=job_id), STEP_TIMEOUT, alias=alias)
     return r.stdout if r.returncode == 0 else None
+
+
+def stop(project: str, job_id: str, pid: int, alias: str = ALIAS) -> bool:
+    """TERM the shop session `pid` of job `job_id` while `ps -p` still shows claude (job 2147: serve.py's hard stop):
+    True when it was signalled or had already ended, False on a failed call, an unreachable Mac or a name off PROJECT_RE
+    or JOB_RE (no ssh then). Never signals a pid that is not claude."""
+    if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id):
+        return False
+    return run(STOP.format(pid=int(pid)), STEP_TIMEOUT, alias=alias).returncode in (0, 3)
 
 
 def reclaim(project: str, jobs: list[tuple[str, int]], alias: str = ALIAS) -> int | None:
