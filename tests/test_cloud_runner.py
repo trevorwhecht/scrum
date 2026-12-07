@@ -861,6 +861,30 @@ class JevVaultTest(Base):
         self.assertEqual(env["MANAGED_VAULT_ID"], "vlt_7")
         self.assertEqual(cloud_runner.redact(f"x {self.JEV} y", env), "x *** y")
 
+    def test_jev_main_uses_mains_environment_and_writes_its_vault(self):
+        """Job 2132: `jev main` gives main's sessions the Jev vault in main's org, under the _MAIN names."""
+        c, calls = self.client()
+        text = (ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\nANTHROPIC_API_KEY_MAIN=sk-main\nMANAGED_ENVIRONMENT_ID_MAIN=env_m\n"
+                "MANAGED_VAULT_ID=vlt_owa\n")
+        path = self.base / "cloud-runner.env"
+        path.write_text(text)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cloud_runner.main(["jev", "main"], client=c)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual([x[0] for x in calls], ["env", "vault", "cred"])
+        self.assertEqual(calls[0][1], "env_m")
+        env = cloud_runner.read_env(path)[0]
+        self.assertEqual((env["MANAGED_VAULT_ID_MAIN"], env["MANAGED_VAULT_ID"]), ("vlt_new", "vlt_owa"))
+        self.assertIn("MANAGED_VAULT_ID_MAIN", out.getvalue())
+        c, calls = self.client()
+        path.write_text(ENV_TEXT + f"TYPESAFE_API_KEY={self.JEV}\n")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(err), contextlib.redirect_stderr(err):
+            self.assertEqual(cloud_runner.main(["jev", "main"], client=c), 1)
+        self.assertEqual(calls, [])
+        self.assertIn("ANTHROPIC_API_KEY_MAIN, MANAGED_ENVIRONMENT_ID_MAIN", err.getvalue())
+
     def test_jev_setup_names_missing_keys(self):
         c, calls = self.client()
         code, out, _ = self.run_jev(ENV_TEXT, c)
