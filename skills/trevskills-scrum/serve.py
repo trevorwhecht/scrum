@@ -4628,10 +4628,14 @@ def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
                     start_ready(project, root, p["id"])  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
                     note_held(root, "chain_lock" if claim else claim_off_gate(cause), ready_waiting(root, p["id"]))
-            elif p["lane"] == "bigboy" and not machine_wait:  # only a runall tops up or notes; name the sibling wait (job 1635)
-                for k in kids:
-                    if not board.idle(k):
-                        note_held(root, f"bigboy_sibling:{k['id']}", ready_waiting(root, p["id"]))
+            elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
+                out = None
+                if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
+                    out = start_ready(project, root, p["id"])
+                if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
+                    for k in kids:
+                        if not board.idle(k):
+                            note_held(root, f"bigboy_sibling:{k['id']}", ready_waiting(root, p["id"]))
             continue
         if finished_bigboy(p, by_id):
             # backstop for a missed chain-back: mark it MAIN_FF once it sits idle, so main_ff_tick resumes its final review
