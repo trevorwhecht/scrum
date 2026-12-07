@@ -3591,22 +3591,25 @@ def offload_untake(root, job_id, dropped):
 def offload_tick(project, repo, root, jobs, now=None):
     """Overload offload (job 1889, lanes/cloud.md step 4). Under unittest with SCRUM_CLOUD_RUNNER_ENV unset it returns
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
-    cloud-runner.env holds every key, cloud_runner.settle writes ended sessions' costs to api-credit.json's spent_usd.
+    cloud-runner.env holds that job's account's key, cloud_runner.settle writes ended sessions' costs to that
+    account's spent_usd in api-credit.json (job 2132: each session is read with, and booked to, its apiAccount).
     Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
     2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
     RAM or CPU (its held_gate in OFFLOAD_GATES): a disk or session-cap refusal never offloads. A RAM or
     CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
     a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
-    complete and proven and pick_route giving api, else it returns with nothing claimed, asked or logged. It also waits
+    complete and proven for the account pick_route gives on the api route, else it returns with nothing claimed, asked
+    or logged. It also waits
     while any board has a needs-human CLOUD_SETUP stop or cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop
-    key. cloud_runner.pick_route picks the credit (api, then cloud, else wait) after cloud_runner.held_usd of every
-    board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
+    key. cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
+    account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
     reason. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
-    cloud-runner.env incomplete or unproven, the claimed job becomes a CLOUD_SETUP stop naming the missing keys.
-    Otherwise cloud_runner.start_api (a Managed Agents session mounting the scrum and project repos with GH_TOKEN, its
+    cloud-runner.env incomplete or unproven for that account, the claimed job becomes a CLOUD_SETUP stop naming its
+    missing keys. Otherwise cloud_runner.start_api (on that account's key and ids, cloud_runner.account_env; a Managed
+    Agents session mounting the scrum and project repos with GH_TOKEN, its
     budget cloud_runner.session_cap of the job's spec.md, the credit left and the held dollars) or start_cloud (`claude --cloud` on main's account)
     starts it and an `offload` line is logged; a failed start of a job still in stage spec drops its feature.md (so
     the claimed line reopens in place with its spec), aborts it with a requeue reason (cloud-runner.env values
@@ -3615,12 +3618,17 @@ def offload_tick(project, repo, root, jobs, now=None):
     if "unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV"):
         return
     now, root = time.time() if now is None else now, Path(root)
-    env, missing = cloud_runner.read_env()
-    if not [k for k in missing if k != "PROVEN"] and any(j.get("apiSession") and "apiCost" not in j for j in jobs) \
+    env, _ = cloud_runner.read_env()
+    unready = {a: cloud_runner.account_missing(env, a) for a in cloud_runner.API_ACCOUNTS}
+
+    def client_for(account):  # settle reads a session with the key of the account that ran it
+        keys = [k for k in unready.get(account, ["?"]) if k != "PROVEN"]
+        return None if keys else cloud_runner.HttpClient(cloud_runner.account_env(env, account))
+    if any(j.get("apiSession") and "apiCost" not in j for j in jobs) \
             and now - OFFLOAD_SETTLE_AT.get(project, 0) >= cloud_runner.SETTLE_EVERY:
         OFFLOAD_SETTLE_AT[project] = now
         try:
-            cloud_runner.settle(cloud_runner.HttpClient(env), root, credit_dir() / "api-credit.json", CREDIT_LOCK)
+            cloud_runner.settle(client_for, root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
     if auto_continue(root) is None or board.shop_project_excluded(root) \
@@ -3633,18 +3641,20 @@ def offload_tick(project, repo, root, jobs, now=None):
     if why and held_gate(why) not in OFFLOAD_GATES:
         return
     worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)
-    if worker and missing:
+    ready = {a for a, m in unready.items() if not m}
+    if worker and not ready:
         return  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
     boards = offload_boards()
     if any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP" for js in boards for j in js):
         return  # the api credit waits on Trevor: the cloud credit never goes ahead of it
     if sum(j.get("stage") == "cloud" and not j.get("shop") for js in boards for j in js) >= cloud_runner.MAX_IN_FLIGHT:
         return
-    held = cloud_runner.held_usd(boards)
+    held = cloud_runner.held_by_account(boards)
     credits = credit_status()
-    route, reason = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held)
-    if worker and route != "api":
-        return  # a worker spends only the API credit, and logs no skip: this Mac takes the work itself
+    route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
+    missing = unready[account] if route == "api" else []
+    if worker and (route != "api" or missing):
+        return  # a worker spends only an API credit it has the keys for, and logs no skip: this Mac takes the work itself
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
     if route is None:
@@ -3682,12 +3692,14 @@ def offload_tick(project, repo, root, jobs, now=None):
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
     if route == "api" and missing:
         path = cloud_runner.env_path()
+        setup = "python3 skills/trevskills-scrum/cloud_runner.py setup" + ("" if account == "owa" else f" {account}")
         (root / "jobs" / job_id / "stop.md").write_text(
-            f"# Cloud setup\n\nThe overload offload sends backlog work to the owa API credit through Managed Agents. It "
-            f"reads `{str(path).replace(str(Path.home()), '~', 1)}`, one `KEY=value` line each, and it lacks: "
-            f"{', '.join(missing)}.\n\nAdd `PROVEN=1` only after `python3 skills/trevskills-scrum/cloud_runner.py prove` "
+            f"# Cloud setup\n\nThe overload offload sends backlog work to the {account} API credit through Managed "
+            f"Agents. It reads `{str(path).replace(str(Path.home()), '~', 1)}`, one `KEY=value` line each, and it lacks: "
+            f"{', '.join(missing)}.\n\nWith the account's key saved, `{setup}` creates its agent and environment ids. "
+            "Add `PROVEN=1` only after `python3 skills/trevskills-scrum/cloud_runner.py prove` "
             "ran and the Console billing page's API credit (Ultra) balance dropped by about one cent.\n")
-        board.cmd_ask(root, job_id, f"The overload offload needs {path.name} before it can use the API credit. It lacks "
+        board.cmd_ask(root, job_id, f"The overload offload needs {path.name} before it can use the {account} API credit. It lacks "
                       f"{', '.join(missing)}. The stop.md tab of this job says where the file goes and how to prove it.",
                       [f"Saved it, requeue this item=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
                       recommend=("a", "the offload starts once the file is complete and proven"), title="CLOUD_SETUP")
@@ -3702,9 +3714,11 @@ def offload_tick(project, repo, root, jobs, now=None):
                 raise RuntimeError("origin is not a GitHub repo")
             spec = root / "jobs" / job_id / "spec.md"  # take_spec moved the item's pre-written spec here
             cap = cloud_runner.session_cap(spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else "",
-                                           credits["api"]["left"], held)
-            cloud_runner.start_api(cloud_runner.HttpClient(env), root, job_id, feature, slug, token=env["GH_TOKEN"],
-                                   cap_usd=cap, vault_ids=[env["MANAGED_VAULT_ID"]] if env.get("MANAGED_VAULT_ID") else ())
+                                           credits["api"][account]["left"], held[account])
+            acct_env = cloud_runner.account_env(env, account)
+            cloud_runner.start_api(cloud_runner.HttpClient(acct_env), root, job_id, feature, slug, token=env["GH_TOKEN"],
+                                   cap_usd=cap, account=account,
+                                   vault_ids=[acct_env["MANAGED_VAULT_ID"]] if acct_env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:
             raise RuntimeError("no Cloud environment line in project.md")
@@ -3730,7 +3744,8 @@ def offload_tick(project, repo, root, jobs, now=None):
         print(f"offload: {project}: {job_id}: did not start: {why}", file=sys.stderr, flush=True)
         return
     OFFLOAD_SKIPPED.pop(project, None)
-    board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route)
+    board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route,
+                      **({"account": account} if account else {}))
 
 
 OFFLOAD_TICK_LOCK = threading.Lock()  # held while offload_tick_bg's thread runs its passes; one at a time, every project
@@ -8532,7 +8547,8 @@ def shop_resume_parked(project, repo, root) -> int:
 
 CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
 CLOUD_GRANT_USD = 250  # claude.ai's "$X of $250": credit_status's cloud grant_usd with none on file
-API_CREDIT_EXPIRES = "2026-12-13T23:59:59Z"  # end of the owa API credit grant (UTC); set_credit's expires_at with none on file
+API_CREDIT_EXPIRES = {"owa": cloud_runner.OWA_API_EXPIRES,  # each account's Console API credit grant end (UTC, read
+                      "main": "2026-12-27T00:00:00Z"}     # 2026-12-07); set_credit's expires_at with none on file
 MAX_CREDIT_USD = 100000  # a typo guard: set_credit refuses a typed balance above it
 
 
@@ -8542,35 +8558,43 @@ def credit_dir() -> Path:
 
 
 def credit_status(now=None):
-    """GET /api/machine "credits": {"cloud": C, "api": A}, each None unless its file in credit_dir() parses with the
-    right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left", "grant_usd"} with usd a finite number
+    """GET /api/machine "credits": {"cloud": C, "api": {"owa": A, "main": A}} (job 2132: an API credit per account,
+    cloud_runner.api_entries of api-credit.json, so the old flat file is owa's), each C or A None unless its file or
+    entry in credit_dir() parses with the right keys and types. C from cloud-credit.json: {"usd", "checked_at", "dispatched", "left", "grant_usd"} with usd a finite number
     (not a bool), checked_at a str, dispatched an int and left = usd - 5 * dispatched (the cloud lane's $5 per job
     dispatched since) and grant_usd the file's finite positive grant_usd, else CLOUD_GRANT_USD (the % total). A from api-credit.json: {"grant_usd", "spent_usd", "expires_at", "left", "expired"} with finite
     numeric grant_usd and spent_usd, a parseable ISO expires_at, left = grant_usd - spent_usd and expired true once
     now (an aware datetime, default the current time) is past expires_at. Never raises on a bad file."""
     now = datetime.now(timezone.utc) if now is None else now
-    c, a = (board._health_file(credit_dir() / f"{k}-credit.json", dict) for k in ("cloud", "api"))
-    cloud = api = None
+    c, entries = (board._health_file(credit_dir() / f"{k}-credit.json", dict) for k in ("cloud", "api"))
+    entries = cloud_runner.api_entries(entries) or {}
+    cloud = None
     if c and cloud_runner._num(c.get("usd")) and isinstance(c.get("checked_at"), str) and type(c.get("dispatched")) is int:
         cloud = {"usd": c["usd"], "checked_at": c["checked_at"], "dispatched": c["dispatched"],
                  "left": round(c["usd"] - 5 * c["dispatched"], 2),
                  "grant_usd": c["grant_usd"] if cloud_runner._num(c.get("grant_usd")) and c["grant_usd"] > 0 else CLOUD_GRANT_USD}
-    if a and cloud_runner._num(a.get("grant_usd")) and cloud_runner._num(a.get("spent_usd")) and (ends := cloud_runner._when(a.get("expires_at"))):
-        api = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
-               "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
+    api = dict.fromkeys(cloud_runner.API_ACCOUNTS)
+    for name in api:
+        a = entries.get(name)
+        if isinstance(a, dict) and cloud_runner._num(a.get("grant_usd")) and cloud_runner._num(a.get("spent_usd")) \
+                and (ends := cloud_runner._when(a.get("expires_at"))):
+            api[name] = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
+                         "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
     return {"cloud": cloud, "api": api}
 
 
-def set_credit(kind, usd):
-    """POST /api/credit {"kind": "cloud" | "api", "usd": X}: Trevor's typed balance (claude.ai has no API for it).
-    cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC, seconds, Z>, "dispatched": 0} and keeps
-    the file's valid grant_usd; api
-    overwrites api-credit.json with {"grant_usd": X, "expires_at": <the file's parseable expires_at, else
-    API_CREDIT_EXPIRES>, "spent_usd": 0}. X is a finite number (not a bool) from 0 to MAX_CREDIT_USD, else a 400 that
-    writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
+def set_credit(kind, usd, account=None):
+    """POST /api/credit {"kind": "cloud" | "api", "usd": X, "account": "owa" | "main" (api only)}: Trevor's typed
+    balance (claude.ai has no API for it). cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC,
+    seconds, Z>, "dispatched": 0} and keeps the file's valid grant_usd; api sets account's entry in api-credit.json to
+    {"grant_usd": X, "expires_at": <the entry's parseable expires_at, else API_CREDIT_EXPIRES[account]>, "spent_usd": 0}
+    and keeps the other account's entry (cloud_runner.api_entries: an old flat file is owa's). X is a finite number (not
+    a bool) from 0 to MAX_CREDIT_USD and an api account one of cloud_runner.API_ACCOUNTS, else a 400 that writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
     cleared after it, as set_cooldown does, and the reply is the new credit_status()."""
     if kind not in ("cloud", "api"):
         return 400, {"error": "kind must be cloud or api"}
+    if kind == "api" and account not in cloud_runner.API_ACCOUNTS:
+        return 400, {"error": "account must be main or owa"}
     if not cloud_runner._num(usd) or not 0 <= usd <= MAX_CREDIT_USD:
         return 400, {"error": f"Type the dollars left as a number from 0 to {MAX_CREDIT_USD}."}
     folder = credit_dir()
@@ -8584,8 +8608,10 @@ def set_credit(kind, usd):
                 obj["grant_usd"] = grant
         else:
             path = folder / "api-credit.json"
-            old = board._health_file(path, dict).get("expires_at")
-            obj = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES, "spent_usd": 0}
+            obj = cloud_runner.api_entries(board._health_file(path, dict)) or {}
+            old = obj.get(account).get("expires_at") if isinstance(obj.get(account), dict) else None
+            obj[account] = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES[account],
+                            "spent_usd": 0}
         board._write_json(path, obj, indent=None)
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new balance
@@ -12701,7 +12727,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/restart-when-safe":
                 code, obj = set_restart_when_safe(body.get("on"), body.get("worker"))
             elif path == "/api/credit":
-                code, obj = set_credit(body.get("kind"), body.get("usd"))
+                code, obj = set_credit(body.get("kind"), body.get("usd"), body.get("account"))
             elif path == "/api/free-reset":
                 code, obj = set_free_reset(body.get("account"), body.get("expires_at"))
             elif path == "/api/closed-chats":
