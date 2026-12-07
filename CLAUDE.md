@@ -35,6 +35,7 @@ never leave it dirty, and land changes with `/trevskills-commitpush` or the pipe
 - **Merge** step 1 (Preconditions: the schema guard and the main checkout guard with its asks) and the start of step 2 stay in SKILL.md `## Merge`; the rest of Merge, **Migrate** and **Resuming the builder** live in `lanes/merge.md`.
 - Dashboard: `skills/trevskills-scrum/dashboard.html` is one file served by `serve.py` on :8765. The UI rules in
   `/Users/trevorhecht/Developer/repos/.claude/rules/ui-behaviour.md` apply to it; test at 390 px first.
+- Dashboard renders: shoot your own isolated serve.py with `python3 ~/.claude/skills/trevskills-scrum/render.py http://localhost:<port> <new empty dir> /` (stdlib CDP on `$SCRUM_CHROME`, 390 and 1440 px, `--click /=<selector>` for a state behind a click), never Chrome's `--screenshot`, which hung past 120 s on the 2 s polling page on the shop Mac (jobs 2130, 2132).
 - Dashboard: an async fetch or poll that writes into the viewer, a modal or a list returns early when its target changed while it waited (e.g. `if ($("viewer").dataset.key !== job.key) return;`).
 - Routing: `local/routing.json` + `local/route.py`. Codex is at `/opt/homebrew/bin/codex` on Trevor's Mac and at
   `~/.local/bin/codex` on the shop Mac (shop.py setup's codex step); `route.py codex-review` returns `skip`
