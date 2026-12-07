@@ -3,13 +3,14 @@ import shutil, unittest
 import test_cloud_artifacts as first_run  # the module, not the class: its tests are not collected twice
 from test_cloud_artifacts import JOB, SHELLS
 
-Base = first_run.CloudArtifactsBlockTest
-
 
 class CloudArtifactsRerunTest(unittest.TestCase):
     """Job 2131: the Artifacts block could not update its own branch, so the session hand-built a second commit."""
 
-    setUp, git, state, run_block = Base.setUp, Base.git, Base.state, Base.run_block
+    setUp = first_run.CloudArtifactsBlockTest.setUp
+    git = first_run.CloudArtifactsBlockTest.git
+    state = first_run.CloudArtifactsBlockTest.state
+    run_block = first_run.CloudArtifactsBlockTest.run_block
 
     def test_second_artifacts_run_keeps_files_and_subject(self):
         ref = f"refs/heads/scrum-artifacts/{JOB}"
