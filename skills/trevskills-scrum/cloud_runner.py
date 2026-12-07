@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Overload offload (job 1889; lanes/cloud.md step 4): while this Mac's machine guard holds new work, serve.py
-offload_tick sends one backlog item to the cloud. The owa Console API credit goes first, through a Managed Agents
-session (start_api), then main's claude.ai cloud credit through a headless `claude --cloud` (start_cloud). Both come
-home through the cloud lane's own Sync (serve.py cloud_tick, board.py cloud-sync, cloud-home).
+offload_tick sends one backlog item to the cloud. A Console API credit goes first, through a Managed Agents session
+(start_api), then main's claude.ai cloud credit through a headless `claude --cloud` (start_cloud). Both come home
+through the cloud lane's own Sync (serve.py cloud_tick, board.py cloud-sync, cloud-home).
+
+Job 2132: main and owa each have a Console API credit (api-credit.json holds one entry per account). pick_route
+spends the one that expires first and still has balance, then the other, with that account's key and ids from
+cloud-runner.env (owa's plain names, main's with the _MAIN suffix: account_env), and settle books each session's
+cost to the account that ran it (the job's apiAccount).
 
 Job 1917: the API route is a worker too (serve.py offload_tick claims for it whenever a slot is free), its session
 mounts the scrum and project repos and runs under a spend cap, pushes branches only, and this Mac opens its PR at sync
 (board.api_open_pr) and merges it through cloud-home.
 
-`python3 cloud_runner.py setup` creates the Sonnet worker agent, the coordinator agent and the cloud environment and
-writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
+`python3 cloud_runner.py setup [main]` creates the Sonnet worker agent, the coordinator agent and the cloud environment
+with that account's key (owa by default) and writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
 one-dollar cap and prints its cost: the Human setup's proof that the call path bills the API credit. No value from
 cloud-runner.env is ever printed or logged."""
 import json, math, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
@@ -39,6 +44,12 @@ SETTLE_POLLS = 6  # most reads settled_session makes of an ended session while i
 SETTLE_GAP_S = 5  # seconds between those reads
 PROVE_PROMPT = "Reply with one word: ok"
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
+API_ACCOUNTS = ("owa", "main")  # the accounts with a Console API credit; a tie in expiry goes to the earlier one
+ACCOUNT_SUFFIX = {"owa": "", "main": "_MAIN"}  # cloud-runner.env names: main's key is ANTHROPIC_API_KEY_MAIN
+ACCOUNT_KEYS = ("ANTHROPIC_API_KEY", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID", "MANAGED_WORKER_AGENT_ID",
+                "MANAGED_VAULT_ID")  # one per account (each org has its own); GH_TOKEN, PROVEN and the Jev key are shared
+OLD_API_EXPIRES = "2026-12-13T23:59:59Z"  # the old flat file's guessed end of owa's grant ...
+OWA_API_EXPIRES = "2026-12-13T18:27:00Z"  # ... which reads as its Console expiry (read 2026-12-07)
 MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
 WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
 ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
@@ -86,6 +97,39 @@ def read_env(path=None) -> tuple[dict, list[str]]:
     values = board.env_values(text)
     missing = [k for k in ENV_KEYS if not values.get(k)]
     return values, missing + ([] if values.get("PROVEN") == "1" else ["PROVEN"])
+
+
+def account_env(env: dict, account: str) -> dict:
+    """env as one account sees it: for main, each ACCOUNT_KEYS name takes its _MAIN value (absent when that is unset,
+    never owa's), every other name kept; owa's view is env itself."""
+    suffix = ACCOUNT_SUFFIX[account]
+    if not suffix:
+        return dict(env)
+    out = {k: v for k, v in env.items() if k not in ACCOUNT_KEYS and not k.endswith(suffix)}
+    out.update({k: env[k + suffix] for k in ACCOUNT_KEYS if env.get(k + suffix)})
+    return out
+
+
+def account_missing(env: dict, account: str) -> list[str]:
+    """The cloud-runner.env names an API session on account still lacks (ENV_KEYS under that account's names, then
+    PROVEN unless it is 1), in ENV_KEYS order; [] when it can run."""
+    suffix = ACCOUNT_SUFFIX[account]
+    names = [k + suffix if k in ACCOUNT_KEYS else k for k in ENV_KEYS]
+    return [k for k in names if not env.get(k)] + ([] if env.get("PROVEN") == "1" else ["PROVEN"])
+
+
+def api_entries(obj):
+    """api-credit.json's per-account entries {account: entry}, entries as stored; None for a file that is not a JSON
+    object. The old flat file ({"grant_usd", ...} at the top, before job 2132) is owa's entry, its OLD_API_EXPIRES
+    read as OWA_API_EXPIRES."""
+    if not isinstance(obj, dict):
+        return None
+    if any(k in obj for k in ("grant_usd", "spent_usd", "expires_at")):
+        flat = dict(obj)
+        if flat.get("expires_at") == OLD_API_EXPIRES:
+            flat["expires_at"] = OWA_API_EXPIRES
+        return {"owa": flat}
+    return dict(obj)
 
 
 def write_env(updates: dict, path=None) -> None:
@@ -179,16 +223,23 @@ def _num(v) -> bool:
     return board.is_num(v) and v == v and abs(v) != float("inf")
 
 
-def held_usd(boards) -> float:
+def held_usd(boards, account=None) -> float:
     """Dollars held for API sessions not yet costed: over every board's jobs (a list of job lists), each job with
-    apiSession and no apiCost holds its apiCap, or API_HOLD_USD when it has no usable one."""
+    apiSession and no apiCost holds its apiCap, or API_HOLD_USD when it has no usable one. account counts only the
+    jobs that ran on it (apiAccount, owa for a job with none); None counts every job."""
     held = 0.0
     for jobs in boards:
         for job in jobs:
-            if isinstance(job, dict) and job.get("apiSession") and "apiCost" not in job:
+            if isinstance(job, dict) and job.get("apiSession") and "apiCost" not in job \
+                    and account in (None, job.get("apiAccount") or "owa"):
                 cap = job.get("apiCap")
                 held += cap if _num(cap) and cap >= 0 else API_HOLD_USD
     return held
+
+
+def held_by_account(boards) -> dict:
+    """{account: held_usd(boards, account)} for every API_ACCOUNTS account."""
+    return {a: held_usd(boards, a) for a in API_ACCOUNTS}
 
 
 def lane_cap(spec_text: str) -> int:
@@ -203,32 +254,46 @@ def session_cap(spec_text: str, left_usd: float, held: float) -> float:
     return math.floor(round(cap * 100, 6)) / 100
 
 
-def pick_route(credits: dict, now: datetime, held_usd: float) -> tuple[str | None, str]:
-    """Which credit the next offload spends, from serve.credit_status()'s {"api", "cloud"} (pure): ("api", why) while
-    the api credit parses, has not expired and left - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD (held_usd: the
-    dollars cloud_runner.held_usd() counts); else ("cloud", why) while the cloud credit parses, checked_at is under
-    CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check);
-    else (None, why): wait, claim nothing. A missing or malformed credit counts as out."""
+def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[str | None, str, str | None]:
+    """Which credit the next offload spends, from serve.credit_status()'s {"api": {account: A}, "cloud"} (pure):
+    ("api", why, account) for the account whose api credit parses, has not expired and has left - held[account] -
+    API_FLOOR_USD >= API_MIN_CAP_USD (held: held_by_account's dollars), the one whose expires_at comes first (job
+    2132: main's and owa's swap as their plan accounts do), preferring an account in ready (the accounts cloud-runner.env
+    can run; None is every account) so a setup stop is raised only when none of them is; else ("cloud", why, None)
+    while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
+    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else (None, why, None): wait, claim nothing. A
+    missing or malformed credit counts as out."""
     credits = credits if isinstance(credits, dict) else {}
-    a, c = credits.get("api"), credits.get("cloud")
-    if not (isinstance(a, dict) and _num(a.get("left")) and type(a.get("expired")) is bool):
-        api_why = "api credit unknown"
-    elif a["expired"]:
-        api_why = "api credit expired"
-    elif a["left"] - held_usd - API_FLOOR_USD >= API_MIN_CAP_USD:
-        return "api", f"api credit ${a['left']:.2f} left, ${held_usd:.2f} held"
-    else:
-        api_why = f"api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${held_usd:.2f} held"
+    held = held if isinstance(held, dict) else {}
+    apis, c = credits.get("api"), credits.get("cloud")
+    apis = apis if isinstance(apis, dict) and not any(k in apis for k in ("left", "grant_usd")) else {}
+    usable, why = [], []
+    for name in API_ACCOUNTS:
+        a, h = apis.get(name), held.get(name, 0)
+        if not (isinstance(a, dict) and _num(a.get("left")) and type(a.get("expired")) is bool
+                and _when(a.get("expires_at"))):
+            why.append(f"{name} api credit unknown")
+        elif a["expired"]:
+            why.append(f"{name} api credit expired")
+        elif a["left"] - h - API_FLOOR_USD >= API_MIN_CAP_USD:
+            usable.append((_when(a["expires_at"]), ready is not None and name not in ready, name,
+                           f"{name} api credit ${a['left']:.2f} left, ${h:.2f} held"))
+        else:
+            why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${h:.2f} held")
+    if usable:
+        _, _, name, reason = min(usable, key=lambda u: (u[1], u[0], API_ACCOUNTS.index(u[2])))
+        return "api", reason, name
+    api_why = ", ".join(why)
     when = _when(c.get("checked_at")) if isinstance(c, dict) else None
     if not (when and _num(c.get("usd")) and type(c.get("dispatched")) is int):
         cloud_why = "cloud credit unknown: type it on the dashboard"
     elif now - when >= CLOUD_CHECK_MAX_AGE:
         cloud_why = "cloud credit typed 7 or more days ago: type it on the dashboard"
     elif c["usd"] > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * c["dispatched"]:
-        return "cloud", f"{api_why}; cloud credit ${c['usd']:.2f} with {c['dispatched']} dispatched"
+        return "cloud", f"{api_why}; cloud credit ${c['usd']:.2f} with {c['dispatched']} dispatched", None
     else:
         cloud_why = f"cloud credit at its ${CLOUD_FLOOR_USD} + ${CLOUD_PER_JOB_USD} a job floor"
-    return None, f"{api_why}; {cloud_why}"
+    return None, f"{api_why}; {cloud_why}", None
 
 
 def launch_prompt(job_id: str, feature: str) -> str:
@@ -428,10 +493,11 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
 
 
 def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float,
-              vault_ids=()) -> str:
+              vault_ids=(), account="owa") -> str:
     """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
     budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
-    apiSession=<id> and apiCap=<the cap in dollars>. token (GH_TOKEN) goes only into the resources' authorization_token,
+    apiSession=<id>, apiCap=<the cap in dollars> and apiAccount=account (the credit client bills, which settle books
+    its cost to). token (GH_TOKEN) goes only into the resources' authorization_token,
     never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
     client.start only when non-empty. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
@@ -450,7 +516,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
         if not (isinstance(sid, str) and sid and isinstance(url, str) and API_URL_RE.fullmatch(url)):
             raise RuntimeError("the Managed Agents reply had no session id or https URL")
         if not marked:
-            mark_cloud(root, job_id, url, runner="api", apiSession=sid, apiCap=cents / 100)
+            mark_cloud(root, job_id, url, runner="api", apiSession=sid, apiCap=cents / 100, apiAccount=account)
             marked.append(url)
         return url
 
@@ -510,19 +576,24 @@ def session_cost(info: dict) -> float:
     return board.row_cost({**usage, "model": model}) + max(runtime, 0) / 3600 * RUNTIME_USD_PER_HOUR
 
 
-def _bump(path: Path, lock, key: str, ok, add) -> bool:
+def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
     """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through a temp file
-    and os.replace, other keys kept. False (nothing written) for a missing, unreadable or malformed file, or a write
-    that failed (an OSError: the temp file is removed)."""
+    and os.replace, other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
+    file is written (an old flat file becomes {"owa": ...}). False (nothing written) for a missing, unreadable or
+    malformed file or entry, or a write that failed (an OSError: the temp file is removed)."""
     path = Path(path)
     with lock:
         try:
-            obj = json.loads(path.read_text())
+            top = obj = json.loads(path.read_text())
         except (OSError, ValueError):
             return False
+        if account is not None:
+            top = api_entries(top)
+            obj = top.get(account) if top else None
         if not isinstance(obj, dict) or not ok(obj.get(key)):
             return False
         obj[key] = add(obj[key])
+        obj = top
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
             tmp.write_text(json.dumps(obj) + "\n")
@@ -533,9 +604,10 @@ def _bump(path: Path, lock, key: str, ok, add) -> bool:
     return True
 
 
-def add_spend(path: Path, usd: float, lock) -> bool:
-    """Add usd to api-credit.json's spent_usd (a finite number) under lock; False and no write when it is not."""
-    return _bump(path, lock, "spent_usd", _num, lambda v: round(v + usd, 6))
+def add_spend(path: Path, usd: float, lock, account="owa") -> bool:
+    """Add usd to account's spent_usd (a finite number) in api-credit.json under lock; False and no write when the
+    file has no such entry or number."""
+    return _bump(path, lock, "spent_usd", _num, lambda v: round(v + usd, 6), account)
 
 
 def add_dispatched(path: Path, lock) -> bool:
@@ -543,14 +615,19 @@ def add_dispatched(path: Path, lock) -> bool:
     return _bump(path, lock, "dispatched", lambda v: type(v) is int, lambda v: v + 1)
 
 
-def settle(client, root, credit_path: Path, lock) -> list[tuple[str, float]]:
-    """For each job on root's board with apiSession and no apiCost, ask client.session(id); once it ended, add its
-    session_cost to credit_path's spent_usd and set apiCost, both under the board lock (the job re-read there, so a
-    second call never adds it again), and log a `spent` line. A credit file add_spend refuses writes nothing, keeps the
-    job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written."""
+def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]:
+    """For each job on root's board with apiSession and no apiCost, ask client_for(its apiAccount, owa for none) for
+    that account's client (None: skipped, its key is not set) and that client .session(id); once it ended, add its
+    session_cost to that account's spent_usd in credit_path and set apiCost, both under the board lock (the job re-read
+    there, so a second call never adds it again), and log a `spent` line. A credit file add_spend refuses writes
+    nothing, keeps the job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written."""
     out = []
     for job in board.read_board(root)["jobs"]:
         if not job.get("apiSession") or "apiCost" in job:
+            continue
+        account = job.get("apiAccount") or "owa"
+        client = client_for(account)
+        if client is None:
             continue
         info = client.session(job["apiSession"])
         if not (isinstance(info, dict) and info.get("ended") is True):
@@ -560,36 +637,38 @@ def settle(client, root, credit_path: Path, lock) -> list[tuple[str, float]]:
             live = board.find(b, job["id"])
             if "apiCost" in live or live.get("apiSession") != job["apiSession"]:
                 continue
-            if not add_spend(credit_path, cost, lock):
+            if not add_spend(credit_path, cost, lock, account):
                 if str(credit_path) not in SPEND_WARNED:
                     SPEND_WARNED.add(str(credit_path))
                     print(f"offload: {Path(credit_path).name} missing or malformed; session costs wait for it",
                           file=sys.stderr, flush=True)
                 continue
             live["apiCost"] = cost
-        board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", cost=cost)
+        board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", account=account, cost=cost)
         out.append((job["id"], cost))
     return out
 
 
-def setup(client=None) -> int:
-    """`setup`: create what a Managed Agents session needs and write each id to cloud-runner.env as soon as its call
-    returns: the Sonnet worker (MANAGED_WORKER_AGENT_ID, reused when stored), the coordinator (MANAGED_AGENT_ID) and the
-    environment (MANAGED_ENVIRONMENT_ID). Both coordinator and environment ids set: nothing called or written, exit 0.
-    No ANTHROPIC_API_KEY: exit 1 naming it, nothing called. Prints key names only, never a value."""
-    env, _ = read_env()
+def setup(client=None, account="owa") -> int:
+    """`setup [main]`: create what a Managed Agents session needs in account's org (its key: ANTHROPIC_API_KEY, main's
+    ANTHROPIC_API_KEY_MAIN) and write each id to cloud-runner.env, under that account's names (main's with _MAIN), as
+    soon as its call returns: the Sonnet worker (MANAGED_WORKER_AGENT_ID, reused when stored), the coordinator
+    (MANAGED_AGENT_ID) and the environment (MANAGED_ENVIRONMENT_ID). Both coordinator and environment ids set: nothing
+    called or written, exit 0. No key: exit 1 naming it, nothing called. Prints key names only, never a value."""
+    raw, _ = read_env()
+    env, sfx = account_env(raw, account), ACCOUNT_SUFFIX[account]
     if not env.get("ANTHROPIC_API_KEY"):
-        print(f"{env_path()} lacks: ANTHROPIC_API_KEY", file=sys.stderr)
+        print(f"{env_path()} lacks: ANTHROPIC_API_KEY{sfx}", file=sys.stderr)
         return 1
     if env.get("MANAGED_AGENT_ID") and env.get("MANAGED_ENVIRONMENT_ID"):
-        print("MANAGED_AGENT_ID and MANAGED_ENVIRONMENT_ID are set; nothing to create")
+        print(f"MANAGED_AGENT_ID{sfx} and MANAGED_ENVIRONMENT_ID{sfx} are set; nothing to create")
         return 0
     path, made = env_path(), {}
 
     def keep(key, value):
-        write_env({key: value}, path)
+        write_env({key + sfx: value}, path)
         made[key] = value
-        print(f"wrote {key}")
+        print(f"wrote {key}{sfx}")
 
     try:
         client = client or HttpClient(env)
@@ -602,7 +681,7 @@ def setup(client=None) -> int:
         if not env.get("MANAGED_ENVIRONMENT_ID"):
             keep("MANAGED_ENVIRONMENT_ID", client.create_environment(environment_body()))
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
-        print(f"setup failed: {redact(str(e), {**env, **made})}; written: {', '.join(made) or 'nothing'}",
+        print(f"setup failed: {redact(str(e), {**raw, **made})}; written: {', '.join(k + sfx for k in made) or 'nothing'}",
               file=sys.stderr)
         return 1
     return 0
@@ -639,16 +718,16 @@ def setup_jev(client=None) -> int:
 
 
 def main(argv=None, client=None) -> int:
-    """`setup`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
+    """`setup [main]`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
     session with PROVE_PROMPT under a PROVE_CAP_CENTS budget, wait up to PROVE_WAIT s for it to end, and print the
     session id and its session_cost (the reported list cost, else the estimate), never a key."""
     argv = sys.argv[1:] if argv is None else argv
-    if argv == ["setup"]:
-        return setup(client)
+    if argv[:1] == ["setup"] and argv[1:] in ([], ["owa"], ["main"]):
+        return setup(client, argv[1] if argv[1:] else "owa")
     if argv == ["jev"]:
         return setup_jev(client)
     if argv != ["prove"]:
-        print("usage: cloud_runner.py setup|jev|prove", file=sys.stderr)
+        print("usage: cloud_runner.py setup [main]|jev|prove", file=sys.stderr)
         return 2
     env, missing = read_env()
     missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1
