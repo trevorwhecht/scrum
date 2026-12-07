@@ -12056,6 +12056,20 @@ class UiSweepRecordTest(unittest.TestCase):
         board.cmd_ui_sweep_record(self.root, f)
         self.assertEqual(self.items(), want, "a re-run adds no duplicate")
 
+    def test_many_merged_jobs_are_capped_so_the_reason_survives(self):
+        """Job 2124: a page touched by 40 merged jobs names 5 of them and `+35 more`; the reason is not cut by ITEM_MAX."""
+        ids = [f"{1000 + n}-job-with-a-long-slug-for-the-quote-builder" for n in range(40)]
+        t = dict(self.TARGETS, targets=[{"path": "/quotebuilder", "jobs": ids, "marked": False, "why": "y"}])
+        (self.dir / "targets.json").write_text(json.dumps(t))
+        reason = "page crashed: Cannot read properties of undefined"
+        f = self.review(f"VERDICT: CHANGES\n- Unrendered: /quotebuilder — {reason}\n")
+        board.cmd_ui_sweep_record(self.root, f)
+        (text, _, _), = self.items()
+        self.assertTrue(text.startswith("UI sweep could not render /quotebuilder (merged job "))
+        self.assertIn(", ".join(ids[:5]) + " +35 more): " + reason, text)
+        self.assertNotIn(ids[5], text)
+        self.assertNotIn("(cut;", text)
+
     def test_load_timeout_files_nothing_and_is_kept_for_retry(self):
         """Job 1338: an Unrendered line that only timed out under load files no item; its path waits in ui-sweep.json retry."""
         f = self.review("VERDICT: CHANGES\n- ok /leads\n- ok /\n- ok /pricing\n"
