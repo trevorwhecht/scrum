@@ -147,7 +147,7 @@ class ChecksMarkup(unittest.TestCase):
         text = DASHBOARD.read_text()
         self.assertIn("#checks .close,#checksBtn{min-height:44px;min-width:44px}", text)
         mobile = text[text.index("@media (max-width:640px){#colour"):]
-        self.assertIn("#checks,#usage,#rank{width:100%", mobile[:mobile.index("}")])
+        self.assertIn("#checks,#github,#usage,#rank{width:100%", mobile[:mobile.index("}")])
 
     def test_desktop_header_one_row(self):
         """At 1400 px and wider buttons keep their size, and the meters (#machine, #aiUsage) wrap inside their own box
