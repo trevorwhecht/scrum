@@ -9,8 +9,9 @@
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--ink:#1c1b19;--muted:#76736b;--line:#e3e0d8;--accent:#2457d6;
   --pass:#1e8449;--changes:#c4520f;--invalid:#7a3fd6;--human:#d32f2f;--pending:#c8c4ba;
-  --p1:#1e8449;--p2:#2f9e6a;--p3:#1f8fa6;--p5:#d4a514;--p8:#d9661a;--p13:#c0392b;--roadmap:var(--p5)}
-@media (prefers-color-scheme:dark){:root{--bg:#131312;--card:#1d1c1a;--ink:#ecebe6;--muted:#9b978e;--line:#2f2d2a;--pending:#55524c}}
+  --p1:#1e8449;--p2:#2f9e6a;--p3:#1f8fa6;--p5:#d4a514;--p8:#d9661a;--p13:#c0392b;--roadmap:var(--p5);
+  --gh0:#ebedf0;--gh1:#9be9a8;--gh2:#40c463;--gh3:#30a14e;--gh4:#216e39}  /* GitHub's contribution greens (job 2167); dark mode sets its own below */
+@media (prefers-color-scheme:dark){:root{--bg:#131312;--card:#1d1c1a;--ink:#ecebe6;--muted:#9b978e;--line:#2f2d2a;--pending:#55524c;--gh0:#2f2d2a;--gh1:#0e4429;--gh2:#006d32;--gh3:#26a641;--gh4:#39d353}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{display:flex;align-items:baseline;gap:12px;padding:16px}
@@ -42,6 +43,15 @@ h1{font-size:16px;margin:0}
 #credits,#freeResets{margin-top:16px}#credits h3,#freeResets h3{font-size:13px;margin:0 0 8px}form.credit{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}form.credit label{flex:0 0 18ch}form.credit input{width:12ch;font-size:16px;min-height:44px}form.credit .btn{min-height:44px;min-width:44px}form.freereset input{width:24ch;max-width:100%;color-scheme:light dark}form.credit .error{flex-basis:100%}  /* the Usage dialog's Credit section (job 1888): 16 px text so a phone never zooms, 44 px targets */
 #rank{width:min(480px,94vw);overscroll-behavior:contain}#rank .close,#rankBtn,#rankList .btn{min-height:44px;min-width:44px}
 #checks{width:min(560px,94vw);overscroll-behavior:contain}#checks .close,#checksBtn{min-height:44px;min-width:44px}
+#github{width:min(1280px,94vw);overscroll-behavior:contain}#github .close,#githubBtn{min-height:44px;min-width:44px}
+.ghwrap{display:flex;gap:20px;align-items:flex-start}.ghheat{flex:0 1 auto;min-width:0}.ghmap{overflow-x:auto;padding-bottom:4px}.ghgraph{flex:1 1 220px;min-width:200px;margin:0}
+.ghgrid{display:grid;grid-template-columns:28px repeat(53,11px);grid-auto-columns:11px;grid-template-rows:16px repeat(7,11px);gap:3px;width:max-content;padding-right:24px}
+.ghcell,.ghkey{display:inline-block;width:11px;height:11px;border-radius:2px;background:var(--gh0);outline-offset:1px}.ghcell.l1,.ghkey.l1{background:var(--gh1)}.ghcell.l2,.ghkey.l2{background:var(--gh2)}.ghcell.l3,.ghkey.l3{background:var(--gh3)}.ghcell.l4,.ghkey.l4{background:var(--gh4)}
+.ghmon,.ghday{font-size:11px;line-height:11px;color:var(--muted);white-space:nowrap}.ghmon{align-self:end}
+.ghlegend{display:flex;align-items:center;justify-content:flex-end;gap:3px;font-size:11px;color:var(--muted);margin:8px 0 0}.ghlegend .ghkey:first-of-type{margin-left:4px}.ghlegend .ghkey:last-of-type{margin-right:4px}
+.ghgraph figcaption,.ghsum{font-size:12px;color:var(--muted);margin:0}.ghgraph svg{display:block;width:100%;height:100px;margin:6px 0;border-bottom:1px solid var(--line)}.ghgraph polyline{fill:none;stroke:var(--gh3);stroke-width:2;stroke-linejoin:round}
+#ghTip{position:fixed;z-index:2;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;white-space:nowrap;pointer-events:none;box-shadow:0 2px 8px #0003}#ghTip[hidden]{display:none}
+@media (max-width:640px){.ghwrap{flex-direction:column;align-items:stretch}.ghgraph{flex:none;width:100%}}
 #checksList{list-style:none;margin:0;padding:0;display:grid;gap:6px}#checksList li{overflow-wrap:anywhere}#checksList .danger{color:var(--human)}
 #rankList{list-style:none;margin:0;padding:0;display:grid;gap:6px}#rankList li{display:flex;align-items:center;gap:8px;min-width:0}
 #colour{width:min(480px,94vw);overscroll-behavior:contain}#colour .close,#colourInput,#colourReset{min-height:44px;min-width:44px}
@@ -132,7 +142,7 @@ body:has(dialog[open]){overflow:hidden}
 header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every header control the same height */
 #controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;flex:1 1 auto}  /* the buttons, flush right; when they do not fit beside the meters the header breaks before the whole row, never between buttons */
 #menu{display:contents}#menuBtn{display:none;min-width:44px;min-height:44px;padding:0 10px;place-items:center}  /* the hamburger and its panel are phone-only: at 640 px or less #menu is a one-button-per-row panel (44 px rows), each meter group has its title on its own line, and an account or Codex window is a grid of bar, reading, reset so all share the same column edges; above that #menu adds no box */
-@media (min-width:641px){#autoOff{order:3}#claimHold{order:3}#checksBtn{order:4}#filter{order:5}#rankBtn{order:6}#laneFilter{order:7}.volwrap{order:8}#backlogBtn{order:9}#digestBtn{order:10}#agentsBtn{order:11}#aiBtn{order:12}}  /* #menu holds the buttons but not the selects: the order keeps the one row the header always had */
+@media (min-width:641px){#autoOff{order:3}#claimHold{order:3}#checksBtn{order:4}#filter{order:5}#rankBtn{order:6}#laneFilter{order:7}.volwrap{order:8}#backlogBtn{order:9}#digestBtn{order:10}#agentsBtn{order:11}#aiBtn{order:12}#githubBtn{order:13}}  /* #menu holds the buttons but not the selects: the order keeps the one row the header always had */
 @media (min-width:1400px){header{gap:8px;align-items:center}h1,#controls>*{flex-shrink:0}#menu>*{flex-shrink:0}#status:empty{flex-basis:0}#meters,#aiUsage{flex-shrink:1;white-space:normal}#autoOff{flex-shrink:1;min-width:16ch}#autoOff:empty{min-width:0}#meters{flex:1 1 auto}#filter,#laneFilter{field-sizing:content}#status:empty,#autoOff:empty{position:absolute}}  /* desktop: one row where everything fits, else the meters on one line and the buttons as one row under them; the readouts wrap in their own box, never cut off; the buttons keep their size. The meter is measured at its one-line width and takes the free width, so the buttons sit right; a select is as wide as its chosen option; an empty state text takes no gap */
 .running{display:block;font-size:12px;color:var(--accent);margin-top:6px}
 .note{font-size:12px;color:var(--muted);margin:0}
@@ -260,7 +270,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 .prop .id{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-weight:600}
 .prop .chip{background:transparent;color:var(--muted);border:1px solid var(--line)}.prop .chip.applied{color:var(--pass);border-color:var(--pass)}.prop .chip.skipped{color:var(--changes);border-color:var(--changes)}
 .prop .diff div:first-child pre{text-decoration:line-through;color:var(--human)}.prop .diff div:last-child pre{color:var(--pass)}
-@media (max-width:640px){#colour,#agents,#aiSettings,#digest,#backlog,#viewer,#checks,#usage,#rank{width:100%;max-width:none;max-height:100dvh;border-radius:0;border-inline:0}#viewer{height:100dvh}#agents article,#aiSettings article,#digest article,#backlog article,#viewer article,#usage article,#rank article,#checks article,#colour article{padding-inline:12px}
+@media (max-width:640px){#colour,#agents,#aiSettings,#digest,#backlog,#viewer,#checks,#github,#usage,#rank{width:100%;max-width:none;max-height:100dvh;border-radius:0;border-inline:0}#viewer{height:100dvh}#agents article,#aiSettings article,#digest article,#backlog article,#viewer article,#usage article,#rank article,#checks article,#colour article,#github article{padding-inline:12px}
   #tabs{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior:contain}#tabs>*{flex:none}#tabs .close{position:sticky;right:0;background:var(--card)}
   #tabs{padding-right:0}#tabs .close{min-height:44px;min-width:44px}
   header>*,#controls>*{min-width:0}#filter,#laneFilter{max-width:100%}#filter{margin-left:0}
@@ -288,7 +298,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <div id="meters"><span id="machine" hidden data-agent-hint="This Mac's RAM, swap in use as a share of physical RAM, CPU load and free disk, from GET /api/machine on every 2 s poll. RAM is the first ring: its filled arc is RAM in use and the free % sits inside it; swap has no text: it turns the ring red when the swap verdict blocks starts and yellow when swap is past its limit but blocks nothing and shows in the ring's tooltip. New claims, resumes and auto-continue starts wait (board.machine_ok) below 20% free RAM, above 25% swap or below 10 GB free disk; the ring is green when RAM is fine, yellow within 10 points of its limit and red past it; swap adds yellow (past its limit) or red (its verdict), and the ring shows the worse (grey with no RAM reading); disk turns orange within 10 points (10 GB) of their limit and red past it, and while it is red the disk segment adds the wait, as in disk 8 GB, launches wait for 10 GB free; the watchdog then removes done and aborted jobs' worktrees (serve.py reclaim_disk) and checks again. CPU is a second ring right after RAM: the 5-minute load average as a percent of all cores (a full arc is 100%, every core with one runnable thread), with the % inside, which can pass 100; new claims, resumes and auto-continue starts also wait above 300%, the ring is yellow within 10 points of that and red past it, grey with — when there is no reading, its tooltip gives the reading, the core count, busy % (CPU time busy, which also blocks above 90%) and the 300% limit, and Trevor's own Play, Resume and Run skip it. Every job launch (auto-resume, queued Plays, approve, rework) also waits above 500% CPU load; Trevor's Play and Resume skip that too. Shop Mac is the shop Mac's own RAM and CPU rings (one group per workers.txt worker, titled Shop Mac for the alias shopmac and Shop Mac then its alias for any other), read over ssh in the background at most every 30 s and never on this poll, coloured against this Mac's limits; each shop group also shows that Mac's free disk after its CPU ring, as in disk 42 GB, coloured like this Mac's disk: below 10 GB free the shop Mac takes no new work (serve.py shop_worker) and its disk part adds launches wait for 10 GB free, and the watchdog then removes finished jobs' worktrees there (serve.py shop_reclaim, also hourly); its tooltips say how long ago the reading is; a grey — ring after a Shop Mac title means that shop Mac did not answer (it is re-tried every 5 min). Each Mac's own Cool down button, the sentence a failed click leaves and its state text sit right under each Mac's title (one cool line each, drawn by coolLine): This Mac's button says what its cool down does; a shop Mac's POSTs /api/cooldown with its worker alias, which creates cooldown-&lt;alias&gt; beside the cool-down flag (board.cooldown_path), and while it is on serve.py shop_worker sends that Mac no new work, shop_cool_sync copies the flag to that Mac so each of its running jobs parks at its next column, its state text reads as This Mac's without the restart code, and the button reads Resume work, which removes the flag so shop_resume_parked restarts the parked jobs there. Each RAM and CPU ring, this Mac's and the shop's, has a sparkline of its last 30 minutes under its label (serve.py keeps one reading a minute in memory and sends it as history in /api/machine; RAM plots RAM in use, CPU is scaled to its peak once that passes 100%); it needs 2 readings, so a server started under a minute ago shows none, and it is hidden at 640 px wide or less. TTD is the last group of row 1, right after the Shop Mac groups: time til done, the estimated time until scrum runs out of work it can do without Trevor, as in 23 h · Thu 3 PM (2.1 d · Sat 9 AM from 48 h; — with no rate yet, 0 with nothing left): the open backlog items with no setup step plus the claimed items whose job is still running (unpointed ones count as the recent average), divided by the points an hour of the last 7 days (board.ttd_rate, refreshed by every digest into ttd.json; serve.py ttd_status, sent as ttd in /api/machine); its tooltip spells out the items and points left, the rate and when the digest updated it. This is row 1 of the meters: the This Mac group (its cool line, then RAM, CPU, disk) then the Shop Mac groups, side by side, each group titled (This Mac, then Shop Mac, with the worker's alias after it for any worker but shopmac) and every ring labelled RAM or CPU; row 2, Claude main, Claude owa and Codex usage, sits under it. Where the meters and the buttons do not fit on one line the buttons move under them as one row of their own, and a group only wraps as a whole. Under the groups, one line per process outside the scrum (not serve.py, a claude or codex session or anything under one, nor a process in a registered repo or a .claude/worktrees/ path) that has held over one core for 10+ minutes, as in python3 180% CPU: its name ends in … past 24 characters, with the full name in its tooltip, and the % is its 10-minute average (serve.py report_hogs, sent as hogs in /api/machine and logged once a run to waste.log as cpu-hog); reported only, never stopped. Between those and the shop notes, while RAM or swap is past its limit or the verdict is a memory one, one line names the 3 biggest memory holders by app, as in Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB (serve.py memory_holders: one top read grouped as Chrome, claude chats, scrum sessions, Docker VM and other, sent as memory_holders in /api/machine and read in the background at most every 30 s); the stuck text names them too. Before those, one line per shop Mac with a note, as in Shop Mac: onewitharts: 1882-x: clone failed on shopmac: error: …, shows each shop Mac's last failed dispatch step (red, with git's error for a clone) or the files it set aside with git stash (serve.py SHOP_NOTES, kept in memory until a later dispatch there works or serve.py restarts), cut with … and given in full in its tooltip or by tapping it."></span>
   <button class="btn" id="aiUsage" type="button" hidden aria-haspopup="dialog" data-agent-hint="Row 2 of the meters: AI usage, the Claude main and Claude owa tiles then a Codex group. Claude main holds the main account (with its API credit), any account named neither main nor owa, and the claims allowance, hold and Fable text; Claude owa holds the owa account with its API credit; a tile with nothing to show is left out. In each tile, Claude is each account's weekly used %: a bar filled to its weekly used %, with a tick at its reserve, then the account and the %, then its reset day and time, as in main 49% resets Sat 5 PM, each account's bar starting its reading with no · between (so none dangles at a wrap), from its usage.json (~/.claude/usage.json for main), a reading older than 5 min shown as stale with its age (as in owa 4% stale 3h) and its bar never orange or red, orange within 10 points of its cap and red at it (its 7d reserve: 90% for the backup, 97% for owa as primary, else the 90% hold), with its reset time also in its tooltip, which also says updated and its age, as in updated 2m ago (how long ago its usage.json was written, fresh or stale); then the claims cap board.pick_account gives automated claims across accounts, none while the primary has room (red at 0, orange above it, absent when there is no taper); a window at 90% used or more holds every automated claim until it resets, so the Claude main tile adds held until HH:MM (the later reset when both windows are held, with a weekday such as Thu 14:05 when it is over 24 h away); the allowance, the hold and the Fable text need this session's file under 5 min old; usage: unknown means no account's file has a weekly reading. The allowance tapers only automated claims: Trevor's Play and Resume are never tapered. Fable near limit (account) names the account whose file the Fable text reads (this session's); it means 5h use reached 65% or 7d 75%, so new planner and spec-writer spawns use Opus and only the weekly digest still runs on Fable (Fable goes only to complex jobs); Fable paused (account), using Opus means 5h reached 80% or 7d 85%, so new spawns use Opus until the window resets. Codex is the 5h and week bars in the same style: Codex 5h and weekly used % and reset time, from the newest Codex rollout file that has rate_limits, refreshed every 60 s (GET /api/routing-status), each bar ticked at routing.json's limit (codex_5h, codex_weekly), the points where route.py skips the Codex review step: red at it, orange within 10 points of it; — when a window has no reading. Before the first status arrives there is no Codex group; a failed status shows a red —. Under each Claude account's plan bar (main and owa) is that account's Console API credit bar in the same style, with no tick and never orange or red: the % of its grant used, as in API 0% · $200.00 left · expires Dec 13 (API expired once past it); with no reading the line asks for the balance (API: type the balance), typed in the Usage dialog's Credit section. Opens the Usage dialog once a status or the credits have loaded."></button></div>
   <div id="controls"><span id="claimHold" hidden aria-live="polite" data-agent-hint="Why this project starts no new work now, from board.claimHold (serve.py claim_hold_text: the full board.finish_first text, such as finishing work in flight first: onewitharts/1998 waits on the Check queue, or the machine_ok refusal the last watchdog tick noted). Gone when nothing holds."></span><span id="autoOff" hidden data-agent-hint="A project with claimable backlog work idle because Auto continue is off, from board.autoOff (serve.py auto_off): scrum/project.md has no - Auto continue: line, pulse.log once showed it on, and claimable_count is over 0. The date is the UTC day of the first pulse line after it was last on."></span>
-  <button class="btn" id="menuBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu" aria-label="Menu" data-agent-hint="Phone only (640 px or less): opens the panel of header buttons (Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks), one per row. Escape, a second click or a click on any button in it closes it. Above 640 px the buttons sit in the header and this button is hidden."><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <button class="btn" id="menuBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu" aria-label="Menu" data-agent-hint="Phone only (640 px or less): opens the panel of header buttons (Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, GitHub), one per row. Escape, a second click or a click on any button in it closes it. Above 640 px the buttons sit in the header and this button is hidden."><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
   <select id="filter" aria-label="Show project"><option value="">All projects</option></select>
   <select id="laneFilter" aria-label="Show pipeline"><option value="">All pipelines</option><option>roadmap</option><option>fast</option><option>standard</option><option>debug</option><option>bigboy</option><option>runall</option><option>lilguy</option></select>
   <div id="menu">  <button class="btn" id="checksBtn" type="button" hidden data-agent-hint="The last full E2E run on main per project, from board.e2eFull (serve.py e2e_full_record: scrum/e2e-full.json), and the last UI sweep on main per project, from board.uiSweep (serve.py ui_sweep_record: scrum/ui-sweep.json; lanes/uisweep.md). Checks · N counts the projects with either record; it opens the Checks dialog, one row per project: result, first 7 chars of the head and age, plus the sweep&#39;s findings count. A row is red when a result is fail, failed or error, or a running record is older than E2E_FULL_STALE (shown as stale), and then the button is red too. A fail sweep whose backlog items were all retired (uiSweep.open, the open backlog lines starting UI sweep, is 0) is not red and reads UI sweep handled · N findings filed; a red sweep with open items adds · M open in backlog. A Check card that has waited over 2 h on the E2E lock reads Waiting for the E2E queue, with the job holding the lock and for how long (serve.py e2e_wait_info, from buildlock.py&#39;s e2e.lock.holder file); the watchdog (e2e_lock_reap) frees the lock when that holder&#39;s pid is dead or its job has left check.">Checks</button>
@@ -297,7 +307,8 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <button class="btn" id="backlogBtn" type="button">Backlog</button>
   <button class="btn" id="digestBtn" type="button">Digest</button>
   <button class="btn" id="agentsBtn" type="button">Pipelines</button>
-  <button class="btn" id="aiBtn" type="button">AI-Settings</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. One row per chat: status, idle since and the first ask (the full ask and the chat&#39;s end in the row&#39;s tooltip). Resume opens the chat again (claude --resume, in its own folder and account) in the top-left pane of a new Ghostty window split 2x2, the other panes plain shells in ~/Developer/home, and removes it; Resume all opens every chat, 4 to a window, and removes each that opened; Dismiss removes it and lists it in continue-done.txt so /trevskills-unfinished skips it."></section>
+  <button class="btn" id="aiBtn" type="button">AI-Settings</button>
+  <button class="btn" id="githubBtn" type="button" aria-haspopup="dialog" data-agent-hint="Contributions to GitHub by the account gh is logged in as, from GET /api/github (serve.py github_contributions: one gh api graphql read of viewer.contributionsCollection.contributionCalendar, cached for 1 h in serve.py memory), fetched when the page loads and each time the GitHub dialog opens, never on the 2 s poll. GitHub N is the sum of the last 7 days&#39; counts (today included); the arrow compares it with the weekly average of the 28 days before them (their sum divided by 4): ▲ above, ▼ below, none when equal or when that average is 0. Plain GitHub while loading or when gh fails. Opens the GitHub dialog: the year&#39;s heatmap and a weekly-totals graph.">GitHub</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. One row per chat: status, idle since and the first ask (the full ask and the chat&#39;s end in the row&#39;s tooltip). Resume opens the chat again (claude --resume, in its own folder and account) in the top-left pane of a new Ghostty window split 2x2, the other panes plain shells in ~/Developer/home, and removes it; Resume all opens every chat, 4 to a window, and removes each that opened; Dismiss removes it and lists it in continue-done.txt so /trevskills-unfinished skips it."></section>
 </header>
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
@@ -339,6 +350,11 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 <dialog id="checks" aria-label="Checks">
   <div class="tabs"><b>Checks</b><button class="close" type="button" aria-label="Close">✕</button></div>
   <article><ul id="checksList"></ul></article>
+</dialog>
+<dialog id="github" aria-label="GitHub">
+  <div class="tabs"><b id="githubTitle">GitHub</b><button class="close" type="button" aria-label="Close">✕</button></div>
+  <article id="githubBody"><p class="note">Loading GitHub contributions…</p></article>
+  <div id="ghTip" role="tooltip" hidden></div>
 </dialog>
 <dialog id="colour" aria-labelledby="colourTitle">
   <div class="tabs"><b id="colourTitle"></b><button class="close" type="button" aria-label="Close">✕</button></div>
@@ -2890,6 +2906,115 @@ $("volumeLevel").addEventListener("change", () => {
 readVolume();
 renderVolume();
 if (store.get("scrum.volume") || store.get("scrum.muted")) sendVolume();
+// GitHub contributions (job 2167): GET /api/github (serve.py github_contributions, one gh graphql read cached 1 h) on
+// load and on each #github open, never on the poll. The button shows the last 7 days and an arrow against the weekly
+// average of the 28 days before them; the dialog draws the heatmap and a weekly-totals SVG line.
+const GH_LEVELS = {NONE: 0, FIRST_QUARTILE: 1, SECOND_QUARTILE: 2, THIRD_QUARTILE: 3, FOURTH_QUARTILE: 4};
+const GH_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const ghOk = data => !!data && !data.error && Array.isArray(data.weeks);
+// {last7, avg, pct}: the sum of the last 7 days, the 28 days before them summed and divided by 4, and the rounded %
+// change between them (null when avg is 0). Fewer days use whatever exists.
+function githubTrend(weeks) {
+  const days = (Array.isArray(weeks) ? weeks : []).flat(), sum = a => a.reduce((s, d) => s + (Number(d && d.count) || 0), 0);
+  const last7 = sum(days.slice(-7)), avg = sum(days.slice(-35, -7)) / 4;
+  return {last7, avg, pct: avg ? Math.round((last7 - avg) / avg * 100) : null};
+}
+function renderGithubBtn(data) {
+  const btn = $("githubBtn");
+  if (!btn) return;
+  let label = "GitHub";
+  if (ghOk(data)) {
+    const t = githubTrend(data.weeks);
+    label += ` ${t.last7.toLocaleString("en-US")}${t.avg && t.last7 > t.avg ? " ▲" : t.avg && t.last7 < t.avg ? " ▼" : ""}`;
+  }
+  if (btn.textContent !== label) btn.textContent = label;
+}
+// "532 contributions on December 5th"; "1 contribution on …"; "No contributions on …".
+function githubDayText(d) {
+  const [, m, day] = String(d.date).split("-").map(Number), n = Number(d.count) || 0;
+  const sfx = day % 100 >= 11 && day % 100 <= 13 ? "th" : ({1: "st", 2: "nd", 3: "rd"})[day % 10] || "th";
+  return `${n ? `${n.toLocaleString("en-US")} contribution${n === 1 ? "" : "s"}` : "No contributions"} on ${GH_MONTHS[m - 1] || ""} ${day}${sfx}`;
+}
+function githubMap(weeks) {
+  const cells = [], months = [];
+  weeks.forEach((w, i) => {
+    const first = w[0] && String(w[0].date).slice(0, 7), prev = i && weeks[i - 1][0] && String(weeks[i - 1][0].date).slice(0, 7);
+    if (first && first !== prev) months.push([i, Number(first.slice(5)) - 1]);
+    for (const d of w) {
+      const row = new Date(`${d.date}T00:00:00Z`).getUTCDay() + 2;  // Sunday first, under the month row
+      cells.push(`<span class="ghcell l${GH_LEVELS[d.level] || 0}" tabindex="0" style="grid-row:${row};grid-column:${i + 2}" aria-label="${esc(githubDayText(d))}"></span>`);
+    }
+  });
+  // A month label needs 3 weeks of room before the next one, or it is dropped (a partial first week).
+  const mons = months.filter(([i], k) => k === months.length - 1 || months[k + 1][0] - i >= 3)
+    .map(([i, m]) => `<span class="ghmon" style="grid-row:1;grid-column:${i + 2}">${GH_MONTHS[m].slice(0, 3)}</span>`);
+  const days = [["Mon", 3], ["Wed", 5], ["Fri", 7]].map(([t, r]) => `<span class="ghday" style="grid-row:${r};grid-column:1">${t}</span>`);
+  return `<div class="ghheat"><div class="ghmap"><div class="ghgrid">${mons.join("")}${days.join("")}${cells.join("")}</div></div>`
+    + `<p class="ghlegend">Less${[0, 1, 2, 3, 4].map(l => `<span class="ghkey l${l}"></span>`).join("")}More</p></div>`;
+}
+function githubGraph(weeks) {
+  const tot = weeks.map(w => w.reduce((s, d) => s + (Number(d.count) || 0), 0)), peak = Math.max(0, ...tot), W = 240, H = 100;
+  const r = v => Math.round(v * 10) / 10;
+  const pts = tot.map((v, i) => `${r(tot.length > 1 ? i * W / (tot.length - 1) : W / 2)},${r(H - 2 - (peak ? v / peak * (H - 4) : 0))}`).join(" ");
+  const t = githubTrend(weeks), avg = Math.round(t.avg * 10) / 10;
+  const pct = t.pct == null ? "" : ` · ${t.pct ? `${Math.abs(t.pct)}% ${t.pct > 0 ? "up" : "down"}` : "no change"}`;
+  return `<figure class="ghgraph"><figcaption>Weekly totals · peak ${peak.toLocaleString("en-US")}</figcaption>`
+    + `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Weekly contributions, ${tot.length} weeks, peak ${peak}">`
+    + `<polyline points="${pts}" vector-effect="non-scaling-stroke"/></svg>`
+    + `<p class="ghsum">Last 7 days: ${t.last7.toLocaleString("en-US")} · 4-week weekly average: ${avg.toLocaleString("en-US")}${pct}</p></figure>`;
+}
+function renderGithub(data) {
+  const title = $("githubTitle"), body = $("githubBody");
+  const n = ghOk(data) ? Number(data.total) || 0 : null;
+  const head = n == null ? "GitHub" : `${n.toLocaleString("en-US")} contribution${n === 1 ? "" : "s"} in the last year`;
+  if (title && title.textContent !== head) title.textContent = head;
+  if (!body) return;
+  const html = ghOk(data) ? `<div class="ghwrap">${githubMap(data.weeks)}${githubGraph(data.weeks)}</div>`
+    : `<p class="error">${esc(data && data.error || "Couldn't read GitHub contributions: the dashboard server did not answer")}</p>`;
+  if (body.innerHTML === html) return;  // rewritten only on change, so focus and scroll stay put
+  body.innerHTML = html;
+  const map = body.querySelector?.(".ghmap");
+  if (map) map.scrollLeft = map.scrollWidth;  // a phone's sideways-scrolling heatmap opens on the newest weeks, as GitHub's does
+}
+// Only the newest request's reply is drawn: a slow earlier one never overwrites a later one.
+async function loadGithub() {
+  const seq = loadGithub.seq = (loadGithub.seq || 0) + 1;
+  let data = null;
+  try {
+    const res = await timed("api/github", {cache: "no-store"});
+    if (res.ok) data = await res.json();
+  } catch { data = null; }
+  if (seq !== loadGithub.seq) return;
+  renderGithubBtn(data);
+  renderGithub(data);
+}
+// End of GitHub contributions
+$("githubBtn").addEventListener("click", () => { $("github").showModal(); loadGithub(); });
+// One shared tooltip for heatmap cells, on hover and on keyboard focus.
+(() => {
+  const dlg = $("github"), tip = $("ghTip");
+  if (!dlg || !tip) return;
+  let at = null;
+  const show = e => {
+    const cell = e.target.closest && e.target.closest(".ghcell");
+    if (!cell) return;
+    at = cell;
+    tip.textContent = cell.getAttribute("aria-label");
+    tip.hidden = false;
+    const b = cell.getBoundingClientRect(), w = tip.offsetWidth;
+    tip.style.left = `${Math.max(4, Math.min(innerWidth - w - 4, b.left + b.width / 2 - w / 2))}px`;
+    tip.style.top = `${Math.max(4, b.top - tip.offsetHeight - 6)}px`;
+  };
+  const hide = e => { if (e.target.closest && e.target.closest(".ghcell")) tip.hidden = true; };
+  dlg.addEventListener("mouseover", show);
+  dlg.addEventListener("focusin", show);
+  dlg.addEventListener("mouseout", hide);
+  dlg.addEventListener("focusout", hide);
+  dlg.addEventListener("close", () => { tip.hidden = true; });
+  // Focusing a cell scrolls the heatmap to it: the tooltip follows the focused cell, and a hover one hides.
+  $("githubBody")?.addEventListener("scroll", () => { if (at && at === document.activeElement) show({target: at}); else tip.hidden = true; }, true);
+})();
+loadGithub();
 // Phone header menu (640 px or less): #menuBtn opens #menu; a second click, Escape or a click on a button in it closes it.
 (() => {
   const btn = $("menuBtn"), menu = $("menu");
