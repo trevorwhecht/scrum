@@ -11187,12 +11187,25 @@ class SweepParentsHeldTest(unittest.TestCase):
 
     def test_bigboy_running_sibling_notes_bigboy_sibling_gate(self):
         self.bigboy("build")
-        with mock.patch.object(self.serve, "start_ready") as ready, \
+        with mock.patch.object(self.serve, "start_ready", return_value={"ready": []}) as ready, \
                 mock.patch.object(self.serve, "respawn_orphans", return_value=False):
             self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
-        ready.assert_not_called()
+        ready.assert_called_once()  # job 2116: cmd_ready decides; it claimed nothing and named no hold
         self.assertIn("bigboy_sibling:003-kid", self.gates("002-kid"))
         self.assertEqual(self.gates("003-kid"), {})
+
+    def test_bigboy_running_sibling_claim_false_does_not_start_ready(self):
+        self.bigboy("build")
+        self.sweep(claim=False)
+        self.assertIn("bigboy_sibling:003-kid", self.gates("002-kid"))
+
+    def test_bigboy_parallel_child_beside_running_sibling_gets_start_ready(self):
+        self.bigboy("build")
+        with mock.patch.object(self.serve, "start_ready", return_value={"ready": ["002-kid"]}) as ready, \
+                mock.patch.object(self.serve, "respawn_orphans", return_value=False):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        ready.assert_called_once_with("p", self.root, "001-par")
+        self.assertEqual(self.gates("002-kid"), {})
 
     def test_bigboy_no_child_in_progress_starts_ready_and_notes_no_sibling_gate(self):
         self.bigboy("done")
@@ -12587,7 +12600,12 @@ class WatchdogIdleParentTest(unittest.TestCase):
         for stage in ("build", "merging", "cloud"):
             with self.subTest(stage=stage):
                 self.write("running", {"002-busy": stage, "003-wait": "waiting"}, lane="bigboy")
-                self.assert_no_start(ps_calls=0)  # no candidate parent, no ps scan
+                spawn, ready, ps = self.tick()  # job 2116: cmd_ready (mocked here) decides a parallel child's start beside a busy sibling
+                ready.assert_called_once()
+                if stage != "merging":  # a POST_BUILD holder holds no slot, so cmd_ready claims the child
+                    spawn.assert_not_called()
+                    self.assertEqual(self.job("003-wait")["stage"], "waiting")
+                self.assertEqual(ps.call_count, 0)  # no candidate parent, no ps scan
 
     def test_runall_tops_up_beside_child_in_progress(self):
         self.write("running", {"002-busy": "build", "003-wait": "waiting"})
