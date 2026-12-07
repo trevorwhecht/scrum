@@ -1771,10 +1771,15 @@ RESET_EPOCH_RE = re.compile(r"resets?_?at[=:\s]+(\d{10})")
 TERMINAL_COLOR_ENV = ("FORCE_COLOR=2", "COLORTERM=")
 
 
-def terminal_env():
+def terminal_env(chat_config_dir=None):
     """The `env` words for a Terminal launch: notifier off, plus CLAUDE_CONFIG_DIR when board.pick_account names a
-    non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`."""
-    name = board.pick_account(time.time())[0]
+    non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`. With no account
+    free, a resumed chat (chat_config_dir, the dir it last ran on) takes board.fallback_account, as claude-pick does."""
+    now = time.time()
+    name = board.pick_account(now)[0]
+    if name is None and chat_config_dir:
+        own = next((a.name for a in board.accounts() if str(a.dir) == chat_config_dir), None)
+        name = board.fallback_account(now, own)
     acc = next((a for a in board.accounts() if a.name == name), None)
     # board.account_env holds the rule: the first account (main) reads ~/.claude.json, which CLAUDE_CONFIG_DIR=~/.claude would
     # swap for ~/.claude/.claude.json (a fresh install), so it gets `-u` instead: a launching process that carries the
@@ -8792,11 +8797,9 @@ def take_closed_chat(session):
 
 def closed_chat_line(hit):
     """The shell line a grid pane types for a closed chat: cd to its folder, then claude --resume, each word
-    shell-quoted. CLAUDE_CONFIG_DIR is passed only for a chat that ran on a second account."""
-    env = ("env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV)
-    if hit["configDir"] != str(Path.home() / ".claude"):
-        env += (f"CLAUDE_CONFIG_DIR={hit['configDir']}",)
-    return f"cd -- {shlex.quote(hit['cwd'])} && " + " ".join(shlex.quote(w) for w in (*env, CLAUDE, "--resume", hit["session"]))
+    shell-quoted. It runs on the account with room now, not the one the chat last ran on (both share chats)."""
+    words = (*terminal_env(hit["configDir"]), CLAUDE, "--resume", hit["session"])
+    return f"cd -- {shlex.quote(hit['cwd'])} && " + " ".join(shlex.quote(w) for w in words)
 
 
 def resume_chats(rows, message):
