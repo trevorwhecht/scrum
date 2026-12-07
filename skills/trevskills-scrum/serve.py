@@ -8587,8 +8587,9 @@ def set_credit(kind, usd, account=None):
     """POST /api/credit {"kind": "cloud" | "api", "usd": X, "account": "owa" | "main" (api only)}: Trevor's typed
     balance (claude.ai has no API for it). cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC,
     seconds, Z>, "dispatched": 0} and keeps the file's valid grant_usd; api sets account's entry in api-credit.json to
-    {"grant_usd": X, "expires_at": <the entry's parseable expires_at, else API_CREDIT_EXPIRES[account]>, "spent_usd": 0}
-    and keeps the other account's entry (cloud_runner.api_entries: an old flat file is owa's). X is a finite number (not
+    {"grant_usd": G, "expires_at": <the entry's parseable expires_at, else API_CREDIT_EXPIRES[account]>, "spent_usd": G - X}
+    (G is the entry's positive grant_usd when X does not exceed it, so the meter's used % follows the typed balance; else
+    X, a new grant with spent 0) and keeps the other account's entry (cloud_runner.api_entries: an old flat file is owa's). X is a finite number (not
     a bool) from 0 to MAX_CREDIT_USD and an api account one of cloud_runner.API_ACCOUNTS, else a 400 that writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
     cleared after it, as set_cooldown does, and the reply is the new credit_status()."""
     if kind not in ("cloud", "api"):
@@ -8609,9 +8610,13 @@ def set_credit(kind, usd, account=None):
         else:
             path = folder / "api-credit.json"
             obj = cloud_runner.api_entries(board._health_file(path, dict)) or {}
-            old = obj.get(account).get("expires_at") if isinstance(obj.get(account), dict) else None
-            obj[account] = {"grant_usd": usd, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES[account],
-                            "spent_usd": 0}
+            prev = obj.get(account) if isinstance(obj.get(account), dict) else {}
+            old = prev.get("expires_at")
+            grant = prev.get("grant_usd")
+            if not (cloud_runner._num(grant) and grant > 0 and usd <= grant):
+                grant = usd  # no grant on file, or a top-up above it: the typed balance is the new grant
+            obj[account] = {"grant_usd": grant, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES[account],
+                            "spent_usd": round(grant - usd, 6)}
         board._write_json(path, obj, indent=None)
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new balance
