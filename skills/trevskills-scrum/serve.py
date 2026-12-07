@@ -5430,7 +5430,10 @@ def github_contributions() -> dict:
     {"total", "weeks": [[{"date", "count", "level"}, ...], ...], "at": epoch seconds of the read}, week and day order
     kept as gh returns them (a partial first or last week included), level the raw contributionLevel.
     One `gh api graphql` call, run in the home folder (the read is account-wide), reused for GITHUB_TTL seconds.
-    {"error": GITHUB_ERROR} when gh is missing, fails, times out or replies without the calendar; that is not cached."""
+    {"error": GITHUB_ERROR} when gh is missing, fails, times out or replies without the calendar; that is not cached.
+    Under unittest gh runs only with SCRUM_GITHUB=1, so a dashboard browser test's serve.py never reads the real account."""
+    if "unittest" in sys.modules and os.environ.get("SCRUM_GITHUB") != "1":
+        return {"error": GITHUB_ERROR}
     with GITHUB_LOCK:
         hit = GITHUB_CACHE.get("value")
         if hit is not None and time.monotonic() - GITHUB_CACHE["at"] < GITHUB_TTL:

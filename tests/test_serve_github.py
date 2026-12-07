@@ -53,6 +53,9 @@ def get(path="/api/github"):
 
 class GithubContributionsTest(unittest.TestCase):
     def setUp(self):
+        env = mock.patch.dict("os.environ", SCRUM_GITHUB="1")  # under unittest gh runs only with SCRUM_GITHUB=1
+        env.start()
+        self.addCleanup(env.stop)
         serve.GITHUB_CACHE.clear()
         self.addCleanup(serve.GITHUB_CACHE.clear)
         self.calls = []
@@ -114,6 +117,12 @@ class GithubContributionsTest(unittest.TestCase):
         with self.fake(REPLY):
             code, body = get()
         self.assertEqual((code, body["total"]), (200, 545))
+
+    def test_no_gh_under_unittest_without_flag(self):
+        """A dashboard browser test's serve.py never runs the real gh: under unittest it needs SCRUM_GITHUB=1."""
+        with self.fake(REPLY), mock.patch.dict("os.environ", SCRUM_GITHUB=""):
+            self.assertEqual(get(), (200, {"error": ERROR}))
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
