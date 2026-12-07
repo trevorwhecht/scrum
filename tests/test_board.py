@@ -3317,6 +3317,17 @@ class BoardTest(unittest.TestCase):
         self.assertTrue(self.spec_file("C").exists())
         self.assertIn("- [ ] C\n", (self.root / "backlog.md").read_text())
 
+    def test_plain_cloud_claim_leaves_item_naming_a_file_a_home_job_holds(self):
+        self.cloud_backlog([("Edit `a/serve.py` now", None), ("Likely item", ["a/serve.py"]), ("Other item", ["o.py"])])
+        self.in_flight("010-home", "needs-human", ["a/serve.py"])
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"][0]["worktree"] = "/wt/010-home"
+        (self.root / "board.json").write_text(json.dumps(data))
+        out = board.cmd_cloud_claim(self.root, 5, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Other item"])
+        self.assertIn("- [ ] Edit `a/serve.py` now\n", (self.root / "backlog.md").read_text())
+        self.assertIn("- [ ] Likely item\n", (self.root / "backlog.md").read_text())
+
     def test_cloud_claim_ignores_local_spec_jobs(self):
         self.cloud_backlog([("X item", ["x.py"])])
         self.in_flight("010-local", "spec", ["x.py"])

@@ -1049,6 +1049,11 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 writing |= not files and bool(job.get("cloudSpec"))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
+        if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
+            for job in board["jobs"]:
+                if job.get("stage") not in ("done", "aborted", "waiting") and (
+                        job.get("stage") in ("spec", "build", "cloud") or job.get("worktree")):
+                    taken |= child_files(Path(root) / "jobs", job.get("id", ""))
         claimed = []
         for item in sorted(items, key=priority_key):
             if blocked_all or len(claimed) >= n:
