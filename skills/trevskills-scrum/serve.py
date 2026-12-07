@@ -6698,7 +6698,8 @@ def api_merge_tick(project, root):
     there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor.
     Job 2139: a cloudSpec job is held, unstamped, while board.late_clash (re-read under the lock) names a job started
     after its claim that overlaps its returned spec, or its spec.md is not home yet; the hold notes its queue gate
-    (`overlap:<holder>:<file>`, or `spec_not_home`), and a later tick starts it once the holder is done, aborted or waiting."""
+    (`overlap:<holder>:<file>`, or `spec_not_home`), and a later tick starts it once the holder is done, aborted or waiting, or the overlap hold (`lateHoldSince`, stamped
+    at the first hold) is older than board.OVERLAP_HOLD_MAX_S; the Merge Conflicts step then handles any clash."""
     root = Path(root)
     try:
         jobs = board.read_board(root)["jobs"]
@@ -6718,6 +6719,13 @@ def api_merge_tick(project, root):
                     or not live.get("pr") or live.get("apiMergeTried") or live.get("paused"):
                 continue
             clash = board.late_clash(root, job["id"]) if live.get("cloudSpec") else None
+            if clash and str(getattr(clash, "gate", "")).startswith("overlap:"):  # an overlap hold ends after OVERLAP_HOLD_MAX_S, as cmd_ready's does
+                since = live.setdefault("lateHoldSince", board.now())
+                try:
+                    if time.time() - datetime.fromisoformat(since).timestamp() > board.OVERLAP_HOLD_MAX_S:
+                        clash = None
+                except (TypeError, ValueError):
+                    live["lateHoldSince"] = board.now()
             if not clash:
                 live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         if clash:
