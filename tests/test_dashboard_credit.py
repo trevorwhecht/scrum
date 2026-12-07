@@ -169,3 +169,16 @@ class FreeResetLineTest(unittest.TestCase):
         self.assertIn(link, self.lines_for(10, 3 * 3600))
         self.assertNotIn("Click Reset", self.lines_for(94, 3 * 3600 + 60))
         self.assertNotIn("frl", self.lines_for(50, -5), "an entry already past draws nothing")
+
+
+class FreeResetInputWidthTest(unittest.TestCase):
+    """Job 2130 round 1: the datetime-local field must not inherit the credit input's 12ch width, which clips the
+    time off "mm/dd/yyyy, hh:mm AM". Both rules have the same specificity, so the wider one has to come later."""
+
+    def test_freereset_width_rule_comes_after_the_credit_input_rule(self):
+        css = DASHBOARD.read_text()
+        credit = css.index("form.credit input{width:12ch")
+        wide = re.search(r"form\.freereset input\{width:(\d+)ch", css)
+        self.assertIsNotNone(wide)
+        self.assertGreater(wide.start(), credit)
+        self.assertGreaterEqual(int(wide.group(1)), 22)
