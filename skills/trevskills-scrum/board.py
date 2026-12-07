@@ -7112,8 +7112,9 @@ def free_reset_at(account, now):
     """Epoch seconds the account's free weekly reset expires at (free-resets.json {account: {"expires_at": ISO}}), None
     with no entry, a malformed one or one already expired. Self-clearing under FREE_RESETS_LOCK: the entry is deleted
     once expires_at has passed, or once the account's seven_day used % is FREE_RESET_DROP_PTS or more under the highest
-    reading seen while the entry stood (it keeps that reading as "high_pct", for the seven_day window "window_at":
-    a natural reset moves the window and starts the high over). Re-reads the file under the lock before every write."""
+    reading seen while the entry stood (it keeps that reading as "high_pct" and the seven_day resets_at as "window_at":
+    a window that moves while the old one is still ahead is the click and keeps the high; one that moves after the old
+    window passed is a natural reset and starts the high over). Re-reads the file under the lock before every write."""
     path = free_resets_path()
     if path is None:
         return None
@@ -7127,13 +7128,14 @@ def free_reset_at(account, now):
         used, win = w.get("used_percentage"), w.get("resets_at")
         fresh = is_num(used) and is_num(win) and win > now
         new = dict(entry)
+        old_at, high = entry.get("window_at"), entry.get("high_pct")
+        # A window that moved while the old one was still ahead was moved by the click, so the high carries over; only
+        # a rollover after the old window passed (or a first reading) starts the high over.
+        same = fresh and is_num(high) and (old_at == win or (is_num(old_at) and old_at > now))
         if fresh:
-            if entry.get("window_at") != win:
-                new["window_at"], new["high_pct"] = win, used
-            elif not is_num(entry.get("high_pct")) or used > entry["high_pct"]:
-                new["high_pct"] = used
-        gone = end is None or end <= now or (fresh and entry.get("window_at") == win and is_num(entry.get("high_pct"))
-                                             and entry["high_pct"] - used >= FREE_RESET_DROP_PTS)
+            new["window_at"] = win
+            new["high_pct"] = max(high, used) if same else used
+        gone = end is None or end <= now or (same and high - used >= FREE_RESET_DROP_PTS)
         if gone:
             data.pop(account, None)
         elif new != entry:

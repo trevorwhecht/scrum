@@ -928,12 +928,33 @@ class FreeResetTest(AccountEnv):
         self.assertEqual(board.effective_reset("main", NOW + 500000, NOW), NOW + 500000, "the order is back to the real reset")
 
     def test_natural_reset_is_not_a_click(self):
-        """The weekly window rolling over drops the % too: a new resets_at starts the high over and keeps the entry."""
+        """The weekly window rolling over after the old one passed drops the % too: the high starts over, the entry stays."""
         self.write(self.main, seven=(80, 100000))
         self.entry("main", 900000)
         self.assertEqual(board.free_reset_at("main", NOW), NOW + 900000)
-        self.write(self.main, seven=(2, 700000))
-        self.assertEqual(board.free_reset_at("main", NOW), NOW + 900000)
+        later = NOW + 100001  # the old window (NOW + 100000) has passed
+        self.write(self.main, seven=(2, 700000), written_at=later)
+        self.assertEqual(board.free_reset_at("main", later), NOW + 900000)
+        self.assertEqual(json.loads(self.file.read_text())["main"]["high_pct"], 2)
+        self.assertEqual(json.loads(self.file.read_text())["main"]["window_at"], later + 700000)
+
+    def test_click_that_moves_the_window_early_clears_the_entry(self):
+        """Clicking Reset for free moves resets_at while the old window is still ahead: the 80% high carries over."""
+        self.write(self.main, seven=(80, 300000))
+        self.entry("main", 200000)
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 200000)
+        self.write(self.main, seven=(1, 900000))
+        self.assertIsNone(board.free_reset_at("main", NOW + 10))
+        self.assertNotIn("main", json.loads(self.file.read_text()))
+
+    def test_early_window_move_with_a_small_drop_keeps_the_entry_and_high(self):
+        self.write(self.main, seven=(80, 300000))
+        self.entry("main", 200000)
+        board.free_reset_at("main", NOW)
+        self.write(self.main, seven=(40, 900000))  # 40 points down, old window still ahead
+        self.assertEqual(board.free_reset_at("main", NOW + 10), NOW + 200000)
+        self.assertEqual(json.loads(self.file.read_text())["main"], {
+            "expires_at": json.loads(self.file.read_text())["main"]["expires_at"], "high_pct": 80, "window_at": NOW + 900000})
 
     def test_bad_entries_and_no_file_read_as_none(self):
         for text in ("{not json", "[]", '{"main": 5}', '{"main": {"expires_at": "soon"}}', '{"main": {"expires_at": 7}}'):
