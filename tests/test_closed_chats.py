@@ -1,6 +1,6 @@
 """Closed chats (job 1832): serve.py stores unresolved idle chats the closer reports, lists them, resumes or dismisses
 them; dashboard.html shows them in a header block."""
-import json, os, shlex, shutil, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
+import json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -135,6 +135,15 @@ class Resume(Base):
             with patch:
                 self.assertEqual(serve.resume_closed_chat(S1)[0], 200)
             self.assert_grid(calls[0], [(self.cwd, S1, want)], 3)
+
+    def test_no_room_skips_an_own_account_that_is_limited(self):
+        owa = self.home / ".claude-owa"
+        (owa / "limit_until").write_text(str(int(time.time()) + 3600))
+        serve.add_closed_chat(self.body(configDir=str(owa)))
+        patch, calls = self.grid(["ok 1"])
+        with patch:
+            self.assertEqual(serve.resume_closed_chat(S1)[0], 200)
+        self.assert_grid(calls[0], [(self.cwd, S1, None)], 3)
 
     def test_resume_quotes_odd_cwd(self):
         odd = self.home / "it's $(x) -n"
