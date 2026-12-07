@@ -10278,7 +10278,11 @@ def mem_alert(today: str | None = None) -> str | None:
     today = today or time.strftime("%Y-%m-%d")
     if (name, today) not in MEM_CAUGHT:
         MEM_CAUGHT.add((name, today))
-        board.log_waste("mem-hog", project=None, jobs=held, pids=pids, cpu_min=0, name=name, gb=gb, caught=True, cmds=cmds)
+        logged = any(d.get("kind") == "mem-hog" and d.get("name") == name and isinstance(d.get("t"), (int, float))
+                     and time.strftime("%Y-%m-%d", time.localtime(d["t"])) == today
+                     for d in board._json_lines(board.waste_path()))
+        if not logged:  # a serve.py restart empties MEM_CAUGHT; waste.log still holds today's line (job 2138)
+            board.log_waste("mem-hog", project=None, jobs=held, pids=pids, cpu_min=0, name=name, gb=gb, caught=True, cmds=cmds)
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
     return f"{name} holds {gb:.1f} GB while {', '.join(held[:3])}{more} wait for memory. Quit it."
 
