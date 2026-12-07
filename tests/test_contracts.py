@@ -2359,6 +2359,18 @@ class ContractTest(unittest.TestCase):
         self.assertIn("is `flags: none`", line)
         self.assertIn("slow tick", line)
 
+    def test_digest_reader_prune_worktrees_slow_step_flags_none(self):
+        """Job 2115: prune_worktrees runs on prune_worktrees_bg's own thread, so its Watchdog slow step is
+        flags: none, named in the same rule; a slow tick line still counts."""
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        lines = [l for l in reader.splitlines() if "a Watchdog `slow step` for `shop_tick`" in l]
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertIn("`prune_worktrees`", line)
+        self.assertIn("prune_worktrees_bg since job 2115", line)
+        self.assertIn("is `flags: none`", line)
+        self.assertIn("slow tick", line)
+
     def test_dashboard_has_digest_dialog(self):
         text = DASHBOARD.read_text()
         for phrase in ('id="digest"', "Digest now", "Digesting…", "No digests", 'id="dgError" role="alert"', "data-revert"):

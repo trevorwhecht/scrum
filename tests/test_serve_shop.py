@@ -1020,10 +1020,14 @@ class ShopTickTest(unittest.TestCase):
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_shop_ticks()
+            for t in list(self.serve.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
         mm, nn = self.projects["mm"], self.projects["nn"]
-        self.assertEqual(order, [("cloud", "mm"), ("prune", mm), ("cloud", "nn"), ("prune", nn),
-                                 ("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
+        self.assertEqual([o for o in order if o[0] != "prune"],
+                         [("cloud", "mm"), ("cloud", "nn"),
+                          ("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
                          "one shop thread runs every project's pass in turn, after the per-project loop")
+        self.assertEqual([o for o in order if o[0] == "prune"], [("prune", mm), ("prune", nn)],
+                         "job 2115: prune_worktrees runs each project in turn on its own thread")
         lines = err.getvalue().splitlines()
         self.assertEqual([l for l in lines if "ssh fell over" in l],
                          ["watchdog: mm: shop: ssh fell over", "watchdog: nn: shop: ssh fell over"])

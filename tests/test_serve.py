@@ -12823,6 +12823,7 @@ class AutoContinueTest(unittest.TestCase):
                 mock.patch.object(s, "running", side_effect=running), mock.patch.object(s, "spawn") as spawn:
             s.watchdog_tick()
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
         self.scans = scan.call_count
         return [c.args for c in spawn.call_args_list]
 
@@ -14802,6 +14803,7 @@ class ActionsAlertTest(unittest.TestCase):
                 mock.patch.object(self.serve.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}):
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(self.serve.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
 
     def test_watchdog_throttles(self):
         with mock.patch.object(self.serve, "actions_alert", return_value="onewitharts: x") as gh:
