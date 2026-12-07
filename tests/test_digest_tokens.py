@@ -159,6 +159,7 @@ class WriteTokensTest(unittest.TestCase):
         fit = mock.patch.object(board, "_fit_diff", side_effect=self.fit)
         self.fit_calls = []
         self.added = {"1-a": 120}
+        self.files = {}  # job -> changed-file count fit returns (default 2)
         fit.start()
         self.addCleanup(fit.stop)
         self.t = time.time() - 3600
@@ -166,7 +167,7 @@ class WriteTokensTest(unittest.TestCase):
 
     def fit(self, root, job):
         self.fit_calls.append(job["id"])
-        return (self.added[job["id"]], 3, 2, None) if job["id"] in self.added else (None, None, None, None)
+        return (self.added[job["id"]], 3, self.files.get(job["id"], 2), None) if job["id"] in self.added else (None, None, None, None)
 
     def board_jobs(self, *jobs):
         (self.root / "board.json").write_text(json.dumps({"jobs": [
@@ -463,6 +464,34 @@ class WriteTokensTest(unittest.TestCase):
         # fast median is $0.65 from 1-a and 6-f only (with the shop runs it was $0.10, flagging 1-a at 9.0x);
         # lilguy has no local job, so 7-g gets no median reason (with the shop runs: 9.0x of $0.10)
         self.assertEqual(text[text.index("## Flagged\n"):], "## Flagged\nNone\n")
+
+    def test_median_scales_with_changed_files(self):
+        """Job 2113: a 14-file job at 2.7x the lane median read as waste; its median scales by files over median files."""
+        self.board_jobs(("1-a", "fast"), ("2-b", "fast"), ("3-c", "fast"), ("4-d", "fast"))
+        self.jobs_txt("1-a", "2-b", "3-c", "4-d")
+        self.added = {"1-a": 10, "2-b": 10, "3-c": 10, "4-d": 10}
+        self.files = {"1-a": 2, "2-b": 2, "3-c": 2, "4-d": 8}
+        for sid, job, usd in (("s1", "1-a", 0.30), ("s2", "2-b", 0.30), ("s3", "3-c", 0.30), ("s4", "4-d", 0.80)):
+            self.main(sid, job, self.replies([usd]))
+        text = self.tokens()
+        flagged = text[text.index("## Flagged\n"):]
+        self.assertNotIn("lane median", flagged)  # $0.80 is 2.7x $0.30 but 8 files is 4.0x the median 2 files
+        self.assertNotIn("4-d", flagged)
+
+    def test_median_scale_still_flags_a_job_over_its_scaled_median(self):
+        self.board_jobs(("1-a", "fast"), ("2-b", "fast"), ("3-c", "fast"), ("4-d", "fast"))
+        self.jobs_txt("1-a", "2-b", "3-c", "4-d")
+        self.added = {"1-a": 10, "2-b": 10, "3-c": 10, "4-d": 10}
+        self.files = {"1-a": 2, "2-b": 2, "3-c": 2, "4-d": 4}
+        for sid, job, usd in (("s1", "1-a", 0.30), ("s2", "2-b", 0.30), ("s3", "3-c", 0.30), ("s4", "4-d", 1.50)):
+            self.main(sid, job, self.replies([usd]))
+        text = self.tokens()
+        self.assertIn("2.5x lane median ($0.60, 2.0x files)", text)  # $1.50 over 2 x ($0.30 x 4 files / 2)
+
+    def test_token_reasons_scale_never_lowers_the_median(self):
+        g = {("main", None, "claude-opus-4-5"): (1, 0.70)}
+        self.assertEqual(board._token_reasons("1-a", 0.70, g, 0.30, set(), 0.5), ["2.3x lane median ($0.30)"])
+        self.assertEqual(board._token_reasons("1-a", 0.70, g, 0.30, set(), 2.0), [])
 
     def test_agent_share_skips_jobs_under_min_usd(self):
         self.assertEqual(board.TOKENS_FLAG["agent_share_min_usd"], 1.00)
