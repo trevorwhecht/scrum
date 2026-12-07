@@ -7321,7 +7321,8 @@ def top_memory() -> tuple[int, float] | None:
 def memory_holders() -> list[dict]:
     """The top 3 {"name", "gb"} memory groups, largest first, from one `top -l 1 -stats pid,mem,command` (MEM counts
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
-    characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
+    characters; a pid ps did not see keeps top's, but never names the other group's top, pids or cmds, and ps failing
+    gives [] since no group can then be told from top's names; job 2165). Groups: Chrome (Google Chrome and its helpers), claude chats (an
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882;
     a command naming a /.claude/worktrees/scrum- path counts too, with its children; job 2029),
@@ -7339,6 +7340,8 @@ def memory_holders() -> list[dict]:
     if not rows:
         return []
     scan = process_scan()
+    if not scan:  # ps failed: top's 16-character names would blame scrum's own claude sessions (job 2165)
+        return []
     cmds = {pid: cmd for pid, _, _, cmd in scan}
     ppids = {pid: ppid for pid, ppid, _, _ in scan}
 
@@ -7366,6 +7369,8 @@ def memory_holders() -> list[dict]:
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
                 else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
+        if name == "other" and int(m.group(1)) not in cmds:
+            continue  # ps never saw this pid: top's cut name cannot say what to stop (job 2165)
         if name in ("other", "claude chats"):
             prog = (hog_name(cmd) or "?") if name == "other" else ""
             if name == "other":

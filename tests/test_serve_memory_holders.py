@@ -147,9 +147,25 @@ class MemoryHoldersTest(unittest.TestCase):
         self.assertEqual(serve.holder_text({"name": "Chrome", "gb": 13.9}), "Chrome 13.9 GB")
 
     def test_pid_missing_from_ps_uses_tops_command(self):
-        got, _ = self.holders("PID    MEM    COMMAND\n5000   2G     Google Chrome He\n6000   1G     claude\n", procs=[])
+        procs = [(1, 0, 1.0, "launchd")]
+        got, _ = self.holders("PID    MEM    COMMAND\n5000   2G     Google Chrome He\n6000   1G     claude\n", procs=procs)
         self.assertEqual(got, [{"name": "Chrome", "gb": 2.0},
                                {"name": "claude chats", "gb": 1.0, "pids": [6000], "cmds": ["claude"]}])
+
+    def test_failed_ps_scan_names_no_holder(self):
+        self.assertEqual(self.holders(TOP, procs=[])[0], [])
+
+    def test_other_row_ps_did_not_see_is_left_out_of_top_pids_and_cmds(self):
+        out = ("PID    MEM    COMMAND\n"
+               "10     9G     claude.exe\n"
+               "11     2G     node\n"
+               "12     1G     python3\n")
+        procs = [(1, 0, 1.0, "launchd"), (11, 1, 1.0, "node /a/server.js"), (12, 1, 1.0, "python3 y.py")]
+        got = self.holders(out, procs)[0]
+        self.assertEqual(got[0]["gb"], 12.0)
+        self.assertEqual(got[0]["top"], "node 2.0 GB")
+        self.assertEqual(got[0]["pids"], [11])
+        self.assertEqual(got[0]["cmds"], ["node /a/server.js"])
 
     def test_any_failure_is_empty(self):
         for out, code in ((OSError("no top"), 0), (subprocess.TimeoutExpired("top", 20), 0), (TOP, 1), ("", 0),
