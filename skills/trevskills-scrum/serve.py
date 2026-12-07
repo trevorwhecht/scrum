@@ -8510,18 +8510,14 @@ def shop_park_ended(project, repo, root) -> int:
 
 
 def shop_hard_stop(project, repo, root) -> int:
-    """Job 2147: hard_stop_tick's twin for shop sessions, which run on a shop Mac and have no local pid. For each of the
-    project's stage-cloud jobs with a shop pid, not yet marked board.COOLDOWN_PARK, whose account (none: the first)
-    board.hard_stop holds, send shop.stop (TERM while the pid still runs claude), then, under the board lock that
-    re-checks stage cloud, the same shop pid and no mark, set reason=board.COOLDOWN_PARK and limitResetAt to that 7d
-    window's reset less board.FINAL_HOUR_SECS, so cloud_tick leaves it and shop_resume_parked restarts it after
-    that, exactly as a local job hold_limited holds. A failed shop.stop leaves the job for the next pass. One
-    processes.log `stopped` line per job (reason as hard_stop_tick's). Returns the jobs parked. Runs on shop_tick_bg's thread
-    (ssh)."""
+    """Job 2147: hard_stop_tick's twin for shop sessions (no local pid). Each stage-cloud shop job not yet marked
+    board.COOLDOWN_PARK on an account board.hard_stop holds gets shop.stop, then, under the board lock, reason=COOLDOWN_PARK
+    and limitResetAt at that 7d reset less FINAL_HOUR_SECS, so shop_resume_parked waits for it. A failed stop retries next
+    pass. Runs on shop_tick_bg's thread (ssh); returns the jobs parked."""
     now = time.time()
     first = board.accounts()[0].name
-    held = {a.name: (board.hard_stop(a.name, now), int(board.effective_reset(a.name, board.seven_day_window(a.name)["resets_at"], now)) - board.FINAL_HOUR_SECS)
-            for a in board.accounts() if board.hard_stop(a.name, now)}
+    held = {a.name: (board.hard_stop(a.name, now), int(board.effective_reset(a.name, board.seven_day_window(a.name)["resets_at"], now))
+                     - board.FINAL_HOUR_SECS) for a in board.accounts() if board.hard_stop(a.name, now)}
     if not held:
         return 0
     parked = 0
