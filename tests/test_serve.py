@@ -21971,7 +21971,7 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}')
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 55})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"owa": {"grant_usd": 55, "expires_at": "2027-01-31T00:00:00Z", "spent_usd": 0}})
+                         {"owa": {"grant_usd": 80, "expires_at": "2027-01-31T00:00:00Z", "spent_usd": 25}})
         self.assertEqual((code, out["api"]["owa"]["left"], out["api"]["owa"]["expires_at"]), (200, 55, "2027-01-31T00:00:00Z"))
         self.assertFalse((self.dir / "cloud-credit.json").exists(), "an api save never writes the cloud file")
 
@@ -21986,8 +21986,14 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertEqual((out["api"]["owa"]["left"], out["api"]["main"]["left"]), (135.2, 200))
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 150})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"owa": {"grant_usd": 150, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 0},
+                         {"owa": {"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 50},
                           "main": {"grant_usd": 200, "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}})
+
+    def test_post_api_top_up_above_grant_is_a_new_grant(self):
+        self.write("api-credit.json", '{"owa": {"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}}')
+        self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 120})
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["grant_usd"], 120)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["spent_usd"], 0)
 
     def test_post_api_without_file_uses_default_expiry(self):
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 80})
