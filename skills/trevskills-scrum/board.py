@@ -5542,7 +5542,10 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
         targets = json.loads((d / "targets.json").read_text())
     except (OSError, ValueError) as e:
         raise SystemExit(f"cannot read the sweep review or targets: {e}")
-    jobs = {t["path"]: ", ".join(t.get("jobs") or []) or "?" for t in targets.get("targets") or []}
+    def named_jobs(ids):  # at most 5 ids, so a page touched by 40 merged jobs never fills ITEM_MAX before its reason
+        ids = list(ids or [])
+        return ", ".join(ids[:5]) + (f" +{len(ids) - 5} more" if len(ids) > 5 else "") or "?"
+    jobs = {t["path"]: named_jobs(t.get("jobs")) for t in targets.get("targets") or []}
     named, items, retry = set(), [], []  # items: (text, unless_open); retry: paths that only timed out under load
     by_len = sorted(jobs, key=len, reverse=True)  # a path may hold spaces, "/admin (Orders)": longest known path wins
     known = lambda s: next((p for p in by_len if s == p or s.startswith(p + " ") or s.startswith(p + " —")), s)
