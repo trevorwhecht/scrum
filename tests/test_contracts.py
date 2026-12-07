@@ -5167,6 +5167,32 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         readme = self.h2((ROOT / "README.md").read_text(), "## Cloud lane")
         self.assertIn("scrum-artifacts/<id>", readme)
 
+    def test_cloud_artifacts_home_syncs_rounds(self):
+        cloud = self.lane("cloud")
+        step = cloud[cloud.index("**Artifacts home.**"):cloud.index("**Unreviewed merge.**")]
+        tail = step[step.index("git update-ref -d"):]
+        self.assertIn("`B sync $ID`", tail)
+        self.assertIn("not `aborted`", tail)
+        self.assertIn("never stops the tail", tail)
+
+    def test_sync_fills_rounds_on_done_job(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "board.json").write_text(json.dumps({"jobs": [
+                {"id": "7001-x", "stage": "done", "round": 0, "rounds": [], "reviews": {}}]}))
+            r1 = root / "jobs" / "7001-x" / "round-1"
+            r1.mkdir(parents=True)
+            (r1 / "check.md").write_text("PASS\n")
+            for r in ("security", "ux", "ui", "code"):
+                (r1 / f"review-{r}.md").write_text("PASS\n")
+            subprocess.run(["python3", str(BOARD_PY), "--dir", str(root), "sync", "7001-x"],
+                           check=True, capture_output=True, text=True)
+            job = json.loads((root / "board.json").read_text())["jobs"][0]
+        self.assertEqual(job["stage"], "done")
+        self.assertEqual(job["round"], 1)
+        self.assertEqual(job["rounds"], [{"check": "PASS", "security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"}])
+
     def test_cloud_artifacts_home_block_runs(self):
         import os, tempfile, textwrap
         cloud = self.lane("cloud")
