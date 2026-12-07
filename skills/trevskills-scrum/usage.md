@@ -1,0 +1,69 @@
+# How the scrum spends Claude usage
+
+One page on where automated scrum work gets its tokens, what holds it back, and where each number is read. Constants are in `board.py` unless named otherwise; read the code when a value here looks off, since the code is what runs.
+
+## The four pools, in spend order
+
+1. **Plan quota on two accounts** (`ACCOUNTS`): `main` (`~/.claude`) then `owa` (`~/.claude-owa`). Each has a 5h window and a 7d (weekly) window, each with its own `resets_at`. Unused weekly quota is lost at reset, so the scrum spends the account whose week ends first.
+2. **Shop Mac plan quota**: the shop Mac (`shopmac`, `shop.py`, `workers.txt` beside `projects.json`) has no quota of its own. Its sessions run on the same `main`/`owa` accounts (`shop.SHOP_ACCOUNTS`), so they draw on the same 5h and 7d windows.
+3. **API credit** (owa Console grant): spent by the cloud runner's Managed Agents sessions (`cloud_runner.py`), billed in dollars, never against plan quota.
+4. **Cloud credit** (claude.ai `claude --cloud` sessions on main's account): the fallback when the API credit is out.
+
+## Which account a session runs on
+
+- **`primary_account(now)`**: the account whose 7d `resets_at` is the soonest one in the future (a free weekly reset's expiry counts when sooner; `effective_reset`). Ties and missing readings follow `ACCOUNTS` order.
+- **`pick_account(now, live, prefer)`**: tries `prefer` first, then the soonest 7d reset first. An account is skipped while it has a `limit_until` marker ahead (`limit_path`, written by `note_limit` when a run exits on a usage limit), a usage allowance at or below the live count, or a reserve reached (`reserve_hit`). With no room anywhere it returns `(None, "no account has room: ...")` and nothing automated starts.
+- **`PRIMARY_RESERVE = {"owa": (None, 97), "main": (None, 98)}`**: the only cap on the primary: owa stops taking new work at 97% 7d (room for messageManager and Trevor's chats, job 1208), main at 98% 7d (the hard-stop line). The primary has no 5h cap and no pace (job 1182), so it burns down to its reset.
+- **Backup reserve** (each `ACCOUNTS` entry's third field, `(None, 90)`): the non-primary account is held at 90% 7d, so Trevor keeps it. The backup also gets the 5h pacing below (job 1242). A lone account (no backup listed) keeps pace, hold and taper on both windows.
+- **`HARD_STOP_PCT = 98`**: at 98% 7d `board.hard_stop` makes `spawn` raise `HardStop` for every start on that account, Trevor's clicks included, and serve.py `hard_stop_tick` holds and stops its running sessions until the final hour before the window resets (they auto-resume then, or sooner on another account with room).
+- **`FINAL_HOUR_SECS = 3600`**: in the last hour before an account's 7d reset (or free-reset expiry), neither the hard stop nor a 7d reserve holds it; only a used-up window (100%) does, so the last quota is spent rather than lost.
+- Any window at 100% always holds the account (job 1216): Claude would refuse the session.
+
+## The 5h pace (the backup account, or a lone one)
+
+`usage_allowance` gives how many live headless sessions automated claims may run:
+
+- **Pace**: a window whose used % runs `PACE_LEAD_PCT = 15` points or more ahead of its elapsed % gives 0.
+- **Hold**: a window at `USAGE_HOLD_PCT = 90` used or more gives 0 until it resets.
+- **Taper ladder** by remaining %: under `USAGE_LOW_PCT = 10` allows 3, under `USAGE_LOWER_PCT = 5` allows 1, under `USAGE_STOP_PCT = 2` allows 0 (`USAGE_STEPS = (3, 1, 0)`). A reset within `USAGE_RELAX_SECS = 1200` s relaxes one rung; one further than `USAGE_TIGHTEN_SECS = 10800` s tightens one.
+
+With a backup listed, the backup is checked on the 5h window only (its 7d budget needs no pace: the primary's fresh week arrives first), and the primary skips `usage_allowance` entirely. A `usage.json` older than `USAGE_STALE_SECS = 300` s counts as unknown, and unknown holds nothing.
+
+Fable: `FABLE_SWITCH_5H_PCT = 80` / `FABLE_SWITCH_7D_PCT = 85` used switch eligible spawns off Fable (`fable_state`); warnings at 65 / 75.
+
+## Free weekly resets (job 2130)
+
+claude.ai sometimes grants an account a free weekly reset that must be used before it expires. Trevor types its expiry in the dashboard's Usage dialog (POST `/api/free-reset`); it is kept in `~/.claude/trevskills-scrum/free-resets.json` as `{account: {"expires_at": ISO}}`. While it stands, `effective_reset` uses the earlier of the real 7d reset and that expiry, so primary choice, reserves, the hard stop and the final hour all treat the expiry as the week's end and burn the account down to it. The entry clears itself once it expires, or once the account's 7d used % drops `FREE_RESET_DROP_PTS = 50` points under the highest reading seen (the reset was clicked).
+
+## API credit and the cloud runner (job 2131)
+
+- `~/.claude/trevskills-scrum/api-credit.json`: `{"grant_usd", "spent_usd", "expires_at"}`. Trevor types the grant on the dashboard (resets `spent_usd` to 0; default expiry `serve.API_CREDIT_EXPIRES`). Every `cloud_runner.SETTLE_EVERY = 300` s, `cloud_runner.settle` adds each ended API session's cost to `spent_usd` and sets the job's `apiCost`.
+- **`cloud_runner.pick_route`** picks `api` while that credit is unexpired and `left - held - API_FLOOR_USD (10) >= API_MIN_CAP_USD (3)`, where held is each uncosted API job's `apiCap` (`API_HOLD_USD = 5` without one). Else `cloud` while `cloud-credit.json` was typed under 7 days ago and `usd > 25 + 5 * dispatched`. Else wait.
+- A session's budget is `session_cap`: $8 for `Lane: fast`, $20 otherwise (`LANE_CAP_USD`), or what is left after the floor and holds, whichever is less. At most `MAX_IN_FLIGHT = 4` stage-cloud jobs run at once; a failed start holds the project for `RETRY_EVERY = 600` s.
+- **`serve.offload_tick`** claims at most one item per pass, only with an `- Auto continue:` line and the project not `shop_project_excluded`. It is an **overload claim** when this Mac's RAM or CPU gate holds new work, and a **worker claim** (api route only, with `cloud-runner.env` complete and `PROVEN=1`) when this Mac has room. It first sends the oldest held launch (`offload_held`: held on RAM, CPU or a full shop Mac, naming Likely files). Otherwise `board.cmd_cloud_claim(plain=True)` takes the next backlog item, with or without a pre-written spec (job 2131); it leaves open digest proposal items, `Runs on: main` items, items naming a `main_only_terms` term and small lilguy-sized items this Mac keeps.
+
+## Where work goes, in order
+
+1. **This Mac** claims on `pick_account`'s account while the machine gates and the usage rules above allow.
+2. **The shop Mac** (`serve.shop_tick`) takes held work whenever a worker has a free slot, and an `any` waiting child goes there first for up to `SHOP_FIRST_MAX_S = 300` s. Its account is `pick_account`'s own choice, then the worker's listed accounts, among those ready on that worker, so the shop spends the same account this Mac would.
+3. **The cloud runner** (`offload_tick`) takes held launches and backlog items on the API credit, then on the cloud credit.
+
+## Where each number is read
+
+| Number | Source | Written by |
+|---|---|---|
+| 5h and 7d used %, `resets_at` per account | `<account dir>/usage.json` | the status line (`board.py statusline`) of any chat on that account, and `serve.usage_refresh_tick` (a headless haiku turn, `refresh_usage`) when the file is over `USAGE_REFRESH_SECS = 180` s old |
+| Limit marker | `<account dir>/limit_until` | `note_limit` after a usage-limit exit |
+| Free reset expiry | `~/.claude/trevskills-scrum/free-resets.json` | Trevor, dashboard Usage dialog |
+| API grant and spend | `~/.claude/trevskills-scrum/api-credit.json` | Trevor (grant), `cloud_runner.settle` (spend) |
+| Cloud credit | `~/.claude/trevskills-scrum/cloud-credit.json` | Trevor (typed), +1 `dispatched` per cloud start |
+| Real API balance | Console billing page, API credit (Ultra) | Anthropic; read by eye only |
+
+The dashboard meter (GET `/api/machine`, `machine_usage` and `credits`) shows each account's 7d %, its red line (`account_reserve`, else 90), any free reset, the claims allowance and both credits.
+
+## What no tool can read
+
+- The cloud credit balance (claude.ai/settings/usage), the API credit grant and the free weekly reset expiry: claude.ai has no API for them, so Trevor types them and they are only as fresh as his last entry.
+- The true API balance: `spent_usd` is the settled session costs (reported `list_cost`, else an estimate), so only the Console billing page shows what Anthropic actually charged.
+- A fresh 5h window from a headless refresh: the stream-json `rate_limit_event` carries only the 7d window (verified 2026-11-26), so the 5h reading is only as fresh as the last interactive status line.
+- Live usage between readings: `usage.json` lags every session on the account, this Mac's, the shop Mac's and Trevor's chats elsewhere, until the next status line or refresh.

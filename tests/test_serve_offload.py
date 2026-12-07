@@ -1021,3 +1021,51 @@ class OffloadHeldLaunchTest(OffloadBase):
         jobs = self.board.read_board(self.projects["mm"] / "scrum")["jobs"]
         self.assertEqual(self.serve.held_work("mm", jobs), [])
         self.assertIsNone(self.serve.offload_take("mm", self.projects["mm"] / "scrum", "1-a"))
+
+
+class OffloadPlainItemTest(OffloadBase):
+    """Job 2131: offload_tick claims a backlog item with no pre-written spec; the cloud session writes its spec."""
+    def plain_project(self, items=("Fix the widget",), jobs=()):
+        root = self.project(items=items, jobs=jobs)
+        for path in (root / "backlog-specs").iterdir():
+            path.unlink()  # no pre-written spec for any item
+        return root
+
+    def test_plain_item_is_claimed_and_carries_the_held_files(self):
+        root = self.plain_project(jobs=[{"id": "050-build", "title": "b", "stage": "build"}])
+        (root / "jobs" / "050-build").mkdir()
+        (root / "jobs" / "050-build" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/busy.py`\n")
+        self.tick()
+        job = next(j for j in self.jobs() if j["id"] != "050-build")
+        self.assertEqual((job["stage"], job["runner"], job.get("cloudSpec")), ("cloud", "api", True))
+        self.assertIn("- [x] Fix the widget → 051-fix-the-widget\n", self.backlog())
+        prompt, = self.client.prompts
+        self.assertTrue(prompt.endswith("Fix the widget\n\n## Held files\n\nFiles other jobs held when this job was "
+                                        "claimed (job 2131): not part of the request. `board.py held-clash` reads "
+                                        "them once spec.md is written.\n\n- `src/busy.py` (job 050-build)\n"), prompt)
+        self.assertNotIn("## Held files", (root / "jobs" / job["id"] / "feature.md").read_text())
+
+    def test_spec_less_cloud_job_does_not_hold_a_held_launch(self):
+        root = self.plain_project(items=())
+        d = root / "jobs" / "1-a"
+        d.mkdir()
+        (d / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        (d / "feature.md").write_text("Held thing\n")
+        (d / "current-gates.json").write_text(json.dumps({"swap": {"at": time.time(), "text": "swap"}}))
+        (root / "jobs" / "2-cloud").mkdir()
+        (root / "jobs" / "3-shop").mkdir()
+        (root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1-a", "title": "held", "stage": "spec", "reason": None, "play_queued": True,
+             "queued_launch": {"stage": "spec", "action": "start"}},
+            {"id": "2-cloud", "title": "c", "stage": "cloud", "reason": None, "cloudClaim": True, "cloudSpec": True},
+            {"id": "3-shop", "title": "s", "stage": "cloud", "reason": None, "shop": "4242"}]}))
+        self.tick()
+        self.assertEqual({j["id"]: j["stage"] for j in self.jobs()}, {"1-a": "cloud", "2-cloud": "cloud", "3-shop": "cloud"})
+
+    def test_spec_less_cloud_job_holds_no_local_launch(self):
+        """busy_jobs (idle_claim, shop_tick): a cloudSpec job naming no file holds nothing; any other file-less cloud job still holds all."""
+        root = self.plain_project(items=())
+        for jid in ("2-cloud", "3-other"):
+            (root / "jobs" / jid).mkdir()
+        jobs = [{"id": "2-cloud", "stage": "cloud", "cloudSpec": True}, {"id": "3-other", "stage": "cloud"}]
+        self.assertEqual(self.serve.busy_jobs("mm", root, jobs), [("3-other", set())])
