@@ -9707,7 +9707,7 @@ CLOUD_LABEL = "scrum:needs-human"
 CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
 CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
-CLOUD_LANE = re.compile(r"^Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line
+CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
 API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
