@@ -5149,6 +5149,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("A shop run (`SCRUM_SHOP` set) pushes it too", "the shop's `scrum/jobs/` never reaches this Mac",
                        "The final report quotes the block's last line"):
             self.assertIn(phrase, artifacts, phrase)
+        # Job 2131: after a refused `stage=done` the session pushed its own `artifacts (done)` commit, an empty tree.
+        bullet = artifacts[:artifacts.index("- **API job:**")]
+        for phrase in ("the only thing that writes `scrum-artifacts/<id>`",
+                       "never builds or pushes its own commit to that branch", "never changes its subject",
+                       "including after `B set ... stage=done`", "A later update is a re-run of the same block",
+                       "adds a commit on top of the existing tip", "never deletes or force-pushes"):
+            self.assertIn(phrase, bullet, phrase)
+        create = next(l for l in job.splitlines() if l.lstrip().startswith("- step 3 create:"))
+        self.assertIn("then run `B set $ID pr=<url>`", create)  # 2131 skipped it, so its `stage=done` was refused
         sync = cloud[cloud.index("3. **Sync**"):]
         for phrase in ('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"', "refs/scrum-home/$ID",
                        "missing branch", 'git archive "$H"', "[scrum $ID] artifacts",

@@ -78,7 +78,7 @@ class CloudArtifactsBlockTest(unittest.TestCase):
                 with self.subTest(shell=shell, cwd=cwd.name):
                     if not shutil.which(shell):
                         self.skipTest(f"{shell} not installed")
-                    shutil.rmtree(self.origin)  # a fresh origin per run: a second parentless commit is no fast-forward
+                    shutil.rmtree(self.origin)  # a fresh origin per run: each run is a first push, with no tip to build on
                     self.git("init", "-q", "--bare", str(self.origin), cwd=self.tmp)
                     before = self.state()
                     last, out = self.run_block(shell, cwd)
@@ -128,6 +128,37 @@ class CloudArtifactsBlockTest(unittest.TestCase):
                 self.assertEqual(last, "artifacts: nothing staged", out.stdout + out.stderr)
                 self.assertEqual(self.count(self.pushes), 0)
                 self.assertEqual(self.git("ls-remote", "origin"), "")
+
+    def test_second_run_with_nothing_leaves_branch_tip(self):
+        # Job 2131: an empty-tree commit on top of the first push emptied the branch; a re-run with nothing never does.
+        ref, aside = f"refs/heads/scrum-artifacts/{JOB}", self.tmp / "aside"
+        for shell in SHELLS:
+            for empty, want in ((False, "artifacts: push failed"), (True, "artifacts: nothing staged")):
+                with self.subTest(shell=shell, empty=empty):
+                    if not shutil.which(shell):
+                        self.skipTest(f"{shell} not installed")
+                    shutil.rmtree(self.origin)
+                    self.git("init", "-q", "--bare", str(self.origin), cwd=self.tmp)
+                    last, out = self.run_block(shell, self.wt)
+                    self.assertEqual(last, "artifacts: pushed", out.stdout + out.stderr)
+                    tip = self.git("rev-parse", ref, cwd=self.origin).strip()
+                    self.job.rename(aside)  # no job folder, or one holding no file
+                    if empty:
+                        self.job.mkdir()
+                    try:
+                        last, out = self.run_block(shell, self.wt)
+                    finally:
+                        shutil.rmtree(self.job, True)
+                        aside.rename(self.job)
+                    self.assertEqual(last, want, out.stdout + out.stderr)
+                    self.assertEqual(self.count(self.pushes), 0)
+                    self.assertEqual(self.git("ls-remote", "origin"), f"{tip}\t{ref}\n")
+                    self.assertEqual(self.git("log", "-1", "--format=%s", ref, cwd=self.origin).strip(),
+                                     "[scrum 970-zsh-artifacts] artifacts")
+                    files = self.git("ls-tree", "-r", "--name-only", ref, cwd=self.origin).splitlines()
+                    self.assertEqual(sorted(files), [f"scrum/jobs/{JOB}/feature.md",
+                                                     f"scrum/jobs/{JOB}/round-1/review code.md",
+                                                     f"scrum/jobs/{JOB}/spec.md"])
 
 
 if __name__ == "__main__":
