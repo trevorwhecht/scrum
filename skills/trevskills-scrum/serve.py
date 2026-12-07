@@ -4852,44 +4852,65 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
     the last sweep's (job 1132: 129 sweeps in 5 h while swap, CPU and memory gates flickered, nothing new to claim).
     At this Mac's heavy cap (board.heavy_cap_reason, job 1314) a project whose claimable lines are all heavy
     (board.heavy_job) starts no sweep: noted heavy_cap, the shop takes them.
-    A project missing from busy (its sweep failed this tick) is never a target."""
-    for project, repo in board.projects().items():
-        root = repo / "scrum"
-        if auto_continue(root) is None or project not in busy:
-            continue
+    A project missing from busy (its sweep failed this tick) is never a target.
+    When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,
+    finish_first, heavy_cap_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
+    `slow step` with its project and seconds (job 2118), so a digest names the cause."""
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
+    started = time.monotonic()
+
+    def timed(project, name, fn, *args, **kw):
+        t0 = time.monotonic()
         try:
-            if running(project, "run-all") and claimable(root):
-                note_hold(root, "run_all_running")  # its children start through start_ready, not a new sweep
-            if not running(project, "run-all") and claimable(root):
-                refused = board.machine_ok(root, claim=True)
-                if refused and refused.startswith("free disk"):  # only this project's volume is full: try the next
-                    note_hold(root, held_gate(refused), refused)
-                    continue
-                if refused or (fin := board.finish_first(root)):  # no room on this machine, or work in flight first
-                    note_hold(root, held_gate(refused or fin), refused or fin)
-                    SWEEP_HELD.add(project)
-                    return
-                if board.heavy_cap_reason(root) and not any(  # job 1314: only heavy lines left: the shop takes them
-                        not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i)
-                        for i in board.backlog_items(root)):
-                    note_hold(root, "heavy_cap")
-                    continue
-                live = board.live_sessions()
-                allow = board.pick_account(time.time(), live)[1]
-                if allow is not None and live >= allow:  # the 5h/7d budget is low; retry next tick
-                    note_hold(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance")
-                    SWEEP_HELD.add(project)
-                    return
-                items = tuple(sorted(i["text"] for i in board.backlog_items(root)
-                                     if not i["done"] and not i["setup"] and not i["waits"]))
-                if project in SWEEP_HELD and SWEEP_SEEN.get(project) == items:
-                    note_hold(root, "sweep_held")
-                    continue  # a gate held since the last sweep and it has nothing new to claim
-                SWEEP_SEEN[project] = items
-                SWEEP_HELD.discard(project)
-                spawn(project, root, "run-all", "run-all", "/trevskills-scrum run-all")
-        except (Exception, SystemExit) as e:
-            print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+            return fn(*args, **kw)
+        finally:
+            calls.append((project, name, time.monotonic() - t0))
+
+    try:
+        for project, repo in board.projects().items():
+            root = repo / "scrum"
+            if auto_continue(root) is None or project not in busy:
+                continue
+            try:
+                if running(project, "run-all") and timed(project, "claimable", claimable, root):
+                    note_hold(root, "run_all_running")  # its children start through start_ready, not a new sweep
+                if not running(project, "run-all") and timed(project, "claimable", claimable, root):
+                    refused = timed(project, "machine_ok", board.machine_ok, root, claim=True)
+                    if refused and refused.startswith("free disk"):  # only this project's volume is full: try the next
+                        note_hold(root, held_gate(refused), refused)
+                        continue
+                    # no room on this machine, or work in flight first
+                    if refused or (fin := timed(project, "finish_first", board.finish_first, root)):
+                        note_hold(root, held_gate(refused or fin), refused or fin)
+                        SWEEP_HELD.add(project)
+                        return
+                    # job 1314: only heavy lines left: the shop takes them
+                    if timed(project, "heavy_cap_reason", board.heavy_cap_reason, root) and not any(
+                            not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i)
+                            for i in timed(project, "backlog_items", board.backlog_items, root)):
+                        note_hold(root, "heavy_cap")
+                        continue
+                    live = timed(project, "live_sessions", board.live_sessions)
+                    allow = timed(project, "pick_account", board.pick_account, time.time(), live)[1]
+                    if allow is not None and live >= allow:  # the 5h/7d budget is low; retry next tick
+                        note_hold(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance")
+                        SWEEP_HELD.add(project)
+                        return
+                    items = tuple(sorted(i["text"] for i in timed(project, "backlog_items", board.backlog_items, root)
+                                         if not i["done"] and not i["setup"] and not i["waits"]))
+                    if project in SWEEP_HELD and SWEEP_SEEN.get(project) == items:
+                        note_hold(root, "sweep_held")
+                        continue  # a gate held since the last sweep and it has nothing new to claim
+                    SWEEP_SEEN[project] = items
+                    SWEEP_HELD.discard(project)
+                    timed(project, "spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+    finally:
+        if calls and time.monotonic() - started > SLOW_STEP_S:
+            project, name, secs = max(calls, key=lambda c: c[2])
+            board.log_process("Watchdog", "slow step", step="auto_continue_tick", call=name, project=project,
+                              secs=round(secs))
 
 
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:

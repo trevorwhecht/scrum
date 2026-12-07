@@ -265,5 +265,63 @@ class PulseHoldsRaceTest(unittest.TestCase):
         self.assertEqual(set(s.PULSE_HOLDS[root]), {"before", "mid_gates"})
 
 
+class AutoContinueSlowCallTest(unittest.TestCase):
+    """Job 2118: when auto_continue_tick runs past SLOW_STEP_S it logs its slowest board call, with the project and
+    seconds, through board.log_process("Watchdog", "slow step", ...), so a digest names the cause. A fake monotonic
+    clock advances by each mocked call's cost."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.addCleanup(serve.SWEEP_HELD.discard, "app")
+        self.addCleanup(serve.SWEEP_SEEN.pop, "app", None)
+
+    def costs(self, secs, ret=None):
+        def call(*a, **kw):
+            self.now[0] += secs
+            return ret
+        return mock.Mock(side_effect=call)
+
+    def run_tick(self, machine_ok=None, spawn_secs=1.0, claim_secs=0.5):
+        patches = {
+            "projects": mock.patch.object(serve.board, "projects", return_value={"app": serve.Path("/tmp/scrum-2118-app")}),
+            "auto_continue": mock.patch.object(serve, "auto_continue", return_value=1),
+            "running": mock.patch.object(serve, "running", return_value=False),
+            "claimable": mock.patch.object(serve, "claimable", self.costs(claim_secs, True)),
+            "machine_ok": mock.patch.object(serve.board, "machine_ok", self.costs(0.2, machine_ok)),
+            "finish_first": mock.patch.object(serve.board, "finish_first", self.costs(0.1, None)),
+            "heavy_cap_reason": mock.patch.object(serve.board, "heavy_cap_reason", self.costs(0.3, None)),
+            "backlog_items": mock.patch.object(serve.board, "backlog_items", self.costs(0.4, [])),
+            "live_sessions": mock.patch.object(serve.board, "live_sessions", self.costs(0.6, 0)),
+            "pick_account": mock.patch.object(serve.board, "pick_account", self.costs(2.0, ("acct", None))),
+            "spawn": mock.patch.object(serve, "spawn", self.costs(spawn_secs, None)),
+            "note_hold": mock.patch.object(serve, "note_hold"),
+            "log": mock.patch.object(serve.board, "log_process"),
+            "clock": mock.patch.object(serve.time, "monotonic", side_effect=lambda: self.now[0]),
+        }
+        started = {k: p.start() for k, p in patches.items()}
+        self.addCleanup(mock.patch.stopall)
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            serve.auto_continue_tick.__wrapped__({"app": False})
+        return started
+
+    def test_slow_tick_logs_slowest_call(self):
+        m = self.run_tick(spawn_secs=40.0)
+        m["spawn"].assert_called_once()  # the start itself is unchanged
+        m["log"].assert_called_once_with("Watchdog", "slow step", step="auto_continue_tick", call="spawn",
+                                         project="app", secs=40)
+
+    def test_fast_tick_logs_nothing(self):
+        m = self.run_tick(spawn_secs=1.0)  # 0.5 + 0.2 + 0.1 + 0.3 + 0.4 + 0.6 + 2 + 1 = 5.1 s
+        m["spawn"].assert_called_once()
+        m["log"].assert_not_called()
+
+    def test_early_return_still_logs(self):
+        m = self.run_tick(machine_ok="cpu load 9.0", claim_secs=31.0)  # 31.2 s, then the gate return
+        m["spawn"].assert_not_called()
+        self.assertIn("app", serve.SWEEP_HELD)
+        m["log"].assert_called_once_with("Watchdog", "slow step", step="auto_continue_tick", call="claimable",
+                                         project="app", secs=31)
+
+
 if __name__ == "__main__":
     unittest.main()
