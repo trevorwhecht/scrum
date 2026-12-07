@@ -3963,12 +3963,15 @@ class ServeTest(unittest.TestCase):
             self.addCleanup(self.edit_job, job_id, stage="aborted", play_queued=None)  # the shared board: no later tick resumes it
             self.edit_job(job_id, stage="needs-human", reason="stalled in build: no live session. Fix: click Resume.")
         self.edit_job(queued, play_queued="2026-10-26T10:00:00+00:00")
+        cpu_busy = "waiting: CPU busy 95% (> 90%). Fix: click Resume once memory or disk frees up."
         # job 2093: pin the other machine readings, and let no tick another test left running start either job
         with self.calm_machine("95"), mock.patch.object(self.serve, "resume_job"), mock.patch.object(self.serve, "spawn"):
+            # wait for the exact readings, not just any refusal: a loaded run can show another one first
             jobs = self.wait_until(self.board_jobs, lambda js: queued in js and unqueued in js
-                                   and js[queued].get("resumeRefusal") and js[queued].get("activity"))
-        self.assertEqual(jobs[queued]["resumeRefusal"],
-                         "waiting: CPU busy 95% (> 90%). Fix: click Resume once memory or disk frees up.")
+                                   and js[queued].get("resumeRefusal") == cpu_busy
+                                   and (js[queued].get("activity") or {}).get("text") == "queued, starts next"
+                                   and (js[unqueued].get("activity") or {}).get("text") == "waiting on you")
+        self.assertEqual(jobs[queued]["resumeRefusal"], cpu_busy)
         self.assertEqual(jobs[queued]["activity"]["text"], "queued, starts next")
         self.assertIsNone(jobs[unqueued]["resumeRefusal"], "Trevor's click skips the CPU check")
         self.assertEqual(jobs[unqueued]["activity"]["text"], "waiting on you")
