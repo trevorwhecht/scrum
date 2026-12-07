@@ -12263,7 +12263,10 @@ class LilguyTestsTest(unittest.TestCase):
              "tests/test_a.py": "import store\n", "tests/test_b.py": "reads dashboard.html\n",
              "tests/test_dashboard_parses.py": "parses\n", "tests/test_none.py": "nothing\n",
              "src/store.test.ts": "store.py\n", "tests/helpers.py": "store.py\n",
-             "tests/test_hop.py": "from test_b import X\n", "tests/test_far.py": "from test_hop import X\n"}
+             "tests/test_hop.py": "from test_b import X\n", "tests/test_far.py": "from test_hop import X\n",
+             "web/Acct.tsx": "x\n", "web/Acct.print.test.tsx": "import A from './Acct'\n",
+             "web/Other.test.tsx": "import A from './AcctX'\n", "web/lib/index.ts": "x\n",
+             "web/lib.test.ts": "import l from './lib'\n"}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -12302,6 +12305,14 @@ class LilguyTestsTest(unittest.TestCase):
     def test_lists_every_test_file_naming_a_changed_file_colocated_ones_included(self):
         self.commit("app/store.py")
         self.assertEqual(self.listed(), "src/store.test.ts\ntests/helpers.py\n")
+
+    def test_extensionless_import_of_a_changed_ts_file_lists_the_test(self):
+        self.commit("web/Acct.tsx")
+        self.assertEqual(self.listed(), "web/Acct.print.test.tsx\n")
+
+    def test_extensionless_import_of_a_changed_index_file_uses_its_folder_name(self):
+        self.commit("web/lib/index.ts")
+        self.assertEqual(self.listed(), "web/lib.test.ts\n")
 
     def test_dashboard_change_always_adds_the_parse_test(self):
         self.commit("app/dashboard.html")
