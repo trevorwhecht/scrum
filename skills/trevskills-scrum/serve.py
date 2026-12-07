@@ -6659,8 +6659,8 @@ def api_merge_tick(project, root):
     leaves a ready API job waiting. At most once per job: `apiMergeTried` is stamped under the board lock (re-checked
     there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor.
     Job 2139: a cloudSpec job is held, unstamped, while board.late_clash (re-read under the lock) names a job started
-    after its claim that overlaps its returned spec, or its spec.md is not home yet; an overlap notes its
-    `overlap:<holder>:<file>` queue gate, and a later tick starts it once the holder is done, aborted or waiting."""
+    after its claim that overlaps its returned spec, or its spec.md is not home yet; the hold notes its queue gate
+    (`overlap:<holder>:<file>`, or `spec_not_home`), and a later tick starts it once the holder is done, aborted or waiting."""
     root = Path(root)
     try:
         jobs = board.read_board(root)["jobs"]
@@ -6683,8 +6683,7 @@ def api_merge_tick(project, root):
             if not clash:
                 live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         if clash:
-            if gate := getattr(clash, "gate", None):
-                board.note_queue_gate(root, job["id"], gate, clash)
+            board.note_queue_gate(root, job["id"], getattr(clash, "gate", None) or "spec_not_home", clash)
             continue
         try:
             board.spawn(root, job["id"], "approve", model="sonnet")

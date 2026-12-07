@@ -22256,11 +22256,13 @@ class ApiMergeTickTest(unittest.TestCase):
         jobs = [{"id": "007-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12, "cloudSpec": True},
                 {"id": "009-y", "stage": "build"}]
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        (self.root / "jobs" / "007-x").mkdir(parents=True)  # the job folder (feature.md) is here; spec.md is not
         spawn = self.tick()  # spec.md not home yet
         spawn.assert_not_called()
         self.assertFalse(self.stamped())
+        self.assertIn("spec_not_home", (self.root / "jobs" / "007-x" / "queue-gates.txt").read_text().split())
         for job_id in ("007-x", "009-y"):
-            (self.root / "jobs" / job_id).mkdir(parents=True)
+            (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
             (self.root / "jobs" / job_id / "spec.md").write_text("# s\n\n## Likely files\n- `src/a.py`\n")
         spawn = self.tick()
         spawn.assert_not_called()
