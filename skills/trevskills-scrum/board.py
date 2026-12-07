@@ -1120,6 +1120,37 @@ def held_clash(root, job_id) -> str | None:
     return f"requeue: depends on jobs {holders}: Likely files overlap {', '.join(sorted({p for p, _ in clash}))}"
 
 
+def late_clash(root, job_id) -> str | None:
+    """For a cloudSpec job home with its spec (job 2139): held_clash checked only the jobs held at the claim, so this
+    names the jobs started after it (a higher id number) that are not done, aborted or waiting, are in stage build or
+    cloud or have a worktree, and whose child_files share a non-test path with spec.md's files (read as held_clash
+    does). Returns the `overlap: jobs <ids> started after the claim: Likely files overlap <paths>` reason as a Blocker
+    (.ids the holders, .gate the `overlap:<holder>:<file>` queue gate), `spec.md not home yet` while spec.md is
+    missing, and None for a clear spec or a job without cloudSpec."""
+    jobs = read_board(root).get("jobs") or []
+    if not any(j.get("id") == job_id and j.get("cloudSpec") for j in jobs):
+        return None
+    jobs_dir = Path(root) / "jobs"
+    try:
+        spec = drop_held((jobs_dir / check_id(job_id) / "spec.md").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return "spec.md not home yet"
+    num = lambda i: int(i.split("-", 1)[0]) if i.split("-", 1)[0].isdigit() else -1
+    files = {p for p in text_files(Path(root).parent, spec, spec=True) if not is_test_path(p)}
+    clash = {(path, j["id"]) for j in jobs
+             if num(j.get("id", "")) > num(job_id) and j.get("stage") not in ("done", "aborted", "waiting")
+             and (j.get("stage") in ("build", "cloud") or j.get("worktree"))
+             for path in shared_files(files, child_files(jobs_dir, j["id"])) if not is_test_path(path)}
+    if not clash:
+        return None
+    holders = sorted({h for _, h in clash})
+    paths = sorted({p for p, _ in clash})
+    found = Blocker(f"overlap: jobs {', '.join(holders)} started after the claim: Likely files overlap {', '.join(paths)}",
+                    holders)
+    found.gate = f"overlap:{holders[0]}:{min(p for p, h in clash if h == holders[0])}"
+    return found
+
+
 def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
     """Mark a job aborted (terminal). Optionally put its full feature text back on the backlog as an open item.
     With cascade, also abort every waiting, needs-human, paused or play-queued job that depends_on an aborted one,
@@ -11508,6 +11539,7 @@ def main(argv=None):
     sub.add_parser("next").add_argument("--index", type=int)
     sub.add_parser("cloud-claim").add_argument("n", type=int)
     sub.add_parser("held-clash").add_argument("id")
+    sub.add_parser("late-clash").add_argument("id")
     ba = sub.add_parser("backlog-add")
     ba.add_argument("--setup", metavar="TEXT", help='Human setup checklist "step; step"')
     ba.add_argument("--priority", type=int, metavar="N", help="importance 1-5, highest claimed first")
@@ -11688,8 +11720,8 @@ def main(argv=None):
         print(json.dumps(cmd_next(a.dir, a.index)))
     elif a.cmd == "cloud-claim":
         print(json.dumps(cmd_cloud_claim(a.dir, a.n)))
-    elif a.cmd == "held-clash":
-        reason = held_clash(a.dir, a.id)
+    elif a.cmd in ("held-clash", "late-clash"):
+        reason = (held_clash if a.cmd == "held-clash" else late_clash)(a.dir, a.id)
         print(reason or "clear")
         if reason:
             raise SystemExit(1)

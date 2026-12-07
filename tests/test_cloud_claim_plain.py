@@ -159,5 +159,48 @@ class CloudClaimPlainTest(unittest.TestCase):
         self.assertEqual(board.cmd_cloud_claim(self.root, 1, plain=True), {"claimed": []})  # waits on 010-build
 
 
+    # --- late clash (job 2139) ---
+    def test_late_clash_names_a_job_started_after_the_claim(self):
+        self.job("020-plain", "needs-human", ["src/x.py", "src/z.py", "tests/test_x.py"], cloudSpec=True)
+        self.job("030-build", "build", ["src/x.py", "tests/test_x.py"])
+        self.job("031-wt", "review", ["src/z.py"], worktree="/tmp/wt-031")
+        self.job("025-cloud", "cloud", ["src/x.py"])
+        self.assertEqual(board.late_clash(self.root, "020-plain"),
+                         "overlap: jobs 025-cloud, 030-build, 031-wt started after the claim: "
+                         "Likely files overlap src/x.py, src/z.py")
+
+    def test_late_clash_skips_earlier_finished_unbuilt_and_test_only_holders(self):
+        self.job("010-build", "build", ["src/x.py"])
+        self.job("020-plain", "needs-human", ["src/x.py", "tests/test_x.py"], cloudSpec=True)
+        self.job("030-done", "done", ["src/x.py"])
+        self.job("031-aborted", "aborted", ["src/x.py"], worktree="/tmp/wt-031")
+        self.job("032-waiting", "waiting", ["src/x.py"], worktree="/tmp/wt-032")
+        self.job("033-spec", "spec", ["src/x.py"])
+        self.job("034-test", "build", ["tests/test_x.py"])
+        self.assertIsNone(board.late_clash(self.root, "020-plain"))
+        self.job("040-local", "needs-human", ["src/q.py"])
+        self.job("050-build", "build", ["src/q.py"])
+        self.assertIsNone(board.late_clash(self.root, "040-local"))
+
+    def test_late_clash_waits_for_the_spec_to_come_home(self):
+        self.job("020-plain", "needs-human", None, cloudSpec=True)
+        self.assertEqual(board.late_clash(self.root, "020-plain"), "spec.md not home yet")
+        self.job("021-local", "needs-human", None)
+        self.assertIsNone(board.late_clash(self.root, "021-local"))
+        self.job("022-local", "needs-human", ["src/x.py"])
+        self.assertIsNone(board.late_clash(self.root, "022-local"))
+
+    def test_late_clash_cli_exit_codes(self):
+        self.job("020-plain", "needs-human", ["src/x.py"], cloudSpec=True)
+        cli = lambda: subprocess.run([sys.executable, str(BOARD_PY), "--dir", str(self.root), "late-clash", "020-plain"],
+                                     capture_output=True, text=True, timeout=60)
+        r = cli()
+        self.assertEqual((r.returncode, r.stdout), (0, "clear\n"))
+        self.job("030-build", "build", ["src/x.py"])
+        r = cli()
+        self.assertEqual((r.returncode, r.stdout),
+                         (1, "overlap: jobs 030-build started after the claim: Likely files overlap src/x.py\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
