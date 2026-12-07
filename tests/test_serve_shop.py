@@ -1795,6 +1795,77 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((kid["stage"], kid["reason"]), ("aborted", "requeue: shop session ended without a PR"))
         self.assertIn("Fix the widget", (root / "backlog.md").read_text(), "the second limit end requeues it")
 
+    def test_billing_refusal_retried_once(self):
+        """Job 2144: a shop session that ended on Claude Code's subscription refusal (at a line start) is retried on this
+        Mac once, like a usage limit; a second refusal, a BigBoy child, a prose quote or an on-purpose close aborts."""
+        refusal = "Working\nClaude Code can't use your Claude subscription, usually because a payment is past due\n"
+
+        def fresh(jobs, tail):
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            for d in (self.main, self.owa):
+                (d / "limit_until").unlink(missing_ok=True)
+            self.sh.ended.side_effect = lambda *a, **kw: tail
+            return self.project("mm", jobs)
+
+        with mock.patch.object(self.board, "gh_api", return_value=[]):
+            root = fresh([{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac"}],
+                         refusal)
+            self.assertEqual(self.cloud(), "")
+            got = self.job(root, "050-x")
+            self.assertEqual((got["stage"], got["reason"], got.get("runs_on"), got["queued_launch"]),
+                             ("spec", None, "main", {"action": "start", "prompt": "/trevskills-scrum start 050-x",
+                                                     "stage": "spec"}))
+            self.assertTrue(got.get("play_queued") and got.get("shopRetry"))
+            self.assertFalse({"shop", "account", "worker"} & set(got), "no shop pid, account or worker left")
+            self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+            for d in (self.main, self.owa):
+                self.assertFalse((d / "limit_until").exists(), "a refusal marks no account limited")
+
+            with self.subTest("second refusal aborts"):
+                root = fresh(self.runall({"id": "043-a"})[:1] + [
+                    {"id": "043-a", "stage": "cloud", "parent": PAR, "shop": "4242", "account": "owa"}], refusal)
+                self.assertEqual(self.cloud(), "")
+                kid = self.job(root, "043-a")
+                self.assertEqual((kid["stage"], kid.get("runs_on")), ("waiting", "main"))
+                self.assertTrue(kid.get("shopRetry"))
+                with self.board.locked_board(root) as b:  # sent to the shop again
+                    self.board.find(b, "043-a").update(stage="cloud", shop="4545", account="owa", worker="shopmac")
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                self.assertEqual(self.cloud(), "")
+                kid = self.job(root, "043-a")
+                self.assertEqual((kid["stage"], kid["reason"]), ("aborted", "requeue: shop session ended without a PR"))
+                self.assertIn("Fix the widget", (root / "backlog.md").read_text(), "the second refusal requeues it")
+
+            with self.subTest("bigboy child"):
+                root = fresh([{"id": "060-b", "stage": "running", "lane": "bigboy", "children": ["061-k"]},
+                              {"id": "061-k", "stage": "cloud", "parent": "060-b", "shop": "4343", "account": "main",
+                               "feature": "Kid work\n"}], refusal)
+                self.assertEqual(self.cloud(), "")
+                big = self.job(root, "061-k")
+                self.assertEqual((big["stage"], big["reason"], big.get("shopRetry")),
+                                 ("aborted", "requeue: shop session ended without a PR", None))
+                self.assertNotIn("Kid work", (root / "backlog.md").read_text(), "a BigBoy child is never requeued")
+
+            with self.subTest("prose quote"):
+                root = fresh([{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}],
+                             "## Summary\nIt stopped because Claude Code can't use your Claude subscription.\n")
+                self.assertEqual(self.cloud(), "")
+                got = self.job(root, "050-x")
+                self.assertEqual((got["stage"], got["reason"], got.get("shopRetry")),
+                                 ("aborted", "requeue: shop session ended without a PR", None))
+                self.assertIn("Fix the widget", (root / "backlog.md").read_text())
+
+            with self.subTest("closed wins"):
+                root = fresh([{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}],
+                             refusal + "obsolete: the widget was removed\n")
+                self.assertEqual(self.cloud(), "")
+                got = self.job(root, "050-x")
+                self.assertEqual((got["stage"], got["reason"], got.get("shopRetry")),
+                                 ("aborted", "obsolete: the widget was removed", None))
+                self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "an on-purpose close is no requeue")
+
     def test_usage_limit_skips_job_gone_after_sync(self):
         # job 1414 moved note_limit before the stage check; a job no longer on the board still names no account
         root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
