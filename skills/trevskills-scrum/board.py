@@ -653,7 +653,9 @@ def backlog_items(root):
         board = read_board(root)
     except SystemExit:  # a broken board.json must not break the backlog list; waits then only counts open lines
         board = {"jobs": []}
-    return [{k: v for k, v in item.items() if k != "line"} | {"waits": waiting_on(item, items, board)} for item in items]
+    # a done line waits on nothing: skip its needs and {after} refs, which would read other boards
+    return [{k: v for k, v in item.items() if k != "line"} | {"waits": [] if item["done"] else waiting_on(item, items, board)}
+            for item in items]
 
 
 def pick(items, index):

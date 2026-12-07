@@ -546,6 +546,14 @@ class BacklogTest(unittest.TestCase):
         (Path(self.tmp.name) / "otherrepo" / "scrum" / "board.json").write_text("{not json")
         self.assertEqual(board.backlog_items(self.root)[2]["waits"], ["otherrepo:1600"])
 
+    def test_done_item_with_after_marker_waits_on_nothing_even_with_board_unreadable(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [x] Done one {after otherrepo:1600} → 001-done\n- [ ] Open one {after otherrepo:1600}\n")
+        self._registry([{"id": "1600-thing", "stage": "done"}])
+        (Path(self.tmp.name) / "otherrepo" / "scrum" / "board.json").write_text("{not json")
+        items = board.backlog_items(self.root)
+        self.assertEqual([(i["done"], i["waits"]) for i in items], [(True, []), (False, ["otherrepo:1600"])])
+
     def test_after_marker_matches_job_number_full_id_and_name_case(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] A {after otherrepo:42}\n- [ ] B {after OtherRepo:1600-thing}\n"
                                               "- [ ] C {after otherrepo:1600-other}\n")
