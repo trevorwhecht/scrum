@@ -10867,6 +10867,9 @@ def _is_claude(command):
                                   or "claude-code" in re.sub(r"/\.claude/worktrees/[^/\s]+", "", command))
 
 
+ESTIMATE_TOOLS = "--tools Read,Grep,Glob"  # serve.py estimate(): only a backlog estimate session runs with exactly these tools
+
+
 def session_alive_fn(skip: int | set | None = None):
     """One `ps` scan; a job is alive when a claude process line has its id, or when its recorded claude pid is live
     (a job with no pid: when a claude process runs on its recorded tty). When ps can't be read, every job counts as
@@ -10880,7 +10883,8 @@ def session_alive_fn(skip: int | set | None = None):
     if r.returncode != 0 or not out.strip():  # denied (a sandboxed call) or empty: unknown, never "all dead"
         return lambda job: True
     skipped = {str(p) for p in ({skip} if isinstance(skip, int) else skip or ())}
-    lines = [l.strip() for l in out.splitlines() if _is_claude((l.split(None, 2) + ["", ""])[2]) and l.split()[0] not in skipped]
+    lines = [l.strip() for l in out.splitlines() if _is_claude((l.split(None, 2) + ["", ""])[2]) and l.split()[0] not in skipped
+             and ESTIMATE_TOOLS not in l]  # job 2153: an estimate session's prompt can hold a job id (a "(from <id>)" item)
     pids = {int(l.split()[0]) for l in lines if l.split()[0].isdigit()}
     ttys = {l.split()[1] for l in lines if len(l.split()) > 1}
     # ponytail: a reused tty (pid-less jobs only), a recycled claude pid, or an id inside another command reads as
