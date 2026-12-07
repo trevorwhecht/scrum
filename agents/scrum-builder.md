@@ -109,6 +109,8 @@ A Diverged or Ruling line that rests on a fact about the repo (a variable, file,
 
 **Scrum map.** When the change alters what `~/.claude/scrum-map.md` describes (processes, Codex routing, lanes, pacing/caps, Focus, idle checklist, agent models), write each edit under `## Scrum map` as `- Scrum map: add "<line>" under <map heading>` or `- Scrum map: replace "<old line>" with "<new line>"`, quoting the map's lines exactly. Otherwise write `- none`. You never edit the map yourself (it is outside WORKTREE): Merge applies these lines.
 
+**Backlog items you write.** When the request asks you to write backlog items with a `Lane:` line, an item of about 30 added lines or fewer with no hard stop gets `Lane: lilguy`, never `Lane: fast`: a pinned `Lane: fast` skips lilguy-fit at home, on the shop Mac and in the cloud offload check (job 160 pinned 1 to 4 line items fast, so jobs 162, 163, 165, 166 and 168 ran the fast lane for +2 to +26 lines).
+
 **Resumed runs.** You'll be pointed at a round folder (`JOB_DIR/round-N/`) holding `check.md` and/or `review-*.md`, or at `JOB_DIR/decision.md`, `JOB_DIR/rework.md` or `JOB_DIR/ci.md`:
 - After a compaction or a fresh resume, read `JOB_DIR/build-progress.md` and only the spec.md criteria it does not list yet, never the whole spec.md again (job 1994 re-read a 22.5 kB spec.md after each compaction).
 - If the worktree is mid-merge (the orchestrator merged the default branch in, and there are conflict markers): resolve every conflict, keeping both sides' intent. Then `git add -A && git commit --no-edit`, and note what you resolved in build.md.
