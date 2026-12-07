@@ -22011,6 +22011,16 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertEqual(e.exception.code, 403)
         self.assertEqual(json.loads((self.dir / "cloud-credit.json").read_text())["usd"], 40, "the 403 wrote nothing")
 
+    def test_post_malformed_json_is_a_plain_400(self):
+        r = urllib.request.Request(self.base + "/api/credit", method="POST", data=b'{"kind": "api", "account": "main", "usd": 5',
+                                   headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(r, timeout=30)
+        body = json.loads(e.exception.read())
+        e.exception.close()
+        self.assertEqual((e.exception.code, body), (400, {"error": "body must be JSON"}))
+        self.assertFalse(self.dir.exists(), "the 400 wrote no credit file")
+
     def test_post_refuses_huge_int(self):
         for kind in ("cloud", "api"):
             code, out = self.call_json("POST", "/api/credit", {"kind": kind, "account": "main", "usd": 10**400})
