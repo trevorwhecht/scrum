@@ -46,7 +46,8 @@ Runs backlog jobs in Claude Code cloud sessions (claude.ai/code), paid by Trevor
      if cd "$F" && L=$(python3 "$HOME/.claude/skills/trevskills-scrum/board.py" --dir "$F" artifacts "$ID"); then
        printf '%s\n' "$L" | tr '\n' '\0' | GIT_INDEX_FILE="$I" xargs -0 git add -f --
        if [ -z "$(GIT_INDEX_FILE="$I" git ls-files)" ]; then S='nothing staged'; else
-         T=$(GIT_INDEX_FILE="$I" git write-tree) && C=$(git commit-tree "$T" -m "[scrum $ID] artifacts") &&
+         P=$(git ls-remote origin "$R" | cut -f1); [ -z "$P" ] || git fetch -q origin "$R"
+         T=$(GIT_INDEX_FILE="$I" git write-tree) && C=$(git commit-tree "$T" ${P:+-p} ${P:+"$P"} -m "[scrum $ID] artifacts") &&
            for N in 1 2 3; do
              git push origin "${C}:$R"
              [ "$(git ls-remote origin "$R" | cut -f1)" = "$C" ] && S=pushed && break
