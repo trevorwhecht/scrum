@@ -124,7 +124,7 @@ class HeaderErrors(unittest.TestCase):
         fn = fn[:fn.index("\n}\n") + 2]
         render = text[text.index("function renderAiUsage("):]
         render = render[:render.index("\n}\n") + 2]
-        got = node_run(STUBS + "let usage = {old: 1}, aiClaude, aiCredits, aiHtml;\nconst getJson = async () => null, usageRows = () => '';\n"
+        got = node_run(STUBS + "let usage = {old: 1}, aiClaude, aiCredits, aiHtml;\nconst getJson = async () => null, usageRows = () => '', fillFreeResets = () => {};\n"
                        "const aiUsageHtml = (c, s) => s === null ? 'codex error' : 'other';\n"
                        + render + fn + "\n(async () => { await loadRouting(); const r = $('aiUsage');\n"
                        "console.log(JSON.stringify([r.hidden, r.innerHTML, usage])); })();")
