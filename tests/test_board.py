@@ -10108,6 +10108,13 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual((self.get()["stage"], self.get()["lane"]), ("done", "fast"))
         self.assertEqual(self.calls, [(self.root.parent, self.PULLS)])  # the lane costs no extra gh call
 
+        for body in ("Summary\n\n- Scrum lane: fast\n", "Summary\n\n* Scrum lane: fast\n"):  # a bulleted lane line (job 180)
+            with self.subTest(body=body):
+                self.setUp()
+                with self.gh([self.merged(body)]):
+                    board.cmd_cloud_sync(self.root)
+                self.assertEqual((self.get()["stage"], self.get()["lane"]), ("done", "fast"))
+
     def test_cloud_sync_no_lane_line_leaves_lane_unset(self):
         for body in (None, "Summary only\nlane: fast\n"):
             with self.subTest(body=body):
