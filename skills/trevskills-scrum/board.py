@@ -2269,7 +2269,7 @@ PROCESSES = (
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
     ("Idle cleanup", ("idle_cleanup", "idle_cleanup_bg", "stop_dev_servers", "stop_orphans", "stop_headless_chrome",
-                      "docker_tick", "prune_worktrees"), ()),
+                      "docker_tick", "prune_worktrees", "prune_worktrees_bg"), ()),
     ("Leftover sessions", ("stop_leftovers", "stop_tree", "process_scan"), ()),
     ("Two sessions", ("stop_two_sessions",), ()),
     ("Same tests", ("stop_same_tests",), ()),
