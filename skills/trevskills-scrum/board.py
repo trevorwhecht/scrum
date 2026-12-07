@@ -228,7 +228,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, time
+import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -7082,11 +7082,85 @@ def limited_until(account, now):
     return at if at > now else None
 
 
+FREE_RESETS_LOCK = threading.Lock()  # free_reset_at's read-then-write of free-resets.json (serve.py set_free_reset shares it)
+FREE_RESET_DROP_PTS = 50  # a seven_day used % this far under the highest reading seen while the entry stood: Trevor clicked it
+
+
+def free_resets_path():
+    """free-resets.json beside api-credit.json in the registry folder (~/.claude/trevskills-scrum/); SCRUM_FREE_RESETS
+    moves it. Under unittest with SCRUM_FREE_RESETS unset: None (no test reads the real file)."""
+    env = os.environ.get("SCRUM_FREE_RESETS")
+    if env:
+        return Path(env)
+    if "unittest" in sys.modules:
+        return None
+    return Path.home() / ".claude" / "trevskills-scrum" / "free-resets.json"
+
+
+def free_reset_epoch(value):
+    """An entry's expires_at (ISO text, Z or an offset; a naive one is UTC) as epoch seconds, None when it does not parse."""
+    if not isinstance(value, str):
+        return None
+    try:
+        d = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def free_reset_at(account, now):
+    """Epoch seconds the account's free weekly reset expires at (free-resets.json {account: {"expires_at": ISO}}), None
+    with no entry, a malformed one or one already expired. Self-clearing under FREE_RESETS_LOCK: the entry is deleted
+    once expires_at has passed, or once the account's seven_day used % is FREE_RESET_DROP_PTS or more under the highest
+    reading seen while the entry stood (it keeps that reading as "high_pct", for the seven_day window "window_at":
+    a natural reset moves the window and starts the high over). Re-reads the file under the lock before every write."""
+    path = free_resets_path()
+    if path is None:
+        return None
+    with FREE_RESETS_LOCK:
+        data = _health_file(path, dict)
+        entry = data.get(account)
+        if not isinstance(entry, dict):
+            return None
+        end = free_reset_epoch(entry.get("expires_at"))
+        w = seven_day_window(account) or {}
+        used, win = w.get("used_percentage"), w.get("resets_at")
+        fresh = is_num(used) and is_num(win) and win > now
+        new = dict(entry)
+        if fresh:
+            if entry.get("window_at") != win:
+                new["window_at"], new["high_pct"] = win, used
+            elif not is_num(entry.get("high_pct")) or used > entry["high_pct"]:
+                new["high_pct"] = used
+        gone = end is None or end <= now or (fresh and entry.get("window_at") == win and is_num(entry.get("high_pct"))
+                                             and entry["high_pct"] - used >= FREE_RESET_DROP_PTS)
+        if gone:
+            data.pop(account, None)
+        elif new != entry:
+            data[account] = new
+        if (gone or new != entry) and path.parent.is_dir():
+            try:
+                _write_json(path, data, indent=None)
+            except OSError as e:
+                print(f"free_reset_at {account}: {e}", file=sys.stderr)
+        return None if gone else end
+
+
+def effective_reset(account, at, now):
+    """The seven_day resets_at `at` that orders and holds `account` now: min(at, free reset expiry) while the account has
+    an unexpired free-resets.json entry (free_reset_at), else `at`. `at` not a number stays as it is."""
+    if not is_num(at):
+        return at
+    end = free_reset_at(account, now)
+    return min(at, end) if end is not None else at
+
+
 def primary_account(now):
-    """Name of the account whose seven_day resets_at is the soonest one after `now` (ACCOUNTS order within ties and
+    """Name of the account whose seven_day resets_at (effective_reset: a free weekly reset's expiry counts when sooner) is
+    the soonest one after `now` (ACCOUNTS order within ties and
     when none has one): its unused quota is lost at reset, so only its PRIMARY_RESERVE holds it (account_reserve)."""
     def at(acc):
-        v = (seven_day_window(acc.name) or {}).get("resets_at")
+        v = effective_reset(acc.name, (seven_day_window(acc.name) or {}).get("resets_at"), now)
         return v if is_num(v) and v > now else float("inf")
     return min(accounts(), key=at).name  # min keeps the first of equal keys
 
@@ -7110,7 +7184,8 @@ def reserve_hit(acc, usage, now):
         w = limits.get(key)
         if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at")) and w["resets_at"] > now):
             continue
-        cap = 100 if cap is None or key == "seven_day" and w["resets_at"] - now <= FINAL_HOUR_SECS else cap
+        end = effective_reset(acc.name, w["resets_at"], now) if key == "seven_day" else w["resets_at"]  # a free reset's expiry ends the week early
+        cap = 100 if cap is None or key == "seven_day" and end - now <= FINAL_HOUR_SECS else cap
         if w["used_percentage"] >= cap:
             return f"reserve {label} {round(w['used_percentage'])}% used (keeps {cap}%)" if cap < 100 else f"{label} used up"
     return None
@@ -7118,13 +7193,13 @@ def reserve_hit(acc, usage, now):
 
 def hard_stop(account, now):
     """Why HARD_STOP_PCT stops every scrum session on the account now (its seven_day window at or above it, more than
-    FINAL_HOUR_SECS before resets_at), else None. Only as fresh as usage.json: the statusline of an interactive chat on
+    FINAL_HOUR_SECS before resets_at, or before a free weekly reset's expiry when that is sooner: effective_reset), else None. Only as fresh as usage.json: the statusline of an interactive chat on
     that account writes it, or refresh_usage; None when written_at is missing or older than USAGE_STALE_SECS."""
     at = (read_usage(account) or {}).get("written_at")
     if not is_num(at) or now - at > USAGE_STALE_SECS:
         return None
     w = seven_day_window(account) or {}
-    pct, at = w.get("used_percentage"), w.get("resets_at")
+    pct, at = w.get("used_percentage"), effective_reset(account, w.get("resets_at"), now)
     if is_num(pct) and is_num(at) and at - FINAL_HOUR_SECS > now and pct >= HARD_STOP_PCT:
         return f"hard stop: {account} {round(pct)}% weekly, back {datetime.fromtimestamp(at - FINAL_HOUR_SECS):%a %-I:%M %p}"
     return None
@@ -7145,7 +7220,7 @@ def pick_account(now, live=0, prefer=None):
     def order(acc):
         limits = (usages[acc.name] or {}).get("rate_limits")
         w = limits.get("seven_day") if isinstance(limits, dict) else None
-        at = w.get("resets_at") if isinstance(w, dict) else None
+        at = effective_reset(acc.name, w.get("resets_at") if isinstance(w, dict) else None, now)
         return acc.name != prefer, not (is_num(at) and at > now), at if is_num(at) and at > now else 0
 
     primary = min(accs, key=lambda a: order(a)[1:]).name if len(accs) > 1 else None  # primary_account, no re-read

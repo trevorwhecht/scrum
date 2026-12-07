@@ -2280,7 +2280,7 @@ def hard_stop_tick() -> list[str]:
     no board job (run-all, digest) is only stopped. Each processes.log stop line names its `job` (job 1561): the board
     job's id, else the tracked run's RUNS key. Returns the `<project>/<id>` names stopped."""
     now = time.time()
-    resets = {a.name: int(board.seven_day_window(a.name)["resets_at"]) - board.FINAL_HOUR_SECS for a in board.accounts()
+    resets = {a.name: int(board.effective_reset(a.name, board.seven_day_window(a.name)["resets_at"], now)) - board.FINAL_HOUR_SECS for a in board.accounts()
               if board.hard_stop(a.name, now)}  # held until the final hour, when the line lifts
     if not resets:
         return []
@@ -8585,6 +8585,41 @@ def set_credit(kind, usd):
     return 200, credit_status()
 
 
+def set_free_reset(account, expires_at):
+    """POST /api/free-reset {"account": name, "expires_at": ISO text | null}: Trevor's typed free weekly reset expiry
+    (claude.ai has no API for it), kept in board.free_resets_path() beside api-credit.json as {account: {"expires_at": ISO}}.
+    null or "" clears the account's entry. An account board.accounts() does not list, an unparseable expiry or one not
+    after now is a 400 that writes nothing. The read-then-write holds board.FREE_RESETS_LOCK and writes atomically;
+    the machine cache is cleared after it, and the reply is {"free_reset_at": {account: epoch | None}} for every account."""
+    names = [a.name for a in board.accounts()]
+    if account not in names:
+        return 400, {"error": "account must be one of " + ", ".join(names)}
+    if expires_at is not None and not isinstance(expires_at, str):
+        return 400, {"error": "Type the expiry as a date and time."}
+    end = None
+    if expires_at not in (None, ""):
+        end = board.free_reset_epoch(expires_at)
+        if end is None:
+            return 400, {"error": "Type the expiry as a date and time."}
+        if end <= time.time():
+            return 400, {"error": "That expiry has already passed."}
+    path = board.free_resets_path()
+    if path is None:
+        return 400, {"error": "free-resets.json has no folder here."}
+    with board.FREE_RESETS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = board._health_file(path, dict)
+        if end is None:
+            data.pop(account, None)
+        else:
+            data[account] = {"expires_at": datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        board._write_json(path, data, indent=None)
+    with MACHINE_LOCK:
+        MACHINE_CACHE.clear()
+    now = time.time()
+    return 200, {"free_reset_at": {n: board.free_reset_at(n, now) for n in names}}
+
+
 CLOSED_CHATS_LOCK = threading.Lock()
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -9073,7 +9108,7 @@ def machine_status():
 
 def machine_usage(now):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
-    "resets_at", "as_of", "stale", "max_pct"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
+    "resets_at", "as_of", "stale", "max_pct", "free_reset_at"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
     board.account_reserve, else board.USAGE_HOLD_PCT), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
@@ -9081,7 +9116,8 @@ def machine_usage(now):
     accounts = [{"name": a.name, "seven_day_pct": (u := claude_usage(now, a.name))["weekly"],
                  "resets_at": u["weekly_resets_at"], "as_of": u["as_of"],
                  "stale": board.is_num(u["as_of"]) and now - u["as_of"] > board.USAGE_STALE_SECS,
-                 "max_pct": dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT)}
+                 "max_pct": dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
+                 "free_reset_at": board.free_reset_at(a.name, now)}  # epoch of the unexpired free weekly reset, else None
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):
         return "unknown"
@@ -12659,6 +12695,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = set_restart_when_safe(body.get("on"), body.get("worker"))
             elif path == "/api/credit":
                 code, obj = set_credit(body.get("kind"), body.get("usd"))
+            elif path == "/api/free-reset":
+                code, obj = set_free_reset(body.get("account"), body.get("expires_at"))
             elif path == "/api/closed-chats":
                 code, obj = add_closed_chat(body)
             elif path == "/api/closed-chats/resume":
