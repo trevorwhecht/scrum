@@ -9886,8 +9886,8 @@ def _cloud_abort(root, job_id, url, requeue, reason, lane=None):
 
 
 def _cloud_retry(root, job_id) -> bool:
-    """Job 2135: put a stage-cloud shop job whose session ended on a usage limit (no PR, no branch) back in this Mac's
-    pool once, in one locked_board that re-reads it (not in stage cloud: SystemExit, left alone). It loses its shop,
+    """Job 2135: put a stage-cloud shop job whose session ended on a usage limit or a subscription refusal (no PR, no
+    branch) back in this Mac's pool once, in one locked_board that re-reads it (not in stage cloud: SystemExit, left alone). It loses its shop,
     worker and account, gets the internal shopRetry mark and runs_on main (never re-sent to the shop clone holding its
     scrum/<id>); a child goes to stage waiting (claimed-at.txt removed), a parentless job to stage spec as a queued
     `start` launch (as queue_start writes it). False, with nothing changed, when it already carries shopRetry or is a
