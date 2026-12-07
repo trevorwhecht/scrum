@@ -5207,7 +5207,10 @@ def lilguy_tests(wt, base: str) -> list:
     language, colocated ones included) that contains the basename of a file the diff base...HEAD changes (the step's
     `grep -l <basename>`, fixed string), each changed test file that still exists, and tests/test_dashboard_parses.py
     whenever the diff touches dashboard.html (job 2073: 3 of the 40 files naming it ran, and a page script syntax error
-    merged), then one hop more: each tracked .py test file that imports (`from <stem> import` or `import <stem>`) a
+    merged), each tracked test file that imports a changed .ts, .tsx, .js, .jsx or .mjs file without its extension
+    (its text holds `/<stem>` then a quote mark, the folder name for an index file; jobs 2788 and 2789: job 2785
+    changed Account-OrderDetails.tsx and left a test importing `./Account-OrderDetails` red on main), then one hop
+    more: each tracked .py test file that imports (`from <stem> import` or `import <stem>`) a
     test module already listed (job 2089 left test_dashboard_ai_dirty, which imports DASHBOARD from
     test_dashboard_ai_focus, red on main). [] for a diff of only .md files or one that can't be read."""
     if base.startswith("-"):
@@ -5224,11 +5227,14 @@ def lilguy_tests(wt, base: str) -> list:
         tracked = _git(wt, "-c", "core.quotePath=false", "ls-files", "--").decode().splitlines()
     except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError):
         tracked = []
+    js_stems = {Path(f).parent.name if Path(f).stem == "index" else Path(f).stem for f in names
+                if Path(f).suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs")} - {""}
+    js_pat = re.compile("/(?:%s)['\"`]" % "|".join(map(re.escape, sorted(js_stems)))) if js_stems else None
     for f in tracked:
         if f in out or not is_test_path(f) or not (wt / f).is_file():
             continue
         text = (wt / f).read_text(encoding="utf-8", errors="replace")
-        if any(n in text for n in needles):
+        if any(n in text for n in needles) or (js_pat and js_pat.search(text)):
             out.add(f)
     stems = {Path(f).stem for f in out if f.endswith(".py")}
     if stems:
