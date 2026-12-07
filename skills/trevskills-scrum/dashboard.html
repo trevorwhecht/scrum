@@ -1184,12 +1184,22 @@ function renderClaimHold(boards, names = []) {
   el.hidden = !recs.length;
 }
 
-// True while Trevor is mid-edit: a field has focus or holds typed text, or a dialog is open. Never reload then.
+// Each text field Trevor typed into -> its text after his last keystroke (job 2161). Only a trusted input event marks a
+// field, so a value the page sets itself (volume slider, colour picker, free reset and credit fields, AI settings text)
+// never does; sliders, pickers and boxes save as they change, so they are left out. Submitting or resetting the field's
+// form clears the mark, and so does the page replacing the typed text.
+const typedText = new WeakMap();
+document.addEventListener("input", e => {
+  if (e.isTrusted && e.target.matches?.("textarea,input:not([type=range],[type=color],[type=checkbox],[type=radio],[type=file])")) typedText.set(e.target, e.target.value);
+}, true);
+for (const type of ["submit", "reset"]) document.addEventListener(type, e => { for (const el of e.target.elements || []) typedText.delete(el); }, true);
+// True while Trevor is mid-edit: a field has focus or holds text he typed and has not saved or cleared, or a dialog is
+// open. Never reload then.
 function pageBusy() {
   const a = document.activeElement;
   if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return true;
   if (document.querySelector("dialog[open]")) return true;
-  return [...document.querySelectorAll("input,textarea")].some(e => e.value !== e.defaultValue);
+  return [...document.querySelectorAll("input,textarea")].some(e => e.value !== "" && typedText.get(e) === e.value);
 }
 
 // Reloads the tab when api/machine's dashboard_stamp (serve.py dashboard_stamp) differs from the first one this tab read,
