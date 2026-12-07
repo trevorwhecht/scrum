@@ -103,40 +103,51 @@ class Base(unittest.TestCase):
         return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
 
 
+def apis(owa=None, main=None):
+    """credit_status()'s per-account api shape (job 2132): owa's entry expires Dec 13, main's Dec 27."""
+    return {"owa": owa, "main": None if main is None else {**main, "expires_at": "2026-12-27T00:00:00Z"}}
+
+
 class PickRouteTest(unittest.TestCase):
     def test_api_first(self):
-        self.assertEqual(cloud_runner.pick_route({"api": api(150), "cloud": cloud(100)}, NOW, 0)[0], "api")
-        self.assertEqual(cloud_runner.pick_route({"api": api(150), "cloud": None}, NOW, 0)[0], "api")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(150)), "cloud": cloud(100)}, NOW, {}), ("api", "owa api credit $150.00 left, $0.00 held", "owa"))
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(150)), "cloud": None}, NOW, {})[0], "api")
 
     def test_api_floor_ten_dollars(self):
-        self.assertEqual(cloud_runner.pick_route({"api": api(10), "cloud": cloud(100)}, NOW, 0)[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": api(10.01), "cloud": cloud(100)}, NOW, 0)[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": api(13), "cloud": cloud(100)}, NOW, 0)[0], "api")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(10)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(10.01)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(13)), "cloud": cloud(100)}, NOW, {})[0], "api")
 
     def test_api_floor_counts_in_flight(self):
-        # the hold is dollars: each uncosted API job's apiCap
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 5)[0], "api")  # 20-5-10 = 5
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": cloud(100)}, NOW, 8)[0], "cloud")  # 2 < 3
-        self.assertEqual(cloud_runner.pick_route({"api": api(20), "cloud": None}, NOW, 8)[0], None)
+        # the hold is dollars: each uncosted API job's apiCap, per account
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": cloud(100)}, NOW, {"owa": 5})[0], "api")  # 20-5-10 = 5
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": cloud(100)}, NOW, {"owa": 8})[0], "cloud")  # 2 < 3
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": None}, NOW, {"owa": 8})[0], None)
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": None}, NOW, {"main": 8})[0], "api",
+                         "main's holds never count against owa")
 
     def test_api_needs_min_cap_after_holds(self):
-        pick = lambda left, held: cloud_runner.pick_route({"api": api(left), "cloud": None}, NOW, held)[0]
+        pick = lambda left, held: cloud_runner.pick_route({"api": apis(api(left)), "cloud": None}, NOW, {"owa": held})[0]
         self.assertEqual(pick(13, 0), "api")  # 13 - 0 - 10 = 3, the smallest cap a session gets
         self.assertEqual(pick(12.99, 0), None)
         self.assertEqual(pick(40, 27), "api")
         self.assertEqual(pick(40, 27.01), None)
-        route, why = cloud_runner.pick_route({"api": api(40), "cloud": None}, NOW, 28)
+        route, why, account = cloud_runner.pick_route({"api": apis(api(40)), "cloud": None}, NOW, {"owa": 28})
         self.assertIn("$28.00 held", why)
+        self.assertIsNone(account)
 
     def test_api_expired_falls_to_cloud(self):
-        self.assertEqual(cloud_runner.pick_route({"api": api(150, expired=True), "cloud": cloud(100)}, NOW, 0)[0],
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(150, expired=True)), "cloud": cloud(100)}, NOW, {})[0],
                          "cloud")
         for bad in (None, "x", {"left": "lots", "expired": False}, {"left": 150}):
             with self.subTest(api=bad):
-                self.assertEqual(cloud_runner.pick_route({"api": bad, "cloud": cloud(100)}, NOW, 0)[0], "cloud")
+                self.assertEqual(cloud_runner.pick_route({"api": apis(bad), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        for bad in (None, "x", [api(150)], api(150)):  # the whole api reading malformed, or the old flat shape
+            with self.subTest(all=bad):
+                self.assertEqual(cloud_runner.pick_route({"api": bad, "cloud": cloud(100)}, NOW, {})[0], "cloud")
 
     def test_cloud_check_floor_and_age(self):
-        pick = lambda c: cloud_runner.pick_route({"api": None, "cloud": c}, NOW, 0)[0]
+        pick = lambda c: cloud_runner.pick_route({"api": apis(), "cloud": c}, NOW, {})[0]
         self.assertEqual(pick(cloud(35, dispatched=2)), None)  # 35 is not above 25 + 10
         self.assertEqual(pick(cloud(35.5, dispatched=2)), "cloud")
         self.assertEqual(pick(cloud(100, age=timedelta(days=7))), None)  # 7 days old: not under 7 days
@@ -148,11 +159,80 @@ class PickRouteTest(unittest.TestCase):
                 self.assertEqual(pick(bad), None)
 
     def test_neither_waits(self):
-        route, why = cloud_runner.pick_route({"api": None, "cloud": None}, NOW, 0)
-        self.assertIsNone(route)
+        route, why, account = cloud_runner.pick_route({"api": apis(), "cloud": None}, NOW, {})
+        self.assertEqual((route, account), (None, None))
         self.assertIn("api credit", why)
         self.assertIn("cloud credit", why)
-        self.assertEqual(cloud_runner.pick_route({}, NOW, 0)[0], None)
+        self.assertEqual(cloud_runner.pick_route({}, NOW, {})[0], None)
+
+
+class AccountSwapTest(unittest.TestCase):
+    """Job 2132: main's Console API credit beside owa's, swapped as the plan accounts are: the credit that expires
+    first and still has balance goes first, with that account's key from cloud-runner.env."""
+
+    def test_soonest_expiry_with_balance_goes_first(self):
+        both = {"api": apis(api(150), api(200)), "cloud": None}
+        self.assertEqual(cloud_runner.pick_route(both, NOW, {})[::2], ("api", "owa"))
+        both["api"]["owa"]["expires_at"] = "2027-01-01T00:00:00Z"  # owa's now expires after main's Dec 27
+        self.assertEqual(cloud_runner.pick_route(both, NOW, {})[::2], ("api", "main"))
+
+    def test_then_the_other(self):
+        pick = lambda owa, held=None, ready=None: cloud_runner.pick_route(
+            {"api": apis(owa, api(200)), "cloud": cloud(100)}, NOW, held or {}, ready)
+        self.assertEqual(pick(api(12))[::2], ("api", "main"), "owa under its floor")
+        self.assertEqual(pick(api(150, expired=True))[::2], ("api", "main"), "owa expired")
+        self.assertEqual(pick(None)[::2], ("api", "main"), "owa unknown")
+        self.assertEqual(pick(api(150), {"owa": 140})[::2], ("api", "main"), "owa's credit held by its running jobs")
+        route, why, account = pick(api(150))
+        self.assertEqual((route, account), ("api", "owa"))
+        self.assertEqual(why, "owa api credit $150.00 left, $0.00 held")
+
+    def test_ready_account_wins_else_the_first_asks_for_setup(self):
+        both = {"api": apis(api(150), api(200)), "cloud": None}
+        self.assertEqual(cloud_runner.pick_route(both, NOW, {}, ready={"main"})[::2], ("api", "main"),
+                         "owa's keys incomplete: main's credit runs")
+        self.assertEqual(cloud_runner.pick_route(both, NOW, {}, ready=set())[::2], ("api", "owa"),
+                         "neither ready: the soonest credit, so the setup stop names its keys")
+        only_main = {"api": apis(None, api(200)), "cloud": None}
+        self.assertEqual(cloud_runner.pick_route(only_main, NOW, {}, ready={"owa"})[::2], ("api", "main"))
+
+    def test_held_usd_per_account(self):
+        boards = [[{"id": "a", "apiSession": "s1", "apiCap": 8}, {"id": "b", "apiSession": "s2", "apiAccount": "main", "apiCap": 6},
+                   {"id": "c", "apiSession": "s3", "apiAccount": "owa"}, {"id": "d", "apiSession": "s4", "apiAccount": "main",
+                                                                          "apiCap": 20, "apiCost": 1}]]
+        self.assertEqual(cloud_runner.held_usd(boards, "owa"), 8 + 5, "a job with no apiAccount is owa's (every job before 2132)")
+        self.assertEqual(cloud_runner.held_usd(boards, "main"), 6)
+        self.assertEqual(cloud_runner.held_usd(boards), 8 + 6 + 5)
+        self.assertEqual(cloud_runner.held_by_account(boards), {"owa": 13, "main": 6})
+
+    def test_account_env_maps_main_keys_and_never_lends_owa_ids(self):
+        env = {"ANTHROPIC_API_KEY": KEY, "ANTHROPIC_API_KEY_MAIN": "sk-ant-MAINKEY", "GH_TOKEN": GH,
+               "MANAGED_AGENT_ID": "agent_owa", "MANAGED_ENVIRONMENT_ID": "env_owa", "MANAGED_VAULT_ID": "vlt_owa",
+               "MANAGED_WORKER_AGENT_ID": "agent_w", "TYPESAFE_API_KEY": "ts", "PROVEN": "1"}
+        self.assertEqual(cloud_runner.account_env(env, "owa"), env)
+        self.assertEqual(cloud_runner.account_env(env, "main"),
+                         {"ANTHROPIC_API_KEY": "sk-ant-MAINKEY", "GH_TOKEN": GH, "TYPESAFE_API_KEY": "ts", "PROVEN": "1"})
+        self.assertEqual(cloud_runner.account_missing(env, "main"), ["MANAGED_AGENT_ID_MAIN", "MANAGED_ENVIRONMENT_ID_MAIN"])
+        self.assertEqual(cloud_runner.account_missing(env, "owa"), [])
+        main = {**env, "MANAGED_AGENT_ID_MAIN": "agent_m", "MANAGED_ENVIRONMENT_ID_MAIN": "env_m", "MANAGED_VAULT_ID_MAIN": "vlt_m"}
+        self.assertEqual(cloud_runner.account_missing(main, "main"), [])
+        self.assertEqual({k: v for k, v in cloud_runner.account_env(main, "main").items() if k.startswith("MANAGED")},
+                         {"MANAGED_AGENT_ID": "agent_m", "MANAGED_ENVIRONMENT_ID": "env_m", "MANAGED_VAULT_ID": "vlt_m"})
+        self.assertEqual(cloud_runner.account_missing({}, "main"), ["ANTHROPIC_API_KEY_MAIN", "GH_TOKEN", "MANAGED_AGENT_ID_MAIN",
+                                                                    "MANAGED_ENVIRONMENT_ID_MAIN", "PROVEN"])
+
+    def test_api_entries_reads_old_flat_file_as_owa(self):
+        flat = {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T23:59:59Z"}
+        self.assertEqual(cloud_runner.api_entries(flat),
+                         {"owa": {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"}},
+                         "the old guessed end of day reads as owa's Console expiry")
+        self.assertEqual(cloud_runner.api_entries({**flat, "expires_at": "2099-01-01T00:00:00Z"})["owa"]["expires_at"],
+                         "2099-01-01T00:00:00Z")
+        per = {"owa": {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"},
+               "main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z", "granted_at": "2026-11-24"}}
+        self.assertEqual(cloud_runner.api_entries(per), per)
+        for bad in (None, [], "x", 5):
+            self.assertIsNone(cloud_runner.api_entries(bad))
 
 
 class ApiRouteTest(Base):
@@ -391,11 +471,11 @@ class SpendTest(Base):
         cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
         done = {"ended": True, "model": "claude-opus-4-6", "runtime_s": 0, "usage": {"output_tokens": 100_000}}
         fake = FakeClient({"sesn_1": [{"ended": False}, done]})
-        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [])  # still running: nothing written
+        self.assertEqual(cloud_runner.settle(lambda a: fake, self.root, path, HeldLock()), [])  # still running: nothing written
         self.assertEqual(json.loads(path.read_text())["spent_usd"], 1.0)
-        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [(job_id, 2.5)])
-        self.assertEqual(cloud_runner.settle(fake, self.root, path, HeldLock()), [])
-        self.assertEqual(json.loads(path.read_text())["spent_usd"], 3.5)
+        self.assertEqual(cloud_runner.settle(lambda a: fake, self.root, path, HeldLock()), [(job_id, 2.5)])
+        self.assertEqual(cloud_runner.settle(lambda a: fake, self.root, path, HeldLock()), [])
+        self.assertEqual(json.loads(path.read_text())["owa"]["spent_usd"], 3.5, "the old flat file becomes owa's entry")
         self.assertEqual(fake.asked, ["sesn_1", "sesn_1"])  # the costed job is never asked again
         self.assertEqual(self.job(job_id)["apiCost"], 2.5)
         self.assertEqual([(l["result"], l["job"], l["credit"], l["cost"]) for l in self.log_lines()],
@@ -405,8 +485,9 @@ class SpendTest(Base):
         path = self.credit({"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 1.5, "note": "x"})
         self.assertTrue(cloud_runner.add_spend(path, 2.25, HeldLock()))
         self.assertEqual(json.loads(path.read_text()),
-                         {"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 3.75, "note": "x"})
-        for bad in ("{not json", json.dumps({"grant_usd": 200, "spent_usd": "x"}), json.dumps([1])):
+                         {"owa": {"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 3.75, "note": "x"}})
+        for bad in ("{not json", json.dumps({"grant_usd": 200, "spent_usd": "x"}), json.dumps([1]),
+                    json.dumps({"owa": {"grant_usd": 200, "spent_usd": "x"}})):
             with self.subTest(bad=bad):
                 path = self.credit(bad)
                 self.assertFalse(cloud_runner.add_spend(path, 2.25, HeldLock()))
@@ -440,10 +521,68 @@ class SpendTest(Base):
         fake = FakeClient({"sesn_1": [{"ended": True, "model": "opus", "usage": {}, "runtime_s": 3600}]})
         err, gone = io.StringIO(), self.base / "gone" / "api-credit.json"
         with contextlib.redirect_stderr(err):
-            self.assertEqual(cloud_runner.settle(fake, self.root, gone, HeldLock()), [])
-            cloud_runner.settle(fake, self.root, gone, HeldLock())
+            self.assertEqual(cloud_runner.settle(lambda a: fake, self.root, gone, HeldLock()), [])
+            cloud_runner.settle(lambda a: fake, self.root, gone, HeldLock())
         self.assertNotIn("apiCost", self.job(job_id))  # retried once the file is back, never lost
         self.assertEqual(err.getvalue().count("api-credit"), 1)
+
+
+class AccountSpendTest(Base):
+    """Job 2132: a session runs on one account's key, and its cost is booked to that account's entry."""
+
+    def test_start_api_records_the_account(self):
+        job_id = self.claimed()
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8,
+                               account="main")
+        self.assertEqual(self.job(job_id)["apiAccount"], "main")
+        other = self.base / "o"
+        self.root, keep = other / "scrum", self.root
+        job_id = self.claimed("008-other")
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertEqual(self.job(job_id)["apiAccount"], "owa", "owa is the default, as before job 2132")
+        self.root = keep
+
+    def test_add_spend_books_to_one_account(self):
+        path = self.base / "api-credit.json"
+        both = {"owa": {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"},
+                "main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z", "granted_at": "2026-11-24"}}
+        path.write_text(json.dumps(both))
+        self.assertTrue(cloud_runner.add_spend(path, 2.5, HeldLock(), "main"))
+        self.assertEqual(json.loads(path.read_text()), {**both, "main": {**both["main"], "spent_usd": 2.5}})
+        self.assertTrue(cloud_runner.add_spend(path, 0.2, HeldLock()))
+        self.assertEqual(json.loads(path.read_text())["owa"]["spent_usd"], 65)
+        path.write_text(json.dumps({"owa": both["owa"]}))
+        self.assertFalse(cloud_runner.add_spend(path, 2.5, HeldLock(), "main"), "no main entry: nothing booked")
+        self.assertEqual(json.loads(path.read_text()), {"owa": both["owa"]})
+
+    def test_settle_reads_each_session_with_its_accounts_client(self):
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"owa": {"grant_usd": 200, "spent_usd": 10, "expires_at": "2026-12-13T18:27:00Z"},
+                                    "main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1-o", "stage": "cloud", "apiSession": "sesn_o", "apiCap": 8},
+            {"id": "2-m", "stage": "cloud", "apiSession": "sesn_m", "apiCap": 8, "apiAccount": "main"},
+            {"id": "3-x", "stage": "cloud", "apiSession": "sesn_x", "apiCap": 8, "apiAccount": "main"}]}))
+        done = lambda usd: [{"ended": True, "cost_usd": usd}]
+        owa, main = FakeClient({"sesn_o": done(1.5)}), FakeClient({"sesn_m": done(4.0), "sesn_x": done(0.5)})
+        clients = {"owa": owa, "main": main}
+        self.assertEqual(cloud_runner.settle(clients.get, self.root, path, HeldLock()),
+                         [("1-o", 1.5), ("2-m", 4.0), ("3-x", 0.5)])
+        self.assertEqual((owa.asked, main.asked), (["sesn_o"], ["sesn_m", "sesn_x"]))
+        saved = json.loads(path.read_text())
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (11.5, 4.5))
+        self.assertEqual([(l["job"], l.get("account")) for l in self.log_lines()],
+                         [("1-o", "owa"), ("2-m", "main"), ("3-x", "main")])
+
+    def test_settle_skips_an_account_with_no_client(self):
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "2-m", "stage": "cloud", "apiSession": "sesn_m", "apiCap": 8, "apiAccount": "main"}]}))
+        self.assertEqual(cloud_runner.settle(lambda a: None, self.root, path, HeldLock()), [])
+        self.assertNotIn("apiCost", self.job("2-m"))
 
 
 class SettledSessionTest(Base):
@@ -498,9 +637,9 @@ class SettledSessionTest(Base):
         class Client:
             def session(self, sid):
                 return cloud_runner.settled_session(read, lambda g: None)
-        self.assertEqual(cloud_runner.settle(Client(), self.root, path, HeldLock()), [(job_id, 0.06)])
+        self.assertEqual(cloud_runner.settle(lambda a: Client(), self.root, path, HeldLock()), [(job_id, 0.06)])
         self.assertEqual(self.job(job_id)["apiCost"], 0.06)
-        self.assertEqual(json.loads(path.read_text())["spent_usd"], 1.06)
+        self.assertEqual(json.loads(path.read_text())["owa"]["spent_usd"], 1.06)
 
 
 class CloudRouteTest(Base):
@@ -866,6 +1005,71 @@ class SetupTest(Base):
         code, _, _, path = self.setup_run(self.HEAD, fake)
         self.assertEqual(code, 1)
         self.assertEqual(path.read_text(), self.HEAD)
+
+
+class SetupMainTest(Base):
+    """Job 2132: `setup main` makes main's agents and environment with ANTHROPIC_API_KEY_MAIN and stores their ids
+    beside it with the _MAIN suffix; owa's ids never count as main's."""
+    HEAD = SetupTest.HEAD
+    OWA = "MANAGED_WORKER_AGENT_ID=agent_ow\nMANAGED_AGENT_ID=agent_oc\nMANAGED_ENVIRONMENT_ID=env_oe\n"
+    MAIN_KEY = "sk-ant-api03-MAINSECRETKEY"
+
+    def run_main(self, text, client):
+        path = self.base / "cloud-runner.env"
+        path.write_text(text)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cloud_runner.main(["setup", "main"], client=client)
+        return code, out.getvalue(), err.getvalue(), path
+
+    def test_setup_main_writes_suffixed_ids(self):
+        text = self.HEAD + self.OWA + f"ANTHROPIC_API_KEY_MAIN={self.MAIN_KEY}\n"
+        fake = SetupClient()
+        code, out, err, path = self.run_main(text, fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[0] for c in fake.calls], ["agent", "agent", "environment"])
+        self.assertEqual(fake.calls[1][1]["multiagent"]["subagents"]["predefined_agents"][0], "agent_worker1")
+        self.assertEqual(path.read_text(), text + "MANAGED_WORKER_AGENT_ID_MAIN=agent_worker1\n"
+                         "MANAGED_AGENT_ID_MAIN=agent_coord1\nMANAGED_ENVIRONMENT_ID_MAIN=env_new1\n")
+        for name in ("MANAGED_WORKER_AGENT_ID_MAIN", "MANAGED_AGENT_ID_MAIN", "MANAGED_ENVIRONMENT_ID_MAIN"):
+            self.assertIn(name, out)
+        for value in (KEY, self.MAIN_KEY, GH, "agent_worker1", "agent_coord1", "env_new1"):
+            self.assertNotIn(value, out + err)
+
+    def test_setup_main_uses_mains_key(self):
+        seen = []
+        real = cloud_runner.HttpClient
+
+        class Spy:
+            def __init__(self, env):
+                seen.append(env.get("ANTHROPIC_API_KEY"))
+                raise RuntimeError("stop here")
+        with mock.patch.object(cloud_runner, "HttpClient", Spy):
+            code, _, err, _ = self.run_main(self.HEAD + f"ANTHROPIC_API_KEY_MAIN={self.MAIN_KEY}\n", None)
+        self.assertIs(real, cloud_runner.HttpClient)
+        self.assertEqual((code, seen), (1, [self.MAIN_KEY]))
+        self.assertNotIn(self.MAIN_KEY, err)
+
+    def test_setup_main_without_mains_key_names_it(self):
+        fake = SetupClient()
+        code, out, err, path = self.run_main(self.HEAD + self.OWA, fake)
+        self.assertEqual((code, fake.calls), (1, []))
+        self.assertIn("ANTHROPIC_API_KEY_MAIN", err)
+        self.assertEqual(path.read_text(), self.HEAD + self.OWA)
+
+    def test_setup_main_noop_when_its_ids_are_set(self):
+        text = (self.HEAD + f"ANTHROPIC_API_KEY_MAIN={self.MAIN_KEY}\nMANAGED_AGENT_ID_MAIN=agent_m\n"
+                "MANAGED_ENVIRONMENT_ID_MAIN=env_m\n")
+        fake = SetupClient()
+        code, out, _, path = self.run_main(text, fake)
+        self.assertEqual((code, fake.calls, path.read_text()), (0, [], text))
+        self.assertIn("MANAGED_AGENT_ID_MAIN and MANAGED_ENVIRONMENT_ID_MAIN are set", out)
+
+    def test_unknown_account_is_a_usage_error(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cloud_runner.main(["setup", "work"], client=SetupClient()), 2)
+        self.assertIn("usage", err.getvalue())
 
 
 class ProveTest(Base):
