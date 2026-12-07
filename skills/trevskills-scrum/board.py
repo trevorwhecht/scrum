@@ -10177,6 +10177,13 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                             print(f"cloud-sync: {job_id}: manual-add failed: {e}", file=sys.stderr)
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
+                lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
+                fit_file = Path(root) / "jobs" / job_id / "lilguy-fit.json"
+                if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
+                    verdict = _lilguy_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
+                    _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
+                    if verdict["fit"]:
+                        log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
                 worktree = cloud_worktree(repo, job_id, head) if wants_worktree else None
                 cmd_set(root, job_id, pairs + ([f"worktree={worktree}"] if worktree else []), expect="cloud",
                         internal=True)
