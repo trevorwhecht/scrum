@@ -9892,11 +9892,11 @@ def _cloud_retry(root, job_id) -> bool:
     scrum/<id>); a child goes to stage waiting (claimed-at.txt removed), a parentless job to stage spec as a queued
     `start` launch (as queue_start writes it). False, with nothing changed, when it already carries shopRetry or is a
     child of a parent that is not Run-all (a BigBoy child): serve.py cloud_tick then aborts it with SHOP_ENDED."""
-    with locked_board(root) as board:
-        job = live(board, check_id(job_id))
+    with locked_board(root) as b:
+        job = live(b, check_id(job_id))
         if job["stage"] != "cloud":
             raise SystemExit(f"job {job_id} is {job['stage']}, not cloud; left alone")
-        if job.get("shopRetry") or (job.get("parent") and not runall_child(board, job)):
+        if job.get("shopRetry") or (job.get("parent") and not runall_child(b, job)):
             return False
         for key in ("shop", "worker", "account"):
             job.pop(key, None)
