@@ -22244,3 +22244,28 @@ class ApiMergeTickTest(unittest.TestCase):
         self.assertEqual(refuse.call_count, 1)
         self.assertIn("4242", err.getvalue())
         self.assertTrue(self.stamped())
+
+    def test_holds_cloud_spec_job_until_late_holder_done(self):
+        """Job 2139: a cloudSpec job waits while a job started after its claim builds on its returned spec's files."""
+        jobs = [{"id": "007-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12, "cloudSpec": True},
+                {"id": "009-y", "stage": "build"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        spawn = self.tick()  # spec.md not home yet
+        spawn.assert_not_called()
+        self.assertFalse(self.stamped())
+        for job_id in ("007-x", "009-y"):
+            (self.root / "jobs" / job_id).mkdir(parents=True)
+            (self.root / "jobs" / job_id / "spec.md").write_text("# s\n\n## Likely files\n- `src/a.py`\n")
+        spawn = self.tick()
+        spawn.assert_not_called()
+        self.assertFalse(self.stamped())
+        self.assertIn("overlap:009-y:src/a.py", (self.root / "jobs" / "007-x" / "queue-gates.txt").read_text().split())
+        jobs[1]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("007-x", "approve"))
+        self.assertEqual(spawn.call_args.kwargs.get("model"), "sonnet")
+        self.assertTrue(self.stamped())
+        self.tick(spawn=spawn)
+        spawn.assert_called_once()

@@ -6657,7 +6657,10 @@ def api_merge_tick(project, root):
     """Job 1957: a needs-human job whose reason is exactly board.API_READY, with a `pr` and no live session
     (board.session_alive_fn), gets one `approve --model sonnet` through board.spawn, so Cloud-home's refused spawn never
     leaves a ready API job waiting. At most once per job: `apiMergeTried` is stamped under the board lock (re-checked
-    there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor."""
+    there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor.
+    Job 2139: a cloudSpec job is held, unstamped, while board.late_clash (re-read under the lock) names a job started
+    after its claim that overlaps its returned spec, or its spec.md is not home yet; an overlap notes its
+    `overlap:<holder>:<file>` queue gate, and a later tick starts it once the holder is done, aborted or waiting."""
     root = Path(root)
     try:
         jobs = board.read_board(root)["jobs"]
@@ -6676,7 +6679,13 @@ def api_merge_tick(project, root):
             if not live or live.get("stage") != "needs-human" or live.get("reason") != board.API_READY \
                     or not live.get("pr") or live.get("apiMergeTried") or live.get("paused"):
                 continue
-            live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            clash = board.late_clash(root, job["id"]) if live.get("cloudSpec") else None
+            if not clash:
+                live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if clash:
+            if gate := getattr(clash, "gate", None):
+                board.note_queue_gate(root, job["id"], gate, clash)
+            continue
         try:
             board.spawn(root, job["id"], "approve", model="sonnet")
         except (Exception, SystemExit) as e:
