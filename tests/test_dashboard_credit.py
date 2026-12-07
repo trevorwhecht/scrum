@@ -138,3 +138,47 @@ class CreditGroupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FreeResetLineTest(unittest.TestCase):
+    """Job 2130: the free weekly reset's line under an account's bar (freeResetLine), from account.free_reset_at."""
+
+    def lines_for(self, used, secs_left):
+        acct = {"name": "main", "seven_day_pct": used, "resets_at": None, "max_pct": 98, "free_reset_at": NOW + secs_left}
+        body = (f"console.log(JSON.stringify(usagePart({{accounts: [{json.dumps(acct)}], allowance: null}}, null)));")
+        text = DASHBOARD.read_text()
+        fns = "".join(fn_body(text, f) + "\n" for f in ("heldUntilText", "resetText", "usagePart", "freeResetDay", "freeResetLine"))
+        esc = text[text.index("const esc = "):text.index("\n", text.index("const esc = "))]
+        ago = text[text.index("const ago = "):text.index("\n};\n", text.index("const ago = ")) + 3]
+        script = f"Date.now = () => {NOW} * 1000;\n{esc}\n{ago}\n{fns}{body}"
+        out = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, check=True,
+                             env={**os.environ, "TZ": "UTC"}).stdout
+        return json.loads(out)
+
+    def test_plain_line_with_the_needed_rate(self):
+        # NOW is Fri Dec 4 2026 12:00 UTC; Dec 10 2:00 PM is 6 days 2 hours (6.0833 days) away; (98 - 6) / 6.0833 = 15.1
+        html = self.lines_for(6, 6 * 86400 + 2 * 3600)
+        self.assertIn('<span class="frl"><span class="rd">Free reset · click by Thu Dec 10 2:00 PM · 6% used · '
+                      'needs ~15%/day to reach 98%</span></span>', html)
+        self.assertNotIn("Click Reset", html)
+
+    def test_warning_line_at_95_percent_or_3_hours_left(self):
+        link = ('<span class="frl low"><a href="https://claude.ai/settings/usage" target="_blank" rel="noopener">'
+                'Click Reset for free now</a></span>')
+        self.assertIn(link, self.lines_for(95, 5 * 86400))
+        self.assertIn(link, self.lines_for(10, 3 * 3600))
+        self.assertNotIn("Click Reset", self.lines_for(94, 3 * 3600 + 60))
+        self.assertNotIn("frl", self.lines_for(50, -5), "an entry already past draws nothing")
+
+
+class FreeResetInputWidthTest(unittest.TestCase):
+    """Job 2130 round 1: the datetime-local field must not inherit the credit input's 12ch width, which clips the
+    time off "mm/dd/yyyy, hh:mm AM". Both rules have the same specificity, so the wider one has to come later."""
+
+    def test_freereset_width_rule_comes_after_the_credit_input_rule(self):
+        css = DASHBOARD.read_text()
+        credit = css.index("form.credit input{width:12ch")
+        wide = re.search(r"form\.freereset input\{width:(\d+)ch", css)
+        self.assertIsNotNone(wide)
+        self.assertGreater(wide.start(), credit)
+        self.assertGreaterEqual(int(wide.group(1)), 22)

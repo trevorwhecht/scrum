@@ -1,4 +1,5 @@
 import json, os, subprocess, sys, tempfile, time, unittest
+from datetime import datetime, timezone
 from unittest import mock
 from pathlib import Path
 
@@ -841,6 +842,127 @@ class ReserveHitStaleTest(AccountEnv):
         self.assertIn("reserve 7d 99%", board.reserve_hit(owa, fresh, NOW))
         self.assertIsNone(board.reserve_hit(owa, stale, NOW))
         self.assertIsNone(board.reserve_hit(owa, gone, NOW))
+
+
+class FreeResetTest(AccountEnv):
+    """Job 2130: free-resets.json {account: {"expires_at": ISO}} ends that account's week early for ordering and holds."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = Path(self.tmp.name) / "free-resets.json"
+        patch = mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(self.file))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def entry(self, account, secs, **extra):
+        """main's (or owa's) entry expiring `secs` after NOW, written as the ISO text a person types."""
+        data = json.loads(self.file.read_text()) if self.file.exists() else {}
+        data[account] = {"expires_at": datetime.fromtimestamp(NOW + secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **extra}
+        self.file.write_text(json.dumps(data))
+
+    def test_effective_reset_no_entry_later_and_earlier(self):
+        self.write(self.main, seven=(6, 500000))
+        self.assertEqual(board.effective_reset("main", NOW + 500000, NOW), NOW + 500000, "no entry")
+        self.entry("main", 900000)
+        self.assertEqual(board.effective_reset("main", NOW + 500000, NOW), NOW + 500000, "an entry later than resets_at")
+        self.entry("main", 200000)
+        self.assertEqual(board.effective_reset("main", NOW + 500000, NOW), NOW + 200000, "an entry earlier than resets_at")
+        self.assertEqual(board.effective_reset("owa", NOW + 500000, NOW), NOW + 500000, "owa has no entry")
+        self.assertIsNone(board.effective_reset("main", None, NOW), "no resets_at stays none")
+
+    def test_primary_flips_to_main_once_owa_resets(self):
+        self.write(self.main, seven=(6, 600000))
+        self.write(self.owa, seven=(98, 50000))  # owa resets first: primary
+        self.entry("main", 100000)
+        self.assertEqual(board.primary_account(NOW), "owa")
+        self.write(self.owa, seven=(1, 700000))  # owa's window rolled over: its next reset is after main's entry
+        self.assertEqual(board.primary_account(NOW), "main", "main's free reset expiry is the soonest end")
+        self.assertEqual(board.pick_account(NOW)[0], "main")
+        self.file.unlink()
+        self.assertEqual(board.primary_account(NOW), "main", "without the entry main still resets first here")
+        self.write(self.owa, seven=(1, 300000))
+        self.assertEqual(board.primary_account(NOW), "owa", "without the entry owa resets first")
+        self.entry("main", 100000)
+        self.assertEqual(board.primary_account(NOW), "main", "with it main is primary")
+        self.assertEqual(board.pick_account(NOW)[0], "main", "pick_account orders by the same effective reset")
+
+    def test_final_hour_runs_to_100_at_the_expiry(self):
+        self.write(self.main, seven=(99, 500000))
+        self.write(self.owa, seven=(1, 900000))
+        accs = board.accounts()
+        self.assertIn("hard stop: main 99% weekly", board.hard_stop("main", NOW))
+        self.entry("main", 7200)  # two hours to the expiry: still held
+        self.assertIn("hard stop: main 99% weekly", board.hard_stop("main", NOW))
+        self.entry("main", 1800)  # inside the last hour before the expiry
+        self.assertIsNone(board.hard_stop("main", NOW))
+        self.assertIsNone(board.reserve_hit(accs[0], board.read_usage("main"), NOW), "primary at 99% runs on")
+        self.write(self.main, seven=(100, 500000))
+        self.assertEqual(board.reserve_hit(accs[0], board.read_usage("main"), NOW), "7d used up")
+
+    def test_final_hour_lifts_the_backups_reserve(self):
+        self.write(self.main, seven=(10, 100000))  # main resets first: primary
+        self.write(self.owa, seven=(95, 500000))  # owa is the backup held at 90
+        owa = board.accounts()[1]
+        self.assertIn("reserve 7d 95%", board.reserve_hit(owa, board.read_usage("owa"), NOW))
+        self.entry("owa", 1800)
+        self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW), "the last hour before owa's free reset expires")
+
+    def test_entry_clears_on_expiry(self):
+        self.write(self.main, seven=(6, 500000))
+        self.entry("main", 100)
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 100)
+        self.assertEqual(board.free_reset_at("main", NOW + 100), None, "expires_at has passed")
+        self.assertEqual(json.loads(self.file.read_text()), {}, "the entry is deleted from the file")
+
+    def test_entry_clears_on_a_50_point_drop_not_a_smaller_one(self):
+        self.write(self.main, seven=(80, 500000))
+        self.entry("main", 200000)
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 200000)
+        self.assertEqual(json.loads(self.file.read_text())["main"]["high_pct"], 80)
+        self.write(self.main, seven=(31, 500000))  # 49 points down: still there
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 200000)
+        self.write(self.main, seven=(30, 500000))  # 50 points down: Trevor clicked it
+        self.assertIsNone(board.free_reset_at("main", NOW))
+        self.assertNotIn("main", json.loads(self.file.read_text()))
+        self.write(self.main, seven=(90, 500000))
+        self.assertEqual(board.effective_reset("main", NOW + 500000, NOW), NOW + 500000, "the order is back to the real reset")
+
+    def test_natural_reset_is_not_a_click(self):
+        """The weekly window rolling over after the old one passed drops the % too: the high starts over, the entry stays."""
+        self.write(self.main, seven=(80, 100000))
+        self.entry("main", 900000)
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 900000)
+        later = NOW + 100001  # the old window (NOW + 100000) has passed
+        self.write(self.main, seven=(2, 700000), written_at=later)
+        self.assertEqual(board.free_reset_at("main", later), NOW + 900000)
+        self.assertEqual(json.loads(self.file.read_text())["main"]["high_pct"], 2)
+        self.assertEqual(json.loads(self.file.read_text())["main"]["window_at"], later + 700000)
+
+    def test_click_that_moves_the_window_early_clears_the_entry(self):
+        """Clicking Reset for free moves resets_at while the old window is still ahead: the 80% high carries over."""
+        self.write(self.main, seven=(80, 300000))
+        self.entry("main", 200000)
+        self.assertEqual(board.free_reset_at("main", NOW), NOW + 200000)
+        self.write(self.main, seven=(1, 900000))
+        self.assertIsNone(board.free_reset_at("main", NOW + 10))
+        self.assertNotIn("main", json.loads(self.file.read_text()))
+
+    def test_early_window_move_with_a_small_drop_keeps_the_entry_and_high(self):
+        self.write(self.main, seven=(80, 300000))
+        self.entry("main", 200000)
+        board.free_reset_at("main", NOW)
+        self.write(self.main, seven=(40, 900000))  # 40 points down, old window still ahead
+        self.assertEqual(board.free_reset_at("main", NOW + 10), NOW + 200000)
+        self.assertEqual(json.loads(self.file.read_text())["main"], {
+            "expires_at": json.loads(self.file.read_text())["main"]["expires_at"], "high_pct": 80, "window_at": NOW + 900000})
+
+    def test_bad_entries_and_no_file_read_as_none(self):
+        for text in ("{not json", "[]", '{"main": 5}', '{"main": {"expires_at": "soon"}}', '{"main": {"expires_at": 7}}'):
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                self.assertIsNone(board.free_reset_at("main", NOW))
+        self.file.unlink()
+        self.assertIsNone(board.free_reset_at("main", NOW))
 
 
 class HardStopStaleTest(AccountEnv):

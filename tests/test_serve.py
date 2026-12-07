@@ -2906,14 +2906,14 @@ class ServeTest(unittest.TestCase):
             code, out = self.req("GET", "/api/machine")
             self.assertEqual(code, 200)
             self.assertEqual(out["usage"], {"accounts": [{"name": "main", "seven_day_pct": 40, "resets_at": now + 3 * 86400,
-                                                          "as_of": now, "stale": False, "max_pct": 98}],
+                                                          "as_of": now, "stale": False, "max_pct": 98, "free_reset_at": None}],
                                             "allowance": 0, "fable": "paused", "hold_until": now + 3600, "fable_account": "main"})  # 93 % 5h: held
             self.assertNotIn("five_hour_pct", json.dumps(out["usage"]), "the header has no 5h reading")
             self.assertEqual(out["verdict"], None, "the existing keys are unchanged")
             fresh["written_at"] = stale_at = time.time() - 301  # stale: the weekly reading stays, the allowance and holds go
             usage.write_text(json.dumps(fresh))
             self.assertEqual(self.req("GET", "/api/machine")[1]["usage"], {
-                "accounts": [{"name": "main", "seven_day_pct": 40, "resets_at": now + 3 * 86400, "as_of": stale_at, "stale": True, "max_pct": 98}],
+                "accounts": [{"name": "main", "seven_day_pct": 40, "resets_at": now + 3 * 86400, "as_of": stale_at, "stale": True, "max_pct": 98, "free_reset_at": None}],
                 "allowance": None, "fable": "unknown", "hold_until": None, "fable_account": "main"})
             fresh["rate_limits"]["seven_day"]["resets_at"] = now - 60  # a past reset reads null, as claude_usage
             usage.write_text(json.dumps(fresh))
@@ -2937,8 +2937,8 @@ class ServeTest(unittest.TestCase):
         accounts = json.dumps([["main", str(base / "main"), None], ["owa", str(base / "owa"), [80, 90]]])
         with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts, SCRUM_USAGE=str(base / "main" / "usage.json")):
             self.assertEqual(self.serve.machine_usage(now), {
-                "accounts": [{"name": "main", "seven_day_pct": 49, "resets_at": now + 86400, "as_of": now - 86400, "stale": True, "max_pct": 98},
-                             {"name": "owa", "seven_day_pct": 90, "resets_at": now + 2 * 86400, "as_of": now, "stale": False, "max_pct": 90}],
+                "accounts": [{"name": "main", "seven_day_pct": 49, "resets_at": now + 86400, "as_of": now - 86400, "stale": True, "max_pct": 98, "free_reset_at": None},
+                             {"name": "owa", "seven_day_pct": 90, "resets_at": now + 2 * 86400, "as_of": now, "stale": False, "max_pct": 90, "free_reset_at": None}],
                 "allowance": None, "fable": "unknown", "hold_until": None, "fable_account": "main"})
             (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now - 5 * 3600, "rate_limits": {
                 "seven_day": {"used_percentage": 4, "resets_at": now + 2 * 86400}}}))  # job 1589: a 5-hour-old reading
@@ -2954,7 +2954,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1]["max_pct"], 97)
             (base / "owa" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1],
-                             {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90})
+                             {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90, "free_reset_at": None})
             (base / "main" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now), "unknown")
 
@@ -21805,6 +21805,49 @@ class DataRunTest(unittest.TestCase):
         for out, rc in (("real\n", 0), ("handled\n", 1), ("whatever", 0)):
             with mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(returncode=rc, stdout=out)):
                 self.assertIs(self.serve.data_run_gate(self.job, hits, tail), False)
+
+
+class FreeResetServeTest(_OwnServer, unittest.TestCase):
+    """Job 2130: POST /api/free-reset writes free-resets.json; GET /api/machine's usage accounts carry free_reset_at."""
+
+    def setUp(self):
+        self.start_server()
+        self.file = Path(self.tmp.name) / "home" / "free-resets.json"  # its folder is not created: the POST makes it
+        patch = mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(self.file))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_set_and_clear(self):
+        end = datetime.now(timezone.utc) + timedelta(days=2)
+        iso = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        code, out = self.call_json("POST", "/api/free-reset", {"account": "main", "expires_at": iso})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(self.file.read_text()), {"main": {"expires_at": iso}})
+        self.assertEqual(out["free_reset_at"]["main"], int(end.timestamp()))
+        code, out = self.call_json("POST", "/api/free-reset", {"account": "main", "expires_at": None})
+        self.assertEqual((code, json.loads(self.file.read_text())), (200, {}))
+        self.assertIsNone(out["free_reset_at"]["main"])
+
+    def test_refusals_write_nothing(self):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for body in ({"account": "nobody", "expires_at": "2099-01-01T00:00:00Z"}, {"account": "main", "expires_at": "soon"},
+                     {"account": "main", "expires_at": 5}, {"account": "main", "expires_at": past}, {"expires_at": None}):
+            with self.subTest(body=body):
+                code, out = self.call_json("POST", "/api/free-reset", body)
+                self.assertEqual(code, 400, out)
+                self.assertFalse(self.file.exists())
+
+    def test_machine_usage_carries_the_entry(self):
+        home = Path(self.tmp.name) / "acct"
+        home.mkdir()
+        now = time.time()
+        (home / "usage.json").write_text(json.dumps({"written_at": now, "rate_limits": {
+            "seven_day": {"used_percentage": 6, "resets_at": now + 5 * 86400}}}))
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text(json.dumps({"main": {"expires_at": datetime.fromtimestamp(now + 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}}))
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", str(home), None]]), SCRUM_USAGE=str(home / "usage.json")):
+            got = self.serve.machine_usage(now)
+        self.assertEqual([a["free_reset_at"] for a in got["accounts"]], [int(now + 86400)])
 
 
 class CreditTest(_OwnServer, unittest.TestCase):

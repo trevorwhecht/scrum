@@ -32,13 +32,14 @@ h1{font-size:16px;margin:0}
 #meters .lbl{display:inline-grid;vertical-align:middle;margin:0 4px;line-height:14px}  /* a ring's label over its sparkline */
 #meters .bar{position:relative;display:inline-block;width:40px;height:6px;border-radius:3px;vertical-align:middle;background:linear-gradient(90deg,var(--ring) calc(var(--pct) * 1%),var(--pending) 0)}#meters .bar::after{content:"";position:absolute;top:-2px;bottom:-2px;left:calc(var(--cap) * 1%);width:1px;background:var(--ink)}  /* the tick: the account's reserve */
 #meters .crl{display:block;margin-top:2px}#meters .bar.nt::after{display:none}#meters .crl .bar{--ring:var(--pass)}#meters .crl .rd{color:var(--muted)}  /* a credit line under an account's plan line (job 1916): no tick, never amber or red */
+#meters .frl{display:block;margin-top:2px}#meters .frl a{color:inherit;text-decoration:underline}  /* the free weekly reset's line under an account's bar: muted, in the meter's warning style (.low) near the end */
 #meters .spark{vertical-align:middle}#meters .spark polyline{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linejoin:round}
 #meters .hog{display:block}#meters .memhold>span{white-space:nowrap}#meters .hogname{display:inline-block;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}  /* one line per CPU hog under the groups; a long name ends in …, its full name in the title */
 #meters .shopnote{display:block;width:0;min-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}  /* a shop Mac's last dispatch note under the groups: as wide as the groups above it (width 0 adds nothing to the row's width), one line ending in …, the full line in its title */
 #meters .shopnote.open{white-space:normal;overflow-wrap:anywhere}  /* a tap opens the whole note: wrapped within the row, still no wider than the groups */
 #aiUsage{min-height:44px;text-align:left;padding:4px 10px}
 #usage{width:min(640px,94vw);overscroll-behavior:contain}#usage .close{min-height:44px;min-width:44px}
-#credits{margin-top:16px}#credits h3{font-size:13px;margin:0 0 8px}form.credit{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}form.credit label{flex:0 0 18ch}form.credit input{width:12ch;font-size:16px;min-height:44px}form.credit .btn{min-height:44px;min-width:44px}form.credit .error{flex-basis:100%}  /* the Usage dialog's Credit section (job 1888): 16 px text so a phone never zooms, 44 px targets */
+#credits,#freeResets{margin-top:16px}#credits h3,#freeResets h3{font-size:13px;margin:0 0 8px}form.credit{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}form.credit label{flex:0 0 18ch}form.credit input{width:12ch;font-size:16px;min-height:44px}form.credit .btn{min-height:44px;min-width:44px}form.freereset input{width:24ch;max-width:100%;color-scheme:light dark}form.credit .error{flex-basis:100%}  /* the Usage dialog's Credit section (job 1888): 16 px text so a phone never zooms, 44 px targets */
 #rank{width:min(480px,94vw);overscroll-behavior:contain}#rank .close,#rankBtn,#rankList .btn{min-height:44px;min-width:44px}
 #checks{width:min(560px,94vw);overscroll-behavior:contain}#checks .close,#checksBtn{min-height:44px;min-width:44px}
 #checksList{list-style:none;margin:0;padding:0;display:grid;gap:6px}#checksList li{overflow-wrap:anywhere}#checksList .danger{color:var(--human)}
@@ -266,7 +267,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   header{gap:4px 6px;padding:6px 12px;align-items:center}#controls{gap:4px 6px}#meters{flex:1 1 100%}#aiUsage{padding-block:0}#machine,#aiUsage{line-height:14px}#filter,#laneFilter{flex:1 0 auto;field-sizing:content}#meters .spark{display:none}
   #menuBtn{display:inline-grid}#menu{display:none}#menu.open{display:flex;flex-direction:column;flex:1 1 100%;gap:4px}#menu>*,#menu .btn{width:100%;min-height:44px;white-space:nowrap}
   #meters .grp{display:block;margin:0 0 4px}#meters .ttl{display:block}#aiUsage .grp>span:not(.acct,.ttl){display:block}
-  #meters .grp>span.acct{display:grid;grid-template-columns:40px max-content max-content;gap:0 6px;align-items:center;white-space:nowrap}#meters .acct>.crl{display:contents}#meters .acct>.crl>.bar{grid-column:1}#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%;white-space:normal}  /* the credit line's bar and text fill the next grid row under the plan line */
+  #meters .grp>span.acct{display:grid;grid-template-columns:40px max-content max-content;gap:0 6px;align-items:center;white-space:nowrap}#meters .acct>.crl{display:contents}#meters .acct>.crl>.bar{grid-column:1}#meters .acct>.crl>.rd{grid-column:2/-1;width:0;min-width:100%;white-space:normal}#meters .acct>.frl{grid-column:1/-1;width:0;min-width:100%;white-space:normal}  /* the credit line's bar and text fill the next grid row under the plan line */
   #machine .grp{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px}#machine .grp>.ttl{flex:0 0 100%}#meters .cool>.cst{max-width:none}#machine .lbl{min-width:36px;margin:0}#machine .ttd{white-space:nowrap}
   #colPick{display:block;width:calc(100% - 32px);margin:0 16px 12px;min-height:44px;font-size:16px}#colPick:empty{display:none}.col:not(.pick){display:none}
   #filter,#laneFilter{min-height:44px}
@@ -358,7 +359,10 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
     <tbody id="windowRows"></tbody></table>
   <section id="credits" aria-labelledby="creditsTitle" data-agent-hint="Type each balance by hand: claude.ai has no API for either. Save writes it to ~/.claude/trevskills-scrum/ through POST /api/credit: the cloud-session credit from https://claude.ai/settings/usage to cloud-credit.json (dispatched back to 0; the cloud lane trusts it for 7 days), and the owa account's API credit grant to api-credit.json (spent back to 0, its expiry kept, else Dec 13). The credit bars under main and owa in row 2 show both."><h3 id="creditsTitle">Credit</h3>
     <form class="credit" data-kind="cloud" novalidate><label for="creditCloud">Cloud credit left ($)</label><input id="creditCloud" type="number" min="0" max="100000" step="0.01" inputmode="decimal" autocomplete="off"><button class="btn primary" type="submit">Save</button><p class="error" role="alert" id="creditCloudError"></p></form>
-    <form class="credit" data-kind="api" novalidate><label for="creditApi">owa API credit left ($)</label><input id="creditApi" type="number" min="0" max="100000" step="0.01" inputmode="decimal" autocomplete="off"><button class="btn primary" type="submit">Save</button><p class="error" role="alert" id="creditApiError"></p></form></section></article>
+    <form class="credit" data-kind="api" novalidate><label for="creditApi">owa API credit left ($)</label><input id="creditApi" type="number" min="0" max="100000" step="0.01" inputmode="decimal" autocomplete="off"><button class="btn primary" type="submit">Save</button><p class="error" role="alert" id="creditApiError"></p></form></section>
+  <section id="freeResets" aria-labelledby="freeResetsTitle" data-agent-hint="Type when each account's free weekly reset expires (claude.ai Settings > Usage, Limits resets; claude.ai has no API for it). Save writes it to free-resets.json in ~/.claude/trevskills-scrum/ through POST /api/free-reset; a blank field clears it. Until then scrum treats that account's week as ending at the expiry (the soonest of it and the real reset) so it takes the work and may run to 100% in the last hour; the entry clears itself when it expires or the weekly % drops 50 points. The meter shows a click-by line under the account's bar."><h3 id="freeResetsTitle">Free weekly reset</h3>
+    <form class="credit freereset" data-account="main" novalidate><label for="freeResetMain">main expires</label><input id="freeResetMain" type="datetime-local" autocomplete="off"><button class="btn primary" type="submit">Save</button><p class="error" role="alert" id="freeResetMainError"></p></form>
+    <form class="credit freereset" data-account="owa" novalidate><label for="freeResetOwa">owa expires</label><input id="freeResetOwa" type="datetime-local" autocomplete="off"><button class="btn primary" type="submit">Save</button><p class="error" role="alert" id="freeResetOwaError"></p></form></section></article>
 </dialog>
 <dialog id="aiSettings" aria-label="AI-Settings">
   <div class="tabs"><button id="aiBack" type="button" hidden>← Back</button><b>AI-Settings</b>
@@ -852,7 +856,7 @@ function usagePart(u, credits, part) {
     const tip = [a.resets_at ? `resets ${heldUntilText(a.resets_at)}` : "", typeof a.as_of === "number" ? `updated ${ago(a.as_of)}` : ""].filter(Boolean).join(" · ");
     return `<span class="acct ${lvl}"${tip ? ` title="${tip}"` : ""}>`
       + `<span class="bar" style="--pct:${v == null ? 0 : Math.min(100, Math.round(v))};--cap:${Number(a.max_pct)}"></span>`
-      + ` <span class="rd">${esc(a.name)} ${v == null ? "—" : Math.round(v) + "%"}${stale ? ` stale${a.as_of != null ? " " + ago(a.as_of).replace(" ago", "") : ""}` : ""}</span>${a.resets_at ? ` <span class="rs">resets ${resetText(a.resets_at)}</span>` : ""}${credits && typeof credits === "object" ? creditLine(a.name, credits) : ""}</span>`;
+      + ` <span class="rd">${esc(a.name)} ${v == null ? "—" : Math.round(v) + "%"}${stale ? ` stale${a.as_of != null ? " " + ago(a.as_of).replace(" ago", "") : ""}` : ""}</span>${a.resets_at ? ` <span class="rs">resets ${resetText(a.resets_at)}</span>` : ""}${credits && typeof credits === "object" ? creditLine(a.name, credits) : ""}${a.free_reset_at ? freeResetLine(a) : ""}</span>`;
   });
   if (part === "owa") return parts.join(" ");
   // Allowance 0 with a hold is "held until", in red: the 0 is implied, and the group stays one phone line.
@@ -862,6 +866,28 @@ function usagePart(u, credits, part) {
   if (u.fable === "warn") parts.push(`<span class="low">Fable near limit (${fa})</span>`);
   if (u.fable === "paused") parts.push(`<span class="danger">Fable paused (${fa}), using Opus</span>`);
   return parts.join(" ");
+}
+
+// "Wed Dec 10 2:00 PM": the local day, date and time of an epoch (the free weekly reset's click-by time).
+function freeResetDay(epoch) {
+  const d = new Date(epoch * 1000), h = d.getHours();
+  return `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getDate()} ${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
+
+// The line under an account's bar while it has an unexpired free weekly reset (account.free_reset_at, serve.py
+// machine_usage): "Free reset · click by Wed Dec 10 2:00 PM · 6% used · needs ~29%/day to reach 98%" ((98 - used) over the
+// days left). At 95% used or more, or 3 hours or less left, it takes the meter's warning style (.low) and reads "Click
+// Reset for free now", linked to claude.ai's Usage settings. "" with no entry or one already past.
+function freeResetLine(a) {
+  const end = a.free_reset_at, left = typeof end === "number" ? end - Date.now() / 1000 : 0;
+  if (!(left > 0)) return "";
+  const used = typeof a.seven_day_pct === "number" ? a.seven_day_pct : null;
+  if ((used != null && used >= 95) || left <= 3 * 3600) {
+    return `<span class="frl low"><a href="https://claude.ai/settings/usage" target="_blank" rel="noopener">Click Reset for free now</a></span>`;
+  }
+  const text = ["Free reset", `click by ${freeResetDay(end)}`].concat(used == null ? [] : [`${Math.round(used)}% used`,
+    `needs ~${Math.max(0, Math.round((98 - used) / (left / 86400)))}%/day to reach 98%`]).join(" · ");
+  return `<span class="frl"><span class="rd">${text}</span></span>`;
 }
 
 // "Dec 4" from an ISO time: the local day for when a balance was typed, the UTC day (utc) for the API grant's expiry,
@@ -2596,6 +2622,7 @@ function renderAiUsage(m) {
   aiCredits = m?.credits;
   const el = $("aiUsage");
   if (!el) return;
+  fillFreeResets(aiClaude?.accounts);
   const html = aiUsageHtml(aiClaude, usage, aiCredits);
   el.hidden = !html;
   if (html !== aiHtml) { aiHtml = html; el.innerHTML = html; }
@@ -2659,7 +2686,7 @@ $("aiUsage").addEventListener("click", () => { if (usage || aiCredits) { $("usag
 // The Usage dialog's Credit Saves: the typed dollars go to POST /api/credit as a number (blank or unparseable as null,
 // so serve.py's refusal names the fix), and the reply redraws row 2 at once. A refusal shows in that form's alert line
 // and keeps the typed text; the button is disabled while its save is in flight.
-document.querySelectorAll("form.credit").forEach(f => f.addEventListener("submit", async e => {
+document.querySelectorAll("form.credit:not(.freereset)").forEach(f => f.addEventListener("submit", async e => {
   e.preventDefault();
   const input = f.querySelector("input"), btn = f.querySelector("button"), err = f.querySelector(".error");
   if (!input || !btn || btn.disabled) return;
@@ -2675,6 +2702,43 @@ document.querySelectorAll("form.credit").forEach(f => f.addEventListener("submit
     btn.disabled = false;
   }
 }));
+// The Usage dialog's Free weekly reset fields: a datetime-local per account, filled from the machine poll's
+// free_reset_at (renderAiUsage) unless the field is focused or holds the user's unsaved edit (data-dirty). Save posts the
+// expiry as UTC ISO text (blank clears) to POST /api/free-reset; a refusal shows in the form's alert line.
+function localInput(epoch) {
+  if (typeof epoch !== "number") return "";
+  const d = new Date(epoch * 1000), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fillFreeResets(accounts) {
+  document.querySelectorAll("form.freereset").forEach(f => {
+    const input = f.querySelector("input"), a = (accounts || []).find(x => x.name === f.dataset.account);
+    if (!input || input === document.activeElement || input.dataset.dirty) return;
+    input.value = localInput(a?.free_reset_at);
+  });
+}
+document.querySelectorAll("form.freereset").forEach(f => {
+  f.querySelector("input")?.addEventListener("input", e => { e.target.dataset.dirty = "1"; });
+  f.addEventListener("submit", async e => {
+    e.preventDefault();
+    const input = f.querySelector("input"), btn = f.querySelector("button"), err = f.querySelector(".error");
+    if (!input || !btn || btn.disabled) return;
+    btn.disabled = true;
+    if (err) err.textContent = "";
+    try {
+      const d = input.value ? new Date(input.value) : null;
+      if (d && isNaN(d)) throw new Error("Type the expiry as a date and time.");
+      const res = await post("api/free-reset", {account: f.dataset.account, expires_at: d ? d.toISOString() : null});
+      delete input.dataset.dirty;
+      for (const a of aiClaude?.accounts || []) if (a.name in (res.free_reset_at || {})) a.free_reset_at = res.free_reset_at[a.name];
+      renderAiUsage({usage: aiClaude, credits: aiCredits});
+    } catch (x) {
+      if (err) err.textContent = x.status === 404 ? STALE : x.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
 // The Rank dialog: one row per project in projects (rank) order. A poll re-renders it only when the order changed, and
 // keeps keyboard focus on the same project's button.
 function renderRank(keep) {
