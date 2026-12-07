@@ -12600,7 +12600,12 @@ class WatchdogIdleParentTest(unittest.TestCase):
         for stage in ("build", "merging", "cloud"):
             with self.subTest(stage=stage):
                 self.write("running", {"002-busy": stage, "003-wait": "waiting"}, lane="bigboy")
-                self.assert_no_start(ps_calls=0)  # no candidate parent, no ps scan
+                spawn, ready, ps = self.tick()  # job 2116: cmd_ready (mocked here) decides a parallel child's start beside a busy sibling
+                ready.assert_called_once()
+                if stage != "merging":  # a POST_BUILD holder holds no slot, so cmd_ready claims the child
+                    spawn.assert_not_called()
+                    self.assertEqual(self.job("003-wait")["stage"], "waiting")
+                self.assertEqual(ps.call_count, 0)  # no candidate parent, no ps scan
 
     def test_runall_tops_up_beside_child_in_progress(self):
         self.write("running", {"002-busy": "build", "003-wait": "waiting"})
