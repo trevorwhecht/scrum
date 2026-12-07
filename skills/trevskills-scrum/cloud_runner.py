@@ -687,14 +687,17 @@ def setup(client=None, account="owa") -> int:
     return 0
 
 
-def setup_jev(client=None) -> int:
-    """`jev`: give API sessions a working Jev (job 1946). Needs ANTHROPIC_API_KEY, MANAGED_ENVIRONMENT_ID and
-    TYPESAFE_API_KEY in cloud-runner.env (exit 1 naming the missing names). Updates the live environment to
-    environment_body()'s config (api.typesafe.ai reachable), then creates the vault (MANAGED_VAULT_ID, written at once;
-    a stored one is reused) and the TYPESAFE_API_KEY credential in it. Prints names only, never a value. Run it once:
-    a second run adds the credential again, which the API refuses as a duplicate."""
-    env, _ = read_env()
-    need = [k for k in ("ANTHROPIC_API_KEY", "MANAGED_ENVIRONMENT_ID", JEV_SECRET) if not env.get(k)]
+def setup_jev(client=None, account="owa") -> int:
+    """`jev [main]`: give account's API sessions a working Jev (job 1946; main's job 2132). Needs ANTHROPIC_API_KEY,
+    MANAGED_ENVIRONMENT_ID (main's: with the _MAIN suffix) and TYPESAFE_API_KEY in cloud-runner.env (exit 1 naming the
+    missing names). Updates the live environment to environment_body()'s config (api.typesafe.ai reachable), then
+    creates the vault (MANAGED_VAULT_ID, main's MANAGED_VAULT_ID_MAIN, written at once; a stored one is reused) and the
+    TYPESAFE_API_KEY credential in it. Prints names only, never a value. Run it once per account: a second run adds the
+    credential again, which the API refuses as a duplicate."""
+    raw, _ = read_env()
+    env, sfx = account_env(raw, account), ACCOUNT_SUFFIX[account]
+    need = [k + (sfx if k in ACCOUNT_KEYS else "") for k in ("ANTHROPIC_API_KEY", "MANAGED_ENVIRONMENT_ID", JEV_SECRET)
+            if not env.get(k)]
     if need:
         print(f"{env_path()} lacks: {', '.join(need)}", file=sys.stderr)
         return 1
@@ -706,28 +709,28 @@ def setup_jev(client=None) -> int:
         vault = env.get("MANAGED_VAULT_ID")
         if not vault:
             vault = client.create_vault({"display_name": "scrum-cloud-runner"})
-            write_env({"MANAGED_VAULT_ID": vault}, env_path())
+            write_env({"MANAGED_VAULT_ID" + sfx: vault}, env_path())
             made["MANAGED_VAULT_ID"] = vault
-            print("wrote MANAGED_VAULT_ID")
+            print(f"wrote MANAGED_VAULT_ID{sfx}")
         client.create_credential(vault, jev_credential_body(env[JEV_SECRET]))
         print(f"added the {JEV_SECRET} credential")
     except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
-        print(f"jev setup failed: {redact(str(e), {**env, **made})}", file=sys.stderr)
+        print(f"jev setup failed: {redact(str(e), {**raw, **made})}", file=sys.stderr)
         return 1
     return 0
 
 
 def main(argv=None, client=None) -> int:
-    """`setup [main]`: see setup(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
+    """`setup [main]`: see setup(). `jev [main]`: see setup_jev(). `prove`: read cloud-runner.env (exit 1 naming only the missing key names), start one
     session with PROVE_PROMPT under a PROVE_CAP_CENTS budget, wait up to PROVE_WAIT s for it to end, and print the
     session id and its session_cost (the reported list cost, else the estimate), never a key."""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["setup"] and argv[1:] in ([], ["owa"], ["main"]):
         return setup(client, argv[1] if argv[1:] else "owa")
-    if argv == ["jev"]:
-        return setup_jev(client)
+    if argv[:1] == ["jev"] and argv[1:] in ([], ["owa"], ["main"]):
+        return setup_jev(client, argv[1] if argv[1:] else "owa")
     if argv != ["prove"]:
-        print("usage: cloud_runner.py setup [main]|jev|prove", file=sys.stderr)
+        print("usage: cloud_runner.py setup [main]|jev [main]|prove", file=sys.stderr)
         return 2
     env, missing = read_env()
     missing = [k for k in missing if k != "PROVEN"]  # the proof comes before PROVEN=1
