@@ -1025,24 +1025,29 @@ def cmd_next(root, index=None, shop=None):
         return {"id": job_id, "feature": item["text"], "points": item["points"]}
 
 
-def cmd_cloud_claim(root, n, skip=None) -> dict:
+def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     """Claim up to n open backlog items for cloud sessions, in priority order (priority_key), under one lock and one backlog write.
     An item is skipped (left open) when it waits (waiting_on: a needs or after marker, or the requeue loop guard) or on Human
     setup, when skip(item) is true (serve.py offload_tick: a digest item, `Runs on: main`, a main-only term; no I/O
     beyond reading its spec, it runs under the lock), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
-    anything, so it blocks every item."""
+    anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
+    and a shop job (its spec.md stays on the shop Mac): each blocks only its own item.
+    With plain (serve.py offload_tick, job 2131), an item with no pre-written spec file is claimed too, marked
+    cloudSpec, when no cloudSpec job without Likely files is in flight and none was claimed in this call, and no path
+    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash."""
     if n < 1:
         raise SystemExit("N must be at least 1")
     with locked_board(root) as board:
         lines, items = read_backlog(root)
-        taken, blocked_all = set(), False
+        taken, blocked_all, writing = set(), False, False
         for job in board["jobs"]:
             if job.get("stage") in ("cloud", "build") or (job.get("stage") == "spec" and job.get("cloudClaim")):
                 spec = Path(root) / "jobs" / job.get("id", "") / "spec.md"
                 files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
-                blocked_all |= not files
+                writing |= not files and bool(job.get("cloudSpec"))
+                blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
         claimed = []
         for item in sorted(items, key=priority_key):
@@ -1054,17 +1059,65 @@ def cmd_cloud_claim(root, n, skip=None) -> dict:
                 continue
             spec = spec_path(root, item["text"])
             files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
-            if not files or files & taken:
+            bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
+            named = {p for p in prose_paths(item["text"]) if "/" in p} if bare else set()
+            if not (files or bare) or files & taken or shared_files(named, taken):
                 continue
             job_id = add_job(root, board, short_title(item["text"]), started_by="serve")
             board["jobs"][-1]["cloudClaim"] = True  # keeps its files reserved until the dispatcher moves it to stage cloud
+            if bare:
+                board["jobs"][-1]["cloudSpec"] = True  # one at a time; held_section lists what jobs here hold for it
+                writing = True
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
-            taken |= files
+            taken |= files | named
             claimed.append({"id": job_id, "feature": item["text"]})
         if claimed:
             write_backlog(root, lines)
         return {"claimed": claimed}
+
+
+HELD_HEADING = "## Held files"
+HELD_LINE_RE = re.compile(r"^- `([^`\s]+)` \(job ([^)\s]+)\)[ \t]*$", re.M)
+
+
+def held_section(root, job_id) -> str:
+    """The `## Held files` section serve.py offload_tick appends to a cloudSpec job's feature text (job 2131): one
+    `- `<path>` (job <id>)` line per child_files path of every other board job not done, aborted or waiting that is in
+    stage spec, build or cloud or has a worktree. '' for a job without cloudSpec, or when no job holds a file."""
+    jobs = read_board(root).get("jobs") or []
+    if not any(j.get("id") == job_id and j.get("cloudSpec") for j in jobs):
+        return ""
+    held = [f"- `{p}` (job {j['id']})\n" for j in jobs
+            if j.get("id") != job_id and j.get("stage") not in ("done", "aborted", "waiting")
+            and (j.get("stage") in ("spec", "build", "cloud") or j.get("worktree"))
+            for p in sorted(child_files(Path(root) / "jobs", j["id"]))]
+    return (f"{HELD_HEADING}\n\nFiles other jobs held when this job was claimed (job 2131): not part of the request. "
+            "`board.py held-clash` reads them once spec.md is written.\n\n" + "".join(held)) if held else ""
+
+
+def drop_held(text) -> str:
+    """text without its `## Held files` section (up to the next `## ` heading)."""
+    return re.sub(rf"\n*^{HELD_HEADING}[^\n]*\n.*?(?=^## |\Z)", "\n", text, flags=re.M | re.S)
+
+
+def held_clash(root, job_id) -> str | None:
+    """For a cloud session's job (job 2131): None when spec.md's files (text_files with spec=True, its own copy of the
+    Held files list dropped, test paths never clashing) share none with a path feature.md's `## Held files` names;
+    else the `requeue: depends on jobs <ids>: Likely files overlap <paths>` reason, whose requeue waits on those jobs
+    (requeue_after). A missing feature.md, spec.md or section is None."""
+    folder = Path(root) / "jobs" / check_id(job_id)
+    try:
+        held = md_section((folder / "feature.md").read_text(encoding="utf-8", errors="replace"), "Held files") or ""
+        spec = drop_held((folder / "spec.md").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    files = {p for p in text_files(Path(root).parent, spec, spec=True) if not is_test_path(p)}
+    clash = {(path, holder) for path, holder in HELD_LINE_RE.findall(held) if shared_files(files, {path})}
+    if not clash:
+        return None
+    holders = ", ".join(dict.fromkeys(h for _, h in sorted(clash)))
+    return f"requeue: depends on jobs {holders}: Likely files overlap {', '.join(sorted({p for p, _ in clash}))}"
 
 
 def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
@@ -1197,7 +1250,7 @@ def requeue_job(root, job, folder, feature):
             spec_path(root, claimed["text"]).parent.mkdir(exist_ok=True)
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
-        text = clean(feature.read_text() if feature.exists() else job["title"], ITEM_MAX) or job["title"]
+        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], ITEM_MAX) or job["title"]
         if job.get("shop") and MAIN_MAC_RE.search(str(job.get("reason") or "")) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."  # after the cut, so ITEM_MAX never drops it
@@ -11429,6 +11482,7 @@ def main(argv=None):
     fu.add_argument("fix")
     sub.add_parser("next").add_argument("--index", type=int)
     sub.add_parser("cloud-claim").add_argument("n", type=int)
+    sub.add_parser("held-clash").add_argument("id")
     ba = sub.add_parser("backlog-add")
     ba.add_argument("--setup", metavar="TEXT", help='Human setup checklist "step; step"')
     ba.add_argument("--priority", type=int, metavar="N", help="importance 1-5, highest claimed first")
@@ -11609,6 +11663,11 @@ def main(argv=None):
         print(json.dumps(cmd_next(a.dir, a.index)))
     elif a.cmd == "cloud-claim":
         print(json.dumps(cmd_cloud_claim(a.dir, a.n)))
+    elif a.cmd == "held-clash":
+        reason = held_clash(a.dir, a.id)
+        print(reason or "clear")
+        if reason:
+            raise SystemExit(1)
     elif a.cmd == "roadmap-show":
         print(json.dumps(roadmap_show(a.dir)))
     elif a.cmd == "roadmap-link":

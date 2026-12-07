@@ -416,6 +416,13 @@ class HttpClient:
                 and re.fullmatch(r"[0-9]+", amount) else None}
 
 
+def with_held(root, job_id: str, text: str) -> str:
+    """text, then board.held_section of job_id after a blank line when it has one (job 2131): the session's prompt
+    only, so feature.md at home never names the held files."""
+    held = board.held_section(root, job_id)
+    return text.rstrip("\n") + "\n\n" + held if held else text
+
+
 def mark_cloud(root, job_id: str, url: str, **extra) -> None:
     """Under the board lock: the claimed job (still in stage spec) moves to stage cloud with cloud=url and `extra`
     keys, as the Dispatch step's `B set $ID stage=cloud cloud=$URL` does. Raises SystemExit when it left spec."""
@@ -435,6 +442,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
     never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
     client.start only when non-empty. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
+    A cloudSpec job's prompt (not its feature.md) ends with board.held_section (job 2131).
     Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
     client fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
     no token on this route may bill to Claude Code."""
@@ -455,6 +463,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
         return url
 
     extra = {"vault_ids": list(vault_ids)} if vault_ids else {}
+    text = with_held(root, job_id, text)
     return mark(client.start(api_prompt(job_id, text, tooling, project), on_session=mark, resources=resources,
                              budget_cents=cents, **extra))
 
@@ -462,7 +471,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
     """The cloud lane's Dispatch for one claimed job, headless: write feature.md, run `script -q /dev/null claude
     --settings {"remote":{"defaultEnvironmentId":"<env>"}} --cloud <launch_prompt>` (stdin /dev/null, a timeout,
-    CLAUDE_CONFIG_DIR removed so it runs on main's account), mark the job stage cloud with the first session URL, then
+    CLAUDE_CONFIG_DIR removed so it runs on main's account; a cloudSpec job's prompt ends with board.held_section), mark the job stage cloud with the first session URL, then
     add 1 to `dispatched` in credit_path under lock (a missing or unwritable file prints one stderr line, never raises). None (nothing run) when the project has no valid `- Cloud
     environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line)."""
     env_id = cloud_environment(root)
@@ -471,7 +480,7 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
     text = write_feature(root, job_id, feature)
     argv = ["script", "-q", "/dev/null", board.CLAUDE, "--settings",
             json.dumps({"remote": {"defaultEnvironmentId": env_id}}, separators=(",", ":")), "--cloud",
-            launch_prompt(job_id, text)]
+            launch_prompt(job_id, with_held(root, job_id, text))]
     env = board.account_env(board.accounts()[0])
     try:
         r = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

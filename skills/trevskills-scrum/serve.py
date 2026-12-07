@@ -1215,12 +1215,14 @@ IDLE_SINCE: dict[str, float] = {}  # project -> when its free slot with held wor
 
 def busy_jobs(project, root, jobs) -> list[tuple]:
     """(job id, Likely files via board.child_files) of each running leaf job: a live_ids run, a WATCHED job whose session
-    is alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session)."""
+    is alive (ps only when one is a candidate), or a stage-cloud job (a claude.ai or shop Mac session). A cloudSpec job
+    naming no file (its spec still being written in the cloud, job 2131) holds nothing, as cmd_ready's no-spec holder."""
     live, jobs_dir = live_ids(project), Path(root) / "jobs"
     watched = [j for j in jobs if not j.get("children") and j["id"] not in live and j.get("stage") in board.WATCHED]
     alive = board.session_alive_fn() if watched else None  # ps only when needed
-    return [(j["id"], board.child_files(jobs_dir, j["id"])) for j in jobs
+    busy = [(j, board.child_files(jobs_dir, j["id"])) for j in jobs
             if not j.get("children") and (j["id"] in live or j.get("stage") == "cloud" or j in watched and alive(j))]
+    return [(j["id"], files) for j, files in busy if files or not j.get("cloudSpec")]
 
 
 def busy_files(project, root, jobs) -> list[set]:
@@ -3497,7 +3499,7 @@ def offload_held(project, root, jobs):
     """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
-    spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job, not tagged Runs on main
+    spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
     (board.stored_runs_on), not kept home by board.shop_excluded (a lilguy job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
     jobs_dir = Path(root) / "jobs"
@@ -3517,9 +3519,11 @@ def offload_held(project, root, jobs):
         if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms) \
                 or board.shop_excluded(root, job, jobs):  # a lilguy job goes only once the shop would take it
             continue
-        if busy is None:
-            busy = busy_files(project, root, jobs) + [board.child_files(jobs_dir, j["id"]) for j in jobs
-                                                      if j.get("stage") == "spec" and j.get("cloudClaim")]
+        if busy is None:  # job 2131: a shop or cloudSpec job naming no file blocks only its own item, never every launch
+            shops = {j["id"] for j in jobs if j.get("shop")}
+            busy = [f for i, f in busy_jobs(project, root, jobs) if f or i not in shops] \
+                + [f for j in jobs if j.get("stage") == "spec" and j.get("cloudClaim")
+                   if (f := board.child_files(jobs_dir, j["id"])) or not j.get("cloudSpec")]
         if clear_of_busy(files, busy):
             return job
     return None
@@ -3596,7 +3600,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     key. cloud_runner.pick_route picks the credit (api, then cloud, else wait) after cloud_runner.held_usd of every
     board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
     reason. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
-    Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=...), which leaves open a digest
+    Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
     cloud-runner.env incomplete or unproven, the claimed job becomes a CLOUD_SETUP stop naming the missing keys.
     Otherwise cloud_runner.start_api (a Managed Agents session mounting the scrum and project repos with GH_TOKEN, its
@@ -3669,7 +3673,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     if held_job and not (route == "api" and missing) and (took := offload_take(project, root, held_job["id"])):  # held work first
         dropped, claimed = took[0], [{"id": held_job["id"], "feature": took[1]}]
     else:
-        claimed = board.cmd_cloud_claim(root, 1, skip=skip)["claimed"]
+        claimed = board.cmd_cloud_claim(root, 1, skip=skip, plain=True)["claimed"]  # job 2131: plain items too
     if not claimed:
         return
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
