@@ -1736,7 +1736,64 @@ class ShopTickTest(unittest.TestCase):
                 with mock.patch.object(self.board, "gh_api", return_value=[]):
                     self.assertEqual(self.cloud(now=now), "")
                 self.assertEqual((acct_dir / "limit_until").read_text(), f"{until}\n")
-                self.assertEqual(self.job(root, "050-x")["stage"], "aborted")
+                got = self.job(root, "050-x")  # job 2135: a limit end is retried here once, not aborted
+                self.assertEqual((got["stage"], got["reason"], got.get("runs_on"), got["queued_launch"]),
+                                 ("spec", None, "main", {"action": "start", "prompt": "/trevskills-scrum start 050-x",
+                                                         "stage": "spec"}))
+                self.assertTrue(got.get("play_queued") and got.get("shopRetry"))
+                self.assertFalse({"shop", "account", "worker"} & set(got), "no shop pid or account left")
+                self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+
+    def test_shop_top_abort_cause_skips_parked(self):
+        """Job 2135: a COOLDOWN_PARK job and a job on a cooled worker, each with a usage-limit tail, are never probed,
+        so they are neither retried nor aborted; a job on a worker that is not cooled is retried in the same tick."""
+        self.workers("shopmac 2 owa,main\nmac2 1 main\n")
+        limit = "Working\nYou've hit your limit · resets 2am\n"
+        root = self.project("mm", [
+            {"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac",
+             "reason": self.PARK},
+            {"id": "051-y", "stage": "cloud", "shop": "4343", "account": "main", "worker": "mac2"},
+            {"id": "052-z", "stage": "cloud", "shop": "4444", "account": "owa", "worker": "shopmac"}])
+        self.sh.ended.side_effect = lambda *a, **kw: limit
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.base / "cooldown")):
+            (self.base / "cooldown-mac2").write_text("")
+            with mock.patch.object(self.board, "gh_api", return_value=[]):
+                self.assertEqual(self.cloud(), "")
+        self.assertEqual(self.sh.ended.call_args_list, [mock.call("mm", "052-z", 4444, alias="shopmac")])
+        for job_id, pid, reason in (("050-x", "4242", self.PARK), ("051-y", "4343", None)):
+            job = self.job(root, job_id)
+            self.assertEqual((job["stage"], job["reason"], job["shop"], job.get("shopRetry"), job.get("runs_on")),
+                             ("cloud", reason, pid, None, None), job_id)
+        self.assertEqual(self.job(root, "052-z")["stage"], "spec", "the job that is not parked is retried")
+        self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+
+    def test_shop_top_abort_cause_no_loop(self):
+        """Job 2135: a Run-all child retried once after a usage-limit end that is sent to the shop again and ends on the
+        limit again is aborted with SHOP_ENDED and requeued (no third dispatch); a BigBoy child's limit end keeps
+        today's abort with no requeue."""
+        limit = "Working\nYou've hit your limit · resets 2am\n"
+        root = self.project("mm", self.runall({"id": "043-a"})[:1] + [
+            {"id": "043-a", "stage": "cloud", "parent": PAR, "shop": "4242", "account": "owa", "worker": "shopmac"},
+            {"id": "060-b", "stage": "running", "lane": "bigboy", "children": ["061-k"]},
+            {"id": "061-k", "stage": "cloud", "parent": "060-b", "shop": "4343", "account": "main",
+             "feature": "Kid work\n"}])
+        self.sh.ended.side_effect = lambda *a, **kw: limit
+        with mock.patch.object(self.board, "gh_api", return_value=[]):
+            self.assertEqual(self.cloud(), "")
+            kid = self.job(root, "043-a")
+            self.assertEqual((kid["stage"], kid.get("runs_on")), ("waiting", "main"))
+            self.assertTrue(kid.get("shopRetry"))
+            big = self.job(root, "061-k")
+            self.assertEqual((big["stage"], big["reason"]), ("aborted", "requeue: shop session ended without a PR"))
+            self.assertNotIn("Kid work", (root / "backlog.md").read_text(), "a BigBoy child is never requeued")
+            with self.board.locked_board(root) as b:  # sent to the shop again (a feature.md `Runs on: any` header)
+                self.board.find(b, "043-a").update(stage="cloud", shop="4545", account="owa", worker="shopmac")
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            self.assertEqual(self.cloud(), "")
+        kid = self.job(root, "043-a")
+        self.assertEqual((kid["stage"], kid["reason"]), ("aborted", "requeue: shop session ended without a PR"))
+        self.assertIn("Fix the widget", (root / "backlog.md").read_text(), "the second limit end requeues it")
 
     def test_usage_limit_skips_job_gone_after_sync(self):
         # job 1414 moved note_limit before the stage check; a job no longer on the board still names no account
