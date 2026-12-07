@@ -5417,6 +5417,37 @@ def gh_json(repo: Path, *args):
         return None
 
 
+GITHUB_TTL = 3600  # job 2167: seconds one /api/github read is reused; never refreshed by the poll or the watchdog
+GITHUB_CACHE: dict = {}  # {"at": time.monotonic() of the read, "value": the /api/github body}; a failure is never stored
+GITHUB_LOCK = threading.Lock()  # cache read, gh call and cache write as one step: two tabs opening share one gh call
+GITHUB_QUERY = ("query { viewer { contributionsCollection { contributionCalendar { totalContributions "
+                "weeks { contributionDays { date contributionCount contributionLevel } } } } } }")
+GITHUB_ERROR = "Couldn't read GitHub contributions: gh failed or is not logged in"
+
+
+def github_contributions() -> dict:
+    """GET /api/github's body (job 2167): the gh-logged-in account's contribution calendar as
+    {"total", "weeks": [[{"date", "count", "level"}, ...], ...], "at": epoch seconds of the read}, week and day order
+    kept as gh returns them (a partial first or last week included), level the raw contributionLevel.
+    One `gh api graphql` call, run in the home folder (the read is account-wide), reused for GITHUB_TTL seconds.
+    {"error": GITHUB_ERROR} when gh is missing, fails, times out or replies without the calendar; that is not cached."""
+    with GITHUB_LOCK:
+        hit = GITHUB_CACHE.get("value")
+        if hit is not None and time.monotonic() - GITHUB_CACHE["at"] < GITHUB_TTL:
+            return hit
+        reply = gh_json(Path.home(), "api", "graphql", "-f", "query=" + GITHUB_QUERY)
+        try:
+            cal = reply["data"]["viewer"]["contributionsCollection"]["contributionCalendar"]
+            value = {"total": cal["totalContributions"],
+                     "weeks": [[{"date": d["date"], "count": d["contributionCount"], "level": d["contributionLevel"]}
+                                for d in w["contributionDays"]] for w in cal["weeks"]],
+                     "at": time.time()}
+        except (KeyError, TypeError):
+            return {"error": GITHUB_ERROR}
+        GITHUB_CACHE.update(at=time.monotonic(), value=value)
+        return value
+
+
 def actions_alert(repo: Path) -> str | None:
     """One line starting with repo's folder name when GitHub Actions is failing it, else None (also when gh fails).
     (a) The newest completed run failed and every job gh run view lists has 0 steps: GitHub refused to start it
@@ -12657,6 +12688,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
             return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": dashboard_stamp()})
+        if path == "/api/github":  # job 2167: fetched on load and on dialog open, never on the 2 s poll
+            return self.send_json(200, github_contributions())
         if path == "/api/runs":
             discusses = discuss_runs()
             with RUNS_LOCK:
