@@ -18926,6 +18926,28 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1, "30 minutes: still one")
         self.assertEqual(self.ps_calls, [])
 
+    def test_idle_alert_names_the_needs_human_job_that_gates_others(self):
+        back = ("# Backlog\n- [ ] Parked work {#aaaa} \u2192 001-a\n- [ ] Waits on it {needs #aaaa}\n"
+                "- [ ] Also waits {needs #aaaa}\n- [x] Finished wait {needs #aaaa}\n")
+        self.put_board([{"id": "001-a", "title": "Pick the logo", "stage": "needs-human"},
+                        {"id": "002-b", "title": "Hook up Stripe", "stage": "needs-human"},
+                        {"id": "003-c", "title": "Child", "stage": "waiting", "depends_on": ["002-b"]},
+                        {"id": "004-d", "title": "Gone", "stage": "aborted", "depends_on": ["002-b"]}])
+        (self.base / "app" / "scrum" / "backlog.md").write_text(back)
+        self.quiet_run(15)
+        self.assertEqual(self.sent, [[str(self.script), "alert-handle",
+                                      "Nothing is running and nothing can start: 2 items wait on you: "
+                                      "Pick the logo (holds 2), Hook up Stripe (holds 1)"]])
+
+    def test_idle_alert_shows_no_holds_when_everything_behind_is_done(self):
+        self.put_board([{"id": "001-a", "title": "Pick the logo", "stage": "needs-human"},
+                        {"id": "003-c", "title": "Child", "stage": "done", "depends_on": ["001-a"]}])
+        (self.base / "app" / "scrum" / "backlog.md").write_text(
+            "# Backlog\n- [ ] Parked work {#aaaa} \u2192 001-a\n- [x] Waits on it {needs #aaaa}\n")
+        self.quiet_run(15)
+        self.assertEqual(self.sent, [[str(self.script), "alert-handle",
+                                      "Nothing is running and nothing can start: 1 items wait on you: Pick the logo"]])
+
     def test_a_session_resets_the_quiet_stretch(self):
         self.quiet_run(14)
         self.alert(14 * 60 + 30, why=None, sessions=1)

@@ -454,6 +454,16 @@ class ContractTest(unittest.TestCase):
         self.assertLess(text.index("**Prod check**"), text.index("**Mark done, only now**"))
         self.assertIn("- Deploy: <", self.lane("setup"))
 
+    def test_merge_closes_the_parked_job_it_redid(self):
+        """Job 2129: Merge closes the needs-human or paused job this job redid, after Mark done and never after `merged, not live:`."""
+        text = self.lane("merge")
+        step = next(l for l in text.splitlines() if "**Close the parked job.**" in l)
+        self.assertLess(text.index("**Mark done, only now.**"), text.index("**Close the parked job.**"))
+        self.assertIn("without a `merged, not live:` reason", step)
+        for phrase in ("`needs-human`", "`paused`", "stage=done pr=<this PR number>", "outcome='finished by job $ID (PR <n>)'",
+                       "`→ <job>`", "`job 077`", "`done` or `aborted`"):
+            self.assertIn(phrase, step, phrase)
+
     def test_live_checks_recorded_and_written(self):
         """Job 1496: Merge records `## Live checks` at Mark done; the spec writer and approver write the bullets."""
         text = self.lane("merge")
