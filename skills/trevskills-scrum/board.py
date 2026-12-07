@@ -9885,6 +9885,31 @@ def _cloud_abort(root, job_id, url, requeue, reason, lane=None):
         abort_job(root, job, requeue and (not job.get("parent") or runall_child(board, job)), reason)
 
 
+def _cloud_retry(root, job_id) -> bool:
+    """Job 2135: put a stage-cloud shop job whose session ended on a usage limit (no PR, no branch) back in this Mac's
+    pool once, in one locked_board that re-reads it (not in stage cloud: SystemExit, left alone). It loses its shop,
+    worker and account, gets the internal shopRetry mark and runs_on main (never re-sent to the shop clone holding its
+    scrum/<id>); a child goes to stage waiting (claimed-at.txt removed), a parentless job to stage spec as a queued
+    `start` launch (as queue_start writes it). False, with nothing changed, when it already carries shopRetry or is a
+    child of a parent that is not Run-all (a BigBoy child): serve.py cloud_tick then aborts it with SHOP_ENDED."""
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        if job["stage"] != "cloud":
+            raise SystemExit(f"job {job_id} is {job['stage']}, not cloud; left alone")
+        if job.get("shopRetry") or (job.get("parent") and not runall_child(board, job)):
+            return False
+        for key in ("shop", "worker", "account"):
+            job.pop(key, None)
+        job.update(shopRetry=now(), runs_on="main", reason=None, updatedAt=now())  # shopRetry: internal, like pid
+        if job.get("parent"):
+            job["stage"] = "waiting"
+            (Path(root) / "jobs" / job_id / "claimed-at.txt").unlink(missing_ok=True)
+        else:
+            job.update(stage="spec", play_queued=now(),
+                       queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {job_id}", "stage": "spec"})
+        return True
+
+
 def _cloud_home(root: Path, job_id: str, url: str | None, base: str | None, worktree: str, head: str,
                 reason: str) -> None:
     """Bring an ended shop job's work home (job 1414) in one locked_board: still in stage cloud (else SystemExit, the

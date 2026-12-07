@@ -3395,7 +3395,8 @@ def cloud_tick(project, root, jobs, now=None):
     as a spec stall with a local worktree, the PR left open (HOME: no cloud-home spawn; auto_resume's spec-stall rule
     resumes it); with none ended it is called with no ended. After a sync with no error, a usage-limit line in an ended
     session's log tail marks its account limited (note_limit), whatever stage the sync left the job in; one still in
-    stage cloud after the sync (no PR and no branch) is aborted with SHOP_ENDED (requeued unless a BigBoy child), or,
+    stage cloud after the sync (no PR and no branch) is aborted with SHOP_ENDED (requeued unless a BigBoy child), except
+    that one whose tail shows a usage limit goes back to this Mac's pool once (board._cloud_retry, job 2135), or,
     when its log tail shows it closed the job on purpose (shop_closed: obsolete, looks already fixed, or moved to
     another project's backlog; job 1844), aborted with that reason and no requeue; once either abort took effect, shop_pr_close closes the job's open unlabelled PR, so the rerun opens no duplicate.
     A job shop_parked names (its worker cools down, or shop_park_ended marked it COOLDOWN_PARK) is never probed, so its
@@ -3457,6 +3458,8 @@ def cloud_tick(project, root, jobs, now=None):
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock
+                    if not closed and LIMIT_RE.search(tail) and board._cloud_retry(root, job_id):
+                        continue  # job 2135: a transient limit end goes back to this Mac's pool once
                     board._cloud_abort(root, job_id, job.get("pr"), not closed, closed or SHOP_ENDED)
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
