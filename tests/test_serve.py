@@ -15535,6 +15535,79 @@ class IdleCleanupTest(unittest.TestCase):
             self.join_idle_cleanups()
         self.assertEqual(runs, [{"a": False}, {"c": True}])
 
+    def join_prunes(self):
+        """Wait for every prune_worktrees thread prune_worktrees_bg started (job 2115), up to 30 s each."""
+        for t in list(self.serve.PRUNE_WORKTREES_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "prune_worktrees thread finished")
+
+    def test_prune_worktrees_bg_one_at_a_time(self):
+        """Job 2115: prune_worktrees_bg returns True when it started a thread and False while the last one runs,
+        starting nothing; the lock is free again once it ends."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def prune(repo, jobs, project=None, alive=None):
+            runs.append((repo, project, alive))
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s, "prune_worktrees", side_effect=prune):
+            self.assertTrue(s.prune_worktrees_bg([(Path("/r/a"), [], "a")]))
+            self.assertTrue(started.wait(30), "prune_worktrees started on its thread")
+            first = [t for t in s.PRUNE_WORKTREES_THREADS if t.is_alive()]
+            self.assertEqual(len(first), 1)
+            self.assertFalse(s.prune_worktrees_bg([(Path("/r/b"), [], "b")]), "first pass still in flight")
+            self.assertEqual([t for t in s.PRUNE_WORKTREES_THREADS if t.is_alive()], first, "no second thread")
+            release.set()
+            self.join_prunes()
+            self.assertTrue(s.prune_worktrees_bg([(Path("/r/c"), [], "c")]), "lock released after the pass")
+            self.join_prunes()
+        self.assertEqual(runs, [(Path("/r/a"), "a", None), (Path("/r/c"), "c", None)])
+
+    def test_prune_worktrees_bg_failure_does_not_skip_next_project(self):
+        """Job 2115: a project whose prune fails prints `watchdog: <project>: prune: <e>` and the next project still
+        gets its prune."""
+        s = self.serve
+        runs = []
+
+        def prune(repo, jobs, project=None, alive=None):
+            runs.append(project)
+            if project == "a":
+                raise RuntimeError("rm broke")
+
+        with mock.patch.object(s, "prune_worktrees", side_effect=prune), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertTrue(s.prune_worktrees_bg([(Path("/r/a"), [], "a"), (Path("/r/b"), [], "b")]))
+            self.join_prunes()
+        self.assertEqual(runs, ["a", "b"])
+        self.assertIn("watchdog: a: prune: rm broke\n", err.getvalue())
+
+    def test_watchdog_tick_returns_while_prune_worktrees_blocks(self):
+        """Job 2115: prune_worktrees runs on prune_worktrees_bg's thread with alive unset, so a tick returns while it
+        is still blocked."""
+        s = self.serve
+        (self.repo("quiet") / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def prune(repo, jobs, project=None, alive=None):
+            runs.append((repo, project, alive))
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"quiet": self.base / "quiet"}), \
+                mock.patch.object(s, "prune_worktrees", side_effect=prune), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            self.assertTrue(started.wait(30), "prune_worktrees started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while prune_worktrees still blocks")
+            release.set()
+            self.join_prunes()
+        self.assertEqual(runs, [(self.base / "quiet", "quiet", None)])
+
     def join_window_ticks(self):
         """Wait for every window_tick thread window_tick_bg started (job 2100), up to 30 s each."""
         for t in list(self.serve.WINDOW_TICK_THREADS):

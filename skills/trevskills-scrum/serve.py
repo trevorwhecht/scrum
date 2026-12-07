@@ -4916,6 +4916,39 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
                     shutil.rmtree(d, ignore_errors=True)
 
 
+PRUNE_WORKTREES_LOCK = threading.Lock()  # job 2115: held while prune_worktrees_bg's thread runs; one at a time
+PRUNE_WORKTREES_THREADS: list[threading.Thread] = []  # prune_worktrees_bg's threads still alive at the last start (tests join them)
+
+
+def prune_worktrees_bg(prunes) -> bool:
+    """Run prune_worktrees(repo, jobs, project) for each (repo, jobs, project) of `prunes`, in turn, on one daemon
+    thread, so a slow delete never holds the watchdog thread, as reply_tick_bg does (job 2115). `alive` is left unset,
+    so prune_worktrees scans live sessions itself. One thread at a time (PRUNE_WORKTREES_LOCK, non-blocking): while the
+    last one runs this returns False and starts nothing. A project that fails prints `watchdog: <project>: prune: <e>`
+    and the next project still gets its prune. True when it started the thread."""
+    if not prunes or not PRUNE_WORKTREES_LOCK.acquire(blocking=False):
+        return False
+    prune = prune_worktrees
+
+    def run():
+        try:
+            for repo, jobs, project in prunes:
+                try:
+                    prune(repo, jobs, project)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: prune: {e}", file=sys.stderr, flush=True)
+        finally:
+            PRUNE_WORKTREES_LOCK.release()
+    try:
+        t = threading.Thread(target=run, name="prune-worktrees", daemon=True)
+        t.start()
+    except BaseException:
+        PRUNE_WORKTREES_LOCK.release()
+        raise
+    PRUNE_WORKTREES_THREADS[:] = [x for x in PRUNE_WORKTREES_THREADS if x.is_alive()] + [t]
+    return True
+
+
 def reclaim_disk(repo: Path, jobs: list[dict]) -> int:
     """Free disk on a machine_ok free-disk refusal: `git worktree remove --force` the worktree of every done or aborted
     job that resolves strictly inside repo/.claude/worktrees/ and exists as a folder, then `git worktree prune` once.
@@ -6629,7 +6662,8 @@ def watchdog_tick():
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
-       (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
+       (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
+       on prune_worktrees_bg's one thread after the loop, job 2115), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -6801,6 +6835,7 @@ def watchdog_tick():
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
+    prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -6831,7 +6866,7 @@ def watchdog_tick():
                 print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
             shops.append((project, repo, root))  # job 1794: shop_tick(project, repo, root) runs on shop_tick_bg's thread
             replies.append((project, repo, root))  # job 1922: reply_tick runs on reply_tick_bg's thread
-            prune_worktrees(repo, jobs, project, alive)
+            prunes.append((repo, jobs, project))  # job 2115: prune_worktrees runs on prune_worktrees_bg's thread
             try:  # its own guard: a vercel failure must not skip actions_alert or the next project
                 prod_errors_tick(project, repo, root)
             except (Exception, SystemExit) as e:
@@ -6860,6 +6895,10 @@ def watchdog_tick():
         reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
     except (Exception, SystemExit) as e:
         print(f"watchdog: reply: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: prune: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
