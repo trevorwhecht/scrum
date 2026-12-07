@@ -22330,3 +22330,25 @@ class ApiMergeTickTest(unittest.TestCase):
         self.assertTrue(self.stamped())
         self.tick(spawn=spawn)
         spawn.assert_called_once()
+
+    def test_cloud_spec_overlap_hold_released_after_max(self):
+        """Job 2163: a late_clash overlap hold is released once it is older than board.OVERLAP_HOLD_MAX_S."""
+        jobs = [{"id": "007-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12, "cloudSpec": True},
+                {"id": "009-y", "stage": "build"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job_id in ("007-x", "009-y"):
+            (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / job_id / "spec.md").write_text("# s\n\n## Likely files\n- `src/a.py`\n")
+        self.tick().assert_not_called()
+        data = json.loads((self.root / "board.json").read_text())
+        since = data["jobs"][0]["lateHoldSince"]
+        self.assertTrue(since)
+        self.tick().assert_not_called()
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["lateHoldSince"], since)
+        old = datetime.fromtimestamp(time.time() - self.serve.board.OVERLAP_HOLD_MAX_S - 60, timezone.utc).isoformat(timespec="seconds")
+        data["jobs"][0]["lateHoldSince"] = old
+        (self.root / "board.json").write_text(json.dumps(data))
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("007-x", "approve"))
+        self.assertTrue(self.stamped())
