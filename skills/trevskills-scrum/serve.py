@@ -7522,13 +7522,22 @@ def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
         root = repo / "scrum"
         try:
             jobs = board.read_board(root)["jobs"]
+            items = board.read_backlog(root)[1]
             if auto_continue(root) is not None:
                 autos += 1
                 claim += claimable_count(root)
         except (Exception, SystemExit):
             continue
         short = lambda j: " ".join(str(j.get("title") or j.get("id")).split())[:40]
-        names += [short(j) for j in jobs if j.get("stage") == "needs-human"]
+
+        def holds(j):
+            """Open `{needs #id}` items behind a backlog item this job claimed, plus unfinished jobs depending on it."""
+            ids = {i["id"] for i in items if i["id"] and i["job"] == j.get("id")}
+            n = sum(not i["done"] and bool(ids.intersection(i["needs"])) for i in items)
+            return n + sum(j.get("id") in (k.get("depends_on") or []) and k.get("stage") not in ("done", "aborted") for k in jobs)
+
+        held = [(holds(j), j) for j in jobs if j.get("stage") == "needs-human"]
+        names += [short(j) + f" (holds {n})" for n, j in held if n] + [short(j) for n, j in held if not n]
         names += [short(j) for j in jobs if j.get("setup") == "pending" and j.get("stage") not in ("needs-human", "done", "aborted")]
     gates = []
     if PULSE_SNAPSHOT and PULSE_SNAPSHOT[0] == now:
