@@ -1251,6 +1251,26 @@ def heavy_held(root, job) -> bool:
     return bool(board.heavy_cap_reason(root, job))
 
 
+def step_timer(calls, project):
+    """timed(name, fn, *args, **kw): fn(*args, **kw), appending (project, name, seconds) to calls even when it raises,
+    for log_slowest (job 2155)."""
+    def timed(name, fn, *args, **kw):
+        t0 = time.monotonic()
+        try:
+            return fn(*args, **kw)
+        finally:
+            calls.append((project, name, time.monotonic() - t0))
+    return timed
+
+
+def log_slowest(step, calls, started):
+    """When time.monotonic() is past started + SLOW_STEP_S, log the slowest of calls ((project, call, seconds)) as a
+    Watchdog `slow step` with step, its call, project and seconds (job 2155). Nothing when calls is empty."""
+    if calls and time.monotonic() - started > SLOW_STEP_S:
+        project, name, secs = max(calls, key=lambda c: c[2])
+        board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs))
+
+
 def idle_claim(project, root, jobs) -> bool:
     """Start one held job once the project has had held work (held_work) and a free slot for IDLE_CLAIM_SECS
     (IDLE_SINCE). A free slot: fewer than
@@ -1267,54 +1287,66 @@ def idle_claim(project, root, jobs) -> bool:
     sends it. At this Mac's heavy cap (heavy_held, job 1314) a heavy start is not held work here either: it waits for
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
+    When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (live_sessions,
+    machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
+    `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
-    held = [j for j in held_work(project, jobs) if board.stored_runs_on(root, j) != "shop"]
-    held = [j for j in held if not heavy_held(root, j)]  # job 1314: at this Mac's heavy cap a heavy start waits for the shop
-    held = [j for j in held if not shop_may_send(project, j)]  # job 1794: a shop pass may be sending it, or sent it
-    if any(not j.get("queued_launch") for j in held) and board.finish_first(root):
-        held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
-    if not held or board.live_sessions() >= board.MAX_SESSIONS or board.machine_ok(root, claim=True):
-        IDLE_SINCE.pop(project, None)
-        return False
-    now = time.time()
-    since = IDLE_SINCE.setdefault(project, now)
-    if launched_since(project, since):  # something started meanwhile: the slot was not idle
-        IDLE_SINCE[project] = now
-        return False
-    if now - since < IDLE_CLAIM_SECS:
-        return False
-    busy, jobs_dir = busy_files(project, root, jobs), Path(root) / "jobs"
-    files = {j["id"]: board.child_files(jobs_dir, j["id"]) for j in held}
-    ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
-    if not ok:
-        return False
-    pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
-    head = cpu_first()  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
-    if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
-        pick = lead
-    if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
-        return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
+    started, timed = time.monotonic(), step_timer(calls, project)
     try:
-        return claim_picked(project, root, pick)
+        held = [j for j in held_work(project, jobs) if board.stored_runs_on(root, j) != "shop"]
+        held = [j for j in held if not heavy_held(root, j)]  # job 1314: at this Mac's heavy cap a heavy start waits for the shop
+        held = [j for j in held if not shop_may_send(project, j)]  # job 1794: a shop pass may be sending it, or sent it
+        if any(not j.get("queued_launch") for j in held) and board.finish_first(root):
+            held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
+        if not held or timed("live_sessions", board.live_sessions) >= board.MAX_SESSIONS \
+                or timed("machine_ok", board.machine_ok, root, claim=True):
+            IDLE_SINCE.pop(project, None)
+            return False
+        now = time.time()
+        since = IDLE_SINCE.setdefault(project, now)
+        if launched_since(project, since):  # something started meanwhile: the slot was not idle
+            IDLE_SINCE[project] = now
+            return False
+        if now - since < IDLE_CLAIM_SECS:
+            return False
+        busy, jobs_dir = timed("busy_files", busy_files, project, root, jobs), Path(root) / "jobs"
+        files = {j["id"]: timed("child_files", board.child_files, jobs_dir, j["id"]) for j in held}
+        ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
+        if not ok:
+            return False
+        pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
+        head = timed("cpu_first", cpu_first)  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
+        if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
+            pick = lead
+        if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
+            return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
+        try:
+            return claim_picked(project, root, pick, timed)
+        finally:
+            if pick.get("queued_launch"):
+                release_launch(root, pick["id"])  # job 1932
     finally:
-        if pick.get("queued_launch"):
-            release_launch(root, pick["id"])  # job 1932
+        log_slowest("idle_claim", calls, started)
 
 
-def claim_picked(project, root, pick) -> bool:
-    """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932)."""
-    if cpu_hot(bool(pick.get("queued_launch") and pick.get("play_queued_manual"))) \
-            or not take_room(root, pick["id"]):
+def claim_picked(project, root, pick, timed=None) -> bool:
+    """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932). timed is
+    idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))) \
+            or not timed("take_room", take_room, root, pick["id"]):
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
-        started = spawn(project, root, pick["id"], launch["action"], launch["prompt"],
+        started = timed("spawn", spawn, project, root, pick["id"], launch["action"], launch["prompt"],
                         manual=bool(pick.get("play_queued_manual")), idle=True) is not None
         if started:
             claim_cause(pick["id"])  # job 1640
         return started
-    out = board.cmd_ready(root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
-    started = [c for c in out["ready"] if spawn(project, root, c, "start", f"/trevskills-scrum start {c}", idle=True) is not None]
+    out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
+    started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
+                                                     idle=True) is not None]
     if started:
         claim_cause(started[0])  # job 1640
     return bool(started)

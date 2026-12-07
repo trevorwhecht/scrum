@@ -13727,6 +13727,50 @@ class IdleClaimTest(unittest.TestCase):
         self.assertNotIn("queued_launch", live)
 
 
+class IdleClaimSlowStepTest(unittest.TestCase):
+    """Job 2155: when idle_claim (with claim_picked) runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog
+    `slow step` with step=idle_claim, the call, the project and its seconds, early returns too. A fake monotonic clock
+    advances by each mocked call's cost."""
+    setUp, write, files, jobs = IdleClaimTest.setUp, IdleClaimTest.write, IdleClaimTest.files, IdleClaimTest.jobs
+
+    def costs(self, secs, ret=None):
+        def call(*a, **kw):
+            self.now[0] += secs
+            return ret
+        return mock.Mock(side_effect=call)
+
+    def run_claim(self, spawn_secs=1.0, machine_secs=0.2, machine_ok=None):
+        s, self.now = self.serve, [1000.0]
+        self.write()
+        with mock.patch.object(self.board, "live_sessions", self.costs(0.5, 0)), \
+                mock.patch.object(self.board, "machine_ok", self.costs(machine_secs, machine_ok)), \
+                mock.patch.object(s, "cpu_hot", self.costs(0.3, False)), \
+                mock.patch.object(s, "take_room", self.costs(0.1, True)), \
+                mock.patch.object(s, "spawn", self.costs(spawn_secs, "runs/x.log")) as spawn, \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: self.now[0]):
+            got = getattr(s.idle_claim, "__wrapped__", s.idle_claim)("ic", self.root, self.jobs())
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        return got, spawn, slow
+
+    def test_slow_spawn_logs_slow_step(self):
+        got, spawn, slow = self.run_claim(spawn_secs=40.0)
+        self.assertIs(got, True)
+        self.assertEqual(spawn.call_args.args[2], "003-small")  # the start itself is unchanged
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="spawn", project="ic",
+                                          secs=40)])
+
+    def test_fast_claim_logs_nothing(self):
+        got, spawn, slow = self.run_claim(spawn_secs=1.0)
+        self.assertEqual((got, slow), (True, []))
+
+    def test_early_return_still_logs(self):
+        got, spawn, slow = self.run_claim(machine_secs=31.0, machine_ok="cpu load 9.0")
+        self.assertEqual((got, spawn.call_args_list), (False, []))
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="machine_ok", project="ic",
+                                          secs=31)])
+
+
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)
     allows (spawn idle=True, as idle_claim does), and a launch spawn still holds is named in the pulse as
