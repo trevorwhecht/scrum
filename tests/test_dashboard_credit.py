@@ -170,8 +170,7 @@ const form = (account, value) => {
   const input = {value}, button = {disabled: false}, error = {textContent: ""};
   return {dataset: {kind: "api", account}, querySelector: s => s === "input" ? input : s === "button" ? button : error, input, button, error};
 };
-""" + text[text.index("let creditSeq"):text.index("\n", text.index("let creditSeq"))] + "\n" + fn_body(text, "saveCredit") + r"""
-const tick = () => new Promise(r => setTimeout(r, 0));
+""" + text[text.index("let creditSeq"):text.index("\n", text.index("let creditSeq"))] + "\nasync " + fn_body(text, "saveCredit") + r"""
 (async () => {
   const main = form("main", " 200 "), owa = form("owa", "150");
   const a = saveCredit(main), b = saveCredit(owa);
