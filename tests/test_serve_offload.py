@@ -466,8 +466,90 @@ class OffloadFailTest(OffloadBase):
             self.tick(now=now)
             self.tick(now=now + 10)
         self.assertEqual(asked, [job["apiSession"]])
-        self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["spent_usd"], 51)
+        self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["owa"]["spent_usd"], 51)
         self.assertEqual([(l["result"], l.get("cost")) for l in self.logs()], [("offload", None), ("spent", 1.0)])
+
+
+MAIN_KEY = "sk-ant-api03-MAINSECRETVALUE"
+MAIN_ENV = f"ANTHROPIC_API_KEY_MAIN={MAIN_KEY}\nMANAGED_AGENT_ID_MAIN=agent_main\nMANAGED_ENVIRONMENT_ID_MAIN=env_main\n"
+
+
+class OffloadAccountSwapTest(OffloadBase):
+    """Job 2132: main's Console API credit beside owa's. The one that expires first with balance runs, on that
+    account's key and ids, and its cost is booked to that account."""
+
+    def credits_file(self, owa_left, main_left, owa_expires="2099-01-01T00:00:00Z", main_expires="2099-02-01T00:00:00Z"):
+        (self.credits / "api-credit.json").write_text(json.dumps({
+            "owa": {"grant_usd": 200, "expires_at": owa_expires, "spent_usd": 200 - owa_left},
+            "main": {"grant_usd": 200, "expires_at": main_expires, "spent_usd": 200 - main_left}}))
+
+    def test_owa_out_runs_on_main_with_mains_key(self):
+        self.envfile.write_text(ENV_TEXT + MAIN_ENV)
+        self.credits_file(5, 200)
+        self.project()
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["apiAccount"], "main")
+        env, = self.client.envs
+        self.assertEqual((env["ANTHROPIC_API_KEY"], env["MANAGED_AGENT_ID"], env["MANAGED_ENVIRONMENT_ID"]),
+                         (MAIN_KEY, "agent_main", "env_main"))
+        self.assertEqual(self.client.starts[0]["budget_cents"], 2000)
+        self.assertEqual([(l["result"], l["credit"], l.get("account")) for l in self.logs()], [("offload", "api", "main")])
+        for value in (KEY, MAIN_KEY, GH):
+            self.assertNotIn(value, json.dumps(self.jobs()) + self.client.prompts[0])
+
+    def test_soonest_expiry_goes_first(self):
+        self.envfile.write_text(ENV_TEXT + MAIN_ENV)
+        self.credits_file(150, 200, main_expires="2098-01-01T00:00:00Z")  # main's ends before owa's
+        self.project()
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["apiAccount"], "main")
+        self.credits_file(150, 200, owa_expires="2097-01-01T00:00:00Z")
+        self.project("b")
+        self.tick("b")
+        self.assertEqual(self.assert_offloaded("b")["apiAccount"], "owa")
+        self.assertEqual(self.client.envs[1]["ANTHROPIC_API_KEY"], KEY)
+
+    def test_held_dollars_count_per_account(self):
+        self.envfile.write_text(ENV_TEXT + MAIN_ENV)
+        self.credits_file(30, 200)  # owa: $30 - $10 floor leaves $20, all held by a running owa job
+        self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
+                                               "apiSession": "sesn_9", "apiCap": 20}])
+        self.project()
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["apiAccount"], "main")
+
+    def test_main_without_keys_asks_for_mains_setup(self):
+        self.credits_file(5, 200)  # only main's credit is left, and cloud-runner.env has no main key
+        self.project()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
+            self.tick()  # a worker claim never asks
+        self.assert_nothing()
+        self.tick()  # the RAM gate holds: an overload claim asks for main's keys
+        job, = self.jobs()
+        self.assertEqual(job["stopTitle"], "CLOUD_SETUP")
+        for name in ("ANTHROPIC_API_KEY_MAIN", "MANAGED_AGENT_ID_MAIN", "MANAGED_ENVIRONMENT_ID_MAIN"):
+            self.assertIn(name, job["question"])
+        self.assertNotIn("GH_TOKEN", job["question"])
+        stop = (self.projects["mm"] / "scrum" / "jobs" / job["id"] / "stop.md").read_text()
+        self.assertIn("cloud_runner.py setup main", stop)
+        self.assertEqual(self.client.prompts, [])
+
+    def test_settle_books_mains_session_to_main(self):
+        self.envfile.write_text(ENV_TEXT + MAIN_ENV)
+        self.credits_file(5, 200)
+        self.project()
+        self.tick()
+        job = self.assert_offloaded()
+        self.client.session = lambda sid: {"ended": True, "cost_usd": 2.5}
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):
+            self.tick(now=time.time())
+        saved = json.loads((self.credits / "api-credit.json").read_text())
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (195, 2.5))
+        self.assertEqual(self.jobs()[0]["apiCost"], 2.5)
+        self.assertEqual([e["ANTHROPIC_API_KEY"] for e in self.client.envs], [MAIN_KEY, MAIN_KEY],
+                         "the session is read with the key of the account that ran it")
+        self.assertEqual(job["apiAccount"], "main")
 
 
 class OffloadThreadTest(OffloadBase):

@@ -21851,8 +21851,10 @@ class FreeResetServeTest(_OwnServer, unittest.TestCase):
 
 
 class CreditTest(_OwnServer, unittest.TestCase):
-    """serve.credit_status (GET /api/machine "credits") and POST /api/credit (job 1888): the cloud-session and owa API
-    credit files in credit_dir(), here a temp folder."""
+    """serve.credit_status (GET /api/machine "credits") and POST /api/credit (job 1888): the cloud-session credit file
+    and the API credit file, one entry per account (job 2132: main's beside owa's), in credit_dir(), here a temp folder."""
+
+    NONE = {"owa": None, "main": None}
 
     NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
 
@@ -21869,20 +21871,28 @@ class CreditTest(_OwnServer, unittest.TestCase):
 
     def test_credit_status_shapes(self):
         self.write("cloud-credit.json", '{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}')
-        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z"}')
+        self.write("api-credit.json", json.dumps({
+            "owa": {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"},
+            "main": {"grant_usd": 200, "granted_at": "2026-11-24", "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}}))
         self.assertEqual(self.serve.credit_status(self.NOW), {
             "cloud": {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3, "left": 135, "grant_usd": 250},
-            "api": {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z", "left": 67.5, "expired": False}})
-        self.assertIs(self.serve.credit_status(datetime(2026, 12, 14, tzinfo=timezone.utc))["api"]["expired"], True)
-        self.assertIs(self.serve.credit_status(datetime(2026, 12, 13, 23, 59, 58, tzinfo=timezone.utc))["api"]["expired"], False)
+            "api": {"owa": {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z", "left": 135.2, "expired": False},
+                    "main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-27T00:00:00Z", "left": 200, "expired": False}}})
+        later = self.serve.credit_status(datetime(2026, 12, 14, tzinfo=timezone.utc))["api"]
+        self.assertEqual((later["owa"]["expired"], later["main"]["expired"]), (True, False))
+        self.assertIs(self.serve.credit_status(datetime(2026, 12, 13, 18, 26, 59, tzinfo=timezone.utc))["api"]["owa"]["expired"], False)
+        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z"}')
+        self.assertEqual(self.serve.credit_status(self.NOW)["api"], {
+            "owa": {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T18:27:00Z", "left": 67.5, "expired": False},
+            "main": None}, "the old flat file is owa's entry, its guessed end of day read as the Console's 18:27")
         self.write("cloud-credit.json", '{"usd": 20, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 7}')
         self.assertEqual(self.serve.credit_status(self.NOW)["cloud"]["left"], -15, "many dispatches: left goes negative")
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="50"):
             code, out = self.call_json("GET", "/api/machine")
-        self.assertEqual((code, out["credits"]["cloud"]["left"], out["credits"]["api"]["left"]), (200, -15, 67.5))
+        self.assertEqual((code, out["credits"]["cloud"]["left"], out["credits"]["api"]["owa"]["left"]), (200, -15, 67.5))
 
     def test_credit_status_bad_files(self):
-        self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": None}, "no folder, no files")
+        self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": self.NONE}, "no folder, no files")
         good_c = {"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}
         good_a = {"grant_usd": 80, "spent_usd": 12.5, "expires_at": "2026-12-13T23:59:59Z"}
         bad_c = ["{not json", "[]", '"usd"', json.dumps({k: v for k, v in good_c.items() if k != "usd"}),
@@ -21901,11 +21911,13 @@ class CreditTest(_OwnServer, unittest.TestCase):
         for c, a in zip(bad_c, bad_a + bad_a[:len(bad_c) - len(bad_a)]):
             self.write("cloud-credit.json", c)
             self.write("api-credit.json", a)
-            self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": None}, (c, a))
+            self.assertEqual(self.serve.credit_status(self.NOW), {"cloud": None, "api": self.NONE}, (c, a))
+            self.write("api-credit.json", json.dumps({"main": json.loads(a)} if a.startswith("{\"") else a))
+            self.assertEqual(self.serve.credit_status(self.NOW)["api"], self.NONE, ("main", a))
         self.write("api-credit.json", json.dumps(good_a))
         (self.dir / "cloud-credit.json").unlink()
         self.assertIsNone(self.serve.credit_status(self.NOW)["cloud"], "one missing file leaves the other's reading")
-        self.assertEqual(self.serve.credit_status(self.NOW)["api"]["left"], 67.5)
+        self.assertEqual(self.serve.credit_status(self.NOW)["api"]["owa"]["left"], 67.5)
 
     def test_post_cloud_writes_shape(self):
         self.serve.MACHINE_CACHE.update(at=time.monotonic(), value={"stale": True})
@@ -21920,7 +21932,7 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertTrue(before <= at <= after, (before, at, after))
         self.assertEqual(code, 200)
         self.assertEqual(out["cloud"], {"usd": 142.5, "checked_at": saved["checked_at"], "dispatched": 0, "left": 142.5, "grant_usd": 250})
-        self.assertIsNone(out["api"])
+        self.assertEqual(out["api"], self.NONE)
         self.assertEqual(self.serve.MACHINE_CACHE, {}, "the next /api/machine read shows the new balance")
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["cloud-credit.json"], "no temp file left behind")
         self.write("cloud-credit.json", '{"usd": 10, "checked_at": "2026-01-01T00:00:00Z", "dispatched": 9}')
@@ -21942,21 +21954,35 @@ class CreditTest(_OwnServer, unittest.TestCase):
 
     def test_post_api_keeps_expires_at(self):
         self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}')
-        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "usd": 55})
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 55})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"grant_usd": 55, "expires_at": "2027-01-31T00:00:00Z", "spent_usd": 0})
-        self.assertEqual((code, out["api"]["left"], out["api"]["expires_at"]), (200, 55, "2027-01-31T00:00:00Z"))
+                         {"owa": {"grant_usd": 55, "expires_at": "2027-01-31T00:00:00Z", "spent_usd": 0}})
+        self.assertEqual((code, out["api"]["owa"]["left"], out["api"]["owa"]["expires_at"]), (200, 55, "2027-01-31T00:00:00Z"))
         self.assertFalse((self.dir / "cloud-credit.json").exists(), "an api save never writes the cloud file")
 
-    def test_post_api_without_file_uses_default_expiry(self):
-        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "usd": 80})
+    def test_post_api_saves_one_account_and_keeps_the_other(self):
+        """Job 2132: main's typed grant is written beside owa's entry, which keeps its spend."""
+        owa = {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"}
+        self.write("api-credit.json", json.dumps({"owa": owa}))
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "main", "usd": 200})
+        self.assertEqual(code, 200)
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"grant_usd": 80, "expires_at": "2026-12-13T23:59:59Z", "spent_usd": 0})
-        self.assertEqual((code, out["api"]["grant_usd"]), (200, 80))
-        self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 0, "expires_at": "soon"}')
-        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "api", "usd": 70})[0], 200)
-        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["expires_at"], "2026-12-13T23:59:59Z",
-                         "an unparseable expires_at falls back to the default")
+                         {"owa": owa, "main": {"grant_usd": 200, "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}})
+        self.assertEqual((out["api"]["owa"]["left"], out["api"]["main"]["left"]), (135.2, 200))
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 150})
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
+                         {"owa": {"grant_usd": 150, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 0},
+                          "main": {"grant_usd": 200, "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}})
+
+    def test_post_api_without_file_uses_default_expiry(self):
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 80})
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
+                         {"owa": {"grant_usd": 80, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 0}})
+        self.assertEqual((code, out["api"]["owa"]["grant_usd"]), (200, 80))
+        self.write("api-credit.json", '{"main": {"grant_usd": 80, "spent_usd": 0, "expires_at": "soon"}}')
+        self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "api", "account": "main", "usd": 70})[0], 200)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["main"]["expires_at"], "2026-12-27T00:00:00Z",
+                         "an unparseable expires_at falls back to main's Console expiry")
 
     def test_post_refuses_bad_input(self):
         cloud, api = b'{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}', b'{"grant_usd": 80, "spent_usd": 1, "expires_at": "x"}'
@@ -21966,7 +21992,9 @@ class CreditTest(_OwnServer, unittest.TestCase):
         bad = [{"kind": "codex", "usd": 5}, {"usd": 5}, {"kind": None, "usd": 5}, {"kind": "cloud"}, {"kind": "api", "usd": None},
                {"kind": "cloud", "usd": True}, {"kind": "api", "usd": False}, {"kind": "cloud", "usd": "40"},
                {"kind": "cloud", "usd": -0.01}, {"kind": "api", "usd": float("nan")}, {"kind": "cloud", "usd": float("inf")},
-               {"kind": "cloud", "usd": 100000.01}, {"kind": "api", "usd": [5]}]
+               {"kind": "cloud", "usd": 100000.01}, {"kind": "api", "usd": [5]},
+               {"kind": "api", "usd": 5}, {"kind": "api", "account": "work", "usd": 5}, {"kind": "api", "account": None, "usd": 5},
+               {"kind": "api", "account": ["main"], "usd": 5}, {"kind": "api", "account": "main", "usd": -1}]
         for body in bad:
             code, out = self.call_json("POST", "/api/credit", body)
             self.assertEqual(code, 400, body)
@@ -21985,7 +22013,7 @@ class CreditTest(_OwnServer, unittest.TestCase):
 
     def test_post_refuses_huge_int(self):
         for kind in ("cloud", "api"):
-            code, out = self.call_json("POST", "/api/credit", {"kind": kind, "usd": 10**400})
+            code, out = self.call_json("POST", "/api/credit", {"kind": kind, "account": "main", "usd": 10**400})
             self.assertEqual((code, out), (400, {"error": "Type the dollars left as a number from 0 to 100000."}), kind)
         self.assertFalse(self.dir.exists(), "the 400s wrote no credit file")
 
