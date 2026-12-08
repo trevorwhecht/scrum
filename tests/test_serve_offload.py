@@ -1049,7 +1049,7 @@ class OffloadHeldLaunchTest(OffloadBase):
         return {j["id"]: j["stage"] for j in self.jobs()}
 
     def test_held_on_each_gate_goes_before_new_work(self):
-        for n, gate in enumerate(("swap", "vm_pressure", "cpu_load", "cpu_busy", "shop_full:alpha")):
+        for n, gate in enumerate(("swap", "vm_pressure", "cpu_load", "cpu_busy", "shop_full:alpha", "shop_heavy:alpha")):
             self.client.prompts.clear()
             self.project(f"p{n}", items=("Fix the widget",))
             root = self.projects[f"p{n}"] / "scrum"
