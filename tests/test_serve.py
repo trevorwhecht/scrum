@@ -794,10 +794,14 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.stage_of(c2)["setup"], None)
 
     def edit_job(self, job_id, **fields):
+        self.rewrite_job(job_id, lambda job: job.update(fields))
+
+    def rewrite_job(self, job_id, change):
+        """change(job) on one job of the shared board.json, under the board lock with an atomic replace (job 2286)."""
         with open(self.root / ".board.lock", "w") as lock:  # job 2280: other writers share board.json.tmp
             fcntl.flock(lock, fcntl.LOCK_EX)  # not board.locked_board, which also rewrites fields these fixtures set
             data = json.loads((self.root / "board.json").read_text())
-            next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
+            change(next(j for j in data["jobs"] if j["id"] == job_id))
             tmp = self.root / "board.json.tmp"  # atomic, so a server thread under load never reads a half-written board
             tmp.write_text(json.dumps(data))
             os.replace(tmp, self.root / "board.json")
@@ -2132,9 +2136,7 @@ class ServeTest(unittest.TestCase):
         cases["stage"] = (wrong_stage, {"key": "a"})
         cases["no options"] = (self.asked(options=[]), {"key": "a"})
         no_field = self.asked("approve 1")
-        data = json.loads((self.root / "board.json").read_text())
-        next(j for j in data["jobs"] if j["id"] == no_field).pop("options")
-        (self.root / "board.json").write_text(json.dumps(data))
+        self.rewrite_job(no_field, lambda job: job.pop("options"))
         cases["options absent"] = (no_field, {"key": "a"})
         for name, (job_id, body) in cases.items():
             with self.subTest(name):
@@ -2290,10 +2292,8 @@ class ServeTest(unittest.TestCase):
     def test_answer_dispatch_followup(self):
         job_id = self.asked("resume 77", "abort 77")
         b = self.serve.board
-        data = json.loads((self.root / "board.json").read_text())  # the real command names this job's own id
-        next(j for j in data["jobs"] if j["id"] == job_id)["options"].append(
-            {"key": "c", "label": "File the fix as a follow-up", "command": f'followup {job_id} "fix it"'})
-        (self.root / "board.json").write_text(json.dumps(data))
+        self.rewrite_job(job_id, lambda job: job["options"].append(  # the real command names this job's own id
+            {"key": "c", "label": "File the fix as a follow-up", "command": f'followup {job_id} "fix it"'}))
         with mock.patch.object(b, "merge_refusal", return_value=None), mock.patch.object(self.serve, "spawn") as spawn, \
                 mock.patch.object(self.serve, "resume_job") as resume:
             code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "c"})
@@ -4594,10 +4594,7 @@ class ServeTest(unittest.TestCase):
 
     def patch_board(self, job_id, **fields):
         """Write fields straight into board.json, past board.py's checks, as a hand-edited board would."""
-        path = self.root / "board.json"
-        data = json.loads(path.read_text())
-        next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
-        path.write_text(json.dumps(data))
+        self.edit_job(job_id, **fields)
 
     def test_spawn_records_runlog(self):
         job_id = self.job("runlog me")
