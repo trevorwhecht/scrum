@@ -13926,6 +13926,46 @@ class IdleClaimSlowStepTest(unittest.TestCase):
                                           secs=31)])
 
 
+class SweepParentsSlowStepTest(SweepParentsHeldTest):
+    """Job 2215: when sweep_parents runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog `slow step` with
+    step=sweep_parents, the call and the project. A fake monotonic clock advances by each mocked call's cost."""
+
+    def sweep_slow(self, **secs):
+        self.now = [1000.0]
+
+        def costs(name, ret):
+            def call(*a, **kw):
+                self.now[0] += secs.get(name, 0.1)
+                return ret
+            return mock.Mock(side_effect=call)
+        with mock.patch.object(self.serve, "respawn_orphans", costs("respawn_orphans", False)), \
+                mock.patch.object(self.serve, "start_ready", costs("start_ready", None)), \
+                mock.patch.object(self.serve, "note_held", costs("note_held", None)), \
+                mock.patch.object(self.board, "session_alive_fn", costs("alive", lambda j: True)), \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]):
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)("p", self.root, self.jobs, claim=False)
+        return [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_slow_alive_scan_names_itself(self):
+        self.jobs[0]["reason"] = None
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+        self.jobs[2]["stage"] = "waiting"  # all kids idle: the alive() scan runs
+        with mock.patch.object(self.serve, "parked_parent", return_value=[]), \
+                mock.patch.object(self.board, "idle", return_value=True):
+            slow = self.sweep_slow(alive=40.0)
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="alive", project="p",
+                                          secs=40)])
+
+    def test_slow_note_held_names_it(self):
+        slow = self.sweep_slow(note_held=35.0)
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="note_held", project="p",
+                                          secs=35)])
+
+    def test_fast_sweep_logs_nothing(self):
+        self.assertEqual(self.sweep_slow(), [])
+
+
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)
     allows (spawn idle=True, as idle_claim does), and a launch spawn still holds is named in the pulse as
