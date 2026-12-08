@@ -1037,6 +1037,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash."""
     if n < 1:
         raise SystemExit("N must be at least 1")
+    tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         taken, blocked_all, writing = set(), False, False
@@ -1063,7 +1064,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             spec = spec_path(root, item["text"])
             files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
-            named = {p for p in prose_paths(item["text"]) if "/" in p} if bare else set()
+            named = ({p for p in prose_paths(item["text"]) if "/" in p} | bare_name_paths(item["text"], tracked)) if bare else set()
             if not (files or bare) or files & taken or shared_files(named, taken):
                 continue
             job_id = add_job(root, board, short_title(item["text"]), started_by="serve")
