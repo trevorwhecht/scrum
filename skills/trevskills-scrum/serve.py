@@ -6425,8 +6425,10 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
     Twins: 2+ runs with one project, command, head and checkout_rel(cwd) (the same relative command in two
     subdirectories is not a twin). One proc_times call ages them all (a group with a pid it lacks is
     skipped); the oldest, or on a tie the lower pid, is kept, and each other run gets stop_tree and one
-    board.log_waste("same-tests", ..., kept=, head=, command=, via=, ages=) line: via is the nearest claude process above
-    both runs as {"pid", "job", "agent"} (claude_step; None when they share none), ages {"kept", "stopped"} in minutes.
+    board.log_waste("same-tests", ..., kept=, head=, command=, via=, ages=, lines=, ppids=, cwds=) line: via is the nearest claude process above
+    both runs as {"pid", "job", "agent"} (claude_step; None when they share none), ages {"kept", "stopped"} in minutes;
+    lines, ppids and cwds ({"kept", "stopped"}) tell a real twin from one launch matched twice: the run's process line
+    (SNAPSHOT_WRAP_RE-stripped, first 120 characters), its parent pid and its cwd.
     Rerun: a run of its project's E2E command that this call did not stop, on the head of a finished (pass or fail)
     e2e-full.json record, gets one log_waste line with pids [], rerun=True, via (the nearest claude process above that
     run, as above) and cwd, and no signal. A run whose cwd is the project's .claude/worktrees/e2e-full or under it
@@ -6488,6 +6490,7 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
                   None)
         return None if up is None else dict(zip(("pid", "job", "agent"), (up, *claude_step(line_of[up]))))
 
+    wrapless = lambda pid: SNAPSHOT_WRAP_RE.sub("", line_of.get(pid, ""))[:120]
     stopped, hit = [], set()
     for (name, c, head, _), runs in sorted(twins.items()):
         if any(pid not in ages for pid, _ in runs):
@@ -6501,7 +6504,10 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
             if pids and pid not in SAME_TESTS_LOGGED:
                 SAME_TESTS_LOGGED.add(pid)
                 board.log_waste("same-tests", name, job_ids(cwd, kept_cwd), pids, cpu, kept=kept, head=head,
-                                command=c, via=via, ages={"kept": ages[kept], "stopped": ages[pid]})
+                                command=c, via=via, ages={"kept": ages[kept], "stopped": ages[pid]},
+                                lines={"kept": wrapless(kept), "stopped": wrapless(pid)},
+                                ppids={"kept": parent.get(kept), "stopped": parent.get(pid)},
+                                cwds={"kept": kept_cwd, "stopped": cwd})
     kids: dict[int, list[int]] = {}
     for p, pp, _, _ in procs:
         kids.setdefault(pp, []).append(p)

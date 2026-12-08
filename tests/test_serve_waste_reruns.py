@@ -180,6 +180,29 @@ class SameTestsTest(unittest.TestCase):
         self.assertEqual(line["ages"], {"kept": 20.0, "stopped": 2.0})
         self.assertEqual(line["via"], {"pid": 100, "job": "2001-a", "agent": "build"})
 
+    def test_twin_line_has_lines_ppids_cwds(self):
+        procs = self.twin_pair()
+        self.run_pass(procs)
+        (line,) = self.lines()
+        by = {p[0]: p for p in procs}
+        self.assertEqual(line["lines"], {"kept": by[101][3][:120], "stopped": by[201][3][:120]})
+        self.assertEqual(line["ppids"], {"kept": by[101][1], "stopped": by[201][1]})
+        self.assertEqual(line["cwds"], {"kept": str(self.wt["2001-a"]), "stopped": str(self.wt["2002-b"])})
+
+    def test_twin_line_strips_snapshot_wrap_and_cuts_120(self):
+        wrapped = f"/bin/zsh -c source /x/shell-snapshots/snap.sh && eval '{TEST} 2>&1 | tail -40' < /dev/null"
+        stripped = serve.SNAPSHOT_WRAP_RE.sub("", wrapped)
+        self.assertNotEqual(stripped, wrapped)
+        self.cwds.update({101: self.wt["2001-a"], 201: self.wt["2002-b"]})
+        self.ages.update({101: 20.0, 201: 2.0})
+        procs = [(101, 100, 0.1, wrapped), (102, 101, 3.0, f"{PY}{TEST[7:]}"),
+                 (201, 200, 0.1, wrapped + " " * 130 + "z"), (202, 201, 3.0, f"{PY}{TEST[7:]}")]
+        self.run_pass(procs)
+        (line,) = self.lines()
+        self.assertEqual(line["lines"]["kept"], stripped[:120])
+        self.assertEqual(line["lines"]["stopped"], (stripped + " " * 130 + "z")[:120])
+        self.assertEqual(len(line["lines"]["stopped"]), 120)
+
     def test_no_shared_claude_via_none_still_stopped(self):
         procs = self.twin_pair()
         got, killed = self.run_pass(procs)
