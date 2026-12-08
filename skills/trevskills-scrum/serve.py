@@ -5739,8 +5739,8 @@ def stop_tree(pid: int, procs: list[tuple[int, int, float, str]]) -> tuple[list[
 
 
 STOP_ORPHAN_TOKEN_RE = re.compile(r"\.claude/worktrees/scrum-([\w.-]+)|scrum/jobs/([\w.-]+)|/tmp/scrum-([\w.-]+)")
-SNAPSHOT_WRAP_RE = re.compile(r"^(?:\S*zsh -c source \S*/shell-snapshots/\S+\.sh(?: 2>/dev/null)?(?: \|\| true)? && (?:eval )?"
-                              r"|\\?builtin setopt [^;&]*?(?: 2>/dev/null)?\s*(?:;|&&)\s*(?:eval )?)")
+SNAPSHOT_WRAP_RE = re.compile(r"^(?:(?:\S*zsh -c source \S*/shell-snapshots/\S+\.sh(?: 2>/dev/null)?(?: \|\| true)? && (?:eval )?"
+                              r"|\\?builtin setopt [^;&]*?(?: 2>/dev/null)?\s*(?:;|&&)\s*(?:eval )?))+")
 
 
 def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
