@@ -346,12 +346,22 @@ def held_over(queued_at, secs=RAM_HOLD_SECS):
         return False
 
 
-def mark_ram_hold(project, root, jobs, skip=None):
+def budget_gate(root, job):
+    """Why take_room refused `job` (job 2197): runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, the RAM token
+    when spawn's own RAM gate would hold it, else tick_budget (the tick's budget is spent)."""
+    if SOLO_HOLDER:
+        return f"runs_alone:{SOLO_HOLDER}"
+    light = board.light_job(root, job)
+    return board.ram_room_reason(light) if board.ram_room(floor=0, light=light) < 1 else "tick_budget"
+
+
+def mark_ram_hold(project, root, jobs, skip=None, refused=False):
     """Write ram_hold (the reading) on every job in `jobs` still play_queued and held over RAM_HOLD_SECS, except `skip`
-    (spawn already ruled on it) and any job cpu_held (the CPU gate holds it, not RAM). Re-checked on the live job under the
-    lock; the stderr line prints the first time only."""
+    (spawn already ruled on it) and any job cpu_held (the CPU gate holds it, not RAM). `refused` (take_room said no):
+    a job whose budget_gate is not RAM (a solo run or a spent tick budget, job 2209) gets no RAM reading; that hold
+    stays in its queue-gates.txt. Re-checked on the live job under the lock; the stderr line prints the first time only."""
     ids = [j["id"] for j in jobs if j.get("play_queued") and j["id"] != skip and held_over(j["play_queued"])
-           and not cpu_held(root, j)]
+           and not cpu_held(root, j) and not (refused and not budget_gate(root, j).startswith("ram_room"))]
     if not ids:
         return
     hold = ram_hold_text()
@@ -1082,18 +1092,13 @@ def launch_queued(project, root, job, jobs) -> str:
 def launch_reserved(project, root, job, jobs, launch, manual) -> str:
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values."""
     if not take_room(root, job["id"]):
-        mark_ram_hold(project, root, jobs)
+        mark_ram_hold(project, root, jobs, refused=True)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
             note_machine_hold(root, job["id"], MACHINE_WHY)
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=MACHINE_WHY)
         elif MACHINE_WHY is None and RESUME_ROOM is not None and not solo_only(root, job["id"]):
-            if SOLO_HOLDER:
-                gate = f"runs_alone:{SOLO_HOLDER}"
-            else:  # job 2197: name RAM only when spawn's own RAM gate would hold it
-                light = board.light_job(root, job)
-                gate = board.ram_room_reason(light) if board.ram_room(floor=0, light=light) < 1 else "tick_budget"
-            board.note_queue_gate(root, job["id"], gate)  # job 1942: why the budget is 0; no machine_hold
+            board.note_queue_gate(root, job["id"], budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
@@ -1201,9 +1206,10 @@ def play_queue_tick(project, root, jobs) -> bool:
             break
         if refusal:
             continue
-        if not take_room() or not resume_job(project, root, job, jobs, manual=manual):
+        room = take_room()
+        if not room or not resume_job(project, root, job, jobs, manual=manual):
             claim_cause(job["id"])
-            mark_ram_hold(project, root, jobs)
+            mark_ram_hold(project, root, jobs, refused=not room)
             return True
         unqueue(root, job)
         claim_cause(job["id"])
