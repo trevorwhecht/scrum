@@ -2453,7 +2453,7 @@ class ServeTest(unittest.TestCase):
     def test_job_window_script_reuses_free_pane_first(self):
         text = (Path(self.serve.__file__).with_name("job-window.applescript")).read_text()
         for phrase in ("--take-free-pane", 'send key "c" modifiers "control" to pane', 'return "reused "', "not doRaise",
-                       "is not prevId", "ps -t", 'set tail to "; cd -- " & quoted form of paneCwd & " && claude"'):
+                       "is not prevId", "ps -t", 'set tail to "; cd -- " & quoted form of paneCwd & " && ~/.claude/scripts/claude-pick.py"'):
             self.assertIn(phrase, text, phrase)
         self.assertEqual(text.count('send key "c"'), 2)
         self.assertLess(text.index("ps -t"), text.index("input text"))  # waits for claude to exit before typing

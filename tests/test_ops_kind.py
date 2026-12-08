@@ -110,6 +110,15 @@ class TagKindTest(unittest.TestCase):
         self.feature("Re-run the backfill on prod\nRun: npm run backfill:prod -- --x\n")
         self.assertEqual(self.tag(answers(0.95, 0.0))[0], "ops-data")
 
+    def test_lane_line_or_repo_file_path_is_code(self):
+        self.feature("Save the fact\nLane: lilguy — knowledge save\n")
+        self.assertIsNone(self.tag()[0])
+        self.feature("Publish the note in docs/shop.md and the caption\n")
+        self.assertIsNone(self.tag(answers(0.0, 0.95))[0])
+        (self.dir / "jev.log").unlink(missing_ok=True)
+        self.feature("Write the Instagram caption for Friday\n")
+        self.assertEqual(self.tag(answers(0.0, 0.95))[0], "ops-content")
+
     def test_stored_kind_kept_and_line_replaces(self):
         self.put({"id": JOB, "stage": "spec", "kind": "ops-content"})
         self.feature("No kind line here\n")
