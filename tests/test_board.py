@@ -12377,6 +12377,8 @@ class RelatedTestsTest(unittest.TestCase):
         for f in self.FILES:
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("x = 1\n")
+        (self.repo / "tests/test_guard.py").write_text('t = (SKILL / "other.py").read_text()\n')
+        (self.repo / "tests/test_noguard.py").write_text('t = (SKILL / "unrelated.py").read_text()\n')
         self.git(self.repo, "init", "-q", "-b", "main")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "base")
@@ -12406,6 +12408,10 @@ class RelatedTestsTest(unittest.TestCase):
         self.commit(edits=("app/store.py", "tests/test_unrelated.py", "tests/cart_test.py"))
         self.assertEqual(self.related(), "tests/cart_test.py\ntests/core/test_store_nested.py\ntests/test_store.py\n"
                                          "tests/test_store_extra.py\ntests/test_unrelated.py\n")
+
+    def test_lists_source_guard_reading_changed_file_by_bare_name(self):
+        self.commit(edits=("app/other.py",))
+        self.assertEqual(self.related(), "tests/test_guard.py\ntests/test_other.py\n")
 
     def test_docs_and_fixture_only_diff_prints_nothing(self):
         self.commit(edits=("README.md", "tests/fixture.json"))
