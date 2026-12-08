@@ -2717,6 +2717,11 @@ class StructureTest(unittest.TestCase):
                       "Mac is such a queued `start` launch (`board.queue_start`, job 1312).", pool.split("\n")[0])
         self.assertIn("`SCRUM_PW_CHANNEL=chrome`, `SCRUM_CHROME` (setup's **chrome** binary)", text)
         self.assertIn("an account or `codex login` that is `not ready` never fails it", setup)
+        perms = setup[setup.index("- **permissions.**"):]
+        perms = perms[:perms.index("\n- **")]  # job 2259
+        for phrase in ("one `hooks.Stop` entry running `STOP_CHECK_CMD`", "`shop-stop.py`", "unless `shop-stop` already",
+                       "`git diff --name-only HEAD`", "`stop_hook_active`", "a non-list `Stop` fails the step"):
+            self.assertIn(phrase, perms, phrase)
         self.assertLess(setup.index("- **account main, account owa.**"), setup.index("- **codex.**"))
         self.assertLess(setup.index("- **codex.**"), setup.index("- **ruff.**"))
         codex = setup[setup.index("- **codex.**"):setup.index("- **ruff.**")]  # job 1245

@@ -5136,7 +5136,10 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         reviewers = next(l for l in job.splitlines() if l.startswith("   - **Reviewers always run:**"))
         for phrase in ("Its first command is New job step 1's `B new`",
                        "never edits, commits, pushes or opens a PR from the clone's main checkout, only from `$WT`",
-                       "never skips a step because the change looks small"):
+                       "never skips a step because the change looks small",
+                       # Job 2259: shop job 2229 read its `Lane: lilguy` as leave to edit the clone's main checkout.
+                       "A `Lane: lilguy` line in the feature text changes none of this: the session still runs `B new` "
+                       "first and edits only in `$WT`."):
             self.assertIn(phrase, reviewers, phrase)
         claude = (ROOT / "CLAUDE.md").read_text()
         start = claude.index("\n- An edit made in this checkout from a chat") + 1
