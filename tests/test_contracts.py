@@ -3441,7 +3441,9 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 25)
+        self.assertEqual(len(board.STOP_TITLES), 26)
+        self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
+        self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         stops = self.lane("stops")
         for key, meaning in board.STOP_TITLES.items():
             self.assertRegex(key, r"^[A-Z]+(_[A-Z]+)*$")
@@ -3479,8 +3481,54 @@ class ContractTest(unittest.TestCase):
                        "Base branch line", "Base branch <BB>", "debug: ",
                        "migrate needs your OK: ", "migrate stopped: ", "merge refused: ", "merge conflicts with ",
                        "approver ", "CI still fails", "Uncommitted change in ", "Unpushed commits in ", "Uncommitted files in the job worktree",
-                       "bigboy chain lock held by "):
+                       "bigboy chain lock held by ", "prod setup needed: "):
             self.assertTrue(any(q.startswith(prefix) for q in questions), prefix)
+
+    def test_approver_marks_prod_setup(self):
+        text = (ROOT / "agents" / "scrum-approver.md").read_text()
+        template = text[text.index("    APPROVE\n"):text.index("**ESCALATE only")]
+        self.assertIn("\n    ## Prod setup\n", template)
+        self.assertLess(template.index("## Prod runs"), template.index("## Prod setup"))
+        self.assertLess(template.index("## Prod setup"), template.index("## Rulings"))
+        rule = next(l for l in text.splitlines() if l.startswith("**Prod setup.**"))
+        for phrase in ("production setting the merged change needs to work goes under `## Prod setup`",
+                       "one bullet per step, quoting it", "Stripe, Twilio, Vercel or DNS dashboard step",
+                       "an env var or secret on the host", "turning on a payment method or a webhook event",
+                       "never under `## Manual checks` or `## Follow-ups`",
+                       "look at the live result after the deploy stays a manual check"):
+            self.assertIn(phrase, rule, phrase)
+        manual = next(l for l in text.splitlines() if l.startswith("**Manual checks.**"))
+        self.assertIn("except a production setting, which goes under `## Prod setup`", manual)
+
+    def test_merge_stops_on_unconfirmed_prod_setup(self):
+        merge = self.lane("merge")
+        self.assertIn("**Prod setup guard", merge)
+        guard = self.section(merge, "**Prod setup guard", "3. **PR.**")
+        for phrase in ("`$F/jobs/$ID/decision.md`", "`## Prod setup`", "other than `- none`",
+                       "any of those bullet lines is not a line of `$F/jobs/$ID/prod-setup-ok.md`",
+                       "a missing file counts as no line", "stop.md", "--title PROD_SETUP_NEEDED",
+                       "stop without merging", "no decision.md (a clean round or the fast lane)",
+                       "holds only `- none`", "go on to step 3", "never only whether the file exists"):
+            self.assertIn(phrase, guard, phrase)
+        ask = ("`B ask $ID 'prod setup needed: <the first step in plain words, every single quote removed>; the change "
+               "will not work on the live site until it is set, and every step is in the stop.md tab of this job.' "
+               "--a \"It is set, merge=approve $ID\" --b \"Remove this job=abort $ID --cascade\" "
+               "--title PROD_SETUP_NEEDED --recommend <key> '<why>'`")
+        self.assertIn(ask, guard)
+        self.assertLess(guard.index("stop.md"), guard.index("B ask $ID"))
+
+    def test_approve_confirms_prod_setup(self):
+        approve = next(l for l in self.lane("commands").splitlines()
+                       if l.startswith("- **`/trevskills-scrum approve <id>`**"))
+        self.assertIn("On reason `prod setup needed`", approve)
+        self.assertIn("`$F/jobs/<id>/prod-setup-ok.md`", approve)
+        self.assertLess(approve.index("prod-setup-ok.md"), approve.index("write `$F/jobs/<id>/human-approval.md`"))
+
+    def test_prod_setup_not_manual_add(self):
+        step3 = self.section(self.lane("review"), "3. **Manual checks and follow-ups.**", "4. Route:")
+        self.assertIn("`## Prod setup` bullets are never passed to `B manual-add`", step3)
+        self.assertIn("Merge's **Prod setup guard** raises them", step3)
+        self.assertIn('B manual-add "<item> (from $ID)" ...', step3)
 
     def test_migrate_waits_on_owning_job(self):
         migrate = self.section(skill_text(), "## Migrate", "## Merge")

@@ -29,6 +29,8 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
     Prod check: none | <path> — <string the diff added that the page shows>
     ## Prod runs
     - <npm run <script> -- <args>>      ← optional; only for a real-data script, in order (see Missing prod run)
+    ## Prod setup
+    - <the production step, quoted>      ← optional; Merge stops for Trevor's OK until each is confirmed (see Prod setup)
     ## Rulings
     - <reviewer> finding K: fixed | defer | override — reason
     ## Follow-ups
@@ -73,7 +75,9 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
 
 **Datafix follow-ups.** A prod data run that cannot be an `npm run` script because its data is private (a memory note, names kept out of git) is never a `## Manual checks` item and never a `## Prod runs` bullet. List it under `## Follow-ups` as `Datafix: /trevskills-datafix <what, from which private source>`, so it is scheduled instead of forgotten.
 
-**Manual checks.** A follow-up only a human can do (a manual check, a live-site check, a device check or a Safari check), or one waiting on a fact this job looked for and did not find, goes under `## Manual checks`, never under `## Follow-ups`, each ending with its https link, if any. Optional.
+**Prod setup.** A production setting the merged change needs to work goes under `## Prod setup`, one bullet per step, quoting it: a Stripe, Twilio, Vercel or DNS dashboard step, an env var or secret on the host, or turning on a payment method or a webhook event. Such a step is never under `## Manual checks` or `## Follow-ups`, because Merge stops for Trevor's OK until it is set (job 1463 shipped Pay by Bank with its Stripe webhook events unticked). A look at the live result after the deploy stays a manual check. Leave the section out when there is none.
+
+**Manual checks.** A follow-up only a human can do (a manual check, a live-site check, a device check or a Safari check), or one waiting on a fact this job looked for and did not find, goes under `## Manual checks`, never under `## Follow-ups`, each ending with its https link, if any, except a production setting, which goes under `## Prod setup` (see Prod setup). Optional.
 A build.md `## Scrum map` line is never a manual check: Merge applies it to the map.
 A check of the live machine or site that a read-only command can decide is not a manual check: what a command can decide goes under `## Live checks`, copied from spec.md's bullets or written in the same shape, and checks the reported problem itself. A criterion the builder marked `NOT RUN` because it needs live data gets a Live checks bullet, and is never ruled `defer` without one.
 A changed screen or state that no latest-round review rendered (live or in the `/tmp` harness) is never a manual check while REWORK is still available: use REWORK with a `fix-now render-only` ruling that the UX and UI reviewers render it. Write `fix-now render-only` instead of `fix-now` on any ruling that only asks the UI/UX reviewers to render or look, with no code change: the orchestrator then re-runs the checks and those reviewers without resuming the builder.
