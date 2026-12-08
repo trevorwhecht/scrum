@@ -9707,6 +9707,22 @@ class AutoResumeTest(unittest.TestCase):
         self.assertNotIn("p/chk", s.AUTO_RESUME)
         return resume, hold
 
+    def test_auto_resume_main_wait_holds_until_main_moves(self):
+        """Job 2179: a Typecheck or Build that fails on main waits for a new main commit; no try is spent."""
+        s = self.serve
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "mainHead": "aaa",
+                      "reason": "stalled: waiting on main: Typecheck fails on origin/main"}]
+        with mock.patch.object(s.board, "main_head", return_value="aaa") as head, mock.patch.object(s, "note_stall_hold") as hold:
+            resume = self.load_sweep(None)
+        resume.assert_not_called()
+        head.assert_called_once_with(self.root, self.jobs[0], fetch=True)
+        hold.assert_called_once_with(self.root, "chk", "main_wait")
+        with mock.patch.object(s.board, "main_head", return_value="bbb"), mock.patch.object(s, "note_stall_hold") as hold:
+            resume = self.load_sweep(None)
+        resume.assert_called_once()
+        hold.assert_not_called()
+        self.assertNotIn("p/chk", s.AUTO_RESUME)
+
     def test_auto_resume_quiet_check_wait_holds_while_load_over_cores(self):
         """Job 1536: the gates let 250% through, but the checks re-run only once the load is at or under the cores."""
         resume, hold = self.quiet_sweep(250)

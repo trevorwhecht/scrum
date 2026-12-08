@@ -3116,6 +3116,14 @@ def auto_resume(project, root, jobs):
                 CI_BILLING[key] = (False, now)
                 resume_job(project, root, job, jobs)
             continue
+        if str(job.get("reason") or "").startswith(board.STALL + board.MAIN_WAIT):  # no try spent: waits for a new main commit
+            head = board.main_head(root, job, fetch=True)
+            if head and head != job.get("mainHead") and refused(job) is None and room(job):
+                busy = True
+                resume_job(project, root, job, jobs)
+            else:
+                note_stall_hold(root, job["id"], "main_wait")
+            continue
         if str(job.get("reason") or "").startswith(board.STALL + board.QUIET_CHECK_WAIT):  # job 1536: no try spent, never spent
             load = board.cpu_load_pct() or 0  # the gates pass up to MAX_CPU_LOAD_PCT; these checks failed above the cores
             if load > 100 and not (load <= 200 and board.live_sessions() == 0):  # job 1696: no session running, so the load is not ours

@@ -886,6 +886,33 @@ class BoardTest(unittest.TestCase):
                                  ("needs-human", q, q, [f"resume {job_id}", f"abort {job_id}"]))
                 self.assertNotIn("stalled", job)
 
+    def test_ask_main_wait_stalls_check_job_with_main_head(self):
+        q = "waiting on main: Typecheck fails on origin/main"
+        opts = lambda j: [f"Try again=resume {j}", f"Remove this job=abort {j} --cascade"]
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=check"])
+        with mock.patch.object(board, "main_head", return_value="abc123"), mock.patch.object(board, "play") as play:
+            out = board.cmd_ask(self.root, job_id, q, opts(job_id), title="CHECKS_FAILING")
+        self.assertEqual(out, {"stalled": True})
+        play.assert_not_called()
+        job = next(j for j in self.jobs() if j["id"] == job_id)
+        self.assertEqual((job["stage"], job["stalled"], job["mainHead"], job["reason"]),
+                         ("check", True, "abc123", "stalled: waiting on main: Typecheck fails on origin/main"))
+        self.assertNotIn("question", job)
+        other = board.cmd_new(self.root, "y")
+        board.cmd_set(self.root, other, ["stage=build"])
+        with mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, other, q, opts(other), title="CHECKS_FAILING")
+        job = next(j for j in self.jobs() if j["id"] == other)
+        self.assertEqual((job["stage"], job["question"]), ("needs-human", q))
+        self.assertNotIn("mainHead", job)
+
+    def test_main_head_reads_default_branch_sha(self):
+        with mock.patch.object(board, "default_head", return_value=("origin/main", "deadbeef")):
+            self.assertEqual(board.main_head(self.root, {}), "deadbeef")
+        with mock.patch.object(board, "default_head", side_effect=ValueError("none")):
+            self.assertEqual(board.main_head(self.root, {}, fetch=True), "")
+
     def test_ask_e2e_queue_wait_is_waiting_not_stalled(self):
         for q, want in (("waiting on the E2E queue", "waiting: E2E queue"), ("waiting on the Check queue", "waiting: Check queue"),
                         ("waiting on the Build queue", "waiting: Build queue")):
