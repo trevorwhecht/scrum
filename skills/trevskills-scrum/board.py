@@ -3110,7 +3110,10 @@ def _fit_excluded(folder, lane: str, paths) -> bool:
 
 def _promoted_on_purpose(folder) -> bool:
     """True when promoted.md has a `Promoted to fast: measured run` or `Promoted to fast: new E2E test` line: the
-    lilguy lane sends those to fast whatever their diff size, so the job is not cheaper-lane."""
+    lilguy lane sends those to fast whatever their diff size, so the job is not cheaper-lane. An API-run job (its folder
+    holds api-result.json) stays fast too: the API runner has no lilguy route (job 2217)."""
+    if (folder / "api-result.json").is_file():
+        return True
     try:
         text = (folder / "promoted.md").read_text(encoding="utf-8")
     except (OSError, ValueError):
@@ -4147,6 +4150,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     for w in dep:
         a = max(w, spec_at) if spec_at else None
         b = after(w) or (float("inf") if spec_at and w >= spec_at else a)
+        if shop_at and w < shop_at:  # a shop or API job's wait ends at its dispatch: the cloud run after it is Cloud, not Queue (onewitharts 2840)
+            b = min(b, shop_at) if b is not None else shop_at
         if a is not None and b > a:
             dspans.append((a, b))
     qspans += dspans
