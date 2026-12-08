@@ -5665,7 +5665,16 @@ class BoardTest(unittest.TestCase):
         self.round_file(b, 1, "check.md", "FAIL\nnpm test Timed Out after 600s\n")
         self.round_file(c, 1, "check.md", "PASS\ntimedout_helper ok\n")
         self.assertEqual(board.pipeline_health_counts(self.root, ids),
-                         {"codex-review": [a, b], "review-e2e": [a, c], "check": [b]})
+                         {"codex-review": [a], "review-e2e": [a, c], "check": [b]})
+
+    def test_pipeline_health_codex_skip_is_no_failure(self):
+        # weekly limit skip and "codex not installed" skip are both recorded as runner skip / outcome skipped
+        a, b, c = self.done_jobs(3)
+        self.codex_line(a, outcome="skipped", runner="skip", secs=0)
+        self.codex_line(b, outcome="skipped", runner="skip", secs=0)
+        self.codex_line(c, outcome="invalid-artifact")
+        self.assertEqual(board.pipeline_health_counts(self.root, [a, b, c])["codex-review"], [c])
+        self.assertEqual(board.pipeline_health(self.root, "001", [a, b]), [])
 
     def test_pipeline_health_threshold(self):
         ids = self.done_jobs(10)
@@ -17245,6 +17254,7 @@ class ProdOkTest(unittest.TestCase):
         self.assertEqual(self.ok("npm run backfill:x"), "dev")
         self.assertEqual(self.ok("npm run backfill:x -- --apply --limit=5"), "dev")
         self.assertEqual(self.ok("npm run report"), "dev")
+        self.assertEqual(self.ok("npm run backfill:x -- --apply --only A,B"), "dev")
         self.assertFalse(self.prod.exists())
 
     def write(self, *records):
