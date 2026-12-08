@@ -1097,7 +1097,9 @@ class ServeTest(unittest.TestCase):
         job_id = self.gate_job("Queued then auto-resumed")
         ps, fake = self.launch_ps(*["   00:10 claude -p /trevskills-scrum start 999-young"] * 2)
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="30", SCRUM_SWAP_PCT="0", SCRUM_PS=str(ps)), \
-                mock.patch.object(b, "spawn", side_effect=fake) as spawn:
+                mock.patch.object(b, "spawn", side_effect=fake) as spawn, \
+                mock.patch.object(b, "free_disk_gb", return_value=500), mock.patch.object(b, "solo_hold", return_value=None), \
+                mock.patch.object(b, "cooling_down", return_value=False):  # real-machine readings the env pins do not cover
             self.assertIsNone(s.resume_job("repo", self.root, self.stage_of(job_id), []))
             self.assertEqual(self.stage_of(job_id)["queued_launch"]["action"], "resume")
             ps.write_text("")
@@ -1105,7 +1107,8 @@ class ServeTest(unittest.TestCase):
             self.assertNotIn("queued_launch", self.stage_of(job_id))
             self.assertNotIn("play_queued", self.stage_of(job_id))
             s.RUNS.pop(f"repo/{job_id}")  # the session ended: only the queue could start it again
-            self.assertFalse(s.play_queue_tick("repo", self.root, json.loads((self.root / "board.json").read_text())["jobs"]))
+            mine = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]
+            self.assertFalse(s.play_queue_tick("repo", self.root, mine))  # only this job: another test's queued job is not ours
         self.assertEqual(spawn.call_count, 1, "never spawned a second time from the queue")
 
     def test_launch_gate_edge_cases(self):
