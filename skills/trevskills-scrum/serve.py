@@ -2969,6 +2969,30 @@ def restart_blockers(only=None, worker=None) -> list[str]:
     return out
 
 
+MAIN_FETCH: dict[str, dict] = {}  # root -> {"at": last start time, "running": bool}: the main-wait fetch, off the watchdog thread
+MAIN_FETCH_EVERY = 60  # seconds between main-wait fetches per project
+
+
+def main_fetch_bg(root):
+    """Start `git fetch` of the default branch on a daemon thread: one in flight per project, at most one per
+    MAIN_FETCH_EVERY seconds. auto_resume reads the local ref it updates and never waits on the network."""
+    key = str(root)
+    st = MAIN_FETCH.setdefault(key, {"at": 0.0, "running": False})
+    if st["running"] or time.time() - st["at"] < MAIN_FETCH_EVERY:
+        return False
+    st.update(running=True, at=time.time())
+
+    def run():
+        try:
+            board.main_head(root, None, fetch=True)
+        except Exception:
+            pass
+        finally:
+            st["running"] = False
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
 def auto_resume(project, root, jobs):
     """Resume a stalled job only when its session died on the account's usage limit: right after the reset time
     that line names, else every 30 min; at most 12 tries per job. A job whose log ends on a network error resumes
@@ -3117,7 +3141,8 @@ def auto_resume(project, root, jobs):
                 resume_job(project, root, job, jobs)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.MAIN_WAIT):  # no try spent: waits for a new main commit
-            head = board.main_head(root, job, fetch=True)
+            main_fetch_bg(root)  # a daemon thread refreshes the local ref; this tick reads it without waiting
+            head = board.main_head(root, job)
             if head and head != job.get("mainHead") and refused(job) is None and room(job):
                 busy = True
                 resume_job(project, root, job, jobs)
