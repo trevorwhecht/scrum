@@ -13699,6 +13699,16 @@ class LilguyFitTest(unittest.TestCase):
         self.assertTrue(got["why"].startswith("names "), got["why"])
         self.assertIn("about 30 added lines", got["why"])
 
+    def test_lilguy_fit_five_points_naming_file_refused(self):  # job 2225
+        self.touch("board.py")
+        (self.jd / "feature.md").write_text("Reword the hint in board.py\n")
+        self.points(5)
+        got = self.fit()
+        self.assertIs(got["fit"], False)
+        self.assertEqual(got["why"], "not tiny: 5 points, no Jev model answer")
+        self.points(3)
+        self.assertIs(self.fit()["fit"], True)
+
     def test_lilguy_fit_names_file_still_refused(self):
         self.touch("dashboard.html", "a.py", "b.py", "c.md", "d.html")
         for text in ("Fix the login copy in dashboard.html", "Edit .claude/rules/x.md",

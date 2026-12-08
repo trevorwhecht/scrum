@@ -6452,7 +6452,7 @@ def _lilguy_verdict(root, job_id: str) -> dict:
     score, conf = raw.get("score"), raw.get("confidence")
     if is_num(score) and is_num(conf) and score < LILGUY_JEV_MAX_SCORE and conf >= LILGUY_JEV_MIN_CONFIDENCE:
         return {"fit": True, "why": f"Jev score {score} at confidence {conf}"}
-    if files:
+    if files and not (pts is not None and pts >= 5):  # job 2225: a 5-point item naming files built +66 (job 2211)
         return {"fit": True, "why": f"names {files} file(s), estimate about {lines} added lines"}
     if pts == 2:  # the estimate is within the limits here: an over-limit one was refused above
         return {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"}

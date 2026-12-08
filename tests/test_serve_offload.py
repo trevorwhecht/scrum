@@ -277,6 +277,18 @@ class OffloadClaimTest(OffloadBase):
                           ("[1] Fix the gadget, quoting `Lane: fast`", "src/f.py", False),
                           ("[1] Fix the gadget. Lane: lilguy or fast", "src/f.py", False)))
 
+    def test_skip_takes_five_point_items_naming_a_file(self):  # job 2225: board._lilguy_verdict refuses 5 points
+        for name, item, home in (("v", "[5] Fix src/g.py wording", False), ("w", "[3] Fix src/g.py wording", True)):
+            with self.subTest(item=item):
+                root = self.lilguy_items(item, name=name)
+                (root.parent / "src").mkdir()
+                (root.parent / "src" / "g.py").write_text("x\n")
+                self.tick(name)
+                if home:
+                    self.assertEqual(self.jobs(name), [])
+                else:
+                    self.assert_offloaded(name)
+
     def test_skip_leaves_lilguy_items_home(self):
         self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
         self.tick()
