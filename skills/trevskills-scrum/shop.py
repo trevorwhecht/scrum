@@ -237,8 +237,12 @@ START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.pro
          + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
 # ponytail: liveness is `ps -p` showing claude; a reused pid of another claude keeps a dead job alive until it ends
-ENDED = ('ps -p {pid} -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/{p}/{d}/{j}.log"; [ -f "$f" ] || exit 0;'
-         ' tail -c 8192 "$f"')
+# After the log tail it prints a newline and the job's `reason` from the clone's scrum/board.json when its stage there is
+# `aborted` (a session that closed its own job there leaves no PR and maybe no log line); no python3 or board adds nothing.
+ENDED_BOARD = ('import json,sys;d=json.load(open(sys.argv[1]));r=[j.get("reason") for j in d["jobs"] if j.get("id")==sys.argv[2]'
+               ' and j.get("stage")=="aborted"];print("\\n" + " ".join(str(r[0]).split())) if r and r[0] else 0')  # no braces
+ENDED = ('ps -p {pid} -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/{p}/{d}/{j}.log"; [ -f "$f" ] && tail -c 8192 "$f";'
+         " python3 -c '" + ENDED_BOARD + "' \"$HOME/scrum-work/{p}/scrum/board.json\" {j} 2> /dev/null; exit 0")
 # stop(): TERM the pid only while `ps -p` shows claude (ENDED's check); exit 3 when it is not claude (already ended).
 STOP = 'ps -p {pid} -o command= | grep -q claude || exit 3; kill {pid}'
 # reclaim(): each stdin `<id> <pid>` line removes the clone's .claude/worktrees/scrum-<id> unless it is no folder, a
@@ -684,7 +688,8 @@ def start(project: str, job_id: str, prompt: str, account: str, model: str | Non
 
 
 def ended(project: str, job_id: str, pid: int, alias: str = ALIAS) -> str | None:
-    """The last 8192 bytes of a finished shop session's log ("" with no log), or None while `ps -p <pid>` still shows
+    """The last 8192 bytes of a finished shop session's log ("" with no log), then, when the job's stage in the clone's
+    scrum/board.json is `aborted`, a newline and its reason (ENDED_BOARD), or None while `ps -p <pid>` still shows
     claude, the shop Mac is down, a name is off PROJECT_RE or JOB_RE, or the call fails. Prints nothing."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or not probe(alias)["up"]:
         return None
