@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds "Trevskills Scrum.app" in ~/Applications. Clicking it starts the dashboard server if it isn't
 # running (through a login shell, so `claude` is on PATH for the buttons), then opens the dashboard in its own
-# Chrome app window, or the default browser if Chrome isn't installed. Safe to re-run; it replaces the app.
+# Chrome app window (in the main Claude account's profile when open-link names one), or the default browser if Chrome isn't installed. Safe to re-run; it replaces the app.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 app="${SCRUM_APP_DIR:-$HOME/Applications}/Trevskills Scrum.app"
@@ -31,8 +31,14 @@ on run
 		display alert "Trevskills Scrum" message "The dashboard server didn't start. See ~/.claude/trevskills-scrum/serve.log"
 		return
 	end if
+	-- main Claude account's Chrome profile; without one, Chrome picks the last used profile
+	set profileFlag to ""
 	try
-		do shell script "open -na 'Google Chrome' --args --app=http://localhost:8765/dashboard.html"
+		set accountAndProfile to do shell script "~/.local/bin/open-link --which main"
+		if accountAndProfile starts with "main " then set profileFlag to " " & quoted form of ("--profile-directory=" & text 6 thru -1 of accountAndProfile)
+	end try
+	try
+		do shell script "open -na 'Google Chrome' --args" & profileFlag & " --app=http://localhost:8765/dashboard.html"
 	on error
 		open location "http://localhost:8765/dashboard.html"
 	end try

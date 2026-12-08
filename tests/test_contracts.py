@@ -5478,6 +5478,12 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         step5 = next(l for l in section.splitlines() if l.startswith("5. "))
         self.assertIn("~/.claude/skills/*/SKILL.md", step5)
 
+    def test_app_opens_dashboard_in_main_chrome_profile(self):
+        script = (ROOT / "app" / "make-app.sh").read_text()
+        applescript = script[script.index("<<'APPLESCRIPT'"):script.index("\nAPPLESCRIPT\n")]
+        self.assertIn("open-link --which main", applescript)
+        self.assertIn("--profile-directory=", applescript)
+
 
 if __name__ == "__main__":
     unittest.main()
