@@ -4164,6 +4164,93 @@ def write_shop_room():
         board._write_json(path, {"at": time.time(), "workers": workers}, indent=None)
 
 
+SHOP_TUNNELS = {}  # job 2275: port -> (worker alias, subprocess.Popen) of shop_tunnel_tick's ssh -R tunnels; memory only
+
+
+def shop_tunnel_alias(root) -> str | None:
+    """The worker a project's database tunnel should reach: the worker of its first shop job (stage cloud with a
+    `shop` field; no `worker` field: shopmac), else the first worker board.shop_room_workers() lists, so the project's
+    first job can be sent; None when neither."""
+    held = [j.get("worker") or "shopmac" for j in board.read_board(root)["jobs"] if j.get("stage") == "cloud" and j.get("shop")]
+    return (held or board.shop_room_workers() or [None])[0]
+
+
+def shop_tunnel_stop(port, proc):
+    """Stop tunnel `proc` and drop board.shop_tunnel_path(port), so shop dispatch stops counting the tunnel at once."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    board.shop_tunnel_path(port).unlink(missing_ok=True)
+
+
+def shop_tunnel_leftover(port):
+    """Before a new tunnel: SIGTERM the pid in board.shop_tunnel_path(port) when `ps` shows it is still an ssh
+    forwarding that port (an earlier serve.py's tunnel, which would make ExitOnForwardFailure end every new one), then
+    drop the marker. The command is read right before the kill; any other process holding that pid is left alone."""
+    path = board.shop_tunnel_path(port)
+    try:
+        pid = int(json.loads(path.read_text())["pid"])
+    except (OSError, ValueError, TypeError, KeyError):
+        pid = 0
+    if pid > 0:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+        if out.startswith("ssh ") and f"-R {port}:127.0.0.1:{port}" in out:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    path.unlink(missing_ok=True)
+
+
+def shop_tunnel_tick():
+    """Job 2275: keep one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>` (with shop.SSH_OPTS)
+    open per project whose project.md has `- Shop database: tunnel <port>` (board.shop_tunnel_port) and is otherwise a
+    shop project (board.shop_project_excluded(shop=True, tunnel=True) is False), to shop_tunnel_alias's worker: while a
+    worker holds one of its jobs, or while a worker has room for its first one. A tunnel still up from the last tick
+    rewrites board.shop_tunnel_path(port) ({"at", "alias", "pid", "port"}), which board.shop_project_excluded reads as
+    the database being ready while it is under board.SHOP_ROOM_TTL seconds old; a tunnel started this tick writes none
+    yet, since its forward may still fail. One that exited prints `watchdog: shop tunnel <port> to <alias> exited
+    <code>; restarting`, loses its marker and starts again; one no longer wanted, or wanted on another worker, is
+    stopped with its marker. A project whose read fails keeps its tunnel as it is. Under unittest it runs only with
+    SCRUM_REGISTRY set."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    want, keep = {}, set()
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        port = board.shop_tunnel_port(root)
+        if port is None or port in want or board.shop_project_excluded(root, shop=True, tunnel=True):
+            continue
+        try:
+            alias = shop_tunnel_alias(root)
+        except (Exception, SystemExit) as e:  # a bad board.json: leave its tunnel alone this tick
+            print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
+            keep.add(port)
+            continue
+        if alias and shop.PROJECT_RE.fullmatch(alias):  # never an ssh option or user@host
+            want[port] = alias
+    for port in [p for p in SHOP_TUNNELS if p not in want and p not in keep]:
+        shop_tunnel_stop(port, SHOP_TUNNELS.pop(port)[1])
+    for port, alias in want.items():
+        held = SHOP_TUNNELS.get(port)
+        if held and held[0] == alias and held[1].poll() is None:
+            board._write_json(board.shop_tunnel_path(port), {"at": time.time(), "alias": alias, "pid": held[1].pid,
+                                                             "port": port}, indent=None)
+            continue
+        if held:
+            if held[0] == alias:
+                print(f"watchdog: shop tunnel {port} to {alias} exited {held[1].poll()}; restarting", file=sys.stderr, flush=True)
+            shop_tunnel_stop(port, held[1])
+        else:
+            shop_tunnel_leftover(port)
+        argv = ["ssh", alias, *shop.SSH_OPTS, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{port}:127.0.0.1:{port}"]
+        SHOP_TUNNELS[port] = (alias, subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                      stderr=subprocess.DEVNULL))
+
+
 def hold_start(root, job_id):
     """A fresh shop_tick claim (stage spec, no shop field) waits as held work: a queued `start` launch that this Mac's
     play_queue_tick or a later shop tick takes (board.queue_start)."""
@@ -4294,7 +4381,7 @@ def shop_tick(project, repo, root) -> bool:
     Mac's gates have held it over board.SHOP_LILGUY_HELD_SECS, or board.SHOP_LILGUY_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
     nor any job of a board.shop_project_excluded project (a `- Base branch:` or `- Git: none` line, or docker in
-    project.md), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
+    project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
     launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed).
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
@@ -7030,6 +7117,7 @@ def watchdog_tick():
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
     Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
+    then shop_tunnel_tick (each `- Shop database: tunnel <port>` project's ssh -R tunnel and its marker; job 2275),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
@@ -7073,6 +7161,10 @@ def watchdog_tick():
         write_shop_room()  # before any cmd_ready reads it this tick
     except (Exception, SystemExit) as e:
         print(f"watchdog: shop room: {e}", file=sys.stderr, flush=True)
+    try:  # job 2275: after shop-room.json, which says whether a worker has room for a tunnel project's first job
+        shop_tunnel_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: shop tunnel: {e}", file=sys.stderr, flush=True)
     try:
         agent_links_tick()  # relinks ~/.claude/agents/scrum-*.md or edit-*.md when one dangles, points outside the checkout or is missing
     except Exception as e:

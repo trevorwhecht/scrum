@@ -22914,3 +22914,148 @@ class ApiMergeTickTest(unittest.TestCase):
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.args[1:3], ("007-x", "approve"))
         self.assertTrue(self.stamped())
+
+
+
+class ShopTunnelTest(unittest.TestCase):
+    """Job 2275: serve.py shop_tunnel_tick keeps one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>`
+    open per `- Shop database: tunnel <port>` project while a shop worker holds one of its jobs (or a worker has room
+    for its first one), restarts it when it exits, and writes shop-tunnel-<port>.json beside shop-room.json."""
+
+    class Proc:
+        def __init__(self, pid):
+            self.pid, self.code, self.stopped = pid, None, False
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            self.stopped = True
+            self.code = -15 if self.code is None else self.code
+
+        def kill(self):
+            self.terminate()
+
+        def wait(self, timeout=None):
+            return self.code
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "billmeez" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        self.profile("- Notes: docker compose runs Postgres on 5434\n- Shop database: tunnel 5434\n")
+        self.board()
+        self.procs, self.argvs = [], []
+
+        def popen(argv, **kw):
+            self.argvs.append(argv)
+            self.procs.append(self.Proc(1000 + len(self.procs)))
+            return self.procs[-1]
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json")),
+                  mock.patch.object(serve.board, "projects", return_value={"billmeez": self.root.parent}),
+                  mock.patch.dict(serve.SHOP_TUNNELS, clear=True),
+                  mock.patch.object(serve.subprocess, "Popen", side_effect=popen),
+                  mock.patch("sys.stderr", new=io.StringIO())):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def profile(self, lines):
+        (self.root / "project.md").write_text("# Project\n- Test: x\n" + lines)
+
+    def board(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+
+    def room(self, workers=("shopmac",), age=0):
+        (self.base / "shop-room.json").write_text(json.dumps({"at": time.time() - age, "workers": list(workers)}))
+
+    def marker(self):
+        path = self.base / "shop-tunnel-5434.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def argv(self, alias):
+        return ["ssh", alias, *self.serve.shop.SSH_OPTS, "-N", "-o", "ExitOnForwardFailure=yes", "-R", "5434:127.0.0.1:5434"]
+
+    def test_opens_for_a_worker_with_room_and_marks_it_once_up(self):
+        self.room()
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.argvs, [self.argv("shopmac")])
+        self.assertIsNone(self.marker(), "a tunnel started this tick may still fail its forward: no marker yet")
+        self.assertTrue(self.serve.board.shop_project_excluded(self.root, shop=True))
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(len(self.argvs), 1, "one tunnel per project")
+        mark = self.marker()
+        self.assertEqual((mark["alias"], mark["pid"], mark["port"]), ("shopmac", 1000, 5434))
+        self.assertLess(abs(time.time() - mark["at"]), 60)
+        self.assertFalse(self.serve.board.shop_project_excluded(self.root, shop=True), "fresh marker: the tunnel line is ready")
+        self.assertTrue(self.serve.board.shop_room(self.root))
+
+    def test_follows_the_worker_holding_a_job_with_no_room_left(self):
+        self.room(age=self.serve.board.SHOP_ROOM_TTL + 60)  # stale: no worker has room
+        self.board({"id": "861-x", "stage": "cloud", "shop": 4321, "worker": "mini2"}, {"id": "862-y", "stage": "build"})
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.argvs, [self.argv("mini2")])
+        self.board({"id": "861-x", "stage": "cloud", "shop": 4321})  # no worker field: shopmac
+        self.serve.shop_tunnel_tick()
+        self.assertTrue(self.procs[0].stopped, "the tunnel moves to the worker that holds the job")
+        self.assertEqual(self.argvs[1], self.argv("shopmac"))
+
+    def test_restarts_a_tunnel_that_exited_and_drops_its_marker(self):
+        self.room()
+        self.serve.shop_tunnel_tick()
+        self.serve.shop_tunnel_tick()
+        self.assertIsNotNone(self.marker())
+        self.procs[0].code = 255  # ssh exited: link dropped or the forward failed
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(len(self.argvs), 2)
+        self.assertIsNone(self.marker(), "a dead tunnel's marker goes at once, so shop_tick sends nothing over it")
+        self.assertIn("shop tunnel 5434 to shopmac exited 255", sys.stderr.getvalue())
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.marker()["pid"], 1001)
+
+    def test_closes_when_no_worker_holds_or_has_room(self):
+        self.room()
+        self.serve.shop_tunnel_tick()
+        self.serve.shop_tunnel_tick()
+        self.room(age=self.serve.board.SHOP_ROOM_TTL + 60)
+        self.board({"id": "861-x", "stage": "build"}, {"id": "862-y", "stage": "cloud"})  # no shop field: a cloud job
+        self.serve.shop_tunnel_tick()
+        self.assertTrue(self.procs[0].stopped)
+        self.assertIsNone(self.marker())
+        self.assertEqual(self.serve.SHOP_TUNNELS, {})
+        self.assertEqual(len(self.argvs), 1)
+
+    def test_no_tunnel_without_the_line_or_for_an_excluded_project(self):
+        self.room()
+        for lines in ("- Notes: docker\n- Shop database: ready\n", "- Notes: docker\n",
+                      "- Shop database: tunnel 5434\n- Base branch: dev\n", "- Shop database: tunnel 5434\n- Runs on: main\n",
+                      "- Shop database: tunnel 5434\n- Git: none\n", "- Shop database: tunnel 0\n"):
+            with self.subTest(lines):
+                self.profile(lines)
+                self.serve.shop_tunnel_tick()
+                self.assertEqual(self.argvs, [])
+
+    def test_a_bad_alias_never_reaches_ssh(self):
+        self.room(workers=("-oProxyCommand=x",))
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.argvs, [])
+
+    def test_stops_a_leftover_tunnel_from_an_earlier_serve(self):
+        """A restarted serve.py finds the marker's pid still forwarding the port: it stops that ssh before its own, or
+        ExitOnForwardFailure would end every new one. Another process now holding that pid is left alone."""
+        self.room()
+        for command, killed in (("ssh shopmac -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", True),
+                                ("/usr/bin/python3 something else", False)):
+            with self.subTest(command):
+                self.serve.SHOP_TUNNELS.clear()
+                (self.base / "shop-tunnel-5434.json").write_text(json.dumps({"at": time.time(), "pid": 4242, "port": 5434}))
+                ps = mock.Mock(return_value=subprocess.CompletedProcess([], 0, command + "\n", ""))
+                with mock.patch.object(self.serve.subprocess, "run", ps), mock.patch.object(self.serve.os, "kill") as kill:
+                    self.serve.shop_tunnel_tick()
+                self.assertEqual(ps.call_args.args[0], ["ps", "-o", "command=", "-p", "4242"])
+                self.assertEqual(kill.call_args_list, [mock.call(4242, signal.SIGTERM)] if killed else [])
+                self.assertIsNone(self.marker(), "the leftover's marker is not this tunnel's")
+
