@@ -151,9 +151,11 @@ class BoardGetAndDiscussTest(unittest.TestCase):
     def test_discuss_listed_while_process_alive(self):
         job_id = board.cmd_new(self.root, "Talk it over")
         board.cmd_ask(self.root, job_id, "Which way?", [f"A=approve {job_id}", f"B=abort {job_id}"], title="MERGE_CONFLICT")
-        others = mock.patch.dict(serve.DISCUSSES, clear=True)  # another test's Discuss click must not trigger ps here
-        others.start()
-        self.addCleanup(others.stop)
+        # another test's leftovers: a Discuss click triggers ps here, a half-built RUNS entry crashes /api/runs
+        for leftovers in (serve.DISCUSSES, serve.RUNS):
+            others = mock.patch.dict(leftovers, clear=True)
+            others.start()
+            self.addCleanup(others.stop)
         real_run = subprocess.run
         ps_calls = []
 
