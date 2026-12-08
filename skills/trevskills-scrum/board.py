@@ -5348,21 +5348,23 @@ def related_tests(wt, base: str) -> list:
     test_<stem>*.py under wt/tests/ (any depth) for each other .py file the diff touches, a deleted one included; a
     stem's `-` also matches `_` (edit-check.py: test_edit_check.py, as a test module name holds no `-`),
     plus every test_*.py under wt/tests/ whose text holds `"<file name>").read_text` for a changed non-test .py file (a
-    source guard reading it by bare name, like `(SKILL / "serve.py").read_text()`; job 2258).
+    source guard reading it by bare name, like `(SKILL / "serve.py").read_text()`; job 2258). A changed non-test .html
+    file gets the same test_<stem>*.py rule, so dashboard.html adds every tests/test_dashboard*.py (job 2279).
     [] when nothing matches or the diff can't be read: the gate then runs the full Test."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     wt = Path(wt)
     out, stems, reads = set(), set(), set()
     for f in _names(wt, f"{base}...HEAD") or ():
-        if not f.endswith(".py"):
+        if not f.endswith((".py", ".html")):
             continue
         if is_test_path(Path(f).name):
-            if (wt / f).is_file():
+            if f.endswith(".py") and (wt / f).is_file():
                 out.add(f)
         else:
             stems.update({Path(f).stem, Path(f).stem.replace("-", "_")})
-            reads.add(f'"{Path(f).name}").read_text')
+            if f.endswith(".py"):
+                reads.add(f'"{Path(f).name}").read_text')
     if stems and (wt / "tests").is_dir():
         for p in (wt / "tests").rglob("test_*.py"):
             try:
