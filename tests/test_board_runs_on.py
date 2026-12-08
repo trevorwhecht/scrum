@@ -259,6 +259,53 @@ class RunsOnTest(unittest.TestCase):
         (self.root / "project.md").write_text("# Project\n- Notes: docker\n- Shop database: missing\n")
         self.assertFalse(board.shop_room(self.root), "only the word ready counts")
 
+    def tunnel_marker(self, port=5434, age=0, text=None):
+        """serve.py shop_tunnel_tick's marker beside shop-room.json, written `age` seconds ago (or raw `text`)."""
+        (self.base / f"shop-tunnel-{port}.json").write_text(text if text is not None else json.dumps({"at": time.time() - age}))
+
+    def test_shop_database_tunnel_ready_only_while_marker_fresh(self):
+        """Job 2275: `- Shop database: tunnel <port>` counts as ready on the shop paths only while serve.py's
+        shop-tunnel-<port>.json beside shop-room.json is at most SHOP_ROOM_TTL seconds old."""
+        self.room()
+        (self.root / "project.md").write_text("# Project\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n")
+        self.assertEqual(board.shop_tunnel_port(self.root), 5434)
+        self.assertTrue(board.shop_project_excluded(self.root, shop=True), "no marker: the tunnel is not up")
+        self.assertFalse(board.shop_room(self.root))
+        self.assertFalse(board.shop_project_excluded(self.root, shop=True, tunnel=True), "shop_tunnel_tick's own check")
+        self.tunnel_marker()
+        self.assertFalse(board.shop_project_excluded(self.root, shop=True))
+        self.assertTrue(board.shop_room(self.root))
+        self.assertTrue(board.shop_project_excluded(self.root), "the cloud offload still skips docker")
+        self.tunnel_marker(age=board.SHOP_ROOM_TTL + 5)
+        self.assertTrue(board.shop_project_excluded(self.root, shop=True), "a stale marker: serve.py or the tunnel is gone")
+        self.assertFalse(board.shop_room(self.root))
+        for text in ("not json", "[]", '{"at": "soon"}', "{}"):
+            with self.subTest(text):
+                self.tunnel_marker(text=text)
+                self.assertTrue(board.shop_project_excluded(self.root, shop=True))
+        self.tunnel_marker(port=5433)
+        self.tunnel_marker(text="{}")
+        self.assertTrue(board.shop_project_excluded(self.root, shop=True), "another port's marker never counts")
+        self.tunnel_marker()
+        with mock.patch.dict(os.environ), mock.patch.object(board, "registry_path", return_value=self.base / "projects.json"):
+            del os.environ["SCRUM_REGISTRY"]  # never the real home's marker
+            self.assertTrue(board.shop_project_excluded(self.root, shop=True))
+
+    def test_shop_database_tunnel_line_forms(self):
+        self.tunnel_marker(port=5434)
+        for line, port in (("- Shop database: tunnel 5434", 5434), ("- Shop database:  tunnel\t5434 ", 5434),
+                           ("- Shop database: tunnel", None), ("- Shop database: tunnel abc", None),
+                           ("- Shop database: tunnel 0", None), ("- Shop database: tunnel 70000", None),
+                           ("- Shop database: tunnel 5434 maybe", None), ("- Shop database: ready", None),
+                           ("- Notes: Shop database: tunnel 5434", None)):
+            with self.subTest(line):
+                (self.root / "project.md").write_text(f"# Project\n- Notes: docker\n{line}\n")
+                self.assertEqual(board.shop_tunnel_port(self.root), port)
+                if line != "- Shop database: ready":
+                    self.assertEqual(board.shop_project_excluded(self.root, shop=True), port is None)
+        (self.root / "project.md").unlink()
+        self.assertIsNone(board.shop_tunnel_port(self.root))
+
     # --- criteria 5, 6, 7 and 9: cmd_ready with and without room ---
     def kid(self, job_id, src, **extra):
         """A parallel waiting child whose spec.md names src/<src>.py, so siblings never clash."""

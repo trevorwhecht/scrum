@@ -6375,34 +6375,70 @@ def runs_on_main(root) -> bool:
         return False
 
 
-SHOP_DATABASE_RE = re.compile(r"^- Shop database:[ \t]*ready[ \t]*$", re.M)  # the shop Mac has the project's own Postgres
+# ready: the shop Mac has the project's own Postgres; tunnel <port>: serve.py shop_tunnel_tick forwards this Mac's port there (job 2275)
+SHOP_DATABASE_RE = re.compile(r"^- Shop database:[ \t]*(?:ready|tunnel[ \t]+(\d{1,5}))[ \t]*$", re.M)
 
 
-def shop_project_excluded(root, shop=False) -> bool:
+def shop_tunnel_port(root) -> int | None:
+    """The <port> (1-65535) of root/project.md's `- Shop database: tunnel <port>` line, else None."""
+    try:
+        m = SHOP_DATABASE_RE.search((Path(root) / "project.md").read_text(errors="replace"))
+    except OSError:
+        return None
+    port = int(m.group(1)) if m and m.group(1) else 0
+    return port if 0 < port < 65536 else None
+
+
+def shop_tunnel_path(port: int) -> Path:
+    """shop-tunnel-<port>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, rewritten each tick its
+    `ssh -R <port>` tunnel to a shop worker is still up (job 2275)."""
+    return registry_path().parent / f"shop-tunnel-{port}.json"
+
+
+def shop_tunnel_fresh(port: int) -> bool:
+    """True when shop_tunnel_path(port) holds an "at" at most SHOP_ROOM_TTL seconds old. A missing, stale or malformed
+    file is False; so is any read under unittest with the registry not moved (SCRUM_REGISTRY unset)."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return False
+    try:
+        return abs(time.time() - float(json.loads(shop_tunnel_path(port).read_text())["at"])) <= SHOP_ROOM_TTL
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def shop_project_excluded(root, shop=False, tunnel=False) -> bool:
     """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
-    shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test."""
+    shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test, and so does a
+    `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port) (job 2275), or always with tunnel=True
+    (serve.py shop_tunnel_tick asking whether to open that tunnel)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
-    return bool(re.search(r"^- Base branch:", profile, re.M) or ("docker" in profile.lower() and not (shop and SHOP_DATABASE_RE.search(profile)))  # docker: as docker_projects reads it
+    db = SHOP_DATABASE_RE.search(profile) if shop else None
+    db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1))))
+    return bool(re.search(r"^- Base branch:", profile, re.M) or ("docker" in profile.lower() and not db_ready)  # docker: as docker_projects reads it
                 or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
 
 
-def shop_room(root) -> bool:
-    """True when shop-room.json is at most SHOP_ROOM_TTL seconds old, lists a worker and the project is not
-    shop_project_excluded. A missing, stale or malformed file is False; so is any read under unittest with the registry
-    not moved (SCRUM_REGISTRY unset)."""
+def shop_room_workers() -> list:
+    """The workers shop-room.json lists when it is at most SHOP_ROOM_TTL seconds old, else []. A missing, stale or
+    malformed file is []; so is any read under unittest with the registry not moved (SCRUM_REGISTRY unset)."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
-        return False
+        return []
     try:
         room = json.loads(shop_room_path().read_text())
         fresh = abs(time.time() - float(room["at"])) <= SHOP_ROOM_TTL  # abs: a clock stepped back is not "fresh forever"
         workers = room["workers"]
     except (OSError, ValueError, TypeError, KeyError):
-        return False
-    return fresh and isinstance(workers, list) and bool(workers) and not shop_project_excluded(root, shop=True)
+        return []
+    return list(workers) if fresh and isinstance(workers, list) else []
+
+
+def shop_room(root) -> bool:
+    """True when shop_room_workers() lists a worker and the project is not shop_project_excluded(shop=True)."""
+    return bool(shop_room_workers()) and not shop_project_excluded(root, shop=True)
 
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
