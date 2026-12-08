@@ -381,7 +381,8 @@ class OffloadSetupTest(OffloadBase):
         self.envfile.write_text(ENV_TEXT)
         self.api_credit(5)  # the api credit out, the cloud credit usable
         self.cloud_credit()
-        held("cloudonly", "no route: a CLOUD_SETUP stop is open")
+        with mock.patch.object(self.cr, "start_cloud", side_effect=RuntimeError("no real claude --cloud")):
+            held("cloudonly", "no route: a CLOUD_SETUP stop is open")
         self.api_credit(150)
         self.project("full", items=(), jobs=[{"id": f"{200 + i}-c", "stage": "cloud"} for i in range(2)])  # 2 + 2 above
         held("capped", "in-flight cap reached")
