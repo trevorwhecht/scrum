@@ -3347,7 +3347,7 @@ class ContractTest(unittest.TestCase):
                 self.assertTrue(board.ASK_COMMAND_RE.fullmatch(command), f"{command!r} in {span}")
             if span.endswith("--title DATA_RUN"):  # Datafix ask: nothing has run, so it recommends no option (job 1702)
                 continue
-            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code')$")
+            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
             self.assertEqual(span.count("--recommend"), 1, span)
         text = self.rules()
         self.assertIn("**Every stop is a closed question.** A job goes needs-human only through `B ask`", text)
@@ -3387,7 +3387,7 @@ class ContractTest(unittest.TestCase):
             if span.endswith("--title DATA_RUN"):  # Datafix ask: no recommended option (job 1702)
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
-            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code')$")
+            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
         self.assertEqual(len(board.STOP_TITLES), 25)
         stops = self.lane("stops")
         for key, meaning in board.STOP_TITLES.items():
