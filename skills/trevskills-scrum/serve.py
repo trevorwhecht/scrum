@@ -4290,7 +4290,14 @@ def shop_tick(project, repo, root) -> bool:
         out = board.cmd_next(root, shop=fits)
         if out["id"] is None:
             return False
-        (jobs_dir / out["id"] / "feature.md").write_text(board.feature_text(out["feature"], out.get("points")))  # as Run now writes it
+        feature = jobs_dir / out["id"] / "feature.md"
+        feature.write_text(board.feature_text(out["feature"], out.get("points")))  # as Run now writes it
+        try:  # job 2200: the home lilguy verdict, pinned so the shop run's Lilguy route reads it
+            if board.cmd_lilguy_fit(root, out["id"])["fit"] and board.header_value(feature, "Lane", board.LANES) is None:
+                first, sep, rest = feature.read_text(encoding="utf-8").partition("\n")
+                feature.write_text(f"{first}\nLane: lilguy\n{rest}")
+        except (Exception, SystemExit) as e:
+            print(f"shop: {project}: {out['id']}: lilguy-fit failed: {e}", file=sys.stderr, flush=True)
         job, child = {"id": out["id"], "stage": "spec"}, False
         if board.tag_runs_on(root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])

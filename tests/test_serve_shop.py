@@ -1407,7 +1407,41 @@ class ShopTickTest(unittest.TestCase):
         got, out, err = self.tick()
         self.assertEqual((got, err), (True, ""))
         job_id = self.board.read_board(root)["jobs"][0]["id"]
-        self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(), "Reword the widget label\nPoints: 2\n")
+        self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
+                         "Reword the widget label\nLane: lilguy\nPoints: 2\n")  # job 2200: 2 points, fits lilguy
+
+    def test_new_work_claim_pins_lilguy_on_home_fit(self):
+        """job 2200: a fit-true claim with no Lane: line gets `Lane: lilguy` after feature.md's first line."""
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+        got, out, err = self.tick()
+        self.assertEqual((got, err), (True, ""))
+        job_id = self.board.read_board(root)["jobs"][0]["id"]
+        self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
+                         "Reword the widget label\nLane: lilguy\nPoints: 1\n")
+        self.assertEqual(self.sh.start.call_args.args[1], job_id, "dispatch still runs")
+
+    def test_new_work_claim_leaves_feature_on_home_not_fit(self):
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the billing widget label\n")  # a hard-stop word
+        got, out, err = self.tick()
+        self.assertEqual((got, err), (True, ""))
+        job_id = self.board.read_board(root)["jobs"][0]["id"]
+        self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
+                         "Reword the billing widget label\nPoints: 1\n")
+
+    def test_new_work_claim_fit_error_never_stops_dispatch(self):
+        for exc in (RuntimeError("boom"), SystemExit("no such job")):
+            with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_lilguy_fit", side_effect=exc):
+                root = self.project("mm", [], profile=AUTO)
+                (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+                self.sh.reset_mock()
+                got, out, err = self.tick()
+                self.assertIs(got, True)
+                self.assertIn("lilguy-fit failed", err)
+                job_id = self.sh.start.call_args.args[1]
+                self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
+                                 "Reword the widget label\nPoints: 1\n")
 
     def test_shop_field_digits_only(self):
         root = self.project("mm", [{"id": "050-x", "stage": "build"}])
