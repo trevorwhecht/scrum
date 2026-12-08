@@ -78,7 +78,7 @@ def run(setup, tail):
     text = DASHBOARD.read_text()
     script = text[text.index("<script>\n") + 9:text.rindex("</script>")]
     full = HARNESS + setup + "\n" + script + "\n(async () => { await settle();\n" + tail + "\n})().catch(e => { console.log(JSON.stringify({error: String(e.stack)})); });"
-    out = subprocess.run([node, "-e", full], capture_output=True, text=True, timeout=60)
+    out = subprocess.run([node, "-"], input=full, capture_output=True, text=True, timeout=60)
     lines = out.stdout.strip().splitlines()
     if not lines:
         raise AssertionError(out.stderr[-2000:])
