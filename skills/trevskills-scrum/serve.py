@@ -8859,6 +8859,25 @@ def set_credit(kind, usd, account=None):
     return 200, credit_status()
 
 
+def cut_free_reset_holds(account, now):
+    """A free weekly reset was entered for `account`: its limit_until marker and every held job's limitResetAt (not a
+    billingHold) written before it keep an old, days-away time, so cut each to board.limit_hold_until's retry."""
+    board.cut_limit_marker(account, now)
+    first = board.accounts()[0].name
+    for name, r in board.projects().items():
+        root = r / "scrum"
+        try:
+            if not any(j.get("limitResetAt") for j in json.loads((root / "board.json").read_text()).get("jobs", [])):
+                continue
+            with board.locked_board(root) as b:
+                for j in b["jobs"]:
+                    at = j.get("limitResetAt")
+                    if board.is_num(at) and at > now and not j.get("billingHold") and (j.get("account") or first) == account:
+                        j["limitResetAt"] = board.limit_hold_until(account, at, now)
+        except (OSError, ValueError, AttributeError) as e:
+            print(f"free reset: cut holds: {name}: {e}", file=sys.stderr, flush=True)
+
+
 def set_free_reset(account, expires_at):
     """POST /api/free-reset {"account": name, "expires_at": ISO text | null}: Trevor's typed free weekly reset expiry
     (claude.ai has no API for it), kept in board.free_resets_path() beside api-credit.json as {account: {"expires_at": ISO}}.
@@ -8891,6 +8910,8 @@ def set_free_reset(account, expires_at):
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()
     now = time.time()
+    if end is not None:
+        cut_free_reset_holds(account, now)
     return 200, {"free_reset_at": {n: board.free_reset_at(n, now) for n in names}}
 
 
