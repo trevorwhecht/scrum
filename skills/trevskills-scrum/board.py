@@ -4192,6 +4192,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     if claim and spec_at and created and created <= claim <= spec_at:
         spec, queue, spec_from = spec_at - claim, queue + claim - created, claim
         pieces.append((created, claim))
+        launch = next((r for r in _run_starts(root, job_id, ("resume",)) if r > claim), None) if claimed is not None else None  # a launch gate held the claimed job's run (job 2250): the claim to that first run log is Queue
+        if launch and launch < spec_at:
+            spec, queue, spec_from = spec_at - launch, queue + launch - claim, launch
+            pieces.append((claim, launch))
     if dep and spec is not None:
         spans = sorted((max(w, spec_from), min(after(w) or spec_at, spec_at)) for w in dep)
         total, upto = 0, spec_from

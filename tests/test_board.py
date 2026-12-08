@@ -7242,11 +7242,11 @@ class BoardTest(unittest.TestCase):
         stamp = datetime.fromtimestamp(t0 + 3 * 3600, timezone.utc).strftime("%Y%m%d-%H%M%S")
         (self.root / "runs" / f"{stamp}-start-{job}.log").write_text("x")
         cells = lambda: board._timing_row(self.root, job, {}, {})[0][2:5]
-        self.assertEqual(cells(), ["20m", "2h50m", f"depends_on:{blocker} 2h50m"])  # no board map: the whole Queue
+        self.assertEqual(cells(), ["10m", "3h00m", f"depends_on:{blocker} 3h00m"])  # no board map: the whole Queue; the run log at 3h ends the held launch (job 2250), so Spec is the 10m after it
         (folder / "dep-waits.txt").unlink()
-        self.assertEqual(cells(), ["3h10m", "0m", f"depends_on:{blocker} 0m"])
+        self.assertEqual(cells(), ["10m", "3h00m", f"depends_on:{blocker} 3h00m"])  # no dependency span: the held launch alone is the Queue
         (folder / "dep-waits.txt").write_text("garbage\n")
-        self.assertEqual(cells(), ["3h10m", "0m", f"depends_on:{blocker} 0m"])
+        self.assertEqual(cells(), ["10m", "3h00m", f"depends_on:{blocker} 3h00m"])  # no dependency span: the held launch alone is the Queue
         (folder / "dep-waits.txt").write_text(f"{t0 - 7200} {blocker}\n{t0 + 600} {blocker}\n")  # one before created
         self.assertEqual(cells(), ["10m", "3h00m", f"depends_on:{blocker} 3h00m"])  # clipped at created, overlap counted once
 
@@ -7507,6 +7507,27 @@ class BoardTest(unittest.TestCase):
         start = datetime.fromtimestamp(t0 + 3 * 3600 + 900, timezone.utc).strftime("%Y%m%d-%H%M%S")
         (self.root / "runs" / f"{start}-start-j.log").write_text("")
         self.assertEqual(cells(), ["10m", "3h05m"])
+
+    def test_timing_row_held_launch_after_claim_is_queue(self):
+        """Job 2250: a claim whose first run log comes later (held on launch gates) counts claim to run log as Queue; Spec starts at the run log."""
+        t0 = 1_700_000_000
+        self.write("j/feature.md", "f\n")
+        self.write("j/spec.md", "s\n")
+        os.utime(self.root / "jobs/j/feature.md", (t0, t0))
+        os.utime(self.root / "jobs/j/spec.md", (t0 + 3 * 3600 + 600, t0 + 3 * 3600 + 600))
+        (self.root / "jobs/j/claimed-at.txt").write_text(f"{t0}\n")
+        (self.root / "runs").mkdir(exist_ok=True)
+        stamp = lambda at: datetime.fromtimestamp(at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        cells = lambda: board._timing_row(self.root, "j", {}, {})[0][2:4]
+        self.assertEqual(cells(), ["3h10m", "0m"])  # no run log: all Spec
+        (self.root / "runs" / f"{stamp(t0 + 3 * 3600)}-start-j.log").write_text("")
+        self.assertEqual(cells(), ["10m", "3h00m"])
+        (self.root / "runs" / f"{stamp(t0 + 100)}-resume-j.log").write_text("")  # a resume is no launch
+        self.assertEqual(cells(), ["10m", "3h00m"])
+        (self.root / "runs" / f"{stamp(t0 + 100)}-resume-j.log").unlink()
+        (self.root / "jobs/j/claimed-at.txt").unlink()  # no claim: the first run log stands in, a later one is no launch
+        (self.root / "runs" / f"{stamp(t0 + 3 * 3600 + 300)}-start-j.log").write_text("")
+        self.assertEqual(cells(), ["10m", "3h00m"])
 
     def test_timing_row_no_claim_uses_first_run(self):
         t0 = 1_700_000_000
