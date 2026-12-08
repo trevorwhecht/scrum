@@ -3858,8 +3858,9 @@ def offload_tick_bg(offloads) -> bool:
     return True
 
 SHOP_RETRY_EVERY = 600  # seconds shop_tick calls a worker no shop function after a failed dispatch step there
-# ponytail: per-worker backoff; make it per-step or per-project if one project's clone failure stalls the others
-SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing
+SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing (md_sync, setup, start failed)
+SHOP_JOB_STEPS = ("clone", "env copy", "profile copy", "feature.md")  # dispatch steps about one project or job, not the worker
+SHOP_JOB_HOLD = {}  # (worker alias, job id) -> (time.time() until, failed step): shop_tick skips that job on that worker (job 2195)
 # worker alias -> its last shop_tick note {"text", "kind": "failed" | "stashed", "at"}; machine_status sends it. Memory only:
 # watchdog_loop runs shop_tick in this process, and a restart clears it.
 SHOP_NOTES = {}
@@ -4031,6 +4032,18 @@ def hold_start(root, job_id):
     """A fresh shop_tick claim (stage spec, no shop field) waits as held work: a queued `start` launch that this Mac's
     play_queue_tick or a later shop tick takes (board.queue_start)."""
     board.queue_start(root, job_id)
+
+
+def shop_unheld(root, pool, alias):
+    """pool without the jobs SHOP_JOB_HOLD holds off worker `alias`, each with a `shop_step_failed:<alias>:<step>` gate
+    (passed_over) naming the failed step. Expired holds are dropped (job 2195)."""
+    now = time.time()
+    for k in [k for k, (until, _) in SHOP_JOB_HOLD.items() if until <= now]:
+        del SHOP_JOB_HOLD[k]
+    held = {j["id"]: SHOP_JOB_HOLD[(alias, j["id"])][1] for j in pool if (alias, j["id"]) in SHOP_JOB_HOLD}
+    for jid, step in held.items():
+        passed_over(root, [j for j in pool if j["id"] == jid], [f"shop_step_failed:{alias}:{step.replace(' ', '_')}"])
+    return [j for j in pool if j["id"] not in held]
 
 
 def passed_over(root, pool, gates, why=None):
@@ -4213,6 +4226,7 @@ def shop_tick(project, repo, root) -> bool:
                     {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
         return False
     alias, mains = w.alias, 0
+    pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
     full = board.shop_heavy_by_worker()[alias] >= board.SHOP_HEAVY_PER_WORKER  # this worker already runs its heavy job
     heavy_held = []
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
@@ -4287,7 +4301,10 @@ def shop_tick(project, repo, root) -> bool:
         elif new:
             hold_start(root, job_id)
         note(f"{project}: {job_id}: {step} failed on {alias}" + (f": {why}" if why else ""), "failed")
-        SHOP_RETRY_AT[alias] = time.time() + SHOP_RETRY_EVERY
+        if step in SHOP_JOB_STEPS:  # job 2195: this job's own step: hold it off this worker, not the worker
+            SHOP_JOB_HOLD[(alias, job_id)] = (time.time() + SHOP_RETRY_EVERY, step)
+        else:
+            SHOP_RETRY_AT[alias] = time.time() + SHOP_RETRY_EVERY
         SHOP_SETUP_AT.pop(alias, None)  # the next dispatch there runs the full setup
         steps_line()
         return False

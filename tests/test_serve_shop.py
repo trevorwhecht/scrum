@@ -51,6 +51,8 @@ class ShopTickTest(unittest.TestCase):
         self.week(self.owa, 3600)  # owa's week resets first: pick_account's order puts it first unless a test says otherwise
         serve.SHOP_RETRY_AT.clear()
         self.addCleanup(serve.SHOP_RETRY_AT.clear)
+        serve.SHOP_JOB_HOLD.clear()
+        self.addCleanup(serve.SHOP_JOB_HOLD.clear)
         serve.SHOP_NOTES.clear()
         self.addCleanup(serve.SHOP_NOTES.clear)
         serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
@@ -753,7 +755,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.tick(), (False, "", ""))
             self.assertEqual(gates("043-a"), "shop_full:shopmac\n")
         with self.subTest("the one worker is down with a free slot: no gate"):
-            self.serve.SHOP_RETRY_AT.clear()
+            self.clear_holds()
             self.workers("shopmac 2 owa,main\n")
             self.sh.ready.return_value = dict(READY, ready=False)
             root = self.project("mm", self.runall({"id": "043-a"}))
@@ -976,7 +978,7 @@ class ShopTickTest(unittest.TestCase):
         self.sh.clone.return_value = (False, "boom")
         self.assertIs(self.tick()[0], False)
         self.assertEqual([gates(j) for j in ("043-a", "044-b", "046-m", "050-q")], [None] * 4, "nothing was sent")
-        self.serve.SHOP_RETRY_AT.clear()
+        self.clear_holds()
         self.sh.clone.return_value = (True, "")
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.job(root, "043-a")["shop"], "4242")
@@ -1028,18 +1030,62 @@ class ShopTickTest(unittest.TestCase):
 
     def test_backoff_per_worker(self):
         self.workers("shopmac 2 owa,main\nnewmac 1 main\n")
-        self.sh.clone.side_effect = lambda project, url, alias: (alias == "newmac", "")  # clone fails on shopmac only
+        self.sh.setup.side_effect = lambda alias: dict(SETUP) if alias == "newmac" else dict(SETUP, gh="failed")  # setup fails on shopmac only
         root = self.project("mm", self.runall({"id": "043-a"}))
         t0 = time.time()
-        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac\n"))
+        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: setup failed on shopmac\n"))
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         self.assertEqual(list(self.serve.SHOP_RETRY_AT), ["shopmac"])
+        self.assertEqual(self.serve.SHOP_JOB_HOLD, {})
         self.assertGreaterEqual(self.serve.SHOP_RETRY_AT["shopmac"], t0 + 600)
         self.assertLessEqual(self.serve.SHOP_RETRY_AT["shopmac"], time.time() + 600)
         self.sh.reset_mock()
         self.assertEqual(self.tick(), (True, "shop: mm: 043-a: started on newmac (pid 4242, account main)\n", ""))
         self.assertEqual(self.aliases(), ["newmac"] * 7, "no shop call to the backed-off worker")
         self.assertEqual(self.job(root, "043-a")["worker"], "newmac")
+
+    def test_clone_failure_holds_the_job_not_the_worker(self):
+        """Job 2195: job A's clone fails on shopmac every pass; A waits there with a shop_step_failed gate, B goes to
+        the worker the next tick, and A is tried again once SHOP_RETRY_EVERY has passed."""
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.sh.clone.side_effect = lambda project, url, alias: (False, "not a fast-forward")
+        t0 = time.time()
+        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac: not a fast-forward\n"))
+        self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "the worker is not backed off")
+        self.backed_off(t0, job="043-a")
+        self.sh.reset_mock()
+        self.sh.clone.side_effect = None
+        self.sh.clone.return_value = (True, "")
+        self.assertEqual(self.tick(), (True, "shop: mm: 044-b: started on shopmac (pid 4242, account owa)\n", ""))
+        self.assertEqual(self.job(root, "044-b")["worker"], "shopmac")
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+        gates = (root / "jobs" / "043-a" / "queue-gates.txt").read_text()
+        self.assertIn("shop_step_failed:shopmac:clone", gates)
+        with self.subTest("after SHOP_RETRY_EVERY"):
+            self.workers("shopmac 2 owa,main\n")  # room for a second job
+            until, step = self.serve.SHOP_JOB_HOLD[("shopmac", "043-a")]
+            self.serve.SHOP_JOB_HOLD[("shopmac", "043-a")] = (time.time() - 1, step)  # SHOP_RETRY_EVERY has passed
+            self.sh.reset_mock()
+            board = json.loads((root / "board.json").read_text())
+            next(j for j in board["jobs"] if j["id"] == "044-b")["stage"] = "done"  # B finished: no overlap holds A
+            (root / "board.json").write_text(json.dumps(board))
+            self.assertEqual(self.tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+            self.assertEqual(self.serve.SHOP_JOB_HOLD, {})
+
+    def test_setup_failure_still_backs_off_the_worker(self):
+        """Job 2195: a step about the worker itself holds every job off it until SHOP_RETRY_AT passes."""
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.sh.setup.return_value = dict(SETUP, gh="failed")
+        t0 = time.time()
+        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: setup failed on shopmac\n"))
+        self.backed_off(t0)
+        self.assertEqual(self.serve.SHOP_JOB_HOLD, {})
+        self.sh.reset_mock()
+        self.sh.setup.return_value = dict(SETUP)
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "backoff: no job dispatched, no shop call")
+        with mock.patch.object(self.serve.time, "time", return_value=self.serve.SHOP_RETRY_AT["shopmac"] + 1):
+            self.assertEqual(self.tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
 
     def test_watchdog_runs_shop_tick_in_own_guard(self):
         for name in ("mm", "nn"):
@@ -1396,6 +1442,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertIn("/shop/worker (empty = null)", board_py.read_text().splitlines()[4], "the set usage line")
 
     # --- criterion 6: failures ---
+    JOB_STEPS = ("clone", "env copy", "profile copy", "feature.md")  # job 2195: held off the worker, which is not backed off
     def test_failed_step_leaves_job_held(self):
         cases = {"md-sync": ("md_sync", False), "setup": ("setup", dict(SETUP, gh="failed")),
                  "setup account": ("setup", dict(SETUP, **{"account owa": "not ready"})),
@@ -1404,7 +1451,7 @@ class ShopTickTest(unittest.TestCase):
         for why, (fn, value) in cases.items():
             for kind in ("child", "launch"):
                 with self.subTest(why, kind=kind):
-                    self.serve.SHOP_RETRY_AT.clear()
+                    self.clear_holds()
                     self.sh.reset_mock()
                     self.sh.configure_mock(**{"md_sync.return_value": True, "setup.return_value": dict(SETUP),
                                               "clone.return_value": (True, ""), "env_copy.return_value": "copied",
@@ -1433,17 +1480,31 @@ class ShopTickTest(unittest.TestCase):
                     self.assertNotIn("start", self.calls()[:-1] if fn == "start" else self.calls())
                     self.sh.reset_mock()
                     self.assertEqual(self.tick(), (False, "", ""))
-                    self.assertEqual(self.calls(), [], "backoff: no shop call")
-                    self.assertGreaterEqual(self.serve.SHOP_RETRY_AT["shopmac"], t0 + 600)
-                    self.assertLessEqual(self.serve.SHOP_RETRY_AT["shopmac"], time.time() + 600)
+                    if why in self.JOB_STEPS:  # job 2195: only this job waits; the worker is still asked
+                        self.assertEqual(self.calls(), ["ready"], "held job: no step on the worker")
+                        self.backed_off(t0, job=job_id)
+                        self.assertEqual(self.serve.SHOP_JOB_HOLD[("shopmac", job_id)][1], why)
+                    else:
+                        self.assertEqual(self.calls(), [], "backoff: no shop call")
+                        self.backed_off(t0)
 
     # --- job 1415: a clone blocked by dirty tracked files ---
     GIT_ERR = ("error: Your local changes to the following files would be overwritten by merge: "
                "e2e/admin-dashboard-url-state.spec.ts Please commit your changes or stash them before you merge. Aborting")
 
-    def backed_off(self, t0, alias="shopmac"):
-        self.assertGreaterEqual(self.serve.SHOP_RETRY_AT[alias], t0 + 600)
-        self.assertLessEqual(self.serve.SHOP_RETRY_AT[alias], time.time() + 600)
+    def clear_holds(self):  # the worker backoff and the per-job holds (job 2195)
+        self.serve.SHOP_RETRY_AT.clear()
+        self.serve.SHOP_JOB_HOLD.clear()
+
+    def backed_off(self, t0, alias="shopmac", job=None):
+        """The worker is out for 600 s; with `job` (a clone or copy step failed) that job is held off the worker instead."""
+        if job:
+            self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "a job's own step never backs the worker off")
+            until = self.serve.SHOP_JOB_HOLD[(alias, job)][0]
+        else:
+            until = self.serve.SHOP_RETRY_AT[alias]
+        self.assertGreaterEqual(until, t0 + 600)
+        self.assertLessEqual(until, time.time() + 600)
 
     def test_dirty_clone_stashed_and_retried_once(self):
         root = self.project("mm", self.runall({"id": "043-a"}))
@@ -1464,7 +1525,7 @@ class ShopTickTest(unittest.TestCase):
     def test_dirty_clone_not_stashed_while_worker_busy(self):
         for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
             with self.subTest(busy=busy):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.sh.reset_mock()
                 self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
                 self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast",
@@ -1474,9 +1535,9 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.tick(), (False, "", f"shop: mm: 043-a: clone failed on shopmac: {self.GIT_ERR}\n"))
                 self.assertEqual(self.calls(), ["ready", "md_sync", "setup", "clone"], "a session there: never stashed")
                 self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
-                self.backed_off(t0)
+                self.backed_off(t0, job="043-a")
         with self.subTest("a bad board hides its shop jobs: never stashed"):
-            self.serve.SHOP_RETRY_AT.clear()
+            self.clear_holds()
             self.sh.reset_mock()
             self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
             self.project("aa", [])
@@ -1488,7 +1549,7 @@ class ShopTickTest(unittest.TestCase):
         self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "worker": "newmac"}])
         for stashed in ([], None):
             with self.subTest(stashed=stashed):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.sh.reset_mock()
                 self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
                 self.sh.stash_dirty.return_value = stashed
@@ -1498,12 +1559,12 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.calls(), ["ready", "md_sync", "setup", "clone", "stash_dirty"],
                                  "nothing set aside: no retry")
                 self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
-                self.backed_off(t0)
+                self.backed_off(t0, job="043-a")
 
     def test_clone_retry_failure_is_final(self):
         for kind in ("child", "launch"):
             with self.subTest(kind=kind):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.sh.reset_mock()
                 self.sh.clone.side_effect = [(False, self.GIT_ERR), (False, "fatal: not a fast-forward"), (True, "")]
                 self.sh.stash_dirty.return_value = ["a.ts"]
@@ -1520,7 +1581,7 @@ class ShopTickTest(unittest.TestCase):
                 else:
                     self.assertEqual((job["stage"], job["queued_launch"]["action"]), ("spec", "start"))
                 self.assertNotIn("shop", job)
-                self.backed_off(t0)
+                self.backed_off(t0, job=job_id)
                 self.assertEqual(self.serve.SHOP_NOTES["shopmac"]["kind"], "failed")
 
     def test_clone_failure_line_carries_git_error(self):
@@ -1528,7 +1589,7 @@ class ShopTickTest(unittest.TestCase):
                           ("fatal: repository not found", "shop: mm: 043-a: clone failed on shopmac: fatal: repository not found\n"),
                           ("", "shop: mm: 043-a: clone failed on shopmac\n")):
             with self.subTest(why=why):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.sh.clone.side_effect = None
                 self.sh.clone.return_value = (False, why)
                 self.project("mm", self.runall({"id": "043-a"}))
@@ -1553,11 +1614,11 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(status["shop"][0]["note"], {"text": "mm: 043-a: md-sync failed on shopmac", "kind": "failed",
                                                      "at": note["at"]})
         self.assertNotIn("note", status["shop"][1], "no note: the entry keeps its keys")
-        self.serve.SHOP_RETRY_AT.clear()
+        self.clear_holds()
         self.sh.md_sync.return_value = True
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.serve.SHOP_NOTES, {}, "a dispatch that worked clears the worker's note")
-        self.serve.SHOP_RETRY_AT.clear()
+        self.clear_holds()
         self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
         self.sh.stash_dirty.return_value = ["a.ts"]
         self.project("aa", [])
@@ -1575,7 +1636,7 @@ class ShopTickTest(unittest.TestCase):
                  "ruff and account owa": (dict(SETUP, ruff="failed", **{"account owa": "not ready"}), False)}
         for why, (steps, sent) in cases.items():
             with self.subTest(why):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.serve.SHOP_SETUP_AT.clear()  # job 1464: the first case's passed setup would skip the next one's
                 self.sh.reset_mock()
                 self.sh.setup.return_value = steps
@@ -1610,7 +1671,7 @@ class ShopTickTest(unittest.TestCase):
     def fresh(self, **costs):
         """A new board holding one waiting Run-all child 043-a, the backoff cleared, mocks reset; then tick it under a
         fake clock with these step costs. (result, stdout, stderr, the shop calls)."""
-        self.serve.SHOP_RETRY_AT.clear()
+        self.clear_holds()
         self.sh.reset_mock(side_effect=True)  # an earlier tick's costs never carry over
         self.project("mm", self.runall({"id": "043-a"}))
         with self.clock(costs, self.now):
@@ -2417,7 +2478,7 @@ class ShopTickTest(unittest.TestCase):
     def test_failed_new_work_dispatch_becomes_held_launch(self):
         for fn, value, step in (("clone", (False, ""), "clone"), ("start", None, "start")):
             with self.subTest(step):
-                self.serve.SHOP_RETRY_AT.clear()
+                self.clear_holds()
                 self.sh.reset_mock()
                 self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
                 getattr(self.sh, fn).return_value = value
@@ -2434,7 +2495,7 @@ class ShopTickTest(unittest.TestCase):
                                  "# Backlog\n- [x] Polish the knob → 001-polish-the-knob\n", "the claim is kept")
                 self.assertEqual([j["id"] for j in self.serve.held_work("mm", self.board.read_board(root)["jobs"])],
                                  ["001-polish-the-knob"])
-                self.serve.SHOP_RETRY_AT.clear()  # the backoff is over: the shop sends it as held work
+                self.clear_holds()  # the backoff is over: the shop sends it as held work
                 self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
                 self.assertEqual(self.tick(), (True, "shop: mm: 001-polish-the-knob: started on shopmac (pid 4242, account owa)\n", ""))
                 job = self.job(root, "001-polish-the-knob")
