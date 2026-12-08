@@ -1022,7 +1022,10 @@ class PermissionsMergeTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "changed\n"), r.stderr)
         self.assertEqual(json.loads(self.file.read_text()), {"hooks": {"PostToolUse": [{
             "matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "timeout": 60, "command":
-                "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}]},
+                "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}],
+            "Stop": [{"hooks": [{"type": "command", "timeout": 60, "command":
+                'if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
+                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}]},
             "permissions": {
             "allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch", "Skill",
                       f"Read(/{h}/**)", "Read(//tmp/**)", "Read(//private/tmp/**)", f"Edit(/{h}/.claude/**/*.md)",
@@ -1077,6 +1080,26 @@ class PermissionsMergeTest(unittest.TestCase):
         r = REAL_RUN(["sh", "-c", shop.EDIT_CHECK_CMD], cwd=self.home, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
+    def test_stop_check_cmd_guards(self):
+        script = self.home / ".claude" / "skills" / "trevskills-scrum" / "shop-stop.py"
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        def run(shop_env):
+            return REAL_RUN(["sh", "-c", shop.STOP_CHECK_CMD], cwd=self.home, capture_output=True, text=True,
+                            env={**env, **shop_env})
+        for shop_env in ({}, {"SCRUM_SHOP": ""}, {"SCRUM_SHOP": "1"}):  # no script yet
+            r = run(shop_env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), shop_env)
+        script.parent.mkdir(parents=True)
+        script.write_text("import sys\nprint('ran', file=sys.stderr)\nsys.exit(2)\n")
+        for shop_env in ({}, {"SCRUM_SHOP": ""}):
+            r = run(shop_env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), shop_env)
+        r = run({"SCRUM_SHOP": "1"})
+        self.assertEqual((r.returncode, r.stderr), (2, "ran\n"))
+        script.write_text("import sys\nsys.exit(0)\n")
+        self.assertEqual(run({"SCRUM_SHOP": "1"}).returncode, 0)
+
     def test_keeps_other_keys(self):
         stop = {"Stop": [{"hooks": [{"type": "command", "command": "echo é"}]}]}
         other = {"statusLine": {"type": "command", "command": "~/s.sh"}, "env": {"A": "1"}, "theme": "dark"}
@@ -1090,14 +1113,19 @@ class PermissionsMergeTest(unittest.TestCase):
             block = json.dumps({key: value}, indent=2, ensure_ascii=False)[2:-2]
             self.assertIn(block, before, key)
             self.assertIn(block, after, key)
-        self.assertEqual(json.loads(after)["hooks"]["Stop"], stop["Stop"])  # the hooks key gains PostToolUse beside it
+        mine = {"hooks": [{"type": "command", "command": shop.STOP_CHECK_CMD, "timeout": 60}]}
+        self.assertEqual(json.loads(after)["hooks"]["Stop"], [*stop["Stop"], mine])  # PostToolUse is added beside it
+        self.assertEqual(self.merge().stdout, "same\n")
+        self.file.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x/shop-stop.py"}]}]}}))
+        self.merge()
+        self.assertEqual(len(json.loads(self.file.read_text())["hooks"]["Stop"]), 1)  # shop-stop already there: no second
         self.assertIn('    "defaultMode": "acceptEdits",\n', after)
         self.assertIn('"command": "echo é"', after)
 
     def test_malformed_json_not_written(self):
         self.file.parent.mkdir()
         for bad in ("{ not json", '{"permissions": []}', '{"permissions": {"allow": "Bash"}}', "[]", "",
-                    '{"hooks": []}', '{"hooks": {"PostToolUse": {}}}'):
+                    '{"hooks": []}', '{"hooks": {"PostToolUse": {}}}', '{"hooks": {"Stop": {}}}'):
             with self.subTest(bad=bad):
                 self.file.write_text(bad)
                 r = self.merge()
