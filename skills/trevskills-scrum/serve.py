@@ -777,6 +777,13 @@ def cpu_hot(manual=False):
     return cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
 
 
+def held_token(held):
+    """The note_held token for a cmd_ready `held` reason: ram_room, held_gate's token for a machine_ok refusal, usage_allowance
+    for the rest (start_ready and _sweep_parents' per-pass hold share it)."""
+    tok = held if held == "ram_room" else held_gate(held)
+    return "usage_allowance" if tok == "other" else tok
+
+
 def start_ready(project, root, parent_id, manual=False, timed=None):
     """Claim the parent's startable children and start each one headless. Returns cmd_ready's output ({"ready": []}
     when CPU load holds it: cpu_hot claims nothing). Cool-down and CPU load hold the claims unless `manual`. A hold
@@ -791,9 +798,7 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
         return {"ready": []}
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual)
     if held := out.get("held"):
-        tok = held if held == "ram_room" else held_gate(held)
-        timed("start_ready.note_held", note_held, root, "usage_allowance" if tok == "other" else tok,
-              ready_waiting(root, parent_id), held)
+        timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
         timed("start_ready.note_held", note_held, root, "runs_on_shop", out["left"])
     if out.get("heavy") and not out["ready"] and not out.get("held"):  # job 1623: held at this Mac's heavy cap, not the shop-first wait
@@ -4894,10 +4899,23 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     by_id = {j["id"]: j for j in jobs}
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
 
+    pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
+
     def ready(p, why, fresh):
-        """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs."""
+        """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs.
+        A parent with no waiting child whose depends_on are all done (read from by_id) skips start_ready; once one
+        start_ready returns `held`, the pass's remaining parents note that hold on their ready waiting children instead."""
         if not fresh:
-            return start_ready(project, root, p["id"], timed=timed)
+            if not any(by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
+                       for k in p["children"] if k in by_id):
+                return None
+            if pass_held:
+                timed("note_held", note_held, root, held_token(pass_held[0]), ready_waiting(root, p["id"]), pass_held[0])
+                return {"ready": [], "held": pass_held[0]}
+            out = start_ready(project, root, p["id"], timed=timed)
+            if out and out.get("held"):
+                pass_held.append(out["held"])
+            return out
         if why != board.MACHINE_WAIT + fresh:
             board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
         return None
