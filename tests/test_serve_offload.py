@@ -78,7 +78,7 @@ class OffloadBase(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
             p.start()
             self.addCleanup(p.stop)
-        for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIPPED):
+        for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIP_LOGGED):
             d.clear()
             self.addCleanup(d.clear)
 
@@ -288,6 +288,21 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(self.jobs("u"), [])
         self.assertIn("- [ ] Fix src/g.py wording\n", self.backlog("u"))
 
+    def expires_in(self, days):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + days * 86400))
+
+    def test_owa_behind_pace_sends_lilguy_items_to_the_cloud(self):
+        self.api_credit(150, expires=self.expires_in(3))  # 90% of the window gone, 25% spent
+        self.lilguy_items("[1] Fix the gadget. Lane: lilguy.")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the gadget. Lane: lilguy.")
+
+    def test_owa_on_pace_keeps_lilguy_items_home(self):
+        self.api_credit(15, expires=self.expires_in(3))  # 90% of the window gone, 92.5% spent
+        self.lilguy_items("[1] Fix the gadget. Lane: lilguy.")
+        self.tick()
+        self.assert_nothing()
+
     def test_skip_takes_pointed_items_with_hard_stop_word(self):
         self.lilguy_items("[1] Fix the checkout total")
         self.tick()
@@ -391,6 +406,60 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual(len(self.skipped()), 2)
         self.assertEqual(self.runs, [])
 
+    def test_skip_line_repeats_only_after_an_hour(self):
+        self.cloud_credit(usd=30, dispatched=1)
+        self.project()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.skipped()), 1)
+        key, = self.serve.OFFLOAD_SKIP_LOGGED
+        self.serve.OFFLOAD_SKIP_LOGGED[key] -= self.serve.OFFLOAD_SKIP_EVERY
+        self.tick()
+        self.assertEqual(len(self.skipped()), 2)
+
+    def test_machine_hold_logs_once_while_its_reading_moves(self):
+        self.project()
+        for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
+            with mock.patch.object(self.board, "machine_ok", return_value=reading):
+                self.tick()
+        self.assertEqual([l["reason"] for l in self.skipped()], ["machine hold: disk"])
+
+    def test_every_item_left_home_logs_nothing_claimable(self):
+        self.cloud_credit()
+        self.project(items=("Run it. Runs on: main",))
+        with mock.patch.object(self.board, "cmd_cloud_claim", return_value={"claimed": []}):
+            self.tick()
+        self.assertEqual([l["reason"] for l in self.skipped()], ["nothing claimable"])
+
+    def test_held_dollars_moving_is_the_same_reason(self):
+        self.api_credit(12)
+        self.project()
+        self.tick()
+        self.project("other", items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": 5,
+                                               "apiAccount": "owa"}])
+        self.tick()
+        line, = self.skipped()
+        self.assertIn("after $0.00 held", line["reason"])
+
+    def test_in_flight_cap_and_excluded_project_log_their_reason(self):
+        self.project("busy", items=(), jobs=[{"id": f"{100 + i}-c", "stage": "cloud"} for i in range(4)])
+        self.project()
+        self.tick()
+        self.project("plain", profile=AUTO.replace("- Auto continue: 1\n", ""))
+        self.tick("plain")
+        capped, excluded = [l["reason"] for l in self.skipped()]
+        self.assertEqual(capped, "in-flight cap reached")
+        self.assertTrue(excluded.startswith("no route: project is not offloadable"), excluded)
+
+    def test_behind_pace(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        e = lambda spent: {"grant_usd": 100, "spent_usd": spent, "expires_at": (now + timedelta(days=15)).isoformat()}
+        self.assertTrue(self.cr.behind_pace(e(49), now))   # half elapsed, 49% spent
+        self.assertFalse(self.cr.behind_pace(e(50), now))
+        self.assertFalse(self.cr.behind_pace(None, now))
+        self.assertFalse(self.cr.behind_pace(dict(e(0), expires_at=(now - timedelta(days=1)).isoformat()), now))
+
     def test_no_cloud_environment_skips(self):
         self.cloud_credit()
         self.project(profile=AUTO.replace("- Cloud environment: env_abc\n", ""))
@@ -467,7 +536,8 @@ class OffloadFailTest(OffloadBase):
             self.tick(now=now + 10)
         self.assertEqual(asked, [job["apiSession"]])
         self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["owa"]["spent_usd"], 51)
-        self.assertEqual([(l["result"], l.get("cost")) for l in self.logs()], [("offload", None), ("spent", 1.0)])
+        self.assertEqual([(l["result"], l.get("cost")) for l in self.logs() if l["result"] != "offload skipped"],
+                         [("offload", None), ("spent", 1.0)])
 
 
 MAIN_KEY = "sk-ant-api03-MAINSECRETVALUE"
@@ -662,7 +732,8 @@ class OffloadWorkerTest(OffloadBase):
             self.api_credit(150, expires="2020-01-01T00:00:00Z")  # expired
             self.tick_room()
             self.assert_nothing()
-        self.assertEqual(self.logs(), [])
+        self.assertEqual([(l["result"], l["reason"]) for l in self.logs()],  # skips now log, once an hour
+                         [("offload skipped", "no route: a worker claim needs an api credit with its keys")])
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
         self.project()
