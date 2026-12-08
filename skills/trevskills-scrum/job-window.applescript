@@ -81,7 +81,7 @@ on run argv
               end repeat
               if gone then
                 set tail to ""
-                if paneCwd is not "" then set tail to "; cd -- " & quoted form of paneCwd & " && claude"
+                if paneCwd is not "" then set tail to "; cd -- " & quoted form of paneCwd & " && ~/.claude/scripts/claude-pick.py"
                 input text cmd & tail & linefeed to pane
                 return "reused " & (id of pane as text)
               end if
