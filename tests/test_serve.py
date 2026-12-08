@@ -2952,6 +2952,10 @@ class ServeTest(unittest.TestCase):
             (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now, "rate_limits": {
                 "seven_day": {"used_percentage": 90, "resets_at": now + 3600}}}))  # job 1208: owa primary
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1]["max_pct"], 97)
+            resets = base / "free-resets.json"
+            resets.write_text(json.dumps({"owa": {"expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 1800))}}))
+            with mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(resets)):
+                self.assertEqual(self.serve.machine_usage(now)["accounts"][1]["max_pct"], 100, "a free reset ends the week early")
             (base / "owa" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1],
                              {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90, "free_reset_at": None})

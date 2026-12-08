@@ -886,24 +886,28 @@ class FreeResetTest(AccountEnv):
         self.assertEqual(board.primary_account(NOW), "main", "with it main is primary")
         self.assertEqual(board.pick_account(NOW)[0], "main", "pick_account orders by the same effective reset")
 
-    def test_final_hour_runs_to_100_at_the_expiry(self):
+    def test_free_reset_burns_to_100_before_the_expiry(self):
         self.write(self.main, seven=(99, 500000))
         self.write(self.owa, seven=(1, 900000))
         accs = board.accounts()
         self.assertIn("hard stop: main 99% weekly", board.hard_stop("main", NOW))
-        self.entry("main", 7200)  # two hours to the expiry: still held
+        self.entry("main", 900000)  # expires after the week ends: no burn
         self.assertIn("hard stop: main 99% weekly", board.hard_stop("main", NOW))
-        self.entry("main", 1800)  # inside the last hour before the expiry
+        self.entry("main", 200000)  # ends the week early, days ahead: burn it first (Trevor 2026-12-07)
         self.assertIsNone(board.hard_stop("main", NOW))
         self.assertIsNone(board.reserve_hit(accs[0], board.read_usage("main"), NOW), "primary at 99% runs on")
         self.write(self.main, seven=(100, 500000))
         self.assertEqual(board.reserve_hit(accs[0], board.read_usage("main"), NOW), "7d used up")
 
-    def test_final_hour_lifts_the_backups_reserve(self):
+    def test_free_reset_lifts_the_backups_reserve(self):
         self.write(self.main, seven=(10, 100000))  # main resets first: primary
         self.write(self.owa, seven=(95, 500000))  # owa is the backup held at 90
         owa = board.accounts()[1]
         self.assertIn("reserve 7d 95%", board.reserve_hit(owa, board.read_usage("owa"), NOW))
+        self.entry("owa", 900000)
+        self.assertIn("reserve 7d 95%", board.reserve_hit(owa, board.read_usage("owa"), NOW), "expires after owa's week ends")
+        self.entry("owa", 200000)
+        self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW), "days before owa's free reset expires")
         self.entry("owa", 1800)
         self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW), "the last hour before owa's free reset expires")
 

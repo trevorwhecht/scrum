@@ -7298,7 +7298,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
         stuck_alert(now, why, sessions)
     except (Exception, SystemExit) as e:
         print(f"watchdog: pulse: stuck alert: {e}", file=sys.stderr, flush=True)
-    for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
+    for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
         try:
             step(now)
         except (Exception, SystemExit) as e:
@@ -7555,7 +7555,7 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         except (OSError, ValueError):
             cur = {}
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
-        own = (path.name == "signin-alert.json" or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
+        own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now}, cur)
@@ -8033,6 +8033,31 @@ def signin_alert_tick(now: float, send=None, background=None) -> str | None:
         text = (f"The {acc.name} Claude sign-in ends between {ends[0]} and {ends[1]}, and every scrum job on it stops then."
                 f" Run {login} before {ends[0]}")
         return alert_dispatch(path, now, f"{acc.name} sign-in ends {ends[0]}", text, f"{acc.name} {ends[0]}", send, background)
+    return None
+
+
+FREE_RESET_ALERT_PCT = 99  # free_reset_alert_tick: text once the account's weekly used % reaches this
+
+
+def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
+    """Text Trevor once per account and free weekly reset (board.free_reset_at) when its seven_day used % reaches
+    FREE_RESET_ALERT_PCT, so he clicks Reset for free at once (Trevor 2026-12-07: burn it first, then reset). Only he can
+    click it: Claude in Chrome is refused on claude.ai Settings. Sent texts are keyed `<account> <expiry epoch>` in
+    free-reset-alert.json beside pulse.log (stuck_mark). Returns the text sent inline, else None (one text a pulse)."""
+    path = board.pulse_path().with_name("free-reset-alert.json")
+    try:
+        sent = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sent = {}
+    for acc in board.accounts():
+        end = board.free_reset_at(acc.name, now)
+        pct = (board.seven_day_window(acc.name) or {}).get("used_percentage")
+        key = f"{acc.name} {int(end)}" if end is not None else ""
+        if not key or key in sent or not board.is_num(pct) or pct < FREE_RESET_ALERT_PCT:
+            continue
+        text = (f"Claude {acc.name} is at {round(pct)}% for the week. Click Reset for free now, before"
+                f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage")
+        return alert_dispatch(path, now, f"{acc.name} free reset ready", text, key, send, background)
     return None
 
 
@@ -9276,13 +9301,14 @@ def machine_usage(now):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
     "resets_at", "as_of", "stale", "max_pct", "free_reset_at"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
-    board.account_reserve, else board.USAGE_HOLD_PCT), then board.pick_account's claims cap, board.fable_state and the later reset
+    board.account_reserve, else board.USAGE_HOLD_PCT; 100 while a free weekly reset ends the week early), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
     account has a weekly reading."""
     accounts = [{"name": a.name, "seven_day_pct": (u := claude_usage(now, a.name))["weekly"],
                  "resets_at": u["weekly_resets_at"], "as_of": u["as_of"],
                  "stale": board.is_num(u["as_of"]) and now - u["as_of"] > board.USAGE_STALE_SECS,
-                 "max_pct": dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
+                 "max_pct": 100 if board.effective_reset(a.name, u["weekly_resets_at"], now) != u["weekly_resets_at"]
+                 else dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
                  "free_reset_at": board.free_reset_at(a.name, now)}  # epoch of the unexpired free weekly reset, else None
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):

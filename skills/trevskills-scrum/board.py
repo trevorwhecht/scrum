@@ -2377,7 +2377,7 @@ PROCESSES = (
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
-    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
+    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
@@ -7266,7 +7266,8 @@ def reserve_hit(acc, usage, now):
     """Why the account's reserve (account_reserve) keeps it for Trevor, or None: a window with resets_at > now whose
     used % is at or above its reserve value. A None value, or no reserve at all (the primary), holds only a used-up
     window (100 %, job 1216: Claude refuses it, so no account is ever picked full). None when usage.json's written_at
-    is missing or older than USAGE_STALE_SECS (unknown holds nothing)."""
+    is missing or older than USAGE_STALE_SECS (unknown holds nothing). A free weekly reset that ends the week early
+    lifts the 7d reserve to 100 until Trevor clicks it (Trevor 2026-12-07: burn it first, then reset)."""
     limits = usage.get("rate_limits") if isinstance(usage, dict) else None
     at = usage.get("written_at") if isinstance(usage, dict) else None
     if not isinstance(limits, dict) or not is_num(at) or now - at > USAGE_STALE_SECS:
@@ -7276,7 +7277,7 @@ def reserve_hit(acc, usage, now):
         if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at")) and w["resets_at"] > now):
             continue
         end = effective_reset(acc.name, w["resets_at"], now) if key == "seven_day" else w["resets_at"]  # a free reset's expiry ends the week early
-        cap = 100 if cap is None or key == "seven_day" and end - now <= FINAL_HOUR_SECS else cap
+        cap = 100 if cap is None or key == "seven_day" and (end - now <= FINAL_HOUR_SECS or end < w["resets_at"]) else cap
         if w["used_percentage"] >= cap:
             return f"reserve {label} {round(w['used_percentage'])}% used (keeps {cap}%)" if cap < 100 else f"{label} used up"
     return None
@@ -7284,14 +7285,15 @@ def reserve_hit(acc, usage, now):
 
 def hard_stop(account, now):
     """Why HARD_STOP_PCT stops every scrum session on the account now (its seven_day window at or above it, more than
-    FINAL_HOUR_SECS before resets_at, or before a free weekly reset's expiry when that is sooner: effective_reset), else None. Only as fresh as usage.json: the statusline of an interactive chat on
+    FINAL_HOUR_SECS before resets_at), else None; never while a free weekly reset ends the week early (effective_reset):
+    that week burns to 100 (Trevor 2026-12-07). Only as fresh as usage.json: the statusline of an interactive chat on
     that account writes it, or refresh_usage; None when written_at is missing or older than USAGE_STALE_SECS."""
     at = (read_usage(account) or {}).get("written_at")
     if not is_num(at) or now - at > USAGE_STALE_SECS:
         return None
     w = seven_day_window(account) or {}
     pct, at = w.get("used_percentage"), effective_reset(account, w.get("resets_at"), now)
-    if is_num(pct) and is_num(at) and at - FINAL_HOUR_SECS > now and pct >= HARD_STOP_PCT:
+    if is_num(pct) and is_num(at) and at - FINAL_HOUR_SECS > now and pct >= HARD_STOP_PCT and at == w.get("resets_at"):
         return f"hard stop: {account} {round(pct)}% weekly, back {datetime.fromtimestamp(at - FINAL_HOUR_SECS):%a %-I:%M %p}"
     return None
 
