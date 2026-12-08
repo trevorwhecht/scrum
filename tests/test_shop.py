@@ -2120,8 +2120,7 @@ CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -
          '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
          '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
          'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
-ENDED = ('ps -p 4242 -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/onewitharts/.git/scrum-shop/964-shop-x.log";'
-         ' [ -f "$f" ] || exit 0; tail -c 8192 "$f"')
+ENDED = shop.ENDED.format(pid=4242, p="onewitharts", d=shop.SHOP_LOGS, j="964-shop-x")
 
 
 class DispatchTest(SetupCase):
@@ -2467,6 +2466,18 @@ class DispatchTest(SetupCase):
         (logs / "964-shop-x.log").write_bytes(b"x" * 100 + b"y" * 8192)
         self.assertEqual(shop.ended("onewitharts", "964-shop-x", gone.pid), "y" * 8192)
         self.assertEqual(shop.ended("onewitharts", "964-shop-x", procs["other"].pid), "y" * 8192)
+        board = h / "scrum-work" / "onewitharts" / "scrum" / "board.json"
+        board.parent.mkdir(parents=True)
+        for stage, reason, want in (("aborted", "obsolete: needs Trevor,\nfeatures to billmeez", "y" * 8192 + "\nobsolete: needs Trevor, features to billmeez\n"),
+                                    ("aborted", None, "y" * 8192), ("needs-human", "obsolete: x", "y" * 8192)):
+            board.write_text(json.dumps({"jobs": [{"id": "1-other", "stage": "aborted", "reason": "obsolete: no"},
+                                                  {"id": "964-shop-x", "stage": stage, "reason": reason}]}))
+            self.assertEqual(shop.ended("onewitharts", "964-shop-x", gone.pid), want)
+        (logs / "964-shop-x.log").unlink()
+        board.write_text(json.dumps({"jobs": [{"id": "964-shop-x", "stage": "aborted", "reason": "looks already fixed: a"}]}))
+        self.assertEqual(shop.ended("onewitharts", "964-shop-x", gone.pid), "\nlooks already fixed: a\n", "no log still gives it")
+        board.write_text("{not json")
+        self.assertEqual(shop.ended("onewitharts", "964-shop-x", gone.pid), "")
         self.shop(("ps -p", 255, ""), *DONE)
         self.assertIsNone(shop.ended("onewitharts", "964-shop-x", gone.pid))
         self.shop(*DONE)
@@ -2598,6 +2609,15 @@ class StructureTest(unittest.TestCase):
                       "none) and `start()`", text[text.index("## Dispatch"):])
         self.assertIn("creates `cooldown-<alias>` beside the cool-down flag", text[text.index("## Dispatch"):],
                       "each worker's own cool-down (job 1185)")
+
+    def test_lane_stash_waits_only_on_its_own_clone(self):
+        """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""
+        text = (SKILL / "lanes" / "shop.md").read_text()
+        dispatch = text[text.index("## Dispatch"):]
+        for phrase in ("when it fails on a worker with no shop job in that project's clone, "
+                       "`board.shop_jobs_by_worker(<repo folder>)[<alias>] == 0`",
+                       "No stash or retry runs while a shop job of that project is on that worker"):
+            self.assertIn(phrase, dispatch, phrase)
         self.assertIn("On a shop run (`SCRUM_SHOP` set), dispatch has already written `$F/project.md` from the main "
                       "Mac's: keep it, and still run first-run setup steps 1–3, which skip what is already there.",
                       (SKILL / "lanes" / "cloud.md").read_text())

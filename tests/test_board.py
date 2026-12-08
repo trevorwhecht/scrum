@@ -3597,6 +3597,20 @@ class BoardTest(unittest.TestCase):
         with mock.patch.object(board, "projects", return_value={"p": root}):
             self.assertEqual(dict(board.shop_jobs_by_worker()), {"shopmac": 1, "newmac": 1})
 
+    def test_shop_jobs_by_worker_one_clone(self):
+        """Job 2252: clone= counts only the boards whose repo folder has that name, the jobs in that shop clone."""
+        repos = {}
+        for name, jobs in (("aa", [{"id": "1-a", "stage": "cloud", "shop": 1}]),
+                           ("mm", [{"id": "2-b", "stage": "cloud", "shop": 2, "worker": "newmac"}])):
+            repos[name] = Path(self.tmp.name) / name
+            (repos[name] / "scrum").mkdir(parents=True)
+            (repos[name] / "scrum" / "board.json").write_text(json.dumps({"jobs": jobs}))
+        with mock.patch.object(board, "projects", return_value=repos):
+            self.assertEqual(dict(board.shop_jobs_by_worker("mm")), {"newmac": 1})
+            self.assertEqual(dict(board.shop_jobs_by_worker("aa")), {"shopmac": 1})
+            self.assertEqual(dict(board.shop_jobs_by_worker("zz")), {})
+            self.assertEqual(dict(board.shop_jobs_by_worker()), {"shopmac": 1, "newmac": 1}, "no clone: every board")
+
     def test_cooldown_path_default(self):
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=""):
             self.assertEqual(board.cooldown_path(), Path.home() / ".claude" / "trevskills-scrum" / "cooldown")

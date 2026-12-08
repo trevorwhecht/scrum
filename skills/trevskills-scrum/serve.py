@@ -4253,7 +4253,7 @@ def shop_tick(project, repo, root) -> bool:
     SHOP_SETUP_TTL and shop.ready still says ready with the account true; job 1464); a failed step puts a claimed child
     back to waiting, prints one
     `shop: <project>: <id>: <step> failed on <alias>` line (clone adds `: <git's error>`) and holds that worker for
-    SHOP_RETRY_EVERY. A failed clone on a worker with no shop job (board.shop_jobs_by_worker) first has shop.stash_dirty
+    SHOP_RETRY_EVERY. A failed clone on a worker with no shop job in that clone (board.shop_jobs_by_worker) first has shop.stash_dirty
     set the clone's modified tracked files aside, prints a `set aside <paths> on <alias> (git stash)` line and retries
     the clone once. Each failure or stash is that worker's SHOP_NOTES note; a dispatch that worked clears it unless the
     same tick stashed. With nothing in
@@ -4430,7 +4430,7 @@ def shop_tick(project, repo, root) -> bool:
     ok, why = timed("clone", shop.clone, repo.name, url, alias=alias)
     stashed = False
     try:
-        idle = not ok and board.shop_jobs_by_worker()[alias] == 0  # no shop session there: its clone's edits are no one's work
+        idle = not ok and board.shop_jobs_by_worker(repo.name)[alias] == 0  # no shop session in this clone: its edits are no one's work
     except SystemExit:  # a bad board.json hides its shop jobs: never stash then
         idle = False
     if idle:
