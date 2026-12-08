@@ -3618,6 +3618,8 @@ def cloud_tick(project, root, jobs, now=None):
 
 OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM and CPU gates
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
+OFFLOAD_SETUP_AT: dict[str, float] = {}  # account -> time.time() of offload_tick's last cloud_runner.setup run for it
+SETUP_ACCOUNT_RE = re.compile(r"use the (\w+) API credit")  # the account a CLOUD_SETUP stop's question names
 OFFLOAD_SETTLE_AT: dict[str, float] = {}  # project -> time.time() of offload_tick's last session cost check there
 OFFLOAD_SKIP_LOGGED: dict[tuple, float] = {}  # (project, reason) -> time.time() of its last `offload skipped` line
 OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one reason for one project
@@ -3756,6 +3758,24 @@ def offload_untake(root, job_id, dropped):
         pass
 
 
+def offload_setup_requeue(project, root, jobs, env):
+    """Requeue (board.cmd_abort with requeue) each needs-human CLOUD_SETUP stop in jobs whose question names an
+    account (`use the <account> API credit`) that cloud-runner.env now completes (account_missing returns nothing).
+    True when one was requeued; a refused abort only prints."""
+    done = False
+    for job in jobs:
+        m = SETUP_ACCOUNT_RE.search(str(job.get("question") or ""))
+        if job.get("stage") != "needs-human" or job.get("stopTitle") != "CLOUD_SETUP" or not m \
+                or m[1] not in cloud_runner.API_ACCOUNTS or cloud_runner.account_missing(env, m[1]):
+            continue
+        try:
+            board.cmd_abort(root, job["id"], True, "requeue: cloud setup finished")
+            done = True
+        except SystemExit as e:
+            print(f"offload: {project}: {job['id']}: {e}", file=sys.stderr, flush=True)
+    return done
+
+
 def offload_tick(project, repo, root, jobs, now=None):
     """Overload offload (job 1889, lanes/cloud.md step 4). Under unittest with SCRUM_CLOUD_RUNNER_ENV unset it returns
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
@@ -3771,6 +3791,9 @@ def offload_tick(project, repo, root, jobs, now=None):
     asked. It also waits
     while cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop key are in flight, and, while any board has a
     needs-human CLOUD_SETUP stop, unless the picked route is api on an account whose keys are complete and proven.
+    Job 2264: when that account lacks only its MANAGED_AGENT_ID and MANAGED_ENVIRONMENT_ID, it runs
+    cloud_runner.setup(account=...) at most once per RETRY_EVERY per account (OFFLOAD_SETUP_AT) and re-reads the file;
+    offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
     logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
@@ -3790,6 +3813,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     now, root = time.time() if now is None else now, Path(root)
     env, _ = cloud_runner.read_env()
     unready = {a: cloud_runner.account_missing(env, a) for a in cloud_runner.API_ACCOUNTS}
+    offload_setup_requeue(project, root, jobs, env)  # keys completed since the stop: requeue it even with nothing claimable
 
     def client_for(account):  # settle reads a session with the key of the account that ran it
         keys = [k for k in unready.get(account, ["?"]) if k != "PROVEN"]
@@ -3824,6 +3848,19 @@ def offload_tick(project, repo, root, jobs, now=None):
     credits = credit_status()
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
     missing = unready[account] if route == "api" else []
+    sfx = cloud_runner.ACCOUNT_SUFFIX.get(account, "")
+    if missing and set(missing) <= {"MANAGED_AGENT_ID" + sfx, "MANAGED_ENVIRONMENT_ID" + sfx} \
+            and now - OFFLOAD_SETUP_AT.get(account, 0) >= cloud_runner.RETRY_EVERY:  # its key is saved: create the ids
+        OFFLOAD_SETUP_AT[account] = now
+        try:
+            if cloud_runner.setup(account=account):
+                print(f"offload: {project}: setup {account} failed", file=sys.stderr, flush=True)
+        except (Exception, SystemExit) as e:
+            print(f"offload: {project}: setup: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
+        env, _ = cloud_runner.read_env()
+        unready[account] = missing = cloud_runner.account_missing(env, account)
+        if offload_setup_requeue(project, root, jobs, env):
+            boards = offload_boards()  # the requeued stop no longer holds the claim below
     if (route != "api" or missing) and any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP"
                                            for js in boards for j in js):
         return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete, proven keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
