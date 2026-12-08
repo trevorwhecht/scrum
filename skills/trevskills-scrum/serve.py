@@ -12879,6 +12879,26 @@ def dashboard_stamp():
     return f"{st.st_mtime_ns}-{st.st_size}"
 
 
+STALE_TAB_SECS = 600  # note_stale_tab: how long a tab may keep an old stamp after dashboard.html changed
+_STALE_TAB = {"stamp": None, "since": 0.0, "logged": False}
+
+
+def note_stale_tab(current, tab_stamp, now=None):
+    """GET /api/machine?stamp=<the stamp the tab loaded with>. Remembers when `current` (dashboard_stamp) first changed;
+    when a tab still sends another stamp STALE_TAB_SECS after that, logs one Watchdog `stale tab` line with `minutes`
+    (once per change), so the digest's Processes section flags a reload that did not happen. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        st = _STALE_TAB
+        if st["stamp"] != current:
+            st.update(stamp=current, since=now, logged=False)
+        if tab_stamp and tab_stamp != current and not st["logged"] and now - st["since"] >= STALE_TAB_SECS:
+            st["logged"] = True
+            board.log_process("Watchdog", "stale tab", minutes=int((now - st["since"]) // 60))
+    except Exception:
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -12951,7 +12971,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/closed-chats":
             return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
-            return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": dashboard_stamp()})
+            stamp = dashboard_stamp()
+            note_stale_tab(stamp, (parse_qs(urlparse(self.path).query).get("stamp") or [""])[0])
+            return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": stamp})
         if path == "/api/github":  # job 2167: fetched on load and on dialog open, never on the 2 s poll
             return self.send_json(200, github_contributions())
         if path == "/api/runs":

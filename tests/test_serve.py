@@ -2865,6 +2865,28 @@ class ServeTest(unittest.TestCase):
                              "can't resume yet: sibling 123-sib shares src/x.py. Fix: click Resume when 123-sib finish.")
         self.assertIsNone(self.serve.resume_refusal("repo", self.root, alone))
 
+    def test_stale_tab_logs_once_after_ten_minutes(self):
+        s = self.serve
+        with mock.patch.dict(s._STALE_TAB, {"stamp": None, "since": 0.0, "logged": False}), \
+                mock.patch.object(s.board, "log_process") as log:
+            s.note_stale_tab("2-9", "1-9", now=1000.0)  # the change is first seen now
+            s.note_stale_tab("2-9", "1-9", now=1000.0 + 599)
+            s.note_stale_tab("2-9", "2-9", now=1000.0 + 700)  # a reloaded tab
+            s.note_stale_tab("2-9", "", now=1000.0 + 700)  # a tab that sent no stamp
+            self.assertEqual(log.call_args_list, [])
+            s.note_stale_tab("2-9", "1-9", now=1000.0 + 720)
+            s.note_stale_tab("2-9", "1-9", now=1000.0 + 900)
+            log.assert_called_once_with("Watchdog", "stale tab", minutes=12)
+            s.note_stale_tab("3-9", "1-9", now=2000.0)  # a new change starts a new wait
+            s.note_stale_tab("3-9", "1-9", now=2000.0 + 600)
+            self.assertEqual(log.call_count, 2)
+
+    def test_api_machine_passes_the_tab_stamp(self):
+        with mock.patch.object(self.serve, "note_stale_tab") as note:
+            code, out = self.req("GET", "/api/machine?stamp=1-9")
+        self.assertEqual(code, 200)
+        note.assert_called_once_with(out["dashboard_stamp"], "1-9")
+
     def test_api_machine(self):
         keys = ["cooldown", "cpu_busy_pct", "cpu_cores", "cpu_load_pct", "credits", "dashboard_stamp", "eta_at", "free_disk_gb", "free_ram_pct", "history",
                 "hogs", "max_cpu_busy_pct", "max_cpu_load_pct", "max_swap_pct", "memory_holders", "min_free_disk_gb", "min_free_ram_pct",
