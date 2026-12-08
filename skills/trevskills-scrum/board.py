@@ -7181,6 +7181,14 @@ def limited_until(account, now):
     return at if at > now else None
 
 
+def cut_limit_marker(account, now):
+    """A free weekly reset was just entered for `account`: cut its limit_until marker, written before the entry and days
+    away, to limit_hold_until's retry. Nothing changes without a future marker or a free reset."""
+    at = limited_until(account, now)
+    if at is not None:
+        note_limit(account, at)
+
+
 FREE_RESETS_LOCK = threading.Lock()  # free_reset_at's read-then-write of free-resets.json (serve.py set_free_reset shares it)
 FREE_RESET_DROP_PTS = 50  # a seven_day used % this far under the highest reading seen while the entry stood: Trevor clicked it
 

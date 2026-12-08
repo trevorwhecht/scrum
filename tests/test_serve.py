@@ -9461,6 +9461,31 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(s.board.pick_account(now + 1801)[0], "main")
         self.assertFalse(resets.exists() and json.loads(resets.read_text()).get("main"), "the click cleared the entry")
 
+    def test_entering_a_free_reset_cuts_the_old_dated_hold_and_marker(self):
+        """Job 2191: a marker and a hold written before Trevor typed the free reset keep their days-away time; entering it cuts both."""
+        s, now = self.serve, 1_800_000_000
+        self.two_accounts()
+        resets = self.root / "free-resets.json"
+        env = mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(resets))
+        env.start()
+        self.addCleanup(env.stop)
+        week = now + 4 * 86400
+        scrum = self.root / "repo" / "scrum"
+        scrum.mkdir(parents=True)
+        jobs = [{"id": "a", "stage": "build", "account": "main", "limitResetAt": week},
+                {"id": "b", "stage": "build", "account": "owa", "limitResetAt": week},
+                {"id": "c", "stage": "build", "account": "main", "limitResetAt": week, "billingHold": True}]
+        (scrum / "board.json").write_text(json.dumps({"jobs": jobs}))
+        (self.main / "limit_until").write_text(f"{week}\n")
+        with mock.patch.object(s.time, "time", return_value=now), mock.patch.object(s.board.time, "time", return_value=now), \
+                mock.patch.object(s.board, "projects", return_value={"repo": self.root / "repo"}):
+            self.assertEqual(s.board.limited_until("main", now), week)
+            resets.write_text(json.dumps({"main": {"expires_at": "2027-01-17T08:00:00Z"}}))
+            s.cut_free_reset_holds("main", now)
+            self.assertEqual(s.board.limited_until("main", now), now + 1800)
+        got = {j["id"]: j["limitResetAt"] for j in json.loads((scrum / "board.json").read_text())["jobs"]}
+        self.assertEqual(got, {"a": now + 1800, "b": week, "c": week})
+
     def held_sweep(self, jobs):
         """auto_resume over `jobs` written to board.json, with board.spawn's Popen mocked: [(id, env)] it started."""
         s = self.serve
