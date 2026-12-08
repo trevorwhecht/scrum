@@ -116,6 +116,67 @@ class JetsamTest(unittest.TestCase):
             self.assertEqual(jetsam.reports_dir(), Path("/Library/Logs/DiagnosticReports"))
             self.assertEqual(jetsam.events(), [], "under unittest with no SCRUM_JETSAM_DIR no real report is read")
 
+    # --- criterion 3: steps_at and cause ---
+    STRIPE = "scrum-2651-src-services-stripebookingservice-ts-mak"
+    VENDOR = "scrum-234-move-vendor-integrations-and-blank-impor"
+
+    def steps(self, *lines):
+        self.steps_log.write_text("".join(f"{l}\n" for l in lines))
+
+    def dec4_steps(self, *more):
+        """heavy-steps.log around the 2026-12-04 event (01:11:35 UTC; its node started 01:06:45.14)."""
+        self.steps(f"2026-12-05T01:13:02Z check {self.STRIPE} wait=91.3s run=378.3s load5=22.28 cores=8",  # 01:06:43.7
+                   "garbage",
+                   "2026-12-05T01:10:00Z check",
+                   "2026-13-45T01:12:00Z check scrum-1-baddate wait=0.1s run=999.0s load5=1.00 cores=8",
+                   "2026-12-05T01:12:00Z check scrum-2-badrun wait=0.1s run=abcs load5=1.00 cores=8",
+                   f"2026-12-05T01:14:14Z check {self.VENDOR} wait=0.1s run=581.9s load5=20.81 cores=8",  # 01:04:32.1
+                   f"2026-12-05T01:19:03Z build {self.VENDOR} wait=0.1s run=281.8s load5=21.82 cores=8",  # after it
+                   "2026-12-05T01:11:00Z e2e scrum-3-before wait=0.1s run=60.0s load5=1.00 cores=8",  # ended before it
+                   "2026-12-05T01:12:00Z check scrum-77-later wait=0.1s run=240.0s load5=1.00 cores=8",  # 75 s after
+                   *more)
+
+    def test_cause_names_the_step_that_started_the_node(self):
+        self.dec4()
+        self.dec4_steps()
+        event = jetsam.events()[0]
+        steps = jetsam.steps_at(event["at"])
+        self.assertEqual([(s["stem"], s["folder"]) for s in steps],
+                         [("check", self.STRIPE), ("check", self.VENDOR), ("check", "scrum-77-later")])
+        for s, start in zip(steps, (utc(2026, 12, 5, 1, 6, 43, 700000), utc(2026, 12, 5, 1, 4, 32, 100000),
+                                    utc(2026, 12, 5, 1, 8, 0))):
+            self.assertEqual(sorted(s), ["folder", "start", "stem"])
+            self.assertAlmostEqual(s["start"], start, places=4)
+        # both Checks were running; the second took its slot 1.4 s before the node started, so it is named
+        self.assertEqual(jetsam.cause(event, steps), f"scrum node in check {self.STRIPE}")
+        # a step that began up to 5 s after the node did still started it; 5.06 s after does not
+        self.dec4_steps("2026-12-05T01:12:00Z check scrum-99-past wait=0.1s run=309.8s load5=1.00 cores=8",  # +5.06 s
+                        "2026-12-05T01:12:00Z check scrum-88-edge wait=0.1s run=309.9s load5=1.00 cores=8")  # +4.96 s
+        self.assertEqual(jetsam.cause(event, jetsam.steps_at(event["at"])), "scrum node in check scrum-88-edge")
+
+    def test_cause_outside_any_step(self):
+        self.report("2026-12-03-205659", "2026-12-03 20:56:59.72 -0800",
+                    [proc("node", 167723, 647, 30.54), proc("claude.exe", 20000, 647)])
+        event = jetsam.events()[0]
+        self.assertTrue(event["scrum_node"])
+        self.assertEqual(jetsam.steps_at(event["at"]), [])  # no heavy-steps.log at all
+        self.assertEqual(jetsam.cause(event, []), "scrum node outside any heavy step")
+        self.steps("2026-12-04T04:58:00Z check scrum-5-long wait=0.1s run=80.0s load5=1.00 cores=8",  # 04:56:40: +11 s
+                   "2026-12-04T04:56:00Z check scrum-6-done wait=0.1s run=80.0s load5=1.00 cores=8")  # ended before
+        steps = jetsam.steps_at(event["at"])
+        self.assertEqual([s["folder"] for s in steps], ["scrum-5-long"])
+        self.assertEqual(jetsam.cause(event, steps), "scrum node outside any heavy step")
+
+    def test_cause_not_scrum(self):
+        self.report("2026-12-05-092832", "2026-12-05 09:28:32.81 -0800", [
+            proc("Spotify Helper (Renderer)", 273265, 9, 213828), proc("node", 50000, 1020), proc("claude.exe", 1, 1020)])
+        self.report("lone-node", "2026-12-06 09:00:00 -0800", [proc("node", 99999, 4, 10), proc("claude.exe", 1, 5)])
+        self.steps("2026-12-05T17:30:00Z check scrum-7-any wait=0.1s run=600.0s load5=1.00 cores=8",
+                   "2026-12-06T17:00:30Z check scrum-8-any wait=0.1s run=600.0s load5=1.00 cores=8")
+        spotify, node = jetsam.events()
+        self.assertEqual(jetsam.cause(spotify, jetsam.steps_at(spotify["at"])), "Spotify Helper (Renderer) (not a scrum process)")
+        self.assertEqual(jetsam.cause(node, jetsam.steps_at(node["at"])), "node (not a scrum process)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Read macOS out-of-memory reports (JetsamEvent-*.ips) and name the scrum step behind each (job 2185).
 
-SCRUM_JETSAM_DIR overrides the reports folder (/Library/Logs/DiagnosticReports). Stdlib only; reads, never writes.
+SCRUM_JETSAM_DIR overrides the reports folder (/Library/Logs/DiagnosticReports); SCRUM_HEAVY_STEPS_LOG the
+heavy-steps.log buildlock.py writes. Stdlib only; reads, never writes.
 """
-import json, math, os, sys
-from datetime import datetime
+import json, math, os, re, sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPORTS_DIR = Path("/Library/Logs/DiagnosticReports")
 AGE_TICKS_PER_S = 24e6  # a process's `age` counts 24 MHz ticks (one process aged 72875 s between reports 72876 s apart)
+START_SLACK_S = 5  # cause(): a heavy step that began up to this many seconds after the process did still started it
+# a buildlock.py log_step line: `<iso UTC end> <lock stem> <cwd basename> wait=<s>s run=<s>s ...`
+STEP_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (\S+) (\S+) wait=\S+ run=(\d+(?:\.\d+)?)s(?: |$)")
 
 
 def reports_dir() -> Path:
@@ -70,3 +74,42 @@ def events(since: float | None = None) -> list[dict]:
         return []
     found = [e for p in paths if (e := read_event(p)) is not None and (since is None or e["at"] >= since)]
     return sorted(found, key=lambda e: e["at"])
+
+
+def heavy_steps_log() -> Path:
+    return Path(os.environ.get("SCRUM_HEAVY_STEPS_LOG")
+                or Path.home() / ".claude" / "trevskills-scrum" / "heavy-steps.log")
+
+
+def steps_at(at: float) -> list[dict]:
+    """The heavy-steps.log steps whose span (the logged end time minus `run=` to that end) contains `at`, in log order:
+    `stem` (lock), `folder` (cwd basename) and `start` (epoch s). A missing log gives []; a malformed line is skipped.
+    A step is logged only when it ends, so one still running, or killed with its wrapper, is never found."""
+    try:
+        lines = heavy_steps_log().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        if not (m := STEP_RE.match(line)):
+            continue
+        try:
+            end = datetime.strptime(m[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if end - float(m[4]) <= at <= end:
+            found.append({"stem": m[2], "folder": m[3], "start": end - float(m[4])})
+    return found
+
+
+def cause(event: dict, steps: list[dict]) -> str:
+    """What made `event`: `scrum node in <stem> <folder>`, naming the latest-started of `steps` that began no more
+    than START_SLACK_S after its largest process did, when that process is a scrum node; `scrum node outside any heavy
+    step` when no step qualifies; else `<name> (not a scrum process)`."""
+    if not event["scrum_node"]:
+        return f"{event['name']} (not a scrum process)"
+    began = [s for s in steps if s["start"] <= event["started"] + START_SLACK_S]
+    if not began:
+        return "scrum node outside any heavy step"
+    step = max(began, key=lambda s: s["start"])
+    return f"scrum node in {step['stem']} {step['folder']}"
