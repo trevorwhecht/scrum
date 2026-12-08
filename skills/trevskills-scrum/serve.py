@@ -1202,6 +1202,8 @@ def play_queue_tick(project, root, jobs) -> bool:
             continue
         refusal = resume_refusal(project, root, job, manual=manual)
         if refusal and refusal.startswith(board.MACHINE_WAIT):
+            if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
+                board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
             mark_ram_hold(project, root, jobs)
             break
         if refusal:
@@ -5035,58 +5037,49 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
     started = time.monotonic()
 
-    def timed(project, name, fn, *args, **kw):
-        t0 = time.monotonic()
-        try:
-            return fn(*args, **kw)
-        finally:
-            calls.append((project, name, time.monotonic() - t0))
-
     try:
         for project, repo in board.projects().items():
             root = repo / "scrum"
             if auto_continue(root) is None or project not in busy:
                 continue
+            timed = step_timer(calls, project)
             try:
-                if running(project, "run-all") and timed(project, "claimable", claimable, root):
+                if running(project, "run-all") and timed("claimable", claimable, root):
                     note_hold(root, "run_all_running")  # its children start through start_ready, not a new sweep
-                if not running(project, "run-all") and timed(project, "claimable", claimable, root):
-                    refused = timed(project, "machine_ok", board.machine_ok, root, claim=True)
+                if not running(project, "run-all") and timed("claimable", claimable, root):
+                    refused = timed("machine_ok", board.machine_ok, root, claim=True)
                     if refused and refused.startswith("free disk"):  # only this project's volume is full: try the next
                         note_hold(root, held_gate(refused), refused)
                         continue
                     # no room on this machine, or work in flight first
-                    if refused or (fin := timed(project, "finish_first", board.finish_first, root)):
+                    if refused or (fin := timed("finish_first", board.finish_first, root)):
                         note_hold(root, held_gate(refused or fin), refused or fin)
                         SWEEP_HELD.add(project)
                         return
                     # job 1314: only heavy lines left: the shop takes them
-                    if timed(project, "heavy_cap_reason", board.heavy_cap_reason, root) and not any(
+                    if timed("heavy_cap_reason", board.heavy_cap_reason, root) and not any(
                             not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i)
-                            for i in timed(project, "backlog_items", board.backlog_items, root)):
+                            for i in timed("backlog_items", board.backlog_items, root)):
                         note_hold(root, "heavy_cap")
                         continue
-                    live = timed(project, "live_sessions", board.live_sessions)
-                    allow = timed(project, "pick_account", board.pick_account, time.time(), live)[1]
+                    live = timed("live_sessions", board.live_sessions)
+                    allow = timed("pick_account", board.pick_account, time.time(), live)[1]
                     if allow is not None and live >= allow:  # the 5h/7d budget is low; retry next tick
                         note_hold(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance")
                         SWEEP_HELD.add(project)
                         return
-                    items = tuple(sorted(i["text"] for i in timed(project, "backlog_items", board.backlog_items, root)
+                    items = tuple(sorted(i["text"] for i in timed("backlog_items", board.backlog_items, root)
                                          if not i["done"] and not i["setup"] and not i["waits"]))
                     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == items:
                         note_hold(root, "sweep_held")
                         continue  # a gate held since the last sweep and it has nothing new to claim
                     SWEEP_SEEN[project] = items
                     SWEEP_HELD.discard(project)
-                    timed(project, "spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all")
+                    timed("spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all")
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
     finally:
-        if calls and time.monotonic() - started > SLOW_STEP_S:
-            project, name, secs = max(calls, key=lambda c: c[2])
-            board.log_process("Watchdog", "slow step", step="auto_continue_tick", call=name, project=project,
-                              secs=round(secs))
+        log_slowest("auto_continue_tick", calls, started)
 
 
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
@@ -7484,7 +7477,8 @@ def memory_holders() -> list[dict]:
     (hog_name, rows summed by it) as `node 9.2 GB`, so a hold line says what to stop (job 1837), plus "pids" and "cmds"
     (that program's largest MEMORY_HOLDER_PIDS processes, largest first, and each one's full command; job 1987). The
     claude chats group has "pids" and "cmds" too (its own largest MEMORY_HOLDER_PIDS, largest first; job 2006), so a
-    mem-hog line tells a dashboard-opened job window from Trevor's own chat. top missing, failing, timing out or
+    mem-hog line tells a dashboard-opened job window from Trevor's own chat; so does the Chrome group (job 2211), whose
+    commands show each Chrome's --user-data-dir: a job's headless or Playwright Chrome apart from Trevor's browser. top missing, failing, timing out or
     printing no row gives []."""
     try:
         out = subprocess.run(["top", "-l", "1", "-stats", "pid,mem,command"], capture_output=True, text=True, timeout=20)
@@ -7525,7 +7519,7 @@ def memory_holders() -> list[dict]:
         groups[name] = groups.get(name, 0.0) + top_gb(m)
         if name == "other" and int(m.group(1)) not in cmds:
             continue  # ps never saw this pid: top's cut name cannot say what to stop (job 2165)
-        if name in ("other", "claude chats"):
+        if name in ("other", "claude chats", "Chrome"):
             prog = (hog_name(cmd) or "?") if name == "other" else ""
             if name == "other":
                 others[prog] = others.get(prog, 0.0) + top_gb(m)
@@ -7533,7 +7527,7 @@ def memory_holders() -> list[dict]:
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
     for h in out:
-        key = ("claude chats", "") if h["name"] == "claude chats" else None
+        key = (h["name"], "") if h["name"] in ("claude chats", "Chrome") else None
         if h["name"] == "other" and others:
             prog, gb = max(others.items(), key=lambda g: g[1])
             h["top"] = f"{prog} {gb:.1f} GB"
@@ -10095,29 +10089,23 @@ def activity(root, job):
         except (KeyError, TypeError, ValueError):
             pass
 
-    def mtime(path):
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return None
-
     rounds = sorted((p for p in d.glob("round-*") if re.fullmatch(r"round-\d+", p.name)), key=lambda p: int(p.name[6:]))
     if rounds:
         last, n = rounds[-1], rounds[-1].name[6:]
-        reviews = [t for t in map(mtime, last.glob("review-*.md")) if t]
+        reviews = [t for t in map(board._mtime, last.glob("review-*.md")) if t]
         if reviews:
             events.append((max(reviews), f"reviewers {len(reviews)}/{len(board.REVIEWERS)} done"))
-        if t := mtime(last / "check.md"):
+        if t := board._mtime(last / "check.md"):
             events.append((t, f"check {board.first_word(last / 'check.md', ('PASS', 'FAIL'))} (attempt {n})"))
-    if t := mtime(d / "decision.md"):
+    if t := board._mtime(d / "decision.md"):
         events.append((t, f"approver: {board.first_word(d / 'decision.md', ('APPROVE', 'REWORK', 'ESCALATE'))}"))
-    if t := mtime(d / "ci.md"):
+    if t := board._mtime(d / "ci.md"):
         events.append((t, "CI failed, builder fixing"))
     wt = job.get("worktree")
     if wt and os.path.isdir(wt):
         if last := last_commit(wt, f"scrum/{job['id']}"):
             events.append((last[0], f"builder committed: {last[1]}"))
-    if job.get("runlog") and (t := mtime(root / job["runlog"])):
+    if job.get("runlog") and (t := board._mtime(root / job["runlog"])):
         events.append((t, "run log updated"))
     if wt and (t := worktree_mtime(wt)):
         events.append((t, "files changed"))
@@ -10554,7 +10542,8 @@ def mem_alert(today: str | None = None) -> str | None:
     program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
     group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
-    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006); never
+    claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006,
+    and so does Chrome, so each one's --user-data-dir shows; job 2211); never
     signalled. It reads the cached list only, so a poll never runs top."""
     holders = []
     for h in memory_holders_cached():
@@ -10564,7 +10553,7 @@ def mem_alert(today: str | None = None) -> str | None:
         found = re.match(r"^(.*) (\d+(?:\.\d+)?) GB$", h.get("top") or "")
         if name == "other" and found:
             name, gb = found.group(1), float(found.group(2))
-        if (h["name"] == "other" and found) or name == "claude chats":
+        if (h["name"] == "other" and found) or name in ("claude chats", "Chrome"):
             pids, cmds = list(h.get("pids") or []), list(h.get("cmds") or [])
         holders.append((gb, name, pids, cmds))
     if not holders:

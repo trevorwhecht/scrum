@@ -54,7 +54,8 @@ class MemoryHoldersTest(unittest.TestCase):
 
     def test_groups_by_app_top_three_descending(self):
         got, calls = self.holders(TOP)
-        self.assertEqual(got, [{"name": "Chrome", "gb": 13.7},
+        self.assertEqual(got, [{"name": "Chrome", "gb": 13.7, "pids": [813, 812, 814],
+                                "cmds": [PROCS[1][3], CHROME, "Google Chrome He"]},  # job 2211: 814 is no ps row: top's name
                                {"name": "claude chats", "gb": 4.5, "pids": [901, 900],
                                 "cmds": ["/Users/x/.local/bin/claude --resume abc", "claude"]},
                                {"name": "Docker VM", "gb": 2.0}])
@@ -143,13 +144,23 @@ class MemoryHoldersTest(unittest.TestCase):
         self.assertEqual(len(got["cmds"]), 10)
         self.assertEqual(serve.holder_text(got), "claude chats 7.6 GB")
 
+    def test_chrome_pids_are_its_largest_capped(self):
+        """Job 2211: the Chrome group names its largest MEMORY_HOLDER_PIDS processes and their full commands."""
+        rows = "".join(f"{400 + n}  {n + 1}00M  Google Chrome He\n" for n in range(12)) + "300    1G     python3\n"
+        procs = [(400 + n, 1, 1.0, f"/Applications/Google Chrome.app/x --user-data-dir=/tmp/pw-{n}") for n in range(12)] + [(300, 1, 1.0, "python3 q.py")]
+        got = self.holders("PID    MEM    COMMAND\n" + rows, procs)[0][0]
+        self.assertEqual(got["name"], "Chrome")
+        self.assertEqual(got["pids"], [411, 410, 409, 408, 407, 406, 405, 404, 403, 402])
+        self.assertEqual(got["cmds"][0], "/Applications/Google Chrome.app/x --user-data-dir=/tmp/pw-11")
+        self.assertEqual(serve.holder_text(got), "Chrome 7.6 GB")
+
     def test_holder_text_without_top(self):
         self.assertEqual(serve.holder_text({"name": "Chrome", "gb": 13.9}), "Chrome 13.9 GB")
 
     def test_pid_missing_from_ps_uses_tops_command(self):
         procs = [(1, 0, 1.0, "launchd")]
         got, _ = self.holders("PID    MEM    COMMAND\n5000   2G     Google Chrome He\n6000   1G     claude\n", procs=procs)
-        self.assertEqual(got, [{"name": "Chrome", "gb": 2.0},
+        self.assertEqual(got, [{"name": "Chrome", "gb": 2.0, "pids": [5000], "cmds": ["Google Chrome He"]},
                                {"name": "claude chats", "gb": 1.0, "pids": [6000], "cmds": ["claude"]}])
 
     def test_failed_ps_scan_names_no_holder(self):
