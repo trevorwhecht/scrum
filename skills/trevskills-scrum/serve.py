@@ -4120,6 +4120,16 @@ def shop_may_send(project, job) -> bool:
     return (job.get("queued_launch") or {}).get("action") == "start" or job.get("stage") == "spec" and bool(job.get("parent"))
 
 
+def shop_tracked_tests(root) -> list[str]:
+    """Home's open `- [ ]` backlog.md lines that name a tests/ file, in file order ([] when unreadable): shop_tick hands
+    them to shop.start so the shop clone's checks skip failures home already tracks (job 2192)."""
+    try:
+        text = (Path(root) / "backlog.md").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return []
+    return [ln.rstrip() for ln in text.splitlines() if re.match(r"\s*- \[ \]", ln) and "tests/" in ln]
+
+
 def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
@@ -4327,7 +4337,7 @@ def shop_tick(project, repo, root) -> bool:
     except (OSError, ValueError):
         return fail("feature.md")
     pid = timed("start", shop.start, repo.name, job_id, prompt, account, model=board.orchestrator_model(root, job_id),
-                alias=alias)
+                alias=alias, backlog=shop_tracked_tests(root))
     if pid is None:
         return fail("start")
     try:

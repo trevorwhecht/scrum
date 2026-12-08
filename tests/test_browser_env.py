@@ -52,6 +52,27 @@ class PlaywrightRootTest(unittest.TestCase):
             "exports.chromium = {launch: async opts => { %s return {close: async () => {}}; }};\n" % launch)
         return root
 
+    def test_scrum_chrome_sets_executable_path_for_probe_and_run(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not on PATH")
+        root = self.fake_playwright("exe", 'if (!(opts && opts.executablePath === "/x/chrome")) throw new Error("Executable doesn\'t exist");')
+        env = dict(os.environ, SCRUM_CHROME="/x/chrome")
+        env.pop("NODE_PATH", None)
+        with mock.patch.dict(os.environ, {"SCRUM_CHROME": "/x/chrome"}):
+            self.assertIsNone(browser_env.probe(node, root))
+        self.test = FakeTest("test_x")
+        with mock.patch.object(browser_env, "found_root", lambda n, e: (root, None)), mock.patch.dict(browser_env.SPENT, clear=True):
+            got = browser_env.run(self.test, node, 'const {chromium} = require("playwright");'
+                                  ' chromium.launch({headless: true}).then(() => console.log(JSON.stringify("ok")))', env)
+        self.assertEqual(got, "ok")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SCRUM_CHROME", None)
+            self.assertIn("Executable doesn't exist", browser_env.probe(node, root))  # unset: the plain launch
+
+    def test_shop_local_root_is_a_fallback(self):
+        self.assertIn(os.path.expanduser("~/.local/lib/node_modules"), browser_env.FALLBACK_ROOTS)
+
     def test_probe_falls_back_to_system_chrome(self):
         node = shutil.which("node")
         if not node:
@@ -87,7 +108,7 @@ class RunTest(unittest.TestCase):
     def test_returns_last_json_line_with_node_path_set(self):
         with mock.patch.object(browser_env.subprocess, "run", return_value=self.done('noise\n{"a": 1}\n')) as run:
             self.assertEqual(browser_env.run(self.test, "node", "S", {"X": "1"}), {"a": 1})
-        self.assertEqual(run.call_args.args[0], ["node", "-e", "S"])
+        self.assertEqual(run.call_args.args[0], ["node", "-e", browser_env.LAUNCH_WRAP + "S"])
         self.assertEqual(run.call_args.kwargs["env"]["NODE_PATH"], "/pw/node_modules")
         self.assertEqual(run.call_args.kwargs["env"]["X"], "1")
         self.assertEqual(run.call_args.kwargs["timeout"], 120)
