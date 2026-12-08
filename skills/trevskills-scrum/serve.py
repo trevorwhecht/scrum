@@ -4376,7 +4376,8 @@ def park_spent(root, job, stage, used):
 
 def hold_limited(root, job, reset, stage=None, fixed=False):
     """Under the board lock, keep a usage-limit-killed job in its stage (or move it back to `stage`) with
-    limitResetAt = reset (epoch seconds), at most now + SESSION_WINDOW unless the reset is fixed (an epoch or a date);
+    limitResetAt = reset (epoch seconds), at most now + SESSION_WINDOW unless the reset is fixed (an epoch or a date), and
+    at most board.limit_hold_until while the account has a free weekly reset waiting (job 2175);
     auto_resume restarts it after the reset. The job's account (none: the first) gets a board.note_limit marker with
     the same reset, and jobs/<id>/limit-holds.txt gets one `<epoch> <account>` line (job 1561: board._timing_row takes
     the pause out of its round). False when the job is gone or its stage moved on meanwhile."""
@@ -4389,10 +4390,11 @@ def hold_limited(root, job, reset, stage=None, fixed=False):
             if not live or live.get("paused") or live.get("stage") != job["stage"] \
                     and not (stage and live.get("stage") == stage and board.stalled(live)):
                 raise board._Gone
+            acc = live.get("account") or board.accounts()[0].name
+            reset = board.limit_hold_until(acc, reset, time.time())  # a free weekly reset waiting: retry soon (job 2175)
             live.update(limitResetAt=reset, updatedAt=board.now(), stage=stage or live["stage"])
             live.pop("stalled", None)  # a new-shape stall is now a limit hold in the same stage
             live.pop("billingHold", None)  # a usage-limit hold replaces a billing hold (billing_hold)
-            acc = live.get("account") or board.accounts()[0].name
             board.note_limit(acc, reset)
     except board._Gone:
         return False
@@ -5415,6 +5417,40 @@ def gh_json(repo: Path, *args):
         return json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+
+
+GITHUB_TTL = 3600  # job 2167: seconds one /api/github read is reused; never refreshed by the poll or the watchdog
+GITHUB_CACHE: dict = {}  # {"at": time.monotonic() of the read, "value": the /api/github body}; a failure is never stored
+GITHUB_LOCK = threading.Lock()  # cache read, gh call and cache write as one step: two tabs opening share one gh call
+GITHUB_QUERY = ("query { viewer { contributionsCollection { contributionCalendar { totalContributions "
+                "weeks { contributionDays { date contributionCount contributionLevel } } } } } }")
+GITHUB_ERROR = "Couldn't read GitHub contributions: gh failed or is not logged in"
+
+
+def github_contributions() -> dict:
+    """GET /api/github's body (job 2167): the gh-logged-in account's contribution calendar as
+    {"total", "weeks": [[{"date", "count", "level"}, ...], ...], "at": epoch seconds of the read}, week and day order
+    kept as gh returns them (a partial first or last week included), level the raw contributionLevel.
+    One `gh api graphql` call, run in the home folder (the read is account-wide), reused for GITHUB_TTL seconds.
+    {"error": GITHUB_ERROR} when gh is missing, fails, times out or replies without the calendar; that is not cached.
+    Under unittest gh runs only with SCRUM_GITHUB=1, so a dashboard browser test's serve.py never reads the real account."""
+    if "unittest" in sys.modules and os.environ.get("SCRUM_GITHUB") != "1":
+        return {"error": GITHUB_ERROR}
+    with GITHUB_LOCK:
+        hit = GITHUB_CACHE.get("value")
+        if hit is not None and time.monotonic() - GITHUB_CACHE["at"] < GITHUB_TTL:
+            return hit
+        reply = gh_json(Path.home(), "api", "graphql", "-f", "query=" + GITHUB_QUERY)
+        try:
+            cal = reply["data"]["viewer"]["contributionsCollection"]["contributionCalendar"]
+            value = {"total": cal["totalContributions"],
+                     "weeks": [[{"date": d["date"], "count": d["contributionCount"], "level": d["contributionLevel"]}
+                                for d in w["contributionDays"]] for w in cal["weeks"]],
+                     "at": time.time()}
+        except (KeyError, TypeError):
+            return {"error": GITHUB_ERROR}
+        GITHUB_CACHE.update(at=time.monotonic(), value=value)
+        return value
 
 
 def actions_alert(repo: Path) -> str | None:
@@ -7264,7 +7300,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
         stuck_alert(now, why, sessions)
     except (Exception, SystemExit) as e:
         print(f"watchdog: pulse: stuck alert: {e}", file=sys.stderr, flush=True)
-    for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
+    for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
         try:
             step(now)
         except (Exception, SystemExit) as e:
@@ -7521,7 +7557,7 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         except (OSError, ValueError):
             cur = {}
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
-        own = (path.name == "signin-alert.json" or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
+        own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now}, cur)
@@ -7999,6 +8035,34 @@ def signin_alert_tick(now: float, send=None, background=None) -> str | None:
         text = (f"The {acc.name} Claude sign-in ends between {ends[0]} and {ends[1]}, and every scrum job on it stops then."
                 f" Run {login} before {ends[0]}")
         return alert_dispatch(path, now, f"{acc.name} sign-in ends {ends[0]}", text, f"{acc.name} {ends[0]}", send, background)
+    return None
+
+
+FREE_RESET_ALERT_PCT = 99  # free_reset_alert_tick: text once the account's weekly used % reaches this
+
+
+def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
+    """Text Trevor once per account and free weekly reset (board.free_reset_at) that ends the week early (its expiry before
+    claude_usage's weekly_resets_at; a passed window reads null) when that weekly used % reaches
+    FREE_RESET_ALERT_PCT, so he clicks Reset for free at once (Trevor 2026-12-07: burn it first, then reset). Only he can
+    click it: Claude in Chrome is refused on claude.ai Settings. Sent texts are keyed `<account> <expiry epoch>` in
+    free-reset-alert.json beside pulse.log (stuck_mark). Returns the text sent inline, else None (one text a pulse)."""
+    path = board.pulse_path().with_name("free-reset-alert.json")
+    try:
+        sent = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sent = {}
+    for acc in board.accounts():
+        end = board.free_reset_at(acc.name, now)
+        u = claude_usage(now, acc.name)
+        pct, week = u["weekly"], u["weekly_resets_at"]
+        key = f"{acc.name} {int(end)}" if end is not None else ""
+        if not key or key in sent or not board.is_num(pct) or pct < FREE_RESET_ALERT_PCT \
+                or not board.is_num(week) or end >= week:
+            continue
+        text = (f"Claude {acc.name} is at {round(pct)}% for the week. Click Reset for free now, before"
+                f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage")
+        return alert_dispatch(path, now, f"{acc.name} free reset ready", text, key, send, background)
     return None
 
 
@@ -9242,13 +9306,14 @@ def machine_usage(now):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
     "resets_at", "as_of", "stale", "max_pct", "free_reset_at"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
-    board.account_reserve, else board.USAGE_HOLD_PCT), then board.pick_account's claims cap, board.fable_state and the later reset
+    board.account_reserve, else board.USAGE_HOLD_PCT; 100 while a free weekly reset ends the week early), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
     account has a weekly reading."""
     accounts = [{"name": a.name, "seven_day_pct": (u := claude_usage(now, a.name))["weekly"],
                  "resets_at": u["weekly_resets_at"], "as_of": u["as_of"],
                  "stale": board.is_num(u["as_of"]) and now - u["as_of"] > board.USAGE_STALE_SECS,
-                 "max_pct": dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
+                 "max_pct": 100 if board.effective_reset(a.name, u["weekly_resets_at"], now) != u["weekly_resets_at"]
+                 else dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
                  "free_reset_at": board.free_reset_at(a.name, now)}  # epoch of the unexpired free weekly reset, else None
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):
@@ -12657,6 +12722,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
             return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": dashboard_stamp()})
+        if path == "/api/github":  # job 2167: fetched on load and on dialog open, never on the 2 s poll
+            return self.send_json(200, github_contributions())
         if path == "/api/runs":
             discusses = discuss_runs()
             with RUNS_LOCK:

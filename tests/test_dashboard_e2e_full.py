@@ -13,7 +13,7 @@ def render(boards, names=("a", "b"), now=10_000_000, missing=False):
     text = DASHBOARD.read_text()
     esc = next(l for l in text.splitlines() if l.startswith("const esc = "))
     ago = text[text.index("const ago = "):text.index("// Also re-runs statusLine")]
-    fn = text[text.index("const E2E_FULL_STALE"):text.index("async function poll()")]
+    fn = text[text.index("const E2E_FULL_STALE"):text.index("// Each text field Trevor typed into")]
     script = (
         "const cls = new Set();\n"
         "const btn = {textContent: '', hidden: true, classList: {toggle: (c, on) => on ? cls.add(c) : cls.delete(c)}};\n"
@@ -147,7 +147,7 @@ class ChecksMarkup(unittest.TestCase):
         text = DASHBOARD.read_text()
         self.assertIn("#checks .close,#checksBtn{min-height:44px;min-width:44px}", text)
         mobile = text[text.index("@media (max-width:640px){#colour"):]
-        self.assertIn("#checks,#usage,#rank{width:100%", mobile[:mobile.index("}")])
+        self.assertIn("#checks,#github,#usage,#rank{width:100%", mobile[:mobile.index("}")])
 
     def test_desktop_header_one_row(self):
         """At 1400 px and wider buttons keep their size, and the meters (#machine, #aiUsage) wrap inside their own box

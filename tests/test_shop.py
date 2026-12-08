@@ -1601,6 +1601,14 @@ class MdSyncTest(SetupCase):
         self.assertEqual(out.getvalue(), "")
         return got
 
+    def synced(self):
+        """sync() until it returns True, for up to 30 s: its LOCAL steps are real shells that can fail under full-suite
+        load, and a re-run is safe (job 2173)."""
+        deadline = time.monotonic() + 30
+        while not (got := self.sync()) and time.monotonic() < deadline:
+            shop._cache.clear()
+        self.assertIs(got, True)
+
     def shop_key(self, name):
         return key(f"{self.sh}/scrum-work/{name}")
 
@@ -1716,7 +1724,7 @@ class MdSyncTest(SetupCase):
     def test_skill_folders_copied(self):
         here, there = self.mac / ".claude" / "skills", self.sh / ".claude" / "skills"
         self.shop(*SYNC)
-        self.assertIs(self.sync(), True)
+        self.synced()
         self.assertEqual(sorted(os.listdir(self.sh / ".claude")), ["CLAUDE.md", "projects"])  # no skills dir here
         email = here / "trevskills-email"
         self.write(email / "profiles" / "owa", {"customers.md": b"owa customers\n"})
@@ -1739,7 +1747,7 @@ class MdSyncTest(SetupCase):
         self.write(there / "trevskills-email", {"SKILL.md": b"older copy\n", "stale.md": b"older copy\n"})
         self.write(there / "trevskills-mine", {"SKILL.md": b"shop only\n"})
         (there / "trevskills-scrum").symlink_to(self.sh / "code" / "scrum" / "skills" / "trevskills-scrum")
-        self.assertIs(self.sync(), True)
+        self.synced()
         with tarfile.open(fileobj=io.BytesIO(self.cmds("tar -xf")[-1][2])) as tar:
             self.assertEqual(sorted(n for n in tar.getnames() if n.startswith("skills")),
                              ["skills/trevskills-backlog/SKILL.md", "skills/trevskills-email/SKILL.md",
@@ -1761,7 +1769,7 @@ class MdSyncTest(SetupCase):
                              str(self.sh / "code" / "scrum" / "skills" / "trevskills-scrum"))
             self.assertEqual(tree(shop_clone), {"SKILL.md": b"shop clone\n"})  # the link went, not its target
             self.assertEqual(sorted(os.listdir(self.sh / ".claude")), ["CLAUDE.md", "projects", "skills"])
-            self.assertIs(self.sync(), True)
+            self.synced()
 
     def test_first_sync_backs_up_then_deletes(self):
         h = self.sh

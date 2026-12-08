@@ -1049,6 +1049,11 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 writing |= not files and bool(job.get("cloudSpec"))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
+        if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
+            for job in board["jobs"]:
+                if job.get("stage") not in ("done", "aborted", "waiting") and (
+                        job.get("stage") in ("spec", "build", "cloud") or job.get("worktree")):
+                    taken |= child_files(Path(root) / "jobs", job.get("id", ""))
         claimed = []
         for item in sorted(items, key=priority_key):
             if blocked_all or len(claimed) >= n:
@@ -2372,7 +2377,7 @@ PROCESSES = (
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
-    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "shop_unready_tick"), ()),
+    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
@@ -7142,10 +7147,12 @@ def limit_path(account):
 
 
 def note_limit(account, reset):
-    """Mark the account limited until `reset` (epoch seconds), tmp file + os.replace. No folder to write in (tests'
-    SCRUM_USAGE=/dev/null/...) skips it; a failed write is logged to stderr and skipped: the marker only saves retries."""
+    """Mark the account limited until `reset` (epoch seconds; limit_hold_until caps it while a free weekly reset waits),
+    tmp file + os.replace. No folder to write in (tests' SCRUM_USAGE=/dev/null/...) skips it; a failed write is logged
+    to stderr and skipped: the marker only saves retries."""
     if reset > time.time() + 8 * 86400:  # a reset that far out is a misread, not a limit
         return
+    reset = limit_hold_until(account, reset, time.time())
     try:
         path = limit_path(account)
         if not path.parent.is_dir():
@@ -7241,6 +7248,16 @@ def effective_reset(account, at, now):
     return min(at, end) if end is not None else at
 
 
+FREE_RESET_RETRY_SECS = 30 * 60  # limit_hold_until: a limit hit while a free weekly reset stands retries this soon
+
+
+def limit_hold_until(account, reset, now):
+    """The epoch a usage-limit hold on `account` and its note_limit marker keep: `reset`, or at most now +
+    FREE_RESET_RETRY_SECS while the account has a free weekly reset waiting (free_reset_at). The refusal names the old
+    week's reset, days away, and Trevor's click starts a new week at once (job 2175)."""
+    return min(reset, int(now) + FREE_RESET_RETRY_SECS) if free_reset_at(account, now) is not None else reset
+
+
 def primary_account(now):
     """Name of the account whose seven_day resets_at (effective_reset: a free weekly reset's expiry counts when sooner) is
     the soonest one after `now` (ACCOUNTS order within ties and
@@ -7261,7 +7278,8 @@ def reserve_hit(acc, usage, now):
     """Why the account's reserve (account_reserve) keeps it for Trevor, or None: a window with resets_at > now whose
     used % is at or above its reserve value. A None value, or no reserve at all (the primary), holds only a used-up
     window (100 %, job 1216: Claude refuses it, so no account is ever picked full). None when usage.json's written_at
-    is missing or older than USAGE_STALE_SECS (unknown holds nothing)."""
+    is missing or older than USAGE_STALE_SECS (unknown holds nothing). A free weekly reset that ends the week early
+    lifts the 7d reserve to 100 until Trevor clicks it (Trevor 2026-12-07: burn it first, then reset)."""
     limits = usage.get("rate_limits") if isinstance(usage, dict) else None
     at = usage.get("written_at") if isinstance(usage, dict) else None
     if not isinstance(limits, dict) or not is_num(at) or now - at > USAGE_STALE_SECS:
@@ -7271,7 +7289,7 @@ def reserve_hit(acc, usage, now):
         if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at")) and w["resets_at"] > now):
             continue
         end = effective_reset(acc.name, w["resets_at"], now) if key == "seven_day" else w["resets_at"]  # a free reset's expiry ends the week early
-        cap = 100 if cap is None or key == "seven_day" and end - now <= FINAL_HOUR_SECS else cap
+        cap = 100 if cap is None or key == "seven_day" and (end - now <= FINAL_HOUR_SECS or end < w["resets_at"]) else cap
         if w["used_percentage"] >= cap:
             return f"reserve {label} {round(w['used_percentage'])}% used (keeps {cap}%)" if cap < 100 else f"{label} used up"
     return None
@@ -7279,14 +7297,15 @@ def reserve_hit(acc, usage, now):
 
 def hard_stop(account, now):
     """Why HARD_STOP_PCT stops every scrum session on the account now (its seven_day window at or above it, more than
-    FINAL_HOUR_SECS before resets_at, or before a free weekly reset's expiry when that is sooner: effective_reset), else None. Only as fresh as usage.json: the statusline of an interactive chat on
+    FINAL_HOUR_SECS before resets_at), else None; never while a free weekly reset ends the week early (effective_reset):
+    that week burns to 100 (Trevor 2026-12-07). Only as fresh as usage.json: the statusline of an interactive chat on
     that account writes it, or refresh_usage; None when written_at is missing or older than USAGE_STALE_SECS."""
     at = (read_usage(account) or {}).get("written_at")
     if not is_num(at) or now - at > USAGE_STALE_SECS:
         return None
     w = seven_day_window(account) or {}
     pct, at = w.get("used_percentage"), effective_reset(account, w.get("resets_at"), now)
-    if is_num(pct) and is_num(at) and at - FINAL_HOUR_SECS > now and pct >= HARD_STOP_PCT:
+    if is_num(pct) and is_num(at) and at - FINAL_HOUR_SECS > now and pct >= HARD_STOP_PCT and at == w.get("resets_at"):
         return f"hard stop: {account} {round(pct)}% weekly, back {datetime.fromtimestamp(at - FINAL_HOUR_SECS):%a %-I:%M %p}"
     return None
 
@@ -7514,10 +7533,11 @@ def repo_path(p):
 
 
 def child_files(jobs_dir, job_id):
-    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec."""
+    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec.
+    Its own `## Held files` list (other jobs' files, held_section) is dropped first (job 2170)."""
     for name in ("spec.md", "feature.md"):
         if (f := Path(jobs_dir) / job_id / name).is_file():
-            return text_files(Path(jobs_dir).parent.parent, f.read_text(encoding="utf-8", errors="replace"),
+            return text_files(Path(jobs_dir).parent.parent, drop_held(f.read_text(encoding="utf-8", errors="replace")),
                               spec=name == "spec.md")
     return set()
 
@@ -10177,6 +10197,13 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                             print(f"cloud-sync: {job_id}: manual-add failed: {e}", file=sys.stderr)
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
+                lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
+                fit_file = Path(root) / "jobs" / job_id / "lilguy-fit.json"
+                if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
+                    verdict = _lilguy_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
+                    _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
+                    if verdict["fit"]:
+                        log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
                 worktree = cloud_worktree(repo, job_id, head) if wants_worktree else None
                 cmd_set(root, job_id, pairs + ([f"worktree={worktree}"] if worktree else []), expect="cloud",
                         internal=True)
@@ -10860,6 +10887,9 @@ def _is_claude(command):
                                   or "claude-code" in re.sub(r"/\.claude/worktrees/[^/\s]+", "", command))
 
 
+ESTIMATE_TOOLS = "--tools Read,Grep,Glob"  # serve.py estimate(): only a backlog estimate session runs with exactly these tools
+
+
 def session_alive_fn(skip: int | set | None = None):
     """One `ps` scan; a job is alive when a claude process line has its id, or when its recorded claude pid is live
     (a job with no pid: when a claude process runs on its recorded tty). When ps can't be read, every job counts as
@@ -10873,7 +10903,8 @@ def session_alive_fn(skip: int | set | None = None):
     if r.returncode != 0 or not out.strip():  # denied (a sandboxed call) or empty: unknown, never "all dead"
         return lambda job: True
     skipped = {str(p) for p in ({skip} if isinstance(skip, int) else skip or ())}
-    lines = [l.strip() for l in out.splitlines() if _is_claude((l.split(None, 2) + ["", ""])[2]) and l.split()[0] not in skipped]
+    lines = [l.strip() for l in out.splitlines() if _is_claude((l.split(None, 2) + ["", ""])[2]) and l.split()[0] not in skipped
+             and ESTIMATE_TOOLS not in l]  # job 2153: an estimate session's prompt can hold a job id (a "(from <id>)" item)
     pids = {int(l.split()[0]) for l in lines if l.split()[0].isdigit()}
     ttys = {l.split()[1] for l in lines if len(l.split()) > 1}
     # ponytail: a reused tty (pid-less jobs only), a recycled claude pid, or an id inside another command reads as

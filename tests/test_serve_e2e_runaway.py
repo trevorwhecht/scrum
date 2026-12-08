@@ -463,5 +463,64 @@ class SigninAlertTest(AlertBase):
         self.assertEqual(len(self.sent), 2)
 
 
+
+class FreeResetAlertTest(AlertBase):
+    """Trevor 2026-12-07: text once when an account with a free weekly reset waiting reaches 99% for the week."""
+    NOW = 1_800_000_000.0  # 2027-01-15 08:00 UTC
+
+    def setUp(self):
+        super().setUp()
+        home = self.tmp / "home"
+        (home / ".claude-owa").mkdir()
+        accs = json.dumps([["main", str(home / ".claude"), None], ["owa", str(home / ".claude-owa"), None]])
+        resets = self.tmp / "free-resets.json"
+        resets.write_text(json.dumps({"main": {"expires_at": "2027-01-15T22:00:00Z"}}))
+        q = mock.patch.dict(os.environ, {"SCRUM_ACCOUNTS": accs, "SCRUM_FREE_RESETS": str(resets),
+                                         "SCRUM_USAGE": str(home / ".claude" / "usage.json")})  # test_board sets it globally
+        q.start()
+        self.addCleanup(q.stop)
+
+    def usage(self, pct, folder=".claude", at=None):
+        w = {"seven_day": {"used_percentage": pct, "resets_at": self.NOW + 900000 if at is None else at}}
+        (self.tmp / "home" / folder / "usage.json").write_text(json.dumps({"rate_limits": w, "written_at": self.NOW}))
+
+    def tick(self):
+        return serve.free_reset_alert_tick(self.NOW, send=self.send)
+
+    def test_text_once_at_99(self):
+        self.usage(98)
+        self.assertIsNone(self.tick())
+        self.usage(99)
+        text = self.tick()
+        self.assertIn("Claude main is at 99% for the week", text)
+        self.assertIn("Click Reset for free now", text)
+        self.assertIn("https://claude.ai/settings/usage", text)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.sent, [text])
+
+    def test_no_entry_no_text(self):
+        self.usage(99.5, ".claude-owa")  # owa has no free reset waiting
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.sent, [])
+
+    def test_failed_send_retried(self):
+        self.usage(100)
+        self.ok = False
+        self.assertIsNone(self.tick())
+        self.ok = True
+        self.assertIsNotNone(self.tick())
+        self.assertIsNone(self.tick())
+        self.assertEqual(len(self.sent), 2)
+
+    def test_no_text_for_a_passed_window_or_an_expiry_after_the_week(self):
+        self.usage(99.4, at=self.NOW - 60)  # last week's window, its reset already past
+        self.assertIsNone(self.tick())
+        self.usage(99.4, at=self.NOW + 3600)  # the week ends before the 14 h expiry: the reset ends nothing early
+        self.assertIsNone(self.tick())
+        self.usage(99.4)  # the burn week at 99%: its text is still owed
+        self.assertIn("Claude main is at 99% for the week", self.tick())
+        self.assertEqual(len(self.sent), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
