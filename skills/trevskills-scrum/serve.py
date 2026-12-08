@@ -439,14 +439,14 @@ def held_order(root, job):
     return not board.light_job(root, job), job.get("play_queued") or ""
 
 
-CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop")  # gate heads a CPU-only start cannot clear
+CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off")  # gate heads a CPU-only start cannot clear
 
 
 def cpu_first():
     """(project, job id) of the CPU-held launch (cpu_held, or a mem_held light job in held_work; not running) that starts first across every board.projects()
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
-    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
+    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
     its project (job 1499): idle_claim starts none then. finish_first is read at most once per project, and only for
     such a candidate. spawn holds every other non-manual start while one waits."""
     best = None
@@ -1254,13 +1254,14 @@ def clear_of_busy(files, busy) -> bool:
     return all(b and not board.shared_files(files, b) for b in busy) if files else not busy
 
 
-def heavy_held(root, job) -> bool:
-    """True when job is a heavy (board.heavy_job) `start` launch or waiting child and board.heavy_cap_reason(root, job)
-    holds it on this Mac (job 1314): it stays queued or waiting for shop_tick. A resume or other queued launch never is."""
+def heavy_held(root, job, cap) -> bool:
+    """True when `cap` (board.heavy_cap_reason(root), read once by the caller) is set and job is a heavy (board.heavy_job)
+    `start` launch or waiting child: this Mac takes no more heavy work (job 1314), so it stays queued or waiting for
+    shop_tick. A resume or other queued launch never is."""
     launch = job.get("queued_launch")
-    if launch and launch.get("action") != "start":
+    if not cap or launch and launch.get("action") != "start":
         return False
-    return bool(board.heavy_cap_reason(root, job))
+    return board.heavy_job(root, job)
 
 
 def step_timer(calls, project):
@@ -1310,7 +1311,8 @@ def idle_claim(project, root, jobs) -> bool:
         held = timed("held_work", held_work, project, jobs)
         held = timed("stored_runs_on", lambda: [j for j in held if board.stored_runs_on(root, j) != "shop"])
         # job 1314: at this Mac's heavy cap a heavy start waits for the shop
-        held = timed("heavy_held", lambda: [j for j in held if not heavy_held(root, j)])
+        # one cap read per pass: a held job is never in heavy_ids, so the per-job skip changed nothing (job 2201)
+        held = timed("heavy_held", lambda cap=board.heavy_cap_reason(root): [j for j in held if not heavy_held(root, j, cap)])
         # job 1794: a shop pass may be sending it, or sent it
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):
