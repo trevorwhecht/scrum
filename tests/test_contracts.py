@@ -1505,6 +1505,14 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(self.lane("lilguy").count("job 2255"), 1)
         for phrase in (*shared, "is locked the same way, with `run_in_background` and that wait"):
             self.assertIn(phrase, build, phrase)
+        debugger = (ROOT / "agents" / "scrum-debugger.md").read_text()
+        self.assertNotIn("The repro test and tests on named files run unlocked", debugger)
+        line = next(l for l in debugger.splitlines() if "Run every jest run on named files" in l)
+        for phrase in (*shared, "Run it with `run_in_background`, waiting for it to exit",
+                       "on a second one write `ASSESSMENT: BLOCKED`", "does not exist (a cloud or API session)",
+                       "The `Repro:` line in assessment.md stays unwrapped",
+                       "Other runners' tests on named files run unlocked"):
+            self.assertIn(phrase, line, phrase)
 
     def test_lilguy_worktree_mode_contract(self):
         lilguy = self.lane("lilguy")
