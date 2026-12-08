@@ -86,8 +86,6 @@
                                    database (brew postgres* service, else docker compose up -d) and re-probe every 5 s for
                                    up to 120 s; print {"up","started"} (exit 1 when still down), or {"up": null,"skipped"}
                                    for a missing file or URL or a non-local host (Check gate step 2)
-  board.py cooldown-park <id>      never parks: cool down holds only new claims, so a started job carries on; prints
-                                   {"parked": false} for a session on an older lane copy (job 1346)
   board.py dev-clear <id>          stop every server listening from inside the job worktree, its -base sibling or
                                    /tmp/scrum-base-<id>, even once the worktree is removed (TERM, up to 5 s, then
                                    KILL), print {"killed": [pids]}
@@ -10887,12 +10885,6 @@ def lock_rank(cwd) -> int:
     return 0
 
 
-def cmd_cooldown_park(root, job_id) -> dict:
-    """cooldown-park: Never parks and writes nothing (job 1346). Kept for sessions running an older lane copy that still
-    calls it; the cool-down park is cmd_set's at the next column (park_caller, job 1994). Returns {"parked": False}."""
-    return {"parked": False}
-
-
 def migrate_paused(board: dict) -> list[str]:
     """Rewrite each legacy needs-human job in place: a PAUSED_RE reason to its stage plus `paused`, keeping the
     reason; any other `stalled in <WATCHED stage>: <rest>` (not paused) to that stage plus `stalled`, reason
@@ -11693,7 +11685,6 @@ def main(argv=None):
     sub.add_parser("artifacts").add_argument("id")
     sub.add_parser("dev-clear").add_argument("id")
     sub.add_parser("db-up").add_argument("--env", required=True)
-    sub.add_parser("cooldown-park").add_argument("id")
     sub.add_parser("digest-due")
     sub.add_parser("digest-start")
     sub.add_parser("digest-trim").add_argument("digest")
@@ -11861,8 +11852,6 @@ def main(argv=None):
     elif a.cmd == "dev-clear":
         wt = find(read_board(a.dir), a.id).get("worktree")
         print(json.dumps({"killed": stop_worktree_servers(Path(a.dir).resolve().parent, wt, wait=5, job_id=a.id)}))
-    elif a.cmd == "cooldown-park":
-        print(json.dumps(cmd_cooldown_park(a.dir, a.id)))
     elif a.cmd == "digest-due":
         print(json.dumps(cmd_digest_due(a.dir)))
     elif a.cmd == "digest-start":

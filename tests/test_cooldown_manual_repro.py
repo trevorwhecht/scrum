@@ -1,8 +1,5 @@
 """Repro for job 967: cool down overrides Trevor's own Play and Resume clicks.
 
-Jobs: a session Trevor's click launched (serve.spawn manual=True), or one whose Play he queued (play_queued with
-play_queued_manual), parked itself at New job's `board.py cooldown-park` checkpoint (job 962). Since job 1346 that
-checkpoint is gone and cooldown-park never parks any job, manual or automatic.
 BigBoy parents: a manual Resume on a running, unpaused parent held with reason `waiting: cooling down` is answered 409
 and its next ready child is never claimed (BigBoy 960, child 963)."""
 import os, sys, tempfile, unittest
@@ -56,46 +53,6 @@ class CooldownManualReproTest(unittest.TestCase):
 
     def get(self, job_id):
         return self.board.find(self.board.read_board(self.root), job_id)
-
-    def launch(self, job_id, action, manual):
-        with mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-{action}.log")) as bspawn:
-            out = self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}", manual=manual)
-        self.assertEqual(out, f"runs/{job_id}-{action}.log")
-        bspawn.assert_called_once()
-        self.serve.RUNS.pop(f"repo/{job_id}", None)  # the mocked session ended
-
-    # job 1346: neither a Play Trevor queued (job 962's shape) nor an automatic queued launch is parked
-    def test_cooldown_park_skips_queued_manual_click(self):
-        for stage in ("spec", "build"):
-            launch = {"action": "resume", "prompt": "/trevskills-scrum resume 962", "stage": stage}
-            j = self.job(stage, play_queued="2026-11-18T06:20:45+00:00", play_queued_manual=True, queued_launch=launch)
-            before = self.get(j)
-            self.assertEqual(self.board.cmd_cooldown_park(self.root, j), {"parked": False}, stage)
-            self.assertEqual(self.get(j), before, f"{stage}: a queued manual click writes nothing")
-        launch = {"action": "start", "prompt": "/trevskills-scrum start x", "stage": "build"}
-        auto = self.job("build", play_queued="2026-11-18T06:20:45+00:00", queued_launch=launch)
-        self.assertEqual(self.board.cmd_cooldown_park(self.root, auto), {"parked": False})
-        got = self.get(auto)
-        self.assertFalse(got.get("stalled"))
-        self.assertEqual((got["play_queued"], got["queued_launch"]), ("2026-11-18T06:20:45+00:00", launch))
-
-    # job 1346: a play_queued_manual left over from an old park is kept and the job is not parked
-    def test_cooldown_park_drops_stale_manual_marker(self):
-        j = self.job("build", play_queued_manual=True)
-        self.assertEqual(self.board.cmd_cooldown_park(self.root, j), {"parked": False})
-        got = self.get(j)
-        self.assertEqual((got["stage"], got.get("stalled"), got["play_queued_manual"]), ("build", None, True))
-
-    # job 1346: neither a session Trevor's click launched nor a later automatic launch is parked
-    def test_manual_launch_not_parked_at_checkpoint(self):
-        for action in ("start", "resume"):
-            j = self.job("spec")
-            self.launch(j, action, manual=True)
-            self.assertEqual(self.board.cmd_cooldown_park(self.root, j), {"parked": False}, f"{action}: manual")
-            self.launch(j, "resume", manual=False)  # an automatic launch clears the mark
-            self.assertEqual(self.board.cmd_cooldown_park(self.root, j), {"parked": False}, f"{action}: then automatic")
-            got = self.get(j)
-            self.assertEqual((got["stage"], got.get("stalled")), ("spec", None))
 
     # criteria 5 and 6: BigBoy 960 held by cool down; Trevor's Resume claims its next ready child, an automatic one does not
     def test_cooldown_play_on_held_parent_claims_next_child(self):
