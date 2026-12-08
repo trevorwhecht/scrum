@@ -5908,14 +5908,13 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     return killed
 
 
-CHROME_APP_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 HEADLESS_CHROME_MAX_MIN = 60  # minutes a launchd-adopted headless Chrome.app may run before stop_headless_chrome stops it
 HEADLESS_ARG_RE = re.compile(r"(?<!\S)--headless(?:=\S*)?(?!\S)")
 
 
 def stop_headless_chrome(procs: list[tuple[int, int, str]]) -> list[int]:
     """Job 1831: SIGTERM each leaked headless Google Chrome.app, whatever its --user-data-dir or other paths: a process
-    whose command line starts with CHROME_APP_BIN and a space, holds a whole `--headless` or `--headless=<mode>`
+    whose command line starts with render.MAC_CHROME and a space, holds a whole `--headless` or `--headless=<mode>`
     argument, has ppid 1 (its driver script died) and has run over HEADLESS_CHROME_MAX_MIN minutes (proc_times, one ps
     call, made only when a candidate exists; a pid it does not list is spared). Such an orphan registers as the Chrome
     app on macOS, so clicking Chrome in the Dock opens nothing. Trevor's own Chrome (no --headless), helpers, other
@@ -5923,8 +5922,8 @@ def stop_headless_chrome(procs: list[tuple[int, int, str]]) -> list[int]:
     line per kill, an `orphan_killed` line as stop_orphans writes, with `"job": null` and `"headless_chrome": true`.
     Returns the signalled pids."""
     me = os.getpid()
-    cands = [pid for pid, ppid, cmd in procs if ppid == 1 and pid != me and (cmd or "").startswith(CHROME_APP_BIN + " ")
-             and HEADLESS_ARG_RE.search(cmd[len(CHROME_APP_BIN):])]
+    cands = [pid for pid, ppid, cmd in procs if ppid == 1 and pid != me and (cmd or "").startswith(render.MAC_CHROME + " ")
+             and HEADLESS_ARG_RE.search(cmd[len(render.MAC_CHROME):])]
     times = proc_times(cands) if cands else {}
     killed = []
     for pid in cands:
