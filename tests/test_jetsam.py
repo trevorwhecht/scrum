@@ -1,7 +1,7 @@
 """Job 2185: jetsam.py reads macOS out-of-memory (JetsamEvent) reports, names the heavy step behind each, and
 digest-start lists them under timing.md's `## Out of memory`."""
-import io, json, os, sys, tempfile, unittest
-from datetime import datetime, timezone
+import io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -251,6 +251,71 @@ class JetsamTest(unittest.TestCase):
         self.assertTrue(text.endswith(
             "## Out of memory\n- 2026-12-05T17:28+00:00 largest Spotify 4.5 GB · node total 0.0 GB"
             " · steps: none · jobs: none · cause: Spotify (not a scrum process)\n"), text)
+
+    # --- criterion 7: jetsam.py --check ---
+    def git_repo(self, name, days_ago):
+        """A git repo holding a copy of jetsam.py, added by one commit `days_ago` days before now."""
+        repo = self.dir / name
+        repo.mkdir()
+        shutil.copy(SKILL / "jetsam.py", repo / "jetsam.py")
+        at = f"{int(time.time() - days_ago * 86400)} +0000"
+        env = {**self.git_env(), "GIT_AUTHOR_DATE": at, "GIT_COMMITTER_DATE": at}
+        for args in (["init", "-q"], ["add", "jetsam.py"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                      "commit", "-qm", "add jetsam.py"]):
+            subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, timeout=30)
+        return repo / "jetsam.py"
+
+    def git_env(self):
+        """This test's SCRUM_* env, with a temp HOME and no system git config: never this Mac's."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        (self.dir / "home").mkdir(exist_ok=True)
+        return {**env, "HOME": str(self.dir / "home"), "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def check(self, script, **env):
+        """`python3 <script> --check`: (exit code, stdout), asserting it wrote no file under the test folder."""
+        files = lambda: sorted((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in self.dir.rglob("*") if p.is_file())
+        before = files()
+        r = subprocess.run([sys.executable, str(script), "--check"], env={**self.git_env(), **env}, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(files(), before, "--check writes nothing")
+        return r.returncode, r.stdout
+
+    def at(self, days_ago, name, procs):
+        """A report dated `days_ago` days before now (UTC); returns its minute as timing.md writes it."""
+        when = datetime.fromtimestamp(time.time() - days_ago * 86400, timezone.utc)
+        self.report(name, when.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4] + " +0000", procs)
+        return when.isoformat(timespec="minutes")
+
+    def test_check_exit_codes(self):
+        scrum = [proc("claude.exe", 30000, 1020), proc("node", 208353, 1020, 290), proc("node", 100000, 7, 9)]
+        old = self.git_repo("old", 7)  # added 7 days ago
+        self.at(8, "before-start", scrum)  # before jetsam.py was added: never counts
+        self.at(1, "spotify", [proc("Spotify", 273265, 9), proc("claude.exe", 1, 9)])
+        self.assertEqual(self.check(old), (0, "jetsam: no scrum node out of memory in 7.0 days since jetsam.py was added\n"))
+        new = self.git_repo("new", 1)  # added 1 day ago: under 6 days, so not yet
+        self.assertEqual(self.check(new)[0], 75)
+        minute = self.at(0.5, "scrum", scrum)
+        line = (f"- {minute} largest node 3.4 GB · node total 5.1 GB · steps: none"
+                " · cause: scrum node outside any heavy step\n")
+        self.assertEqual(self.check(old), (1, line))
+        self.assertEqual(self.check(new), (1, line), "a scrum node fails the check before 6 days too")
+        (self.steps_log).write_text(f"{(datetime.now(timezone.utc) + timedelta(days=1)):%Y-%m-%dT%H:%M:%SZ}"
+                                    " check scrum-9-big wait=0.1s run=172800.0s load5=1.00 cores=8\n")
+        self.assertEqual(self.check(old), (1, line.replace("steps: none", "steps: check scrum-9-big")
+                                           .replace("outside any heavy step", "in check scrum-9-big")))
+        plain = self.dir / "plain"  # not a git repo: no start time
+        plain.mkdir()
+        shutil.copy(SKILL / "jetsam.py", plain / "jetsam.py")
+        self.assertEqual(self.check(plain / "jetsam.py")[0], 75)
+        uncommitted = old.with_name("copy.py")  # in the repo, never committed
+        shutil.copy(old, uncommitted)
+        self.assertEqual(self.check(uncommitted)[0], 75)
+        uncommitted.unlink()
+        self.assertEqual(self.check(old, SCRUM_JETSAM_DIR=str(self.dir / "no-such-folder"))[0], 75)
+        self.assertEqual(self.check(old, SCRUM_JETSAM_DIR=str(old))[0], 75)  # a file, not a folder
+        r = subprocess.run([sys.executable, str(old)], env=self.git_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (2, "", "usage: jetsam.py --check\n"))
 
 
 if __name__ == "__main__":

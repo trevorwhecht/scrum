@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Read macOS out-of-memory reports (JetsamEvent-*.ips) and name the scrum step behind each (job 2185).
 
+usage: jetsam.py --check   (exit 1 and print each scrum-node report since this file was added; 75 when none yet but
+                            under CHECK_DAYS days have passed or the start or reports folder cannot be read; else 0)
+
 SCRUM_JETSAM_DIR overrides the reports folder (/Library/Logs/DiagnosticReports); SCRUM_HEAVY_STEPS_LOG the
 heavy-steps.log buildlock.py writes. Stdlib only; reads, never writes.
 """
-import json, math, os, re, sys
+import json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
 REPORTS_DIR = Path("/Library/Logs/DiagnosticReports")
 AGE_TICKS_PER_S = 24e6  # a process's `age` counts 24 MHz ticks (one process aged 72875 s between reports 72876 s apart)
 START_SLACK_S = 5  # cause(): a heavy step that began up to this many seconds after the process did still started it
+CHECK_DAYS = 6  # --check passes once this many days since jetsam.py was added hold no scrum-node report
+TEMPFAIL = 75  # --check: not decided yet (sysexits EX_TEMPFAIL)
 # a buildlock.py log_step line: `<iso UTC end> <lock stem> <cwd basename> wait=<s>s run=<s>s ...`
 STEP_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (\S+) (\S+) wait=\S+ run=(\d+(?:\.\d+)?)s(?: |$)")
 
@@ -113,3 +118,59 @@ def cause(event: dict, steps: list[dict]) -> str:
         return "scrum node outside any heavy step"
     step = max(began, key=lambda s: s["start"])
     return f"scrum node in {step['stem']} {step['folder']}"
+
+
+def line(event: dict, steps: list[dict], jobs: list[str] | None = None) -> str:
+    """`- <UTC minute> largest <name> <x.x> GB · node total <y.y> GB · steps: <stem> <folder>, ... · jobs: <ids> ·
+    cause: <cause>`, `none` for an empty list; no `jobs:` part when `jobs` is None."""
+    at = datetime.fromtimestamp(event["at"], timezone.utc).isoformat(timespec="minutes")
+    parts = [f"- {at} largest {event['name']} {event['gb']:.1f} GB", f"node total {event['node_gb']:.1f} GB",
+             "steps: " + (", ".join(s["stem"] + " " + s["folder"] for s in steps) or "none")]
+    if jobs is not None:
+        parts.append("jobs: " + (", ".join(jobs) or "none"))
+    return " · ".join([*parts, "cause: " + cause(event, steps)])
+
+
+def added_at() -> float | None:
+    """When the commit that added this file was made (`git log --diff-filter=A --format=%ct`, the newest such commit),
+    as epoch s; None when git fails or the file was never committed."""
+    here = Path(__file__).resolve()
+    try:
+        out = subprocess.run(["git", "-C", str(here.parent), "log", "--diff-filter=A", "--format=%ct", "--", here.name],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        return float(out[0])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return None
+
+
+def main(argv: list[str]) -> int:
+    """--check: did a scrum node run macOS out of memory since this fix landed (job 2185)? Prints each such report and
+    exits 1; exits TEMPFAIL when there is none but under CHECK_DAYS days have passed, or added_at() or the reports
+    folder cannot be read; else 0. Reads only."""
+    if argv != ["--check"]:
+        print("usage: jetsam.py --check", file=sys.stderr)
+        return 2
+    start = added_at()
+    if start is None:
+        print("jetsam: cannot read when jetsam.py was added (git log)", file=sys.stderr)
+        return TEMPFAIL
+    try:
+        os.listdir(reports_dir())
+    except OSError as e:
+        print(f"jetsam: cannot list the reports folder: {e}", file=sys.stderr)
+        return TEMPFAIL
+    found = [e for e in events(start) if e["scrum_node"]]
+    for e in found:
+        print(line(e, steps_at(e["at"])))
+    if found:
+        return 1
+    days = (time.time() - start) / 86400
+    if days < CHECK_DAYS:
+        print(f"jetsam: no scrum node out of memory in {days:.1f} of {CHECK_DAYS} days so far", file=sys.stderr)
+        return TEMPFAIL
+    print(f"jetsam: no scrum node out of memory in {days:.1f} days since jetsam.py was added")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

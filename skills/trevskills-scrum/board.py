@@ -4365,10 +4365,11 @@ def _run_spans(root):
 
 
 def oom_lines(root, digest_id):
-    """timing.md's `## Out of memory` lines (job 2185), one per jetsam.events() report since _pulse_since_any(root,
-    digest_id), oldest first: `- <UTC time> largest <name> <x.x> GB · node total <y.y> GB · steps: <stem> <folder>, ...
-    · jobs: <project>/<job id>, ... · cause: <jetsam.cause>`, `none` for an empty list. steps = jetsam.steps_at; jobs =
-    every board job with a runs/ log whose span (the time in its name to its mtime) holds the event, each once."""
+    """timing.md's `## Out of memory` lines (job 2185), one jetsam.line per jetsam.events() report since
+    _pulse_since_any(root, digest_id), oldest first: `- <UTC time> largest <name> <x.x> GB · node total <y.y> GB · steps:
+    <stem> <folder>, ... · jobs: <project>/<job id>, ... · cause: <jetsam.cause>`, `none` for an empty list. steps =
+    jetsam.steps_at; jobs = every board job with a runs/ log whose span (the time in its name to its mtime) holds the
+    event, each once."""
     import jetsam  # beside board.py; read only when a digest starts
     found = jetsam.events(_pulse_since_any(root, digest_id))
     spans, ends, lines = _run_spans(root) if found else [], {}, []
@@ -4381,9 +4382,7 @@ def oom_lines(root, digest_id):
                 ends[path] = _mtime(path)
             if ends[path] is not None and e["at"] <= ends[path]:
                 jobs.append(f"{project}/{job}")
-        named = ", ".join(s["stem"] + " " + s["folder"] for s in steps) or "none"
-        lines.append(f"- {_iso(e['at'], 'minutes')} largest {e['name']} {e['gb']:.1f} GB · node total {e['node_gb']:.1f} GB"
-                     f" · steps: {named} · jobs: {', '.join(jobs) or 'none'} · cause: {jetsam.cause(e, steps)}")
+        lines.append(jetsam.line(e, steps, jobs))
     return lines
 
 
