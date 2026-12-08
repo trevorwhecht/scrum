@@ -97,6 +97,11 @@ class ServeTest(unittest.TestCase):
 
     def setUp(self):
         import board  # not sys.modules["board"]: a filtered run of this module loads nothing else
+
+        def drain():  # job 2280: a backlog add's estimate thread writes the shared board; none may reach a later test
+            live = lambda: [t.name for t in threading.enumerate() if t.name.endswith("(estimate)")]
+            self.assertEqual(self.wait_until(live, lambda v: not v), [])
+        self.addCleanup(drain)  # first registered, so it runs last
         hc = mock.patch.object(board, "HEAVY_PER_MAC", 99)  # job 1314: these fixtures start many default-lane jobs; HeavyCap tests keep the real cap
         hc.start()
         self.addCleanup(hc.stop)
@@ -789,11 +794,13 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.stage_of(c2)["setup"], None)
 
     def edit_job(self, job_id, **fields):
-        data = json.loads((self.root / "board.json").read_text())
-        next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
-        tmp = self.root / "board.json.tmp"  # atomic, so a server thread under load never reads a half-written board
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, self.root / "board.json")
+        with open(self.root / ".board.lock", "w") as lock:  # job 2280: other writers share board.json.tmp
+            fcntl.flock(lock, fcntl.LOCK_EX)  # not board.locked_board, which also rewrites fields these fixtures set
+            data = json.loads((self.root / "board.json").read_text())
+            next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
+            tmp = self.root / "board.json.tmp"  # atomic, so a server thread under load never reads a half-written board
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, self.root / "board.json")
 
     def wait_until(self, read, ok, secs=30):
         """read() until ok(its value) holds or `secs` pass (a deadline, never a fixed sleep); returns the last value, so
