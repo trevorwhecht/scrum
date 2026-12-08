@@ -78,7 +78,7 @@ class OffloadBase(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
             p.start()
             self.addCleanup(p.stop)
-        for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIPPED):
+        for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIP_LOGGED):
             d.clear()
             self.addCleanup(d.clear)
 
@@ -391,6 +391,26 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual(len(self.skipped()), 2)
         self.assertEqual(self.runs, [])
 
+    def test_skip_line_repeats_only_after_an_hour(self):
+        self.cloud_credit(usd=30, dispatched=1)
+        self.project()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.skipped()), 1)
+        key, = self.serve.OFFLOAD_SKIP_LOGGED
+        self.serve.OFFLOAD_SKIP_LOGGED[key] -= self.serve.OFFLOAD_SKIP_EVERY
+        self.tick()
+        self.assertEqual(len(self.skipped()), 2)
+
+    def test_behind_pace(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        e = lambda spent: {"grant_usd": 100, "spent_usd": spent, "expires_at": (now + timedelta(days=15)).isoformat()}
+        self.assertTrue(self.cr.behind_pace(e(49), now))   # half elapsed, 49% spent
+        self.assertFalse(self.cr.behind_pace(e(50), now))
+        self.assertFalse(self.cr.behind_pace(None, now))
+        self.assertFalse(self.cr.behind_pace(dict(e(0), expires_at=(now - timedelta(days=1)).isoformat()), now))
+
     def test_no_cloud_environment_skips(self):
         self.cloud_credit()
         self.project(profile=AUTO.replace("- Cloud environment: env_abc\n", ""))
@@ -467,7 +487,8 @@ class OffloadFailTest(OffloadBase):
             self.tick(now=now + 10)
         self.assertEqual(asked, [job["apiSession"]])
         self.assertEqual(json.loads((self.credits / "api-credit.json").read_text())["owa"]["spent_usd"], 51)
-        self.assertEqual([(l["result"], l.get("cost")) for l in self.logs()], [("offload", None), ("spent", 1.0)])
+        self.assertEqual([(l["result"], l.get("cost")) for l in self.logs() if l["result"] != "offload skipped"],
+                         [("offload", None), ("spent", 1.0)])
 
 
 MAIN_KEY = "sk-ant-api03-MAINSECRETVALUE"
@@ -662,7 +683,7 @@ class OffloadWorkerTest(OffloadBase):
             self.api_credit(150, expires="2020-01-01T00:00:00Z")  # expired
             self.tick_room()
             self.assert_nothing()
-        self.assertEqual(self.logs(), [])
+        self.assertTrue(all(l["result"] == "offload skipped" for l in self.logs()))  # skips now log, once an hour
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
         self.project()

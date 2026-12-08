@@ -254,6 +254,21 @@ def session_cap(spec_text: str, left_usd: float, held: float) -> float:
     return math.floor(round(cap * 100, 6)) / 100
 
 
+API_GRANT_DAYS = 30  # assumed length of an API credit grant window: credit_status keeps only its end, never its start
+
+
+def behind_pace(entry, now) -> bool:
+    """True when an api credit entry (credit_status's, with grant_usd, spent_usd, expires_at) has spent less than the
+    share of its API_GRANT_DAYS window already elapsed, so it would not be spent before it expires. False for an
+    unparseable, expired or None entry (pure)."""
+    ends = _when(entry.get("expires_at")) if isinstance(entry, dict) else None
+    if not (ends and _num(entry.get("grant_usd")) and _num(entry.get("spent_usd")) and entry["grant_usd"] > 0) or now >= ends:
+        return False
+    window = API_GRANT_DAYS * 86400
+    elapsed = min(1.0, max(0.0, 1 - (ends - now).total_seconds() / window))
+    return entry["spent_usd"] / entry["grant_usd"] < elapsed
+
+
 def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[str | None, str, str | None]:
     """Which credit the next offload spends, from serve.credit_status()'s {"api": {account: A}, "cloud"} (pure):
     ("api", why, account) for the account whose api credit parses, has not expired and has left - held[account] -

@@ -3559,7 +3559,15 @@ def cloud_tick(project, root, jobs, now=None):
 OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM and CPU gates
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
 OFFLOAD_SETTLE_AT: dict[str, float] = {}  # project -> time.time() of offload_tick's last session cost check there
-OFFLOAD_SKIPPED: dict[str, str] = {}  # project -> the last `offload skipped` reason logged, so each reason logs once
+OFFLOAD_SKIP_LOGGED: dict[tuple, float] = {}  # (project, reason) -> time.time() of its last `offload skipped` line
+OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one reason for one project
+
+
+def offload_skip_log(project, repo, reason, now):
+    """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason."""
+    if now - OFFLOAD_SKIP_LOGGED.get((project, reason), -OFFLOAD_SKIP_EVERY) >= OFFLOAD_SKIP_EVERY:
+        OFFLOAD_SKIP_LOGGED[(project, reason)] = now
+        board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
 
 
 def offload_boards():
@@ -3706,38 +3714,40 @@ def offload_tick(project, repo, root, jobs, now=None):
             cloud_runner.settle(client_for, root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
-    if auto_continue(root) is None or board.shop_project_excluded(root) \
-            or now < OFFLOAD_RETRY_AT.get(project, 0):
-        return
+    def skipped(reason):
+        offload_skip_log(project, repo, reason, now)
+    if auto_continue(root) is None or board.shop_project_excluded(root):
+        return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
+    if now < OFFLOAD_RETRY_AT.get(project, 0):
+        return skipped("holding after a failed start")
     held_job = offload_held(project, root, jobs)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
-        return
+        return skipped("nothing claimable")
     why = board.machine_ok(root, claim=True, cool=False)
     if why and held_gate(why) not in OFFLOAD_GATES:
-        return
+        return skipped(f"machine hold: {board.clean(str(why), 80)}")
     worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)
     ready = {a for a, m in unready.items() if not m}
     if worker and not ready:
-        return  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
+        return skipped("no route: cloud-runner.env incomplete for every account")  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
     boards = offload_boards()
     if any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP" for js in boards for j in js):
-        return  # the api credit waits on Trevor: the cloud credit never goes ahead of it
+        return skipped("no route: a CLOUD_SETUP stop is open")  # the api credit waits on Trevor: the cloud credit never goes ahead of it
     if sum(j.get("stage") == "cloud" and not j.get("shop") for js in boards for j in js) >= cloud_runner.MAX_IN_FLIGHT:
-        return
+        return skipped("in-flight cap reached")
     held = cloud_runner.held_by_account(boards)
     credits = credit_status()
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
     missing = unready[account] if route == "api" else []
     if worker and (route != "api" or missing):
-        return  # a worker spends only an API credit it has the keys for, and logs no skip: this Mac takes the work itself
+        return skipped("no route: a worker claim needs an api credit with its keys")  # this Mac takes the work itself
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
     if route is None:
-        if OFFLOAD_SKIPPED.get(project) != reason:
-            OFFLOAD_SKIPPED[project] = reason
-            board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
-        return
+        return skipped(reason)
     terms = board.main_only_terms()  # read before cmd_cloud_claim's lock
+
+    owa_behind = cloud_runner.behind_pace(credits["api"].get("owa"), datetime.now(timezone.utc))  # Trevor 2026-12-07: spend owa's credit before it expires
 
     def skip(item):  # what the cloud lane would not take from here
         spec = board.spec_path(root, item["text"])
@@ -3745,7 +3755,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
                     or board.names_main_only(item["text"] + "\n" + text, terms)
-                    or lilguy_home(item, text))
+                    or (not owa_behind and lilguy_home(item, text)))
 
     def lilguy_home(item, spec):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
         if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._lilguy_verdict's order (job 1971)
@@ -3818,7 +3828,6 @@ def offload_tick(project, repo, root, jobs, now=None):
             print(f"offload: {project}: {job_id}: {e2}", file=sys.stderr, flush=True)
         print(f"offload: {project}: {job_id}: did not start: {why}", file=sys.stderr, flush=True)
         return
-    OFFLOAD_SKIPPED.pop(project, None)
     board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route,
                       **({"account": account} if account else {}))
 
