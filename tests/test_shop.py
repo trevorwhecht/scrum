@@ -1,4 +1,4 @@
-import ast, contextlib, datetime, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, time
+import ast, contextlib, datetime, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
 import unittest
 import zipfile
 from pathlib import Path
@@ -12,7 +12,7 @@ sys.path.insert(0, str(SKILL))
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))
 import shop  # noqa: E402
 
-REAL_RUN = subprocess.run  # ShopCase patches the subprocess module's run; local-shell checks use this one
+REAL_RUN = subprocess.run  # ShopCase fakes shop's run; local-shell checks use this one
 
 ARGV = ["ssh", "shopmac", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 LIVE = "{ 2.96 2.42 2.26 }\n8\n/Users/x/.local/bin/gh\n/Users/x/.local/bin/claude\n"  # measured on the shop Mac 2026-11-17
@@ -23,8 +23,10 @@ DOWN = {"up": False, "load": None, "tools": {"node": False, "gh": False, "claude
 class ShopCase(unittest.TestCase):
     def setUp(self):
         # Hermetic: any real subprocess.run under these tests fails the test, so no real ssh ever starts.
-        patcher = mock.patch.object(shop.subprocess, "run", side_effect=AssertionError("real ssh under unittest"))
-        self.sp = patcher.start()
+        # Only shop's own `subprocess` name is swapped: patching the module's run would hit other threads too (job 2251).
+        self.sp = mock.MagicMock(side_effect=AssertionError("real ssh under unittest"))
+        patcher = mock.patch.object(shop, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": self.sp}))
+        patcher.start()
         self.addCleanup(patcher.stop)
         shop._cache.clear()
         shop._ready.clear()
@@ -44,6 +46,16 @@ class ShopCase(unittest.TestCase):
 
 
 class RunTest(ShopCase):
+    def test_other_threads_keep_the_real_run(self):
+        """Job 2251: a thread another module left behind (serve.refresh_memory_holders) hit the fake, and its traceback
+        landed in the stderr a test here captured."""
+        got = []
+        thread = threading.Thread(target=lambda: got.append(subprocess.run(["/usr/bin/true"]).returncode))
+        thread.start()
+        thread.join(30)
+        self.assertEqual(got, [0])
+        self.sp.assert_not_called()
+
     def test_argv_alias_first_and_path_prefix(self):
         self.answer(0, b"hi\n")
         r = shop.run("echo hi", 7)
