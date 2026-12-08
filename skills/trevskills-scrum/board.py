@@ -3881,9 +3881,10 @@ CHECK_TIMEOUT_RE = re.compile(r"(?i)\btimed out\b")
 
 
 def _codex_failures(folder):
-    """The codex-review routing.log lines that are an invalid artifact or a skip; bad lines and a missing file: none."""
+    """The codex-review routing.log lines that are an invalid artifact; a deliberate skip (weekly limit, codex not
+    installed: runner "skip") is no failure. Bad lines and a missing file: none."""
     return [d for d in _json_lines(folder / "routing.log") if d.get("role") == "codex-review"
-            and (d.get("outcome") == "invalid-artifact" or d.get("runner") == "skip")]
+            and d.get("outcome") == "invalid-artifact"]
 
 
 def _round_text(folder, name):
@@ -12112,7 +12113,7 @@ def cmd_spec_models(root: Path, ids: list[str]) -> dict:
     return out
 
 
-PROD_TOKEN_RE = re.compile(r"[A-Za-z0-9=_.:/-]+")
+PROD_TOKEN_RE = re.compile(r"[A-Za-z0-9=_.:/,-]+")
 PROD_DENY_RE = re.compile(r"(?i)prisma|vercel|migrate|db:push|accept-data-loss|force-reset|\b(e2e|fixtures?|test)\b")
 PROD_RUN_RE = re.compile(r"- run: (.+) exit (-?\d+)")
 
