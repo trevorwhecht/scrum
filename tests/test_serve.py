@@ -11320,7 +11320,7 @@ class SweepParentsHeldTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         patcher = mock.patch.multiple(self.serve, memory_holders=mock.Mock(return_value=[]),  # job 1810: never read this Mac
-                                      MEMORY_HOLDERS={"at": None, "busy": False, "value": []})
+                                      MEMORY_HOLDERS={"at": None, "busy": False, "value": []}, SWEEP_TURN={})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -13965,7 +13965,7 @@ class IdleClaimSlowStepTest(unittest.TestCase):
         self.assertIs(got, True)
         self.assertEqual(spawn.call_args.args[2], "003-small")  # the start itself is unchanged
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="spawn", project="ic",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_fast_claim_logs_nothing(self):
         got, spawn, slow = self.run_claim(spawn_secs=1.0)
@@ -13975,14 +13975,14 @@ class IdleClaimSlowStepTest(unittest.TestCase):
         got, spawn, slow = self.run_claim(machine_secs=31.0, machine_ok="cpu load 9.0")
         self.assertEqual((got, spawn.call_args_list), (False, []))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="machine_ok", project="ic",
-                                          secs=31)])
+                                          secs=31, n=1, total=31)])
 
     def test_slow_held_work_with_nothing_held_names_it(self):
         with mock.patch.object(self.serve, "held_work", self.costs(31.0, [])):
             got, spawn, slow = self.run_claim()
         self.assertEqual((got, spawn.call_args_list), (False, []))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="held_work", project="ic",
-                                          secs=31)])
+                                          secs=31, n=1, total=31)])
 
 
 class SweepParentsSlowStepTest(SweepParentsHeldTest):
@@ -14014,12 +14014,12 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
                 mock.patch.object(self.board, "idle", return_value=True):
             slow = self.sweep_slow(alive=40.0)
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="alive", project="p",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_slow_note_held_names_it(self):
         slow = self.sweep_slow(note_held=35.0)
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="note_held", project="p",
-                                          secs=35)])
+                                          secs=35, n=1, total=35)])
 
     def test_fast_sweep_logs_nothing(self):
         self.assertEqual(self.sweep_slow(), [])
@@ -14044,11 +14044,11 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         ready.assert_called_once()
         slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="start_ready.cmd_ready",
-                                          project="p", secs=40)])
+                                          project="p", secs=40, n=1, total=40)])
 
-    def machine_parents(self, reason):
-        """Two more runall parents shaped like 001-par (a waiting and a building child), all three at `reason`."""
-        for n in (1, 2):
+    def machine_parents(self, reason, more=2):
+        """`more` (default two) more runall parents shaped like 001-par (a waiting and a building child), all at `reason`."""
+        for n in range(1, more + 1):
             self.jobs += [{"id": f"{n}01-par", "title": "P", "stage": "running", "lane": "runall", "reason": reason,
                            "children": [f"{n}02-kid", f"{n}03-kid"], "updatedAt": self.board.now()},
                           {"id": f"{n}02-kid", "title": "K", "stage": "waiting", "parent": f"{n}01-par",
@@ -14120,6 +14120,54 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         self.assertEqual(ready.call_count, 3)
         note.assert_not_called()
 
+    def test_start_ready_runs_for_at_most_3_parents_a_pass_job_2289(self):
+        """Job 2289: 5 parents with a ready waiting child; start_ready runs for the first 3, the other 2 note sweep_turn."""
+        self.machine_parents(None, more=4)
+        self.fresh = None
+        ready, note = self.held_sweep({"ready": []})
+        self.assertEqual([c.args[2] for c in ready.call_args_list], ["001-par", "101-par", "201-par"])
+        self.assertEqual([(c.args[1], c.args[2]) for c in note.call_args_list],
+                         [("sweep_turn", ["302-kid"]), ("sweep_turn", ["402-kid"])])
+
+    def test_next_pass_starts_after_the_last_parent_reached_job_2289(self):
+        self.machine_parents(None, more=4)
+        self.fresh = None
+        passes = [[c.args[2] for c in self.held_sweep({"ready": []})[0].call_args_list] for _ in range(3)]
+        self.assertEqual(passes, [["001-par", "101-par", "201-par"], ["301-par", "401-par", "001-par"],
+                                  ["101-par", "201-par", "301-par"]])
+
+    def test_turns_are_kept_per_project_job_2289(self):
+        self.machine_parents(None, more=4)
+        self.fresh = None
+        self.held_sweep({"ready": []})
+        with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(self.serve, "start_ready", return_value={"ready": []}) as ready, \
+                mock.patch.object(self.serve, "note_held"):
+            self.serve.sweep_parents("other", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        self.assertEqual([c.args[2] for c in ready.call_args_list], ["001-par", "101-par", "201-par"])
+
+    def test_slow_step_names_count_and_total_of_its_call_job_2289(self):
+        """Job 2289: three start_ready.cmd_ready calls of 11 s each pass SLOW_STEP_S; the line adds n=3 and total=33."""
+        self.machine_parents(None)
+        self.fresh = None
+        self.now = [1000.0]
+
+        def costs(secs, ret):
+            def call(*a, **kw):
+                self.now[0] += secs
+                return ret
+            return mock.Mock(side_effect=call)
+        with mock.patch.object(self.serve, "respawn_orphans", costs(0.1, False)), \
+                mock.patch.object(self.serve, "cpu_hot", costs(0.1, False)), \
+                mock.patch.object(self.board, "cmd_ready", costs(11.0, {"ready": []})), \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]):
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                "p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="start_ready.cmd_ready",
+                                          project="p", secs=11, n=3, total=33)])
+
 
 class CloudTickSlowStepTest(unittest.TestCase):
     """Job 2248: a cloud_tick run past SLOW_STEP_S logs its slowest timed call as a Watchdog `slow step` with
@@ -14161,7 +14209,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
     def test_slow_sync_names_it(self):
         slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(40.0, {"moved": [], "error": None}))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_fast_tick_logs_nothing(self):
         self.assertEqual(self.tick([{"id": "001-a", "stage": "cloud"}]), [])
@@ -14174,7 +14222,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
         slow = self.tick(jobs, ended=self.costs(20.0, None))
         self.sync.assert_not_called()
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="shop.ended", project="p",
-                                          secs=40)], "one timed call over both probed shop jobs")
+                                          secs=40, n=1, total=40)], "one timed call over both probed shop jobs")
         with self.subTest("a tick that returns before any timed call logs nothing"):
             self.assertEqual(self.tick(jobs, cooling=self.costs(40.0, True)), [])
 
@@ -14182,7 +14230,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
         slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(45.0, error=RuntimeError("boom")))
         self.assertEqual(self.err, "cloud-sync: p: boom\n")
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
-                                          secs=45)])
+                                          secs=45, n=1, total=45)])
 
 
 class DigestRetrySlowStepTest(unittest.TestCase):
@@ -14221,7 +14269,7 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         return self.slow
 
     def line(self, call, secs):
-        return [mock.call("Watchdog", "slow step", step="digest_retry_tick", call=call, project="reg", secs=secs)]
+        return [mock.call("Watchdog", "slow step", step="digest_retry_tick", call=call, project="reg", secs=secs, n=1, total=secs)]
 
     def test_slow_proposal_reads_name_it(self):
         self.held("001")

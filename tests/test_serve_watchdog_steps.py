@@ -308,7 +308,7 @@ class AutoContinueSlowCallTest(unittest.TestCase):
         m = self.run_tick(spawn_secs=40.0)
         m["spawn"].assert_called_once()  # the start itself is unchanged
         m["log"].assert_called_once_with("Watchdog", "slow step", step="auto_continue_tick", call="spawn",
-                                         project="app", secs=40)
+                                         project="app", secs=40, n=1, total=40)
 
     def test_fast_tick_logs_nothing(self):
         m = self.run_tick(spawn_secs=1.0)  # 0.5 + 0.2 + 0.1 + 0.3 + 0.4 + 0.6 + 2 + 1 = 5.1 s
@@ -320,7 +320,7 @@ class AutoContinueSlowCallTest(unittest.TestCase):
         m["spawn"].assert_not_called()
         self.assertIn("app", serve.SWEEP_HELD)
         m["log"].assert_called_once_with("Watchdog", "slow step", step="auto_continue_tick", call="claimable",
-                                         project="app", secs=31)
+                                         project="app", secs=31, n=1, total=31)
 
 
 if __name__ == "__main__":
