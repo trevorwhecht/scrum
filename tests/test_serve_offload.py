@@ -402,6 +402,20 @@ class OffloadCloudRouteTest(OffloadBase):
         self.tick()
         self.assertEqual(len(self.skipped()), 2)
 
+    def test_machine_hold_logs_once_while_its_reading_moves(self):
+        self.project()
+        for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
+            with mock.patch.object(self.board, "machine_ok", return_value=reading):
+                self.tick()
+        self.assertEqual([l["reason"] for l in self.skipped()], ["machine hold: disk"])
+
+    def test_every_item_left_home_logs_nothing_claimable(self):
+        self.cloud_credit()
+        self.project(items=("Run it. Runs on: main",))
+        with mock.patch.object(self.board, "cmd_cloud_claim", return_value={"claimed": []}):
+            self.tick()
+        self.assertEqual([l["reason"] for l in self.skipped()], ["nothing claimable"])
+
     def test_behind_pace(self):
         from datetime import datetime, timedelta, timezone
         now = datetime(2026, 12, 7, tzinfo=timezone.utc)

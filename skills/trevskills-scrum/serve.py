@@ -3725,7 +3725,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("nothing claimable")
     why = board.machine_ok(root, claim=True, cool=False)
     if why and held_gate(why) not in OFFLOAD_GATES:
-        return skipped(f"machine hold: {board.clean(str(why), 80)}")
+        return skipped(f"machine hold: {held_gate(why)}")  # the token, not why: its live readings would be a new reason each tick
     worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)
     ready = {a for a, m in unready.items() if not m}
     if worker and not ready:
@@ -3773,7 +3773,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     else:
         claimed = board.cmd_cloud_claim(root, 1, skip=skip, plain=True)["claimed"]  # job 2131: plain items too
     if not claimed:
-        return
+        return skipped("nothing claimable")
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
     if route == "api" and missing:
         path = cloud_runner.env_path()
