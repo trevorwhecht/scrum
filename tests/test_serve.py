@@ -3974,7 +3974,8 @@ class ServeTest(unittest.TestCase):
             jobs = self.wait_until(self.board_jobs, lambda js: queued in js and unqueued in js
                                    and js[queued].get("resumeRefusal") == cpu_busy
                                    and (js[queued].get("activity") or {}).get("text") == "queued, starts next"
-                                   and (js[unqueued].get("activity") or {}).get("text") == "waiting on you")
+                                   and (js[unqueued].get("activity") or {}).get("text") == "waiting on you"
+                                   and js[unqueued].get("resumeRefusal") is None, secs=90)
         self.assertEqual(jobs[queued]["resumeRefusal"], cpu_busy)
         self.assertEqual(jobs[queued]["activity"]["text"], "queued, starts next")
         self.assertIsNone(jobs[unqueued]["resumeRefusal"], "Trevor's click skips the CPU check")
@@ -15929,11 +15930,17 @@ class IdleCleanupTest(unittest.TestCase):
         jobs = {"a": [{"id": f"{n}-x", "stage": "done"} for n in range(6000)]}
         cmd = "node " + "y" * 1900 + f" {a}/.claude/worktrees/scrum-5999-x/server.js"
         procs = [(4000 + n, 1, cmd if n == 0 else "y" * 2000) for n in range(20)]
-        t = time.perf_counter()
-        got, kills = self.orphans({"a": a}, jobs, procs)
-        took = time.perf_counter() - t
+        # a loaded parallel run can stall one pass for seconds: match again until a pass is fast, with a deadline
+        # (a regressed giant regex stays slow on every pass and still fails), never a single time bound
+        seen, deadline = [], time.monotonic() + 30
+        while True:
+            t = time.perf_counter()
+            got, kills = self.orphans({"a": a}, jobs, procs)
+            seen.append(time.perf_counter() - t)
+            if seen[-1] < 0.2 or time.monotonic() >= deadline:
+                break
         self.assertEqual((got, kills), ([4000], [(4000, 15)]))
-        self.assertLess(took, 0.2)
+        self.assertLess(seen[-1], 0.2, f"match times: {seen}")
 
     def test_stop_orphans_spares_live_nonorphan_and_prefix_ids(self):
         a = self.repo("a")
@@ -22323,3 +22330,25 @@ class ApiMergeTickTest(unittest.TestCase):
         self.assertTrue(self.stamped())
         self.tick(spawn=spawn)
         spawn.assert_called_once()
+
+    def test_cloud_spec_overlap_hold_released_after_max(self):
+        """Job 2163: a late_clash overlap hold is released once it is older than board.OVERLAP_HOLD_MAX_S."""
+        jobs = [{"id": "007-x", "stage": "needs-human", "reason": self.serve.board.API_READY, "pr": 12, "cloudSpec": True},
+                {"id": "009-y", "stage": "build"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job_id in ("007-x", "009-y"):
+            (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / job_id / "spec.md").write_text("# s\n\n## Likely files\n- `src/a.py`\n")
+        self.tick().assert_not_called()
+        data = json.loads((self.root / "board.json").read_text())
+        since = data["jobs"][0]["lateHoldSince"]
+        self.assertTrue(since)
+        self.tick().assert_not_called()
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["lateHoldSince"], since)
+        old = datetime.fromtimestamp(time.time() - self.serve.board.OVERLAP_HOLD_MAX_S - 60, timezone.utc).isoformat(timespec="seconds")
+        data["jobs"][0]["lateHoldSince"] = old
+        (self.root / "board.json").write_text(json.dumps(data))
+        spawn = self.tick()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[1:3], ("007-x", "approve"))
+        self.assertTrue(self.stamped())

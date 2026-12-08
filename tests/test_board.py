@@ -2449,6 +2449,16 @@ class BoardTest(unittest.TestCase):
         self.write("j1/spec.md", "# x\nEdit `src/a.py` only.\n## Assumptions\n- none\n")
         self.assertEqual(board.child_files(self.root / "jobs", "j1"), {"src/a.py"})
 
+    def test_child_files_skips_own_held_files_section(self):
+        # job 2170: a cloud job's `## Held files` list names other jobs' files, never its own
+        held = "## Held files\n\nFiles other jobs held.\n\n- `CLAUDE.md` (job 174)\n- `src/held.py` (job 174)\n"
+        self.write("j1/spec.md", "# x\n## Likely files\n- `src/q.py`\n" + held + "## Acceptance criteria\n- ok\n")
+        self.assertEqual(board.child_files(self.root / "jobs", "j1"), {"src/q.py"})
+        self.write("j2/spec.md", "# x\nEdit `src/a.py` only.\n" + held)
+        self.assertEqual(board.child_files(self.root / "jobs", "j2"), {"src/a.py"})
+        self.write("j3/feature.md", "# x\nEdit `src/b.py`.\n\n" + held)
+        self.assertEqual(board.child_files(self.root / "jobs", "j3"), {"src/b.py"})
+
     def test_child_files_bare_name_needs_single_git_match(self):
         repo = Path(self.tmp.name)
         sh = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
@@ -3306,6 +3316,17 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(second, {"claimed": [{"id": "003-d", "feature": "D"}]})
         self.assertTrue(self.spec_file("C").exists())
         self.assertIn("- [ ] C\n", (self.root / "backlog.md").read_text())
+
+    def test_plain_cloud_claim_leaves_item_naming_a_file_a_home_job_holds(self):
+        self.cloud_backlog([("Edit `a/serve.py` now", None), ("Likely item", ["a/serve.py"]), ("Other item", ["o.py"])])
+        self.in_flight("010-home", "needs-human", ["a/serve.py"])
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"][0]["worktree"] = "/wt/010-home"
+        (self.root / "board.json").write_text(json.dumps(data))
+        out = board.cmd_cloud_claim(self.root, 5, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Other item"])
+        self.assertIn("- [ ] Edit `a/serve.py` now\n", (self.root / "backlog.md").read_text())
+        self.assertIn("- [ ] Likely item\n", (self.root / "backlog.md").read_text())
 
     def test_cloud_claim_ignores_local_spec_jobs(self):
         self.cloud_backlog([("X item", ["x.py"])])
@@ -10102,11 +10123,54 @@ class CloudSyncTest(unittest.TestCase):
     def merged(self, body):
         return self.pr(state="closed", merged_at="2026-10-01T00:00:00Z", body=body)
 
+    def lane_fit_run(self, feature, lane="fast"):
+        """Sync a merged `lane` PR for self.job whose feature.md is `feature`; (lilguy-fit.json or None, process lines)."""
+        folder = self.root / "jobs" / self.job
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "feature.md").write_text(feature)
+        log = Path(self.tmp.name) / "processes.log"
+        with mock.patch.dict(os.environ, {"SCRUM_PULSE": str(Path(self.tmp.name) / "pulse.log")}), \
+                mock.patch.object(board, "_append_log", side_effect=lambda p, r, l: log.open("a").write(json.dumps(r) + "\n")), \
+                self.gh([self.merged(f"Summary\n\nScrum lane: {lane}\n")]):
+            board.cmd_cloud_sync(self.root)
+        fit = folder / "lilguy-fit.json"
+        lines = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        return (json.loads(fit.read_text()) if fit.exists() else None), lines
+
+    def test_merged_fast_job_without_fit_file_records_fit_verdict(self):
+        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
+        self.assertEqual((fit["fit"], fit["at"], fit["why"]), (True, "home", "feature.md Lane: lilguy"))
+        self.assertEqual([(l["process"], l["result"], l["job"], l["lane"]) for l in lines],
+                         [("Cloud jobs", "lane over fit", self.job, "fast")])
+
+    def test_merged_fast_job_not_fit_records_verdict_without_process_line(self):
+        fit, lines = self.lane_fit_run("Lane: standard\nDo it.\n")
+        self.assertEqual((fit["fit"], fit["at"]), (False, "home"))
+        self.assertEqual(lines, [])
+
+    def test_merged_job_keeps_existing_fit_file_and_other_lanes_write_none(self):
+        folder = self.root / "jobs" / self.job
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "lilguy-fit.json").write_text('{"fit": false, "why": "shop"}')
+        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
+        self.assertEqual(fit, {"fit": False, "why": "shop"})
+        self.assertEqual(lines, [])
+        (folder / "lilguy-fit.json").unlink()
+        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n", lane="debug")
+        self.assertEqual((fit, lines), (None, []))
+
     def test_cloud_sync_merged_records_lane(self):
         with self.gh([self.merged("Summary\n\nScrum lane: fast\n")]):
             board.cmd_cloud_sync(self.root)
         self.assertEqual((self.get()["stage"], self.get()["lane"]), ("done", "fast"))
         self.assertEqual(self.calls, [(self.root.parent, self.PULLS)])  # the lane costs no extra gh call
+
+        for body in ("Summary\n\n- Scrum lane: fast\n", "Summary\n\n* Scrum lane: fast\n"):  # a bulleted lane line (job 180)
+            with self.subTest(body=body):
+                self.setUp()
+                with self.gh([self.merged(body)]):
+                    board.cmd_cloud_sync(self.root)
+                self.assertEqual((self.get()["stage"], self.get()["lane"]), ("done", "fast"))
 
     def test_cloud_sync_no_lane_line_leaves_lane_unset(self):
         for body in (None, "Summary only\nlane: fast\n"):

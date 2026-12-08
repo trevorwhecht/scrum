@@ -1771,10 +1771,15 @@ RESET_EPOCH_RE = re.compile(r"resets?_?at[=:\s]+(\d{10})")
 TERMINAL_COLOR_ENV = ("FORCE_COLOR=2", "COLORTERM=")
 
 
-def terminal_env():
+def terminal_env(chat_config_dir=None):
     """The `env` words for a Terminal launch: notifier off, plus CLAUDE_CONFIG_DIR when board.pick_account names a
-    non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`."""
-    name = board.pick_account(time.time())[0]
+    non-first account (picked once per launch, as board.spawn does), else `-u CLAUDE_CONFIG_DIR`. With no account
+    free, a resumed chat (chat_config_dir, the dir it last ran on) takes board.fallback_account, as claude-pick does."""
+    now = time.time()
+    name = board.pick_account(now)[0]
+    if name is None and chat_config_dir:
+        own = next((a.name for a in board.accounts() if str(a.dir) == chat_config_dir), None)
+        name = board.fallback_account(now, own)
     acc = next((a for a in board.accounts() if a.name == name), None)
     # board.account_env holds the rule: the first account (main) reads ~/.claude.json, which CLAUDE_CONFIG_DIR=~/.claude would
     # swap for ~/.claude/.claude.json (a fresh install), so it gets `-u` instead: a launching process that carries the
@@ -5412,6 +5417,40 @@ def gh_json(repo: Path, *args):
         return None
 
 
+GITHUB_TTL = 3600  # job 2167: seconds one /api/github read is reused; never refreshed by the poll or the watchdog
+GITHUB_CACHE: dict = {}  # {"at": time.monotonic() of the read, "value": the /api/github body}; a failure is never stored
+GITHUB_LOCK = threading.Lock()  # cache read, gh call and cache write as one step: two tabs opening share one gh call
+GITHUB_QUERY = ("query { viewer { contributionsCollection { contributionCalendar { totalContributions "
+                "weeks { contributionDays { date contributionCount contributionLevel } } } } } }")
+GITHUB_ERROR = "Couldn't read GitHub contributions: gh failed or is not logged in"
+
+
+def github_contributions() -> dict:
+    """GET /api/github's body (job 2167): the gh-logged-in account's contribution calendar as
+    {"total", "weeks": [[{"date", "count", "level"}, ...], ...], "at": epoch seconds of the read}, week and day order
+    kept as gh returns them (a partial first or last week included), level the raw contributionLevel.
+    One `gh api graphql` call, run in the home folder (the read is account-wide), reused for GITHUB_TTL seconds.
+    {"error": GITHUB_ERROR} when gh is missing, fails, times out or replies without the calendar; that is not cached.
+    Under unittest gh runs only with SCRUM_GITHUB=1, so a dashboard browser test's serve.py never reads the real account."""
+    if "unittest" in sys.modules and os.environ.get("SCRUM_GITHUB") != "1":
+        return {"error": GITHUB_ERROR}
+    with GITHUB_LOCK:
+        hit = GITHUB_CACHE.get("value")
+        if hit is not None and time.monotonic() - GITHUB_CACHE["at"] < GITHUB_TTL:
+            return hit
+        reply = gh_json(Path.home(), "api", "graphql", "-f", "query=" + GITHUB_QUERY)
+        try:
+            cal = reply["data"]["viewer"]["contributionsCollection"]["contributionCalendar"]
+            value = {"total": cal["totalContributions"],
+                     "weeks": [[{"date": d["date"], "count": d["contributionCount"], "level": d["contributionLevel"]}
+                                for d in w["contributionDays"]] for w in cal["weeks"]],
+                     "at": time.time()}
+        except (KeyError, TypeError):
+            return {"error": GITHUB_ERROR}
+        GITHUB_CACHE.update(at=time.monotonic(), value=value)
+        return value
+
+
 def actions_alert(repo: Path) -> str | None:
     """One line starting with repo's folder name when GitHub Actions is failing it, else None (also when gh fails).
     (a) The newest completed run failed and every job gh run view lists has 0 steps: GitHub refused to start it
@@ -6693,7 +6732,8 @@ def api_merge_tick(project, root):
     there) before the spawn. A paused job is skipped (board.spawn clears a pause, so Trevor's pause must hold). A refusal (board.LiveSession names the pid) or any other SystemExit is logged and left for Trevor.
     Job 2139: a cloudSpec job is held, unstamped, while board.late_clash (re-read under the lock) names a job started
     after its claim that overlaps its returned spec, or its spec.md is not home yet; the hold notes its queue gate
-    (`overlap:<holder>:<file>`, or `spec_not_home`), and a later tick starts it once the holder is done, aborted or waiting."""
+    (`overlap:<holder>:<file>`, or `spec_not_home`), and a later tick starts it once the holder is done, aborted or waiting, or the overlap hold (`lateHoldSince`, stamped
+    at the first hold) is older than board.OVERLAP_HOLD_MAX_S; the Merge Conflicts step then handles any clash."""
     root = Path(root)
     try:
         jobs = board.read_board(root)["jobs"]
@@ -6713,6 +6753,13 @@ def api_merge_tick(project, root):
                     or not live.get("pr") or live.get("apiMergeTried") or live.get("paused"):
                 continue
             clash = board.late_clash(root, job["id"]) if live.get("cloudSpec") else None
+            if clash and str(getattr(clash, "gate", "")).startswith("overlap:"):  # an overlap hold ends after OVERLAP_HOLD_MAX_S, as cmd_ready's does
+                since = live.setdefault("lateHoldSince", board.now())
+                try:
+                    if time.time() - datetime.fromisoformat(since).timestamp() > board.OVERLAP_HOLD_MAX_S:
+                        clash = None
+                except (TypeError, ValueError):
+                    live["lateHoldSince"] = board.now()
             if not clash:
                 live["apiMergeTried"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         if clash:
@@ -7308,7 +7355,8 @@ def top_memory() -> tuple[int, float] | None:
 def memory_holders() -> list[dict]:
     """The top 3 {"name", "gb"} memory groups, largest first, from one `top -l 1 -stats pid,mem,command` (MEM counts
     compressed and swapped memory; 20 s) with each pid's full command from process_scan (top cuts it to 16
-    characters; a pid ps did not see keeps top's). Groups: Chrome (Google Chrome and its helpers), claude chats (an
+    characters; a pid ps did not see keeps top's, but never names the other group's top, pids or cmds, and ps failing
+    gives [] since no group can then be told from top's names; job 2165). Groups: Chrome (Google Chrome and its helpers), claude chats (an
     interactive claude, board._is_claude without -p or --print), scrum sessions (a headless claude -p, or codex, and any
     process with one as an ancestor in process_scan's ppids, so its jest, tsc and next count there; job 1882;
     a command naming a /.claude/worktrees/scrum- path counts too, with its children; job 2029),
@@ -7326,6 +7374,8 @@ def memory_holders() -> list[dict]:
     if not rows:
         return []
     scan = process_scan()
+    if not scan:  # ps failed: top's 16-character names would blame scrum's own claude sessions (job 2165)
+        return []
     cmds = {pid: cmd for pid, _, _, cmd in scan}
     ppids = {pid: ppid for pid, ppid, _, _ in scan}
 
@@ -7353,6 +7403,8 @@ def memory_holders() -> list[dict]:
                 else "Docker VM" if any(k in cmd for k in DOCKER_VM_MARKS)
                 else "scrum sessions" if under_session(int(m.group(1))) else "other")
         groups[name] = groups.get(name, 0.0) + top_gb(m)
+        if name == "other" and int(m.group(1)) not in cmds:
+            continue  # ps never saw this pid: top's cut name cannot say what to stop (job 2165)
         if name in ("other", "claude chats"):
             prog = (hog_name(cmd) or "?") if name == "other" else ""
             if name == "other":
@@ -8792,11 +8844,9 @@ def take_closed_chat(session):
 
 def closed_chat_line(hit):
     """The shell line a grid pane types for a closed chat: cd to its folder, then claude --resume, each word
-    shell-quoted. CLAUDE_CONFIG_DIR is passed only for a chat that ran on a second account."""
-    env = ("env", "CLAUDE_NOTIFIER_DISABLE=1", *TERMINAL_COLOR_ENV)
-    if hit["configDir"] != str(Path.home() / ".claude"):
-        env += (f"CLAUDE_CONFIG_DIR={hit['configDir']}",)
-    return f"cd -- {shlex.quote(hit['cwd'])} && " + " ".join(shlex.quote(w) for w in (*env, CLAUDE, "--resume", hit["session"]))
+    shell-quoted. It runs on the account with room now, not the one the chat last ran on (both share chats)."""
+    words = (*terminal_env(hit["configDir"]), CLAUDE, "--resume", hit["session"])
+    return f"cd -- {shlex.quote(hit['cwd'])} && " + " ".join(shlex.quote(w) for w in words)
 
 
 def resume_chats(rows, message):
@@ -12641,6 +12691,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, read_closed_chats())
         if path == "/api/machine":
             return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": dashboard_stamp()})
+        if path == "/api/github":  # job 2167: fetched on load and on dialog open, never on the 2 s poll
+            return self.send_json(200, github_contributions())
         if path == "/api/runs":
             discusses = discuss_runs()
             with RUNS_LOCK:

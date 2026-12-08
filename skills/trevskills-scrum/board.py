@@ -1049,6 +1049,11 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 writing |= not files and bool(job.get("cloudSpec"))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
+        if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
+            for job in board["jobs"]:
+                if job.get("stage") not in ("done", "aborted", "waiting") and (
+                        job.get("stage") in ("spec", "build", "cloud") or job.get("worktree")):
+                    taken |= child_files(Path(root) / "jobs", job.get("id", ""))
         claimed = []
         for item in sorted(items, key=priority_key):
             if blocked_all or len(claimed) >= n:
@@ -7514,10 +7519,11 @@ def repo_path(p):
 
 
 def child_files(jobs_dir, job_id):
-    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec."""
+    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec.
+    Its own `## Held files` list (other jobs' files, held_section) is dropped first (job 2170)."""
     for name in ("spec.md", "feature.md"):
         if (f := Path(jobs_dir) / job_id / name).is_file():
-            return text_files(Path(jobs_dir).parent.parent, f.read_text(encoding="utf-8", errors="replace"),
+            return text_files(Path(jobs_dir).parent.parent, drop_held(f.read_text(encoding="utf-8", errors="replace")),
                               spec=name == "spec.md")
     return set()
 
@@ -9707,7 +9713,7 @@ CLOUD_LABEL = "scrum:needs-human"
 CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
 CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
-CLOUD_LANE = re.compile(r"^Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line
+CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
 API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
@@ -10177,6 +10183,13 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                             print(f"cloud-sync: {job_id}: manual-add failed: {e}", file=sys.stderr)
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
+                lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
+                fit_file = Path(root) / "jobs" / job_id / "lilguy-fit.json"
+                if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
+                    verdict = _lilguy_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
+                    _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
+                    if verdict["fit"]:
+                        log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
                 worktree = cloud_worktree(repo, job_id, head) if wants_worktree else None
                 cmd_set(root, job_id, pairs + ([f"worktree={worktree}"] if worktree else []), expect="cloud",
                         internal=True)

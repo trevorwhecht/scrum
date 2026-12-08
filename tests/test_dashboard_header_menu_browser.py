@@ -3,7 +3,7 @@ import json, os, unittest
 import browser_env
 import test_dashboard_mobile_390_browser as base
 
-IDS = ("rankBtn", "volume", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "checksBtn")
+IDS = ("rankBtn", "volume", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "checksBtn", "githubBtn")
 
 # Same real-serve.py harness as test_dashboard_mobile_390_browser.py; this script waits for the full header, then runs
 # the BODY snippet (an async function body given `page`) and prints what it returns as one JSON line.

@@ -127,7 +127,6 @@ class RestartWhenSafeLine(unittest.TestCase):
             "renderMachine({...M, cooldown: true, restart_when_safe: R, shop: [shop('shopmac', true, {restart_when_safe: {...R, on: true}}),\n"
             "  shop('mac2', false, {restart_when_safe: R}), shop('old', true)]});\n"
             "console.log(JSON.stringify(cools()));")
-        btn = lambda c: c[:c.index("</button>") + 9]
         self.assertEqual(out[0], cool(on=True, state=SAFE).replace("</button>", "</button>" + rws_box(), 1))
         self.assertEqual(out[1], cool("shopmac", on=True, state="Safe to restart: yes").replace(
             "</button>", "</button>" + rws_box("shopmac", "Shop Mac", True), 1))
@@ -310,7 +309,7 @@ class CooldownLayout(unittest.TestCase):
             self.assertNotIn(gone, hint, gone)
         header = text[text.index("<header>"):text.index("</header>")]
         menu_btn = re.search(r'<button class="btn" id="menuBtn"[^>]*>', header).group(0)
-        self.assertIn("(Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks)", menu_btn)
+        self.assertIn("(Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, GitHub)", menu_btn)
         self.assertNotIn("Cool down,", menu_btn)
         self.assertNotIn("Soft cool down", menu_btn)
         meter = re.search(r'<span id="machine"[^>]*>', header).group(0)
