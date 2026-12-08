@@ -4893,6 +4893,15 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
+
+    def ready(p, why, fresh):
+        """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs."""
+        if not fresh:
+            return start_ready(project, root, p["id"], timed=timed)
+        if why != board.MACHINE_WAIT + fresh:
+            board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
+        return None
+
     for p in jobs:
         if p.get("stage") != "running" or p.get("lane") not in ("runall", "bigboy") or not p.get("children") \
                 or p.get("paused"):
@@ -4904,9 +4913,6 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         fresh = None
         if machine_wait:  # the stored reason only changes when start_ready runs (never on a claim=False tick), so re-check the gate (job 1685)
             fresh = gate()
-            if fresh and why != board.MACHINE_WAIT + fresh:  # start_ready is skipped below, so the reason follows the gate here
-                board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
-            claim = claim and not fresh  # cmd_ready would refuse on the same gate (job 2274)
             usage = why.removeprefix(board.MACHINE_WAIT).startswith("no account has room")  # a usage hold: machine_ok cannot re-check it
             held = fresh or (why.removeprefix(board.MACHINE_WAIT) if usage else None)
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
@@ -4917,13 +4923,13 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
                 if not board.chain_lock_live(root, p["id"]) and claim:
-                    start_ready(project, root, p["id"], timed=timed)  # top up free slots: cmd_ready applies the caps and file clashes
+                    ready(p, why, fresh)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
                     timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), ready_waiting(root, p["id"]))
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
                 if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
-                    out = start_ready(project, root, p["id"], timed=timed)
+                    out = ready(p, why, fresh)
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
@@ -4955,7 +4961,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                     and (not claim or board.chain_lock_live(root, p["id"])):
                 timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", ready_waiting(root, p["id"]))
             continue
-        start_ready(project, root, p["id"], timed=timed)
+        ready(p, why, fresh)
 
 
 AUTO_CONTINUE_RE = re.compile(r"^- Auto continue: *(\d+)\s*$", re.M)
