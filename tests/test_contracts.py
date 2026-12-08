@@ -3524,6 +3524,25 @@ class ContractTest(unittest.TestCase):
         self.assertIn("`$F/jobs/<id>/prod-setup-ok.md`", approve)
         self.assertLess(approve.index("prod-setup-ok.md"), approve.index("write `$F/jobs/<id>/human-approval.md`"))
 
+    def test_prod_setup_verify_command_skips_the_ask(self):
+        text = (ROOT / "agents" / "scrum-approver.md").read_text()
+        rule = next(l for l in text.splitlines() if l.startswith("**Prod setup.**"))
+        for phrase in ("read-only command can prove the setting is on in production", "| verify `<command>`",
+                       "already on the base branch", "never `--apply`", "exiting 0 only when it is on"):
+            self.assertIn(phrase, rule, phrase)
+        guard = self.section(self.lane("merge"), "**Prod setup guard", "3. **PR.**")
+        for phrase in ("| verify `<command>`", "no `'` and no `--apply`", "only on exit 0 run it",
+                       "its exit 0 confirms that bullet", "every such bullet is confirmed, ask nothing",
+                       "a bullet with no verify command, a refused command, a non-zero exit or the timeout"):
+            self.assertIn(phrase, guard, phrase)
+        self.assertLess(guard.index("only on exit 0 run it"), guard.index("B ask $ID"))
+        # the guard's own one-liner, run as written
+        code = re.search(r"`python3 -c '([^']+)'", guard).group(1)
+        check = lambda command: subprocess.run(["python3", "-c", code, str(SKILL_DIR), str(ROOT), command],
+                                               capture_output=True, text=True).returncode
+        self.assertEqual(check("python3 skills/trevskills-scrum/board.py"), 0)
+        self.assertEqual(check("curl https://example.com"), 1)
+
     def test_prod_setup_not_manual_add(self):
         step3 = self.section(self.lane("review"), "3. **Manual checks and follow-ups.**", "4. Route:")
         self.assertIn("`## Prod setup` bullets are never passed to `B manual-add`", step3)
