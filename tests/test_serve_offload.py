@@ -713,6 +713,91 @@ class OffloadAccountSwapTest(OffloadBase):
         self.assertEqual(job["apiAccount"], "main")
 
 
+class OffloadAutoSetupTest(OffloadBase):
+    """Job 2264: an account whose key is saved but whose MANAGED_* ids are missing runs cloud_runner.setup itself, at
+    most once per RETRY_EVERY, and its open CLOUD_SETUP stop is requeued once account_missing returns nothing."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(self.serve, "OFFLOAD_SETUP_AT", {})
+        p.start()
+        self.addCleanup(p.stop)
+        (self.credits / "api-credit.json").write_text(json.dumps({  # only main's credit is left
+            "owa": {"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 195},
+            "main": {"grant_usd": 200, "expires_at": "2099-02-01T00:00:00Z", "spent_usd": 0}}))
+        self.envfile.write_text(ENV_TEXT + f"ANTHROPIC_API_KEY_MAIN={MAIN_KEY}\n")  # main's key saved, no ids
+        self.calls = []
+
+    def failing_setup(self, client=None, account="owa"):
+        self.calls.append(account)
+        return 1
+
+    def working_setup(self, client=None, account="owa"):
+        self.calls.append(account)
+        self.cr.write_env({"MANAGED_AGENT_ID_MAIN": "agent_main", "MANAGED_ENVIRONMENT_ID_MAIN": "env_main"}, self.envfile)
+        return 0
+
+    def stop(self):
+        job, = [j for j in self.jobs() if j["stage"] == "needs-human"]
+        return job
+
+    def test_setup_runs_once_per_retry_and_requeues_the_stop(self):
+        self.project(items=("Fix the widget", "Fix the gadget"))
+        t0 = time.time()
+        with mock.patch.object(self.cr, "setup", side_effect=self.failing_setup):
+            self.tick(now=t0)
+            self.assertEqual(self.calls, ["main"])
+            stop = self.stop()
+            self.assertEqual(stop["stopTitle"], "CLOUD_SETUP")
+            self.assertIn("use the main API credit", stop["question"])
+            self.assertIn("MANAGED_AGENT_ID_MAIN", stop["question"])
+            self.tick(now=t0 + 60)  # a failed setup is not retried within RETRY_EVERY
+            self.assertEqual(self.calls, ["main"])
+            self.assertEqual(self.stop()["id"], stop["id"])
+        with mock.patch.object(self.cr, "setup", side_effect=self.working_setup):
+            self.tick(now=t0 + self.cr.RETRY_EVERY)
+        self.assertEqual(self.calls, ["main", "main"])
+        old = [j for j in self.jobs() if j["id"] == stop["id"]][0]
+        self.assertEqual((old["stage"], old["reason"]), ("aborted", "requeue: cloud setup finished"))
+        new, = [j for j in self.jobs() if j["stage"] == "cloud"]
+        self.assertEqual((new["title"], new["apiAccount"]), ("Fix the widget", "main"))
+        env, = self.client.envs
+        self.assertEqual((env["MANAGED_AGENT_ID"], env["MANAGED_ENVIRONMENT_ID"]), ("agent_main", "env_main"))
+        self.assertIn("- [ ] Fix the gadget\n", self.backlog())
+
+    def test_no_setup_without_the_saved_key(self):
+        self.envfile.write_text(ENV_TEXT)  # main has no ANTHROPIC_API_KEY_MAIN
+        self.project()
+        with mock.patch.object(self.cr, "setup", side_effect=self.working_setup):
+            self.tick()
+        self.assertEqual(self.calls, [])
+        self.assertIn("ANTHROPIC_API_KEY_MAIN", self.stop()["question"])
+        self.assertEqual(self.client.prompts, [])
+
+    def test_no_setup_while_proven_is_missing(self):
+        self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", "") + f"ANTHROPIC_API_KEY_MAIN={MAIN_KEY}\n")
+        self.project()
+        with mock.patch.object(self.cr, "setup", side_effect=self.working_setup):
+            self.tick()
+        self.assertEqual(self.calls, [])
+        self.assertIn("PROVEN", self.stop()["question"])
+
+    def test_completed_keys_requeue_the_stop_with_nothing_claimable(self):
+        self.project()
+        with mock.patch.object(self.cr, "setup", side_effect=self.failing_setup):
+            self.tick()
+        stop = self.stop()
+        self.assertIn("- [x] Fix the widget", self.backlog())
+        self.envfile.write_text(ENV_TEXT + MAIN_ENV)  # Trevor ran setup main himself
+        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
+            self.tick()  # a disk hold returns before any claim; the stop is requeued anyway
+        old, = self.jobs()
+        self.assertEqual((old["id"], old["stage"]), (stop["id"], "aborted"))
+        self.assertIn("- [ ] Fix the widget\n", self.backlog())
+        self.assertEqual(self.calls, ["main"])
+        self.assertEqual(self.client.prompts, [])
+
+
 class OffloadThreadTest(OffloadBase):
     def join(self):
         for t in list(self.serve.OFFLOAD_TICK_THREADS):
