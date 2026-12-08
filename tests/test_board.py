@@ -12413,6 +12413,11 @@ class RelatedTestsTest(unittest.TestCase):
         self.commit(edits=("app/other.py",))
         self.assertEqual(self.related(), "tests/test_guard.py\ntests/test_other.py\n")
 
+    def test_changed_html_file_lists_its_stem_tests_beside_a_py_file(self):  # dashboard.html, job 2279
+        self.commit(edits=("app/store.html", "app/lonely.py"))
+        self.assertEqual(self.related(), "tests/core/test_store_nested.py\ntests/test_store.py\n"
+                                         "tests/test_store_extra.py\n")
+
     def test_docs_and_fixture_only_diff_prints_nothing(self):
         self.commit(edits=("README.md", "tests/fixture.json"))
         self.assertEqual(self.related(), "")
