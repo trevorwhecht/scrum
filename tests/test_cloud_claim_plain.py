@@ -95,6 +95,12 @@ class CloudClaimPlainTest(unittest.TestCase):
         self.job("010-build", "build", ["src/x.py"])
         self.assertEqual(board.cmd_cloud_claim(self.root, 1, plain=True), {"claimed": []})
 
+    def test_plain_item_naming_a_slash_less_held_file_stays_open(self):
+        self.items([("Fix the crash in x.py", None)])
+        self.job("010-build", "build", ["src/x.py"])
+        with mock.patch.object(board, "git_tracked", return_value=["src/x.py", "README.md"]):
+            self.assertEqual(board.cmd_cloud_claim(self.root, 1, plain=True), {"claimed": []})
+
     # --- held files ---
     def test_held_section_lists_files_of_jobs_in_flight(self):
         self.items([("Plain thing", None)])
