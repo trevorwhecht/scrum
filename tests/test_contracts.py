@@ -1484,6 +1484,28 @@ class ContractTest(unittest.TestCase):
         self.assertIn('SCRUM_BUILD_LOCK="$HOME/.claude/trevskills-scrum/check.lock" python3 '
                       '"$HOME/.claude/skills/trevskills-scrum/buildlock.py" \'<command>\'', build)
 
+    def test_focused_jest_runs_through_the_check_lock(self):
+        """Job 2255: 10 focused jest files peaked at 2861 MB summed RSS, so focused jest goes through check.lock."""
+        lock = ('`SCRUM_BUILD_LOCK="$HOME/.claude/trevskills-scrum/check.lock" python3 '
+                '"$HOME/.claude/skills/trevskills-scrum/buildlock.py" npx jest --runTestsByPath \'<file>\' ...`')
+        shared = (lock, "(`npx jest` or `npm test -- <files>`, RED and repro runs included)",
+                  "job 2255: 10 files peaked at 2861 MB summed RSS",
+                  "jest and each quoted path as separate arguments, never one `sh -c` string",
+                  "never a reason to stop it or run it bare", "is a lock wait, never a test failure")
+        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        self.assertNotIn("focused tests and Lint run unlocked", builder)
+        self.assertEqual(builder.count("job 2255"), 1)  # the Typecheck lock line is sharpened, no second rule
+        line = next(l for l in builder.splitlines() if "Run `Typecheck`, and any tsc re-run" in l)
+        for phrase in (*shared, "run it with `run_in_background` and wait on it as this step says for `Typecheck`",
+                       "Lint and other runners' focused tests stay unlocked",
+                       "`Jest: lock wait timed out` in build.md, without writing PASS for that run",
+                       "`Jest: unlocked, no buildlock.py here`"):
+            self.assertIn(phrase, line, phrase)
+        build = self.section(self.lane("lilguy"), "2. **Build.**", "3. **Check.**")
+        self.assertEqual(self.lane("lilguy").count("job 2255"), 1)
+        for phrase in (*shared, "is locked the same way, with `run_in_background` and that wait"):
+            self.assertIn(phrase, build, phrase)
+
     def test_lilguy_worktree_mode_contract(self):
         lilguy = self.lane("lilguy")
         manual = next(l for l in lilguy.splitlines() if "/trevskills-scrum lilguy <feature text>" in l)
