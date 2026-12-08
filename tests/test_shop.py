@@ -2598,6 +2598,15 @@ class StructureTest(unittest.TestCase):
                       "none) and `start()`", text[text.index("## Dispatch"):])
         self.assertIn("creates `cooldown-<alias>` beside the cool-down flag", text[text.index("## Dispatch"):],
                       "each worker's own cool-down (job 1185)")
+
+    def test_lane_stash_waits_only_on_its_own_clone(self):
+        """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""
+        text = (SKILL / "lanes" / "shop.md").read_text()
+        dispatch = text[text.index("## Dispatch"):]
+        for phrase in ("when it fails on a worker with no shop job in that project's clone, "
+                       "`board.shop_jobs_by_worker(<repo folder>)[<alias>] == 0`",
+                       "No stash or retry runs while a shop job of that project is on that worker"):
+            self.assertIn(phrase, dispatch, phrase)
         self.assertIn("On a shop run (`SCRUM_SHOP` set), dispatch has already written `$F/project.md` from the main "
                       "Mac's: keep it, and still run first-run setup steps 1–3, which skip what is already there.",
                       (SKILL / "lanes" / "cloud.md").read_text())

@@ -1596,12 +1596,21 @@ class ShopTickTest(unittest.TestCase):
 
     def test_dirty_clone_stashed_while_another_project_runs_there(self):
         """Job 2252: a session in another project's clone never keeps this clone dirty."""
-        self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}])
-        self.project("mm", self.runall({"id": "043-a", "lane": "fast"}))
-        self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
-        self.sh.stash_dirty.return_value = ["a.ts"]
-        self.assertTrue(self.tick()[0])
-        self.assertIn("stash_dirty", self.calls())
+        for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
+            with self.subTest(busy=busy):
+                self.clear_holds()
+                self.serve.SHOP_SETUP_AT.clear()  # the first case's passed setup would skip the next one's
+                self.sh.reset_mock()
+                self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast",
+                                     **busy}])
+                root = self.project("mm", self.runall({"id": "043-a", "lane": "fast"}))
+                self.sh.clone.side_effect = [(False, self.GIT_ERR), (True, "")]
+                self.sh.stash_dirty.return_value = ["a.ts"]
+                got, out, err = self.tick()
+                self.assertEqual((got, err), (True, "shop: mm: 043-a: set aside a.ts on shopmac (git stash)\n"))
+                self.assertEqual(self.calls(), ["ready", "md_sync", "setup", "clone", "stash_dirty", "clone", "env_copy",
+                                                "profile_copy", "start"], "stashed, then the clone retried")
+                self.assertEqual(self.job(root, "043-a")["stage"], "cloud")
 
     def test_clone_retry_failure_is_final(self):
         for kind in ("child", "launch"):
