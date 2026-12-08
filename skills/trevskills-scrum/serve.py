@@ -445,8 +445,9 @@ def mem_held(root, job):
 
 
 def held_order(root, job):
-    """The queued-launch order: light jobs (board.light_job: fast or lilguy) first, then the oldest play_queued."""
-    return not board.light_job(root, job), job.get("play_queued") or ""
+    """The queued-launch order: light jobs (board.light_job: fast or lilguy) first, then queued launches ahead of a waiting
+    child of the same weight (no queued_launch: idle_claim treats a queued launch as work in flight first), then the oldest play_queued."""
+    return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
 CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off")  # gate heads a CPU-only start cannot clear
