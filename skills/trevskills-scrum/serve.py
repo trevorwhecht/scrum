@@ -777,24 +777,29 @@ def cpu_hot(manual=False):
     return cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
 
 
-def start_ready(project, root, parent_id, manual=False):
+def start_ready(project, root, parent_id, manual=False, timed=None):
     """Claim the parent's startable children and start each one headless. Returns cmd_ready's output ({"ready": []}
     when CPU load holds it: cpu_hot claims nothing). Cool-down and CPU load hold the claims unless `manual`. A hold
     cmd_ready names in `held` is noted on each ready waiting child: ram_room, held_gate's token for a machine_ok
-    refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason)."""
-    if cpu_hot(manual):
-        note_held(root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
+    refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason).
+    timed is the caller's step_timer (sweep_parents; default: untimed): cpu_hot, board.cmd_ready, each note_held and
+    each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
+    so a slow one names itself in the caller's slow step (job 2248)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    if timed("start_ready.cpu_hot", cpu_hot, manual):
+        timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
         return {"ready": []}
-    out = board.cmd_ready(root, parent_id, live_ids(project), manual=manual)
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual)
     if held := out.get("held"):
         tok = held if held == "ram_room" else held_gate(held)
-        note_held(root, "usage_allowance" if tok == "other" else tok, ready_waiting(root, parent_id), held)
+        timed("start_ready.note_held", note_held, root, "usage_allowance" if tok == "other" else tok,
+              ready_waiting(root, parent_id), held)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
-        note_held(root, "runs_on_shop", out["left"])
+        timed("start_ready.note_held", note_held, root, "runs_on_shop", out["left"])
     if out.get("heavy") and not out["ready"] and not out.get("held"):  # job 1623: held at this Mac's heavy cap, not the shop-first wait
-        note_held(root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root))
+        timed("start_ready.note_held", note_held, root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root))
     for child in out["ready"]:
-        spawn(project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
+        timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
     return out
 
 
@@ -3527,7 +3532,11 @@ def cloud_tick(project, root, jobs, now=None):
     set by cloud_runner.settle) and that pushed no scrum-artifacts/<id> branch also goes to the sync as ended, at once,
     so its pushed scrum/<id> comes home as a spec stall; one still in stage cloud after a sync with no error is aborted
     with API_ENDED (requeued unless a BigBoy child). An API job without apiCost is never ended; one with its artifacts
-    branch is the sync's own (board._api_prs opens its PR)."""
+    branch is the sync's own (board._api_prs opens its PR).
+    When the run passes SLOW_STEP_S, early returns and a raising call too, its slowest timed call (shop.ended, one call
+    over all probed shop jobs; artifacts_pushed, one call over all candidate API jobs; cmd_cloud_sync, read_board,
+    _cloud_abort, _cloud_retry, shop_pr_close, spawn) is logged as a Watchdog `slow step` with step=cloud_tick, its
+    project and seconds, as idle_claim does (job 2248)."""
     if board.cooling_down() or board.no_git(root):
         return
     now = time.time() if now is None else now
@@ -3535,34 +3544,38 @@ def cloud_tick(project, root, jobs, now=None):
         return
     due = now - CLOUD_LAST.get(project, 0) >= CLOUD_EVERY
     probe = due or now - SHOP_PROBE_LAST.get(project, 0) >= SHOP_ENDED_EVERY
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
+    started, timed = time.monotonic(), step_timer(calls, project)
     try:
         ended, api_gone = {}, []
         if probe:
-            ended = {j["id"]: shop.ended(Path(root).parent.name, j["id"], int(j["shop"]),
-                                         alias=j.get("worker") or shop.ALIAS)
-                     for j in jobs if j.get("stage") == "cloud" and j.get("shop")
-                     and not shop_parked(j)}  # read before the sync, so a PR wins
-            api_gone = [j["id"] for j in jobs if j.get("stage") == "cloud" and j.get("runner") == "api"
-                        and not j.get("shop") and "apiCost" in j
-                        and not board.artifacts_pushed(Path(root).parent, j["id"])]
+            ended = timed("shop.ended", lambda: {
+                j["id"]: shop.ended(Path(root).parent.name, j["id"], int(j["shop"]), alias=j.get("worker") or shop.ALIAS)
+                for j in jobs if j.get("stage") == "cloud" and j.get("shop")
+                and not shop_parked(j)})  # read before the sync, so a PR wins
+            api_gone = timed("artifacts_pushed", lambda: [
+                j["id"] for j in jobs if j.get("stage") == "cloud" and j.get("runner") == "api"
+                and not j.get("shop") and "apiCost" in j
+                and not board.artifacts_pushed(Path(root).parent, j["id"])])
             SHOP_PROBE_LAST[project] = now
         if not due and not api_gone and all(t is None for t in ended.values()):  # an ended session syncs at once
             return
         CLOUD_LAST[project] = now
         gone = [job_id for job_id, tail in ended.items() if isinstance(tail, str)] + api_gone
-        out = board.cmd_cloud_sync(root, ended=gone) if gone else board.cmd_cloud_sync(root)
+        out = timed("cmd_cloud_sync", board.cmd_cloud_sync, root, ended=gone) if gone \
+            else timed("cmd_cloud_sync", board.cmd_cloud_sync, root)
         for m in out.get("moved") or []:
             board.log_process("Cloud jobs", m.get("state"), repo=str(Path(root).parent), job=m.get("id"), pr=m.get("pr"))
         if out.get("error"):
             board.log_process("Cloud jobs", "error", repo=str(Path(root).parent), error=out["error"])
             print(f"cloud-sync: {project}: {out['error']}", file=sys.stderr, flush=True)
         elif ended or api_gone:
-            live = {j["id"]: j for j in board.read_board(root)["jobs"]}
+            live = {j["id"]: j for j in timed("read_board", board.read_board, root)["jobs"]}
             for job_id in api_gone:
                 if (live.get(job_id) or {}).get("stage") != "cloud":  # its branch came home, or it moved meanwhile
                     continue
                 try:  # re-checks stage cloud under the lock
-                    board._cloud_abort(root, job_id, live[job_id].get("pr"), True, API_ENDED)
+                    timed("_cloud_abort", board._cloud_abort, root, job_id, live[job_id].get("pr"), True, API_ENDED)
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
             for job_id, tail in ended.items():
@@ -3577,26 +3590,29 @@ def cloud_tick(project, root, jobs, now=None):
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock
-                    if not closed and (LIMIT_RE.search(tail) or billing_in(tail)) and board._cloud_retry(root, job_id):
+                    if not closed and (LIMIT_RE.search(tail) or billing_in(tail)) \
+                            and timed("_cloud_retry", board._cloud_retry, root, job_id):
                         continue  # jobs 2135, 2144: a transient limit or refusal end goes back to this Mac's pool once
-                    board._cloud_abort(root, job_id, job.get("pr"), not closed, closed or SHOP_ENDED)
+                    timed("_cloud_abort", board._cloud_abort, root, job_id, job.get("pr"), not closed, closed or SHOP_ENDED)
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
                     continue
                 if closed and closed.startswith("moved to "):  # its followups hold the move: bring the folder home
                     board.cloud_pending_mark(root, job_id)
-                shop_pr_close(project, root, job_id)
+                timed("shop_pr_close", shop_pr_close, project, root, job_id)
         homes = [m["id"] for m in out["moved"] if m.get("artifacts") or (m.get("reason") or "").startswith(CLOUD_HOME)]
         homes += out.get("arrived") or []
         # only these can fetch scrum-artifacts/<id> now; a hard-stop move without it keeps its fresh mark
         fetchable = {m["id"] for m in out["moved"] if m.get("artifacts")} | set(out.get("arrived") or [])
         for job_id in dict.fromkeys(homes):
             if not running(project, job_id):
-                spawn(project, root, job_id, "cloud-home", f"/trevskills-scrum cloud-home {job_id}")
+                timed("spawn", spawn, project, root, job_id, "cloud-home", f"/trevskills-scrum cloud-home {job_id}")
                 if job_id in fetchable:
                     board.cloud_pending_clear(root, job_id)
     except (Exception, SystemExit) as e:
         print(f"cloud-sync: {project}: {e}", file=sys.stderr, flush=True)
+    finally:
+        log_slowest("cloud_tick", calls, started)
 
 
 
@@ -4807,7 +4823,9 @@ def claim_off_overheld(root, parent_id) -> bool:
 
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """_sweep_parents (below, which holds the rules), with each call timed (machine_ok, finish_first, respawn_orphans,
-    start_ready, parked_parent, note_held, claim_off_overheld and the alive() session scan). Past SLOW_STEP_S the slowest
+    parked_parent, note_held, claim_off_overheld and the alive() session scan); start_ready gets the same timer and
+    times its own inner calls as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and
+    start_ready.spawn (job 2248). Past SLOW_STEP_S the slowest
     is logged as a Watchdog `slow step` with step=sweep_parents, its call and project, as idle_claim does (job 2215)."""
     calls: list[tuple[str, str, float]] = []
     started, timed = time.monotonic(), step_timer(calls, project)
@@ -4854,13 +4872,13 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
                 if not board.chain_lock_live(root, p["id"]) and claim:
-                    timed("start_ready", start_ready, project, root, p["id"])  # top up free slots: cmd_ready applies the caps and file clashes
+                    start_ready(project, root, p["id"], timed=timed)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
                     timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), ready_waiting(root, p["id"]))
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
                 if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
-                    out = timed("start_ready", start_ready, project, root, p["id"])
+                    out = start_ready(project, root, p["id"], timed=timed)
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
@@ -4892,7 +4910,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                     and (not claim or board.chain_lock_live(root, p["id"])):
                 timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", ready_waiting(root, p["id"]))
             continue
-        timed("start_ready", start_ready, project, root, p["id"])
+        start_ready(project, root, p["id"], timed=timed)
 
 
 AUTO_CONTINUE_RE = re.compile(r"^- Auto continue: *(\d+)\s*$", re.M)
@@ -12577,6 +12595,20 @@ def digest_alerts(project, root) -> list[str]:
 
 
 def digest_retry_tick(project, repo, root):
+    """_digest_retry (below, which holds the rules), with each call timed (digest_ended; read_proposals, one call over
+    all digest folders, lock waits included; read_board; digest_apply_ready; digest_apply). Past SLOW_STEP_S, a raising
+    call too (its exception still reaches the caller), the slowest is logged as a Watchdog `slow step` with
+    step=digest_retry_tick, its call and `project` (whose digests are retried, whatever the target repo), as
+    sweep_parents does (job 2248)."""
+    calls: list[tuple[str, str, float]] = []
+    started, timed = time.monotonic(), step_timer(calls, project)
+    try:
+        _digest_retry(project, repo, root, timed)
+    finally:
+        log_slowest("digest_retry_tick", calls, started)
+
+
+def _digest_retry(project, repo, root, timed):
     """Re-run digest_apply for repo edit proposals held as queued `uncommitted changes` in root/digests, once their target repo's
     checkout is clean (the target may be another registered repo than `repo`), and for ones held as `push failed`, at most
     DIGEST_PUSH_RETRIES times, DIGEST_PUSH_RETRY_GAP seconds apart (a retry that fails with tries left aborts its own job;
@@ -12584,14 +12616,18 @@ def digest_retry_tick(project, repo, root):
     push-failed hold whose recorded job is aborted on its target repo's board (Abort or Remove this job) is not retried. A
     landed one becomes applied; stale old text is skipped; a contract-test failure becomes a backlog item; a board job,
     commit or push failure keeps its new reason so it is not retried. Any other refusal leaves it queued for the next tick. Status writes are under DIGEST_LOCK with from_status="queued"."""
-    digest_ended(project, root)
+    timed("digest_ended", digest_ended, project, root)
     held = {}  # (digest id, target repo) -> props: a digest in this root may target another registered repo
     pushed = {}  # (digest id, proposal id) -> its raw entry, for a hold queued as `push failed`
-    for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:
-        if not board.DIGEST_RE.fullmatch(d.name):
-            continue
-        with DIGEST_LOCK:
-            raw = read_proposals(d / "proposals.json")[1]
+
+    def read_all():  # one timed call over every folder, each read under its own DIGEST_LOCK hold
+        out = []
+        for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:
+            if board.DIGEST_RE.fullmatch(d.name):
+                with DIGEST_LOCK:
+                    out.append((d, read_proposals(d / "proposals.json")[1]))
+        return out
+    for d, raw in timed("read_proposals", read_all):
         for v in raw:
             e, v = v, valid_proposal(v)
             if not (v and v["status"] == "queued" and v["kind"] not in ("backlog", "skill") and not digest_denied(v["target"])
@@ -12605,7 +12641,7 @@ def digest_retry_tick(project, repo, root):
                 target_repo = Path(os.path.realpath(r[0]))
                 if isinstance(job := e.get("job"), str):
                     try:
-                        jobs = as_dict(board.read_board(target_repo / "scrum")).get("jobs")
+                        jobs = as_dict(timed("read_board", board.read_board, target_repo / "scrum")).get("jobs")
                     except SystemExit:
                         jobs = []  # unreadable board: retry as before
                     if any(isinstance(j, dict) and j.get("id") == job and j.get("stage") == "aborted" for j in (jobs if isinstance(jobs, list) else [])):
@@ -12614,7 +12650,7 @@ def digest_retry_tick(project, repo, root):
                 pushed[(d.name, v["id"])] = e
     ready = {}
     for (digest_id, target_repo), props in held.items():
-        if ready.setdefault(target_repo, digest_apply_ready(target_repo)):
+        if ready.setdefault(target_repo, timed("digest_apply_ready", digest_apply_ready, target_repo)):
             continue
         mine = [p["id"] for p in props if (digest_id, p["id"]) in pushed]
         last = all(pushed[(digest_id, i)].get("retries", 0) + 1 >= DIGEST_PUSH_RETRIES for i in mine)
@@ -12622,7 +12658,7 @@ def digest_retry_tick(project, repo, root):
             with DIGEST_LOCK:
                 for i in mine:
                     digest_note(root, digest_id, {i}, retries=pushed[(digest_id, i)].get("retries", 0) + 1, retry_at=time.time())
-        _, not_applied, job_id = digest_apply(root, digest_id, props, from_status="queued", ask=last)
+        _, not_applied, job_id = timed("digest_apply", digest_apply, root, digest_id, props, from_status="queued", ask=last)
         if job_id and (last or len(not_applied) < len(props)):  # the retry landed something or parked its own card
             for old in {pushed[(digest_id, i)].get("job") for i in mine} - {job_id, None}:
                 try:

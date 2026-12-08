@@ -11350,7 +11350,7 @@ class SweepParentsHeldTest(unittest.TestCase):
         with mock.patch.object(self.serve, "start_ready", return_value={"ready": ["002-kid"]}) as ready, \
                 mock.patch.object(self.serve, "respawn_orphans", return_value=False):
             self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
-        ready.assert_called_once_with("p", self.root, "001-par")
+        ready.assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
         self.assertEqual(self.gates("002-kid"), {})
 
     def test_bigboy_no_child_in_progress_starts_ready_and_notes_no_sibling_gate(self):
@@ -11504,7 +11504,7 @@ class SweepParentsHeldTest(unittest.TestCase):
 
     def test_child_held_sixteen_minutes_over_three_causes_starts_job_1961(self):
         self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
-        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
 
     def seed_spans(self, heads):
         """Write 002-kid's current-gates.json: {head: (held, [[start, end], ...])}, each hit just now."""
@@ -11518,7 +11518,7 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.seed_spans({"claim_off": (100, [[now - 7200, now - 7100]]),
                          "claim_off:2001-a": (100, [[now - 3600, now - 3500]]),
                          "claim_off:2002-b": (100, [[now - 60, now]])})
-        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
 
     def test_recent_interleaved_claim_off_spans_stay_held_job_1974(self):
         now = time.time()
@@ -13994,6 +13994,150 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
 
     def test_fast_sweep_logs_nothing(self):
         self.assertEqual(self.sweep_slow(), [])
+
+    def test_slow_start_ready_names_its_inner_call(self):
+        """Job 2248: the real start_ready runs under a claiming sweep; a slow board.cmd_ready names itself."""
+        self.now = [1000.0]
+
+        def costs(secs, ret):
+            def call(*a, **kw):
+                self.now[0] += secs
+                return ret
+            return mock.Mock(side_effect=call)
+        with mock.patch.object(self.serve, "respawn_orphans", costs(0.1, False)), \
+                mock.patch.object(self.serve, "cpu_hot", costs(0.1, False)), \
+                mock.patch.object(self.board, "cmd_ready", costs(40.0, {"ready": []})) as ready, \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]):
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                "p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        ready.assert_called_once()
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="start_ready.cmd_ready",
+                                          project="p", secs=40)])
+
+
+class CloudTickSlowStepTest(unittest.TestCase):
+    """Job 2248: a cloud_tick run past SLOW_STEP_S logs its slowest timed call as a Watchdog `slow step` with
+    step=cloud_tick, from a finally (early returns and raising calls too). A fake monotonic clock advances by each
+    mocked call's cost."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        for d in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST):
+            d.clear()
+            self.addCleanup(d.clear)
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root.parent, True)
+        self.now = [1000.0]
+
+    def costs(self, secs, ret=None, error=None):
+        def call(*a, **kw):
+            self.now[0] += secs
+            if error:
+                raise error
+            return ret
+        return mock.Mock(side_effect=call)
+
+    def tick(self, jobs, now=10_000, sync=None, ended=None, cooling=None):
+        s = self.serve
+        with mock.patch.object(s.board, "cooling_down", cooling or self.costs(0, False)), \
+                mock.patch.object(s.board, "cmd_cloud_sync", sync or self.costs(0.1, {"moved": [], "error": None})) as cs, \
+                mock.patch.object(s.shop, "ended", ended or self.costs(0.1, None)), \
+                mock.patch.object(s, "spawn", self.costs(0.1)), mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s.board, "log_process") as log, \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: self.now[0]), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            getattr(s.cloud_tick, "__wrapped__", s.cloud_tick)("p", self.root, jobs, now=now)  # no timed_step line
+        self.err, self.sync = err.getvalue(), cs
+        return [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_slow_sync_names_it(self):
+        slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(40.0, {"moved": [], "error": None}))
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
+                                          secs=40)])
+
+    def test_fast_tick_logs_nothing(self):
+        self.assertEqual(self.tick([{"id": "001-a", "stage": "cloud"}]), [])
+        self.sync.assert_called_once()
+
+    def test_early_return_still_logs(self):
+        """A probe-only tick (not due) whose shop session has not ended returns before the sync, slow in shop.ended."""
+        self.serve.CLOUD_LAST["p"] = 10_000 - 1
+        jobs = [{"id": "001-a", "stage": "cloud", "shop": "42"}, {"id": "002-b", "stage": "cloud", "shop": "43"}]
+        slow = self.tick(jobs, ended=self.costs(20.0, None))
+        self.sync.assert_not_called()
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="shop.ended", project="p",
+                                          secs=40)], "one timed call over both probed shop jobs")
+        with self.subTest("a tick that returns before any timed call logs nothing"):
+            self.assertEqual(self.tick(jobs, cooling=self.costs(40.0, True)), [])
+
+    def test_raising_call_still_logs(self):
+        slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(45.0, error=RuntimeError("boom")))
+        self.assertEqual(self.err, "cloud-sync: p: boom\n")
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
+                                          secs=45)])
+
+
+class DigestRetrySlowStepTest(unittest.TestCase):
+    """Job 2248: a digest_retry_tick run past SLOW_STEP_S logs its slowest timed call as a Watchdog `slow step` with
+    step=digest_retry_tick and the project whose digests it retries, from a finally. Uses DigestTest's fake home."""
+    digest, prop = DigestTest.digest, DigestTest.prop
+
+    def setUp(self):
+        DigestTest.setUp(self)
+        self.now = [1000.0]
+
+    def costs(self, secs, ret=None, wraps=None, error=None):
+        def call(*a, **kw):
+            self.now[0] += secs
+            if error:
+                raise error
+            return wraps(*a, **kw) if wraps else ret
+        return mock.Mock(side_effect=call)
+
+    def held(self, digest_id="001"):
+        target = self.reg / "agents" / "scrum-x.md"
+        self.digest([self.prop("p1", target, status="queued", reason="uncommitted changes")], digest_id=digest_id)
+
+    def tick(self, reads=0.1, ready=None, apply=None):
+        s = self.serve
+        with mock.patch.object(s, "digest_ended", self.costs(0.1)), \
+                mock.patch.object(s, "read_proposals", self.costs(reads, wraps=s.read_proposals)), \
+                mock.patch.object(s, "digest_apply_ready", ready or self.costs(0.1, "uncommitted changes")), \
+                mock.patch.object(s, "digest_apply", apply or self.costs(0.1, ([], [], None))), \
+                mock.patch.object(s.board, "log_process") as log, \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: self.now[0]):
+            try:
+                getattr(s.digest_retry_tick, "__wrapped__", s.digest_retry_tick)("reg", self.reg, self.scrum)
+            finally:
+                self.slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        return self.slow
+
+    def line(self, call, secs):
+        return [mock.call("Watchdog", "slow step", step="digest_retry_tick", call=call, project="reg", secs=secs)]
+
+    def test_slow_proposal_reads_name_it(self):
+        self.held("001")
+        self.held("002")
+        self.assertEqual(self.tick(reads=20.0), self.line("read_proposals", 40), "one timed call over both folders")
+
+    def test_slow_apply_names_it(self):
+        self.held()
+        self.assertEqual(self.tick(ready=self.costs(0.1, None), apply=self.costs(40.0, ([], [], None))),
+                         self.line("digest_apply", 40))
+
+    def test_raising_call_still_logs(self):
+        self.held()
+        with self.assertRaises(RuntimeError):
+            self.tick(ready=self.costs(40.0, error=RuntimeError("boom")))
+        self.assertEqual(self.slow, self.line("digest_apply_ready", 40))
+
+    def test_fast_tick_logs_nothing(self):
+        self.held()
+        self.assertEqual(self.tick(ready=self.costs(0.1, None)), [])
 
 
 class QueuedLaunchHoldTest(unittest.TestCase):
