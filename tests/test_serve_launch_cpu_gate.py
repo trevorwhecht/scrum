@@ -217,6 +217,35 @@ class LaunchCpuGate(ServeBase):
         gates = self.root / "jobs" / hand / "queue-gates.txt"
         self.assertFalse([g for g in (gates.read_text().split() if gates.exists() else []) if g.startswith("cpu_queue")])
 
+    def test_cpu_first_skips_memory_held_child_held_by_claim_off(self):
+        """Job 2201: a memory-held waiting child whose fresh gate is claim_off:<other job> never leads (claims are off, so
+        no CPU room starts it), so it does not hold another project's start as cpu_queue."""
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        kid = base / "kid" / "scrum"
+        (kid / "jobs" / "2-child").mkdir(parents=True)
+        (kid / "jobs" / "2-child" / "queue-gates.txt").write_text("vm_pressure(70%) claim_off:9-other\n")
+        (kid / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1-runall", "stage": "running", "lane": "runall", "children": ["2-child"]},
+            {"id": "2-child", "stage": "waiting", "lane": "fast", "parent": "1-runall"}]}))
+        (base / "repo").mkdir()
+        (base / "repo" / "scrum").symlink_to(self.root)
+        b = self.serve.board
+        job = b.cmd_new(self.root, "Other project start")
+        self.addCleanup(lambda: self.edit_job(job, stage="done"))  # the board root is shared
+        stage = self.stage_of(job)["stage"]
+        self.edit_job(job, started_by="hand", play_queued=b.now(),
+                      queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {job}", "stage": stage})
+        repos = {"kid": base / "kid", "repo": base / "repo"}
+        with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "finish_first", return_value=None):
+            self.assertNotEqual(self.serve.cpu_first(), ("kid", "2-child"))
+            out, spawn = self.launch(400, job, lambda: self.start(job))
+        self.assertIsNotNone(out)
+        self.assertEqual([c.args[1] for c in spawn.call_args_list], [job])
+        gates = self.root / "jobs" / job / "queue-gates.txt"
+        self.assertFalse([g for g in (gates.read_text().split() if gates.exists() else []) if g.startswith("cpu_queue")])
+
     def test_cpu_first_waiting_child_leads_without_hand_start(self):
         """Job 1499: with nothing holding finish_first, the same light memory-held waiting child still leads (job 1077)."""
         child = self.waiting_child_with_gate("vm_pressure(70%)", 0)
@@ -254,11 +283,11 @@ class LaunchCpuGate(ServeBase):
                     self.assertEqual(tuple(self.serve.cpu_first()), ("repo", want))
 
     def test_cpu_first_skips_leader_held_by_other_gates(self):
-        """A leader whose fresh gates include runs_alone, overlap:, depends_on: or hard_stop cannot start on CPU room alone."""
+        """A leader whose fresh gates include runs_alone, overlap:, depends_on:, hard_stop or claim_off cannot start on CPU room alone."""
         old = self.cpu_held_job("Blind old", "standard", "2020-01-01T00:00:00+00:00")
         new = self.cpu_held_job("Blind new", "standard", "2021-01-01T00:00:00+00:00")
         path = self.root / "jobs" / old / "queue-gates.txt"
-        for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop"):
+        for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop", "claim_off:9", "claim_off"):
             path.write_text(f"cpu_load(600%) {extra}\n")
             self.assertEqual(tuple(self.cpu_first_here()), ("repo", new), extra)
         path.write_text("cpu_load(600%) shop_full:shopmac\n")

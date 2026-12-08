@@ -13505,6 +13505,15 @@ class IdleClaimTest(unittest.TestCase):
         self.assertEqual(self.started(spawn), [("003-small", "start", True)])
         self.assertNotIn("ic", s.IDLE_SINCE)
 
+    def test_heavy_cap_read_once_per_pass(self):
+        """Job 2201: idle_claim reads the heavy cap once per pass, not once per held job (3 held jobs: one heavy_counted call)."""
+        self.write(kids={"002-a": ["a.py"], "003-b": ["b.py"], "004-c": ["c.py"]})
+        with mock.patch.object(self.board, "heavy_counted", return_value=([], 0)) as counted, \
+                mock.patch.object(self.serve, "claim_picked", return_value=True) as picked:  # cmd_ready counts heavy jobs itself
+            got, _ = self.claim()
+        self.assertIs(got, True)
+        self.assertEqual((counted.call_count, picked.call_count), (1, 1))
+
     def cause(self, cause):
         s = self.serve
         with mock.patch.object(s, "CLAIM_OFF_BY", cause):
