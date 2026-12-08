@@ -16113,9 +16113,10 @@ class IdleCleanupTest(unittest.TestCase):
                  (72, 1, f"{wrap}cd {a}/.claude/worktrees/scrum-1779-x && sleep 98"),
                  (73, 1, f"/bin/zsh -c cd {a}/.claude/worktrees/scrum-1779-x && sleep 97"),
                  (74, 1, f"\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null; cd {a}/.claude/worktrees/scrum-1779-x && sleep 96"),
-                 (75, 1, f"\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null && cd {a}/.claude/worktrees/scrum-1779-x && sleep 95")]
+                 (75, 1, f"\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null && cd {a}/.claude/worktrees/scrum-1779-x && sleep 95"),
+                 (76, 1, f"{wrap}\\builtin setopt NO_EXTENDED_GLOB NO_EQUALS 2>/dev/null && eval 'cd {a}/.claude/worktrees/scrum-1779-x && sleep 94'")]
         _, lines = self.reap({"a": a}, jobs, procs)
-        self.assertEqual([l["command"].split(" ")[0] for l in lines], ["'cd", "cd", "/bin/zsh", "cd", "cd"])
+        self.assertEqual([l["command"].split(" ")[0] for l in lines], ["'cd", "cd", "/bin/zsh", "cd", "cd", "'cd"])
         self.assertTrue(all("shell-snapshots" not in l["command"] and "setopt" not in l["command"] for l in lines))
 
     def test_proc_times_reads_etime_and_time_from_one_ps_call(self):
