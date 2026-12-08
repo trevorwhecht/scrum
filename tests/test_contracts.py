@@ -1478,6 +1478,12 @@ class ContractTest(unittest.TestCase):
         self.assertIn("lilguy", record)
         self.assertIn("lilguy", (ROOT / "README.md").read_text())
 
+    def test_lilguy_build_never_runs_tsc_or_lint_unlocked(self):
+        build = self.section(self.lane("lilguy"), "2. **Build.**", "3. **Check.**")
+        self.assertIn("Never run a bare `tsc`, `Typecheck` or `Lint` while building", build)
+        self.assertIn('SCRUM_BUILD_LOCK="$HOME/.claude/trevskills-scrum/check.lock" python3 '
+                      '"$HOME/.claude/skills/trevskills-scrum/buildlock.py" \'<command>\'', build)
+
     def test_lilguy_worktree_mode_contract(self):
         lilguy = self.lane("lilguy")
         manual = next(l for l in lilguy.splitlines() if "/trevskills-scrum lilguy <feature text>" in l)
