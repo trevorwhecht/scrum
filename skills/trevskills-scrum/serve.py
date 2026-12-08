@@ -1269,14 +1269,15 @@ def clear_of_busy(files, busy) -> bool:
     return all(b and not board.shared_files(files, b) for b in busy) if files else not busy
 
 
-def heavy_held(root, job, cap) -> bool:
+def heavy_held(root, job, cap, parent_lane=None) -> bool:
     """True when `cap` (board.heavy_cap_reason(root), read once by the caller) is set and job is a heavy (board.heavy_job)
     `start` launch or waiting child: this Mac takes no more heavy work (job 1314), so it stays queued or waiting for
-    shop_tick. A resume or other queued launch never is."""
+    shop_tick. A resume or other queued launch never is. `parent_lane` (the caller's lane of job's parent) goes to
+    heavy_job so it never re-reads board.json per child (job 2227)."""
     launch = job.get("queued_launch")
     if not cap or launch and launch.get("action") != "start":
         return False
-    return board.heavy_job(root, job)
+    return board.heavy_job(root, job, parent_lane=parent_lane)
 
 
 def step_timer(calls, project):
@@ -1312,7 +1313,7 @@ def idle_claim(project, root, jobs) -> bool:
     holds, only queued launches count as held work. CPU load over the launch
     limit (cpu_hot, re-read just before the claim; a manual queued launch skips it) claims nothing
     and keeps the pick held. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
-    sends it. At this Mac's heavy cap (heavy_held, job 1314) a heavy start is not held work here either: it waits for
+    sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy start is not held work here either: it waits for
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
@@ -1327,7 +1328,13 @@ def idle_claim(project, root, jobs) -> bool:
         held = timed("stored_runs_on", lambda: [j for j in held if board.stored_runs_on(root, j) != "shop"])
         # job 1314: at this Mac's heavy cap a heavy start waits for the shop
         # one cap read per pass: a held job is never in heavy_ids, so the per-job skip changed nothing (job 2201)
-        held = timed("heavy_held", lambda cap=board.heavy_cap_reason(root): [j for j in held if not heavy_held(root, j, cap)])
+        # job 2227: the cap read is timed here, and each child's parent lane comes from the `jobs` in hand, not board.json
+        def heavy_filter():
+            cap = board.heavy_cap_reason(root)
+            by_id = {j["id"]: j for j in jobs}
+            return [j for j in held if not heavy_held(
+                root, j, cap, board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None)]
+        held = timed("heavy_held", heavy_filter)
         # job 1794: a shop pass may be sending it, or sent it
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):

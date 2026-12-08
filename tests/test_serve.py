@@ -13546,6 +13546,20 @@ class IdleClaimTest(unittest.TestCase):
         self.assertIs(got, True)
         self.assertEqual((counted.call_count, picked.call_count), (1, 1))
 
+    def test_heavy_held_reads_no_board_per_child(self):
+        """Job 2227: at the heavy cap, 3 held children of one parent make no board.read_board call in heavy_held."""
+        self.write(kids={"002-a": ["a.py"], "003-b": ["b.py"], "004-c": ["c.py"]})
+        reads = []
+        real = self.serve.heavy_held
+        def spy(*a, **kw):
+            with mock.patch.object(self.board, "read_board", side_effect=lambda *x, **y: reads.append(1) or {"jobs": []}):
+                return real(*a, **kw)
+        with mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy_cap(2/2)"), \
+                mock.patch.object(self.serve, "heavy_held", side_effect=spy) as held:
+            got, spawn = self.claim()
+        self.assertEqual(held.call_count, 3)
+        self.assertEqual(reads, [])
+
     def cause(self, cause):
         s = self.serve
         with mock.patch.object(s, "CLAIM_OFF_BY", cause):
