@@ -2235,6 +2235,21 @@ class DispatchTest(SetupCase):
         self.assertTrue(shop.clone("onewitharts", URL)[0])
         self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("main", self.head(work)))
 
+    def test_clone_refuses_commits_on_the_default_branch(self):
+        self.origin()
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""))
+        for _ in range(2):  # a fresh clone, then an existing one
+            self.assertTrue(shop.clone("onewitharts", URL)[0])
+        before = self.head(dest)
+        r = REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "x"],
+                     cwd=dest, capture_output=True, text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual((r.returncode, r.stderr, self.head(dest)),
+                         (1, "scrum: no commits on main in a shop clone; build in the job worktree on scrum/<id>\n", before))
+        self.git("switch", "-q", "-c", "scrum/x", cwd=dest)
+        self.git("commit", "-q", "--allow-empty", "-m", "job work", cwd=dest)
+        self.assertNotEqual(self.head(dest), before)
+
     def test_clone_marks_work_folder_trusted(self):
         h = Path(self.home)
         self.origin()
