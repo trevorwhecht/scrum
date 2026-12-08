@@ -1474,6 +1474,19 @@ class ServeTest(unittest.TestCase):
         self.assertNotIn("ram_hold", self.stage_of(cpu))
         self.assertEqual(self.stage_of(ram)["ram_hold"], "3 sessions running, 9% RAM free")
 
+    def test_mark_ram_hold_refused_names_only_ram(self):
+        """Job 2209: after take_room refused, a solo run or a spent tick budget gets no RAM reading; real RAM shortage does."""
+        job = self.held_job("Refused hold", 2)
+        board = self.serve.board
+        rows = lambda: board.read_board(self.root)["jobs"]
+        for solo, ram, want in (("9-solo", 80, False), (None, 80, False), (None, 0, True)):
+            self.edit_job(job, ram_hold=None)
+            with mock.patch.object(self.serve, "SOLO_HOLDER", solo), mock.patch.object(board, "ram_room", return_value=ram and 3), \
+                    mock.patch.object(board, "session_ages", return_value=[500] * 3), \
+                    mock.patch.object(board, "free_ram_pct", return_value=9.0), contextlib.redirect_stderr(io.StringIO()):
+                self.serve.mark_ram_hold("repo", self.root, rows(), refused=True)
+            self.assertEqual(bool(self.stage_of(job).get("ram_hold")), want, (solo, ram))
+
     def test_spawn_ram_hold_cleared(self):
         started = self.held_job("RAM hold then start", 2)
         self.ram_spawn(started, ram=0)
