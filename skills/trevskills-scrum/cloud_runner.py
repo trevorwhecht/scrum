@@ -31,7 +31,7 @@ RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified 
 API_FLOOR_USD = 10  # the API route keeps this much of the credit unspent ...
 API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
 API_MIN_CAP_USD = 3  # ... and starts a session only when at least this is left for its cap
-LANE_CAP_USD = {"fast": 8, "standard": 20}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
+LANE_CAP_USD = {"fast": 8, "standard": 20, "lilguy": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
 MAX_THREADS = 25  # a Managed Agents session's child thread cap, idle threads included
 CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
@@ -248,9 +248,12 @@ def lane_cap(spec_text: str) -> int:
     return LANE_CAP_USD.get(m[1].lower() if m else "", LANE_CAP_USD["standard"])
 
 
-def session_cap(spec_text: str, left_usd: float, held: float) -> float:
-    """A session's spend cap in dollars, whole cents rounded down: min(lane_cap, left - held - API_FLOOR_USD)."""
-    cap = min(lane_cap(spec_text), left_usd - held - API_FLOOR_USD)
+def session_cap(spec_text: str, left_usd: float, held: float, lilguy: bool = False) -> float:
+    """A session's spend cap in dollars, whole cents rounded down: min(lane_cap, left - held - API_FLOOR_USD); a
+    lilguy sized item (lilguy true: serve.offload_tick's lilguy_home verdict) is also held to LANE_CAP_USD["lilguy"], so
+    its hold leaves room for other offloads."""
+    lane = min(lane_cap(spec_text), LANE_CAP_USD["lilguy"]) if lilguy else lane_cap(spec_text)
+    cap = min(lane, left_usd - held - API_FLOOR_USD)
     return math.floor(round(cap * 100, 6)) / 100
 
 
