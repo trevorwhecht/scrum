@@ -3716,8 +3716,9 @@ def offload_tick(project, repo, root, jobs, now=None):
     a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
     complete and proven for the account pick_route gives on the api route, else it returns with nothing claimed or
     asked. It also waits
-    while any board has a needs-human CLOUD_SETUP stop or cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop
-    key. cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
+    while cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop key are in flight, and, while any board has a
+    needs-human CLOUD_SETUP stop, unless the picked route is api on an account whose keys are complete and proven.
+    cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
     logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
@@ -3772,7 +3773,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     missing = unready[account] if route == "api" else []
     if (route != "api" or missing) and any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP"
                                            for js in boards for j in js):
-        return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
+        return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete, proven keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
     if worker and (route != "api" or missing):
         # this Mac takes the work itself; the why is pick_route's reason, or the keys the account's cloud-runner.env lacks
         return skipped("no route: a worker claim needs an api credit with its keys: "

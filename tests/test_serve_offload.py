@@ -374,7 +374,7 @@ class OffloadSetupTest(OffloadBase):
             self.assertEqual(self.jobs(name), [])  # no job claimed, so no second setup stop either
             self.assertIn("- [ ] Fix the widget\n", self.backlog(name))
             self.assertEqual(len(self.client.prompts), 2)  # only the two offloads above
-            self.assertEqual([l["reason"] for l in self.logs() if l.get("repo") == str(self.projects[name])], [reason])
+            self.assertEqual([l["reason"] for l in self.logs() if l.get("repo") == os.path.realpath(self.projects[name])], [reason])
 
         self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
         held("unproven", "no route: a CLOUD_SETUP stop is open")
