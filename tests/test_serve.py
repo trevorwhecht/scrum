@@ -13727,6 +13727,22 @@ class IdleClaimTest(unittest.TestCase):
         self.assertEqual((got, self.started(spawn)), (True, [("002-big", "start", True)]))  # 003-small shares src/c.py
         self.assertEqual(self.stage("003-small"), "waiting")
 
+    def test_idle_claim_names_overlap_and_cpu_holds(self):
+        """Job 2220: a held job idle_claim passes over for a running job's files gets overlap:<holder>:<file>, and one the
+        hot CPU load refuses gets cpu_load, in its queue-gates.txt."""
+        gates = lambda i: (self.root / "jobs" / i / "queue-gates.txt").read_text() if (self.root / "jobs" / i / "queue-gates.txt").exists() else None
+        self.write({"id": "006-run", "stage": "build"}, kids={"002-big": ["a.py"]})
+        self.files("006-run", ["a.py"])
+        self.live("006-run")
+        got, spawn = self.claim(age=610)
+        self.assertEqual((got, spawn.call_args_list, gates("002-big")), (False, [], "overlap:006-run:src/a.py\n"))
+        self.serve.RUNS.pop("ic/006-run")
+        with mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="501"):
+            got, spawn = self.claim(age=610)
+        self.assertEqual((got, spawn.call_args_list), (False, []))
+        self.assertTrue(gates("002-big").startswith("overlap:006-run:src/a.py\ncpu_load("))
+
     def test_unknown_files_only_when_nothing_runs(self):
         self.write({"id": "006-run", "stage": "build"}, kids={"002-nofiles": []})
         self.files("006-run", ["z.py"])

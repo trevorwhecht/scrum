@@ -1343,9 +1343,13 @@ def idle_claim(project, root, jobs) -> bool:
             return False
         if now - since < IDLE_CLAIM_SECS:
             return False
-        busy, jobs_dir = timed("busy_files", busy_files, project, root, jobs), Path(root) / "jobs"
+        busy_by_job, jobs_dir = timed("busy_files", busy_jobs, project, root, jobs), Path(root) / "jobs"
+        busy = [f for _, f in busy_by_job]
         files = {j["id"]: timed("child_files", board.child_files, jobs_dir, j["id"]) for j in held}
         ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
+        for j in held:  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
+            if holder := busy_blocker(files[j["id"]], busy_by_job):
+                board.note_queue_gate(root, j["id"], board.overlap_gate(holder, files[j["id"]], dict(busy_by_job)[holder]))
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
@@ -1367,8 +1371,10 @@ def claim_picked(project, root, pick, timed=None) -> bool:
     """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932). timed is
     idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155)."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
-    if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))) \
-            or not timed("take_room", take_room, root, pick["id"]):
+    if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
+        board.note_queue_gate(root, pick["id"], cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
+        return False
+    if not timed("take_room", take_room, root, pick["id"]):
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
