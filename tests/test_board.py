@@ -8394,6 +8394,14 @@ class BoardTest(unittest.TestCase):
         with mock.patch.object(board.subprocess, "run", return_value=denied):  # e.g. a sandboxed Bash call
             self.assertTrue(board.session_alive_fn()({"id": "007-plain-python", "tty": None}))
 
+    def test_session_alive_ignores_estimate_sessions(self):
+        lines = ("  401 ??      /Users/t/.local/bin/claude -p Estimate this item: fix x (from 2135-some-job) --model sonnet --tools Read,Grep,Glob\n"
+                 "  402 ??      /Users/t/.local/bin/claude -p /trevskills-scrum start 2136-real\n")
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=lines, returncode=0)):
+            alive = board.session_alive_fn()
+            self.assertFalse(alive({"id": "2135-some-job", "tty": None}))
+            self.assertTrue(alive({"id": "2136-real", "tty": None}))
+
     def test_session_alive_pid_beats_reused_tty(self):
         reused = ("  222 ttys004 /Users/t/.local/bin/claude\n"  # a later chat on the dead job's tty
                   "  333 ttys005 -zsh\n")
