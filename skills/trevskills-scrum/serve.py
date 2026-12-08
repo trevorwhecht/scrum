@@ -450,14 +450,14 @@ def held_order(root, job):
     return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
-CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off")  # gate heads a CPU-only start cannot clear
+CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap")  # gate heads a CPU-only start cannot clear
 
 
 def cpu_first():
     """(project, job id) of the CPU-held launch (cpu_held, or a mem_held light job in held_work; not running) that starts first across every board.projects()
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
-    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
+    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
     its project (job 1499): idle_claim starts none then. finish_first is read at most once per project, and only for
     such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
     solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""

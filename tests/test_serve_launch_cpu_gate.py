@@ -304,11 +304,11 @@ class LaunchCpuGate(ServeBase):
                     self.assertEqual(tuple(self.serve.cpu_first()), ("repo", want))
 
     def test_cpu_first_skips_leader_held_by_other_gates(self):
-        """A leader whose fresh gates include runs_alone, overlap:, depends_on:, hard_stop or claim_off cannot start on CPU room alone."""
+        """A leader whose fresh gates include runs_alone, overlap:, depends_on:, hard_stop, claim_off or heavy_cap cannot start on CPU room alone."""
         old = self.cpu_held_job("Blind old", "standard", "2020-01-01T00:00:00+00:00")
         new = self.cpu_held_job("Blind new", "standard", "2021-01-01T00:00:00+00:00")
         path = self.root / "jobs" / old / "queue-gates.txt"
-        for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop", "claim_off:9", "claim_off"):
+        for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop", "claim_off:9", "claim_off", "heavy_cap(2/2)"):
             path.write_text(f"cpu_load(600%) {extra}\n")
             with mock.patch.object(self.serve.board, "solo_hold", return_value="repo/9 runs alone"):  # job 2207: runs_alone needs a holder
                 self.assertEqual(tuple(self.cpu_first_here()), ("repo", new), extra)
