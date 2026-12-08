@@ -1,6 +1,6 @@
 """Job 2185: jetsam.py reads macOS out-of-memory (JetsamEvent) reports, names the heavy step behind each, and
 digest-start lists them under timing.md's `## Out of memory`."""
-import json, os, sys, tempfile, unittest
+import io, json, os, sys, tempfile, unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -10,6 +10,7 @@ SKILL = ROOT / "skills" / "trevskills-scrum"
 sys.path.insert(0, str(SKILL))
 os.environ["SCRUM_MUTE"] = "1"
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))
+import board  # noqa: E402
 import jetsam  # noqa: E402
 
 PAGE = 16384  # this Mac's memoryStatus.pageSize
@@ -176,6 +177,80 @@ class JetsamTest(unittest.TestCase):
         spotify, node = jetsam.events()
         self.assertEqual(jetsam.cause(spotify, jetsam.steps_at(spotify["at"])), "Spotify Helper (Renderer) (not a scrum process)")
         self.assertEqual(jetsam.cause(node, jetsam.steps_at(node["at"])), "node (not a scrum process)")
+
+    # --- criterion 2: digest-start writes timing.md's `## Out of memory` ---
+    def projects(self):
+        """app (this board) and lib, both registered; one done job on app's board. Returns (app scrum, lib scrum)."""
+        app, lib = self.dir / "app" / "scrum", self.dir / "lib" / "scrum"
+        for root in (app, lib):
+            (root / "digests").mkdir(parents=True)
+            (root / "runs").mkdir()
+        (self.dir / "machine" / "projects.json").write_text(json.dumps([str(app.parent), str(lib.parent)]))
+        guard = mock.patch.object(board, "merge_refusal", return_value=None)  # PR-less fixture jobs may go done
+        guard.start()
+        self.addCleanup(guard.stop)
+        return app, lib
+
+    def done_job(self, root, title):
+        job_id = board.cmd_new(root, title)
+        board.cmd_set(root, job_id, ["stage=done"], internal=True)
+        return job_id
+
+    def run_log(self, root, name, end):
+        path = root / "runs" / name
+        path.write_text("log\n")
+        os.utime(path, (end, end))
+
+    def digest_start(self, root):
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            out = board.cmd_digest_start(root)
+        return (root / "digests" / out["id"] / "timing.md").read_text()
+
+    def test_digest_start_writes_out_of_memory(self):
+        app, lib = self.projects()
+        a, b, c = (self.done_job(app, t) for t in ("oom a", "oom b", "oom c"))
+        lib_job = board.cmd_new(lib, "lib job")  # on lib's board, never done here
+        self.dec4()
+        self.report("2026-12-05-092832", "2026-12-05 09:28:32.81 -0800", [
+            proc("Spotify Helper (Renderer)", 273265, 9, 213828), proc("node", 50000, 1020), proc("claude.exe", 1, 1020)])
+        self.dec4_steps()
+        self.run_log(app, f"20261205-010600-start-{a}.log", utc(2026, 12, 5, 1, 20))  # spans the event
+        self.run_log(app, f"20261205-010000-cloud-home-{b}.log", utc(2026, 12, 5, 1, 12))  # a two-word action
+        self.run_log(app, f"20261205-005000-resume-{c}.log", utc(2026, 12, 5, 1, 0))  # ended before it
+        self.run_log(app, f"20261205-011200-rework-{c}.log", utc(2026, 12, 5, 1, 30))  # began after it
+        self.run_log(app, "20261205-010000-run-all-run-all.log", utc(2026, 12, 5, 1, 20))  # no such job
+        self.run_log(app, "20261205-010000-start-ui-sweep.log", utc(2026, 12, 5, 1, 20))
+        self.run_log(lib, f"20261205-010500-start-{lib_job}.log", utc(2026, 12, 5, 1, 30))
+        self.run_log(lib, f"20261205-010900-resume-{lib_job}.log", utc(2026, 12, 5, 1, 15))  # same job again: once
+        self.run_log(lib, f"20261305-010000-start-{lib_job}.log", utc(2026, 12, 5, 1, 30))  # no such month
+        self.run_log(lib, f"start-{lib_job}.log", utc(2026, 12, 5, 1, 30))  # no time in the name
+        text = self.digest_start(app)
+        self.assertTrue(text.endswith(
+            "## RAM holds\nNone\n\n## Out of memory\n"
+            "- 2026-12-05T01:11+00:00 largest node 3.4 GB · node total 5.1 GB"
+            f" · steps: check {self.STRIPE}, check {self.VENDOR}, check scrum-77-later"
+            f" · jobs: app/{b}, app/{a}, lib/{lib_job} · cause: scrum node in check {self.STRIPE}\n"
+            "- 2026-12-05T17:28+00:00 largest Spotify Helper (Renderer) 4.5 GB · node total 0.8 GB"
+            " · steps: none · jobs: none · cause: Spotify Helper (Renderer) (not a scrum process)\n"), text)
+        empty = self.dir / "no-reports"
+        empty.mkdir()
+        self.done_job(app, "oom d")
+        with mock.patch.dict(os.environ, {"SCRUM_JETSAM_DIR": str(empty)}):
+            self.assertTrue(self.digest_start(app).endswith("## RAM holds\nNone\n\n## Out of memory\nNone\n"))
+
+    def test_digest_start_skips_events_already_digested(self):
+        app, lib = self.projects()
+        self.done_job(app, "oom a")
+        self.dec4()  # 2026-12-05T01:11Z
+        self.report("2026-12-05-092832", "2026-12-05 09:28:32.81 -0800", [proc("Spotify", 273265, 9)])  # 17:28Z
+        for root, name, at in ((app, "001", utc(2026, 12, 5, 1, 0)), (lib, "004", utc(2026, 12, 5, 12, 0))):
+            (root / "digests" / name).mkdir()
+            (root / "digests" / name / "jobs.txt").write_text("")
+            os.utime(root / "digests" / name / "jobs.txt", (at, at))
+        text = self.digest_start(app)  # digest 002: lib's digest 004 already covered the 01:11 event
+        self.assertTrue(text.endswith(
+            "## Out of memory\n- 2026-12-05T17:28+00:00 largest Spotify 4.5 GB · node total 0.0 GB"
+            " · steps: none · jobs: none · cause: Spotify (not a scrum process)\n"), text)
 
 
 if __name__ == "__main__":

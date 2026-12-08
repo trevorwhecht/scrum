@@ -4328,6 +4328,63 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
 
 
 RAM_HOLD_RE = re.compile(r"^\S+ free=(?:(\d+)%|unknown) sessions=(\d+)$", re.M)  # a serve.py note_ram_hold line
+RUN_LOG_RE = re.compile(r"(\d{8}-\d{6})-(.+)\.log")  # a runs/ log: <UTC start>-<action>-<job id>.log (launch)
+RUN_ACTION_RE = re.compile(r"[a-z]+(?:-[a-z]+)*")  # start, resume, cloud-home, ...
+
+
+def _run_log_job(rest, ids):
+    """The job id in a runs/ log name's `<action>-<job id>` part when it is one of `ids` (the action may hold a `-`:
+    cloud-home); None for an id on no board (run-all, ui-sweep)."""
+    parts = rest.split("-")
+    for i in range(1, len(parts)):
+        if (job := "-".join(parts[i:])) in ids and RUN_ACTION_RE.fullmatch("-".join(parts[:i])):
+            return job
+    return None
+
+
+def _run_spans(root):
+    """(start epoch, path, project, job id) per runs/ log of a job on this board or any registered project's board
+    (project = the repo folder name, as `## Waiting on the E2E queue`). A board or runs/ folder that cannot be read
+    skips that project; a name with no valid time or board job is skipped."""
+    spans = []
+    for scrum in dict.fromkeys([Path(root).resolve(), *((p / "scrum").resolve() for p in projects().values())]):
+        try:
+            ids = {j.get("id") for j in read_board(scrum)["jobs"]}
+            names = sorted(os.listdir(scrum / "runs"))
+        except (SystemExit, OSError):
+            continue
+        for name in names:
+            if not (m := RUN_LOG_RE.fullmatch(name)) or (job := _run_log_job(m[2], ids)) is None:
+                continue
+            try:
+                start = datetime.strptime(m[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+            spans.append((start, scrum / "runs" / name, scrum.parent.name, job))
+    return spans
+
+
+def oom_lines(root, digest_id):
+    """timing.md's `## Out of memory` lines (job 2185), one per jetsam.events() report since _pulse_since_any(root,
+    digest_id), oldest first: `- <UTC time> largest <name> <x.x> GB · node total <y.y> GB · steps: <stem> <folder>, ...
+    · jobs: <project>/<job id>, ... · cause: <jetsam.cause>`, `none` for an empty list. steps = jetsam.steps_at; jobs =
+    every board job with a runs/ log whose span (the time in its name to its mtime) holds the event, each once."""
+    import jetsam  # beside board.py; read only when a digest starts
+    found = jetsam.events(_pulse_since_any(root, digest_id))
+    spans, ends, lines = _run_spans(root) if found else [], {}, []
+    for e in found:
+        steps, jobs = jetsam.steps_at(e["at"]), []
+        for start, path, project, job in spans:
+            if start > e["at"] or f"{project}/{job}" in jobs:
+                continue
+            if path not in ends:  # stat each log once, and only one that began by an event
+                ends[path] = _mtime(path)
+            if ends[path] is not None and e["at"] <= ends[path]:
+                jobs.append(f"{project}/{job}")
+        named = ", ".join(s["stem"] + " " + s["folder"] for s in steps) or "none"
+        lines.append(f"- {_iso(e['at'], 'minutes')} largest {e['name']} {e['gb']:.1f} GB · node total {e['node_gb']:.1f} GB"
+                     f" · steps: {named} · jobs: {', '.join(jobs) or 'none'} · cause: {jetsam.cause(e, steps)}")
+    return lines
 
 
 def write_timing(root, digest_id, jobs):
@@ -4335,8 +4392,9 @@ def write_timing(root, digest_id, jobs):
     blocker's updatedAt: _timing_row's by_id is this board), queue gate = queue-gates.txt (every gate with its held minutes, 0m with none, longest first), rounds, round times, no-change rounds = a
     head.txt equal to the previous round's, E2E lock waits = `exit 124` in check.md plus queue-wait lines, questions.log stall lines, each as
     its minutes to the next run log),
-    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, and per claimed
-    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range."""
+    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, per claimed
+    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range, and last
+    `## Out of memory`: oom_lines, or None."""
     board = {j["id"]: j for j in read_board(root)["jobs"]}
     stalls, waits, human, queue = {}, {}, {}, {}
     log, now = list(_json_lines(Path(root) / "questions.log")), time.time()
@@ -4400,6 +4458,7 @@ def write_timing(root, digest_id, jobs):
         holds.append(f"- {j}: {len(got)} holds, free RAM " + (f"{min(free)}%-{max(free)}%" if free else "unknown")
                      + f", sessions {min(n)}-{max(n)}")
     lines += holds or ["None"]
+    lines += ["", "## Out of memory", *(oom_lines(root, digest_id) or ["None"])]
     (Path(root) / "digests" / digest_id / "timing.md").write_text("\n".join(lines) + "\n")
 
 
