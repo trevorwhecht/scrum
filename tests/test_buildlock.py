@@ -635,7 +635,7 @@ class SecondCheckTest(unittest.TestCase):
         for lock in ("check.lock", "build.lock", "e2e.lock", "x.lock"):
             with self.subTest(lock=lock):
                 board = self.ram_board(10.0)
-                self.assertEqual(self.main_inproc(board, lock, code=4), (4, "", True))
+                self.assertEqual(self.main_inproc(board, lock, code=4, SCRUM_BUILD_LOCK_TIMEOUT="1"), (4, "", True))
                 self.assertEqual(board.ram_calls, 0, "no other Check runs, so free RAM is never read")
         self.hold_path(self.dir / "sub" / "build.lock")  # one-slot locks wait as before, never on free RAM
         (self.dir / "ran").unlink()
