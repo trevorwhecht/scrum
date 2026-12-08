@@ -10136,6 +10136,48 @@ def _api_prs(root: Path, repo: Path, jobs: list, prs: list) -> bool:
     return acted
 
 
+def _for_trevor(root, job_id):
+    """The `## For Trevor` lines (label=command) of the job's newest unblock-N.md, else stop.md, that ASK_COMMAND_RE
+    accepts for this job; [] when no such file or line is on this board."""
+    folder = Path(root) / "jobs" / job_id
+    files = sorted(folder.glob("unblock-*.md"), key=lambda f: int(re.sub(r"\D", "", f.stem) or 0), reverse=True)
+    for f in [*files, folder / "stop.md"]:
+        try:
+            text = f.read_text()
+        except OSError:
+            continue
+        m = re.search(r"^## For Trevor\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+        lines = [ln.strip().lstrip("-* ").strip() for ln in (m.group(1).splitlines() if m else [])]
+        ok = [ln for ln in lines if "=" in ln and ASK_COMMAND_RE.fullmatch(ln.partition("=")[2].strip())]
+        if ok:
+            return ok[:3]
+    return []
+
+
+def cmd_home_options(root, job_id):
+    """A homed needs-human job always has options (castatsea 023, 028: an API job came home with options [] so the card
+    had no button and serve.py's auto Try again never fired). With none, park it with the session's own `## For Trevor`
+    lines (_for_trevor), else Try again (resume) / Remove (abort). A job still on the fallback (homeFallback) is upgraded
+    once those lines have come home. Returns whether options were written."""
+    job_id = check_id(job_id)
+    own = _for_trevor(root, job_id)
+    with locked_board(root) as board:
+        job = live(board, job_id)
+        if job["stage"] != "needs-human" or (job.get("options") and not (own and job.get("homeFallback"))):
+            return False
+        if own:
+            opts = [{"key": k, "label": ln.partition("=")[0].strip(), "command": ln.partition("=")[2].strip()} for k, ln in zip("abc", own)]
+            job.pop("homeFallback", None)
+        else:
+            opts = [{"key": "a", "label": "Try again", "command": f"resume {job_id}"},
+                    {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+            job["homeFallback"] = 1
+        keep = job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
+        job.update(question=job.get("question") or job.get("reason") or "", options=opts, stopTitle=keep,
+                   recommend={"key": "a", "why": "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
+        return True
+
+
 def _guard_options(root, job_id, reason):
     """A Merge guard ask (is_guard_ask) that reached needs-human through cloud sync carries only its reason line, so
     the card had no button and serve.py's guard auto retry (needs a resume option) never fired: give it its options."""
@@ -10208,7 +10250,7 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                         cmd_manual_add(root, [f"{reason[len('obsolete: '):]} (from {job_id})"])
                     except (OSError, SystemExit) as e:  # never blocks the abort
                         print(f"cloud-sync: {job_id}: manual-add failed: {e}", file=sys.stderr)
-                if reason.startswith("obsolete:"):  # newjob 3b's Closed unwatched check, for Trevor's own words
+                if reason.startswith("obsolete:") and "features to" not in reason.lower():  # newjob 3b's Closed unwatched check, for Trevor's own words; a feature filed in another backlog needs none
                     try:
                         first = (Path(root) / "jobs" / job_id / "feature.md").read_text().splitlines()[:1]
                     except OSError:  # no readable feature.md adds nothing
@@ -10237,6 +10279,7 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                             job["branch"] = head
                 if state == "NEEDS-HUMAN":
                     _guard_options(root, job_id, reason)
+                    cmd_home_options(root, job_id)
         except SystemExit as e:  # aborted or moved meanwhile, or the done guard refused: it stays where it is
             print(f"cloud-sync: {job_id}: {e}", file=sys.stderr)
             if worktree:  # added for a move that did not happen: leave no orphan behind
@@ -11677,6 +11720,7 @@ def main(argv=None):
     sub.add_parser("runall-start").add_argument("--match")
     sub.add_parser("watchdog")
     sub.add_parser("cloud-sync")
+    sub.add_parser("home-options").add_argument("id")
     cl = sub.add_parser("chain-lock")
     cl.add_argument("id")
     cl.add_argument("holder")
@@ -11861,6 +11905,8 @@ def main(argv=None):
         out = cmd_cloud_sync(a.dir)
         print(json.dumps(out))
         return 1 if out["error"] else 0
+    elif a.cmd == "home-options":
+        print(json.dumps({"written": cmd_home_options(a.dir, a.id)}))
     elif a.cmd == "chain-lock":
         print(json.dumps(cmd_chain_lock(a.dir, a.id, a.holder, a.wait)))
     elif a.cmd == "chain-unlock":

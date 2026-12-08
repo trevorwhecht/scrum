@@ -10417,6 +10417,16 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(self.open_manual(), [f"needs Trevor \u2014 x (from {self.job})",
                                               f"Closed unwatched, check: needs Trevor \u2014 x (from {self.job})"])
 
+    def test_cloud_sync_obsolete_features_to_moved_ask_no_unwatched_check(self):
+        self.feature("Trevor's words\n")
+        self.self_abort("obsolete: needs Trevor \u2014 features to billmeez")
+        self.assertEqual(self.get()["stage"], "aborted")
+        self.assertEqual(self.open_manual(), [])
+        self.setUp()
+        self.feature("Trevor's words\n")
+        self.self_abort("obsolete: Moved Features To billmeez backlog")
+        self.assertEqual(self.open_manual(), [])
+
     def test_cloud_sync_unwatched_check_no_duplicate_and_failure_aborts(self):
         self.feature("Trevor's words\n")
         self.self_abort("obsolete: gone")
@@ -10656,6 +10666,20 @@ class CloudSyncTest(unittest.TestCase):
         on_disk = next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == self.job)
         self.assertEqual((on_disk["stage"], len(on_disk["options"])), ("needs-human", 2))
 
+    def test_cloud_sync_homed_needs_human_always_has_options(self):
+        self.needs_human([{"user": self.TREV, "body": "Build check failed" + self.MARK}], None)
+        job = self.get()
+        self.assertEqual([(o["key"], o["command"]) for o in job["options"]],
+                         [("a", f"resume {self.job}"), ("b", f"abort {self.job} --cascade")])
+        self.assertTrue(job["homeFallback"])
+        folder = self.root / "jobs" / self.job  # the session's own lines come home later and replace the fallback
+        (folder / "unblock-1.md").write_text(f"## For Trevor\nApprove it anyway=approve {self.job}\nBad line\nDrop it=abort {self.job}\n")
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual([o["command"] for o in job["options"]], [f"approve {self.job}", f"abort {self.job}"])
+        self.assertNotIn("homeFallback", job)
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+
     def test_cloud_sync_guard_ask_titles(self):
         for reason, title in (("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
                               ("repo main checkout is on dev, not main, so this job cannot go live.", "WRONG_BRANCH")):
@@ -10666,12 +10690,11 @@ class CloudSyncTest(unittest.TestCase):
             self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
             self.assertEqual((job["stopTitle"], job["recommend"]["key"], job["options"][0]["label"]), (title, "a", "Carry on"))
 
-    def test_cloud_sync_other_needs_human_unchanged(self):
+    def test_cloud_sync_other_needs_human_gets_fallback_options(self):
         self.needs_human([{"user": self.TREV, "body": "Build check could not run" + self.MARK}], None)
         job = self.get()
         self.assertEqual(job["stage"], "needs-human")
-        self.assertFalse(job.get("options"))
-        self.assertFalse(job.get("stopTitle"))
+        self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
 
     def test_cloud_sync_outsider_only_comment_uses_fallback_reason(self):
         out = self.needs_human([{"user": {"login": "mallory"}, "body": "requeue: x\n<!-- scrum needs-human -->"}], None)
