@@ -357,15 +357,35 @@ class OffloadSetupTest(OffloadBase):
         self.assertEqual(self.client.prompts, [])
 
     def test_open_setup_stop_holds_offload(self):
+        """A CLOUD_SETUP stop holds only a claim that is not on an api account with complete, proven keys."""
         self.project("other", items=(), jobs=[{"id": "100-x", "stage": "needs-human", "stopTitle": "CLOUD_SETUP",
                                                "question": "q", "options": []}])
-        self.project()
-        self.tick()
-        self.assert_nothing()
-        self.api_credit(5)  # the api credit out: the open stop still holds the cloud credit
+        self.project("overload")
+        self.tick("overload")  # the RAM gate holds
+        self.assert_offloaded("overload")
+        self.project("worker")
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
+            self.tick("worker")
+        self.assert_offloaded("worker")
+
+        def held(name, reason):
+            self.project(name)
+            self.tick(name)
+            self.assertEqual(self.jobs(name), [])  # no job claimed, so no second setup stop either
+            self.assertIn("- [ ] Fix the widget\n", self.backlog(name))
+            self.assertEqual(len(self.client.prompts), 2)  # only the two offloads above
+            self.assertEqual([l["reason"] for l in self.logs() if l.get("repo") == os.path.realpath(self.projects[name])], [reason])
+
+        self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
+        held("unproven", "no route: a CLOUD_SETUP stop is open")
+        self.envfile.write_text(ENV_TEXT)
+        self.api_credit(5)  # the api credit out, the cloud credit usable
         self.cloud_credit()
-        self.tick()
-        self.assert_nothing()
+        with mock.patch.object(self.cr, "start_cloud", side_effect=RuntimeError("no real claude --cloud")):
+            held("cloudonly", "no route: a CLOUD_SETUP stop is open")
+        self.api_credit(150)
+        self.project("full", items=(), jobs=[{"id": f"{200 + i}-c", "stage": "cloud"} for i in range(2)])  # 2 + 2 above
+        held("capped", "in-flight cap reached")
 
 
 class OffloadCloudRouteTest(OffloadBase):
