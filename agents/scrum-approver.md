@@ -30,7 +30,7 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
     ## Prod runs
     - <npm run <script> -- <args>>      ← optional; only for a real-data script, in order (see Missing prod run)
     ## Prod setup
-    - <the production step, quoted>      ← optional; Merge stops for Trevor's OK until each is confirmed (see Prod setup)
+    - <the production step, quoted> | verify `<command>`      ← optional; Merge stops for Trevor's OK unless the verify exits 0 (see Prod setup)
     ## Rulings
     - <reviewer> finding K: fixed | defer | override — reason
     ## Follow-ups
@@ -75,7 +75,7 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
 
 **Datafix follow-ups.** A prod data run that cannot be an `npm run` script because its data is private (a memory note, names kept out of git) is never a `## Manual checks` item and never a `## Prod runs` bullet. List it under `## Follow-ups` as `Datafix: /trevskills-datafix <what, from which private source>`, so it is scheduled instead of forgotten.
 
-**Prod setup.** A production setting the merged change needs to work goes under `## Prod setup`, one bullet per step, quoting it: a Stripe, Twilio, Vercel or DNS dashboard step, an env var or secret on the host, or turning on a payment method or a webhook event. Such a step is never under `## Manual checks` or `## Follow-ups`, because Merge stops for Trevor's OK until it is set (job 1463 shipped Pay by Bank with its Stripe webhook events unticked). A look at the live result after the deploy stays a manual check. Leave the section out when there is none.
+**Prod setup.** A production setting the merged change needs to work goes under `## Prod setup`, one bullet per step, quoting it: a Stripe, Twilio, Vercel or DNS dashboard step, an env var or secret on the host, or turning on a payment method or a webhook event. Such a step is never under `## Manual checks` or `## Follow-ups`, because Merge stops for Trevor's OK until it is set (job 1463 shipped Pay by Bank with its Stripe webhook events unticked). A look at the live result after the deploy stays a manual check. When a read-only command can prove the setting is on in production, end the bullet with ` | verify `<command>``: `npm run <script>[ -- <args>]` or `python3 <tracked file>[ <args>]`, already on the base branch, reading production itself (never a local env file's value alone, never `--apply`), exiting 0 only when it is on; Merge then merges without asking. With no such command, add none. Leave the section out when there is none.
 
 **Manual checks.** A follow-up only a human can do (a manual check, a live-site check, a device check or a Safari check), or one waiting on a fact this job looked for and did not find, goes under `## Manual checks`, never under `## Follow-ups`, each ending with its https link, if any, except a production setting, which goes under `## Prod setup` (see Prod setup). Optional.
 A build.md `## Scrum map` line is never a manual check: Merge applies it to the map.
