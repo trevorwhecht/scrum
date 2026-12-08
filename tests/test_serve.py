@@ -13965,7 +13965,7 @@ class IdleClaimSlowStepTest(unittest.TestCase):
         self.assertIs(got, True)
         self.assertEqual(spawn.call_args.args[2], "003-small")  # the start itself is unchanged
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="spawn", project="ic",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_fast_claim_logs_nothing(self):
         got, spawn, slow = self.run_claim(spawn_secs=1.0)
@@ -13975,14 +13975,14 @@ class IdleClaimSlowStepTest(unittest.TestCase):
         got, spawn, slow = self.run_claim(machine_secs=31.0, machine_ok="cpu load 9.0")
         self.assertEqual((got, spawn.call_args_list), (False, []))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="machine_ok", project="ic",
-                                          secs=31)])
+                                          secs=31, n=1, total=31)])
 
     def test_slow_held_work_with_nothing_held_names_it(self):
         with mock.patch.object(self.serve, "held_work", self.costs(31.0, [])):
             got, spawn, slow = self.run_claim()
         self.assertEqual((got, spawn.call_args_list), (False, []))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="held_work", project="ic",
-                                          secs=31)])
+                                          secs=31, n=1, total=31)])
 
 
 class SweepParentsSlowStepTest(SweepParentsHeldTest):
@@ -14014,12 +14014,12 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
                 mock.patch.object(self.board, "idle", return_value=True):
             slow = self.sweep_slow(alive=40.0)
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="alive", project="p",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_slow_note_held_names_it(self):
         slow = self.sweep_slow(note_held=35.0)
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="note_held", project="p",
-                                          secs=35)])
+                                          secs=35, n=1, total=35)])
 
     def test_fast_sweep_logs_nothing(self):
         self.assertEqual(self.sweep_slow(), [])
@@ -14044,7 +14044,7 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         ready.assert_called_once()
         slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="start_ready.cmd_ready",
-                                          project="p", secs=40)])
+                                          project="p", secs=40, n=1, total=40)])
 
     def machine_parents(self, reason, more=2):
         """`more` (default two) more runall parents shaped like 001-par (a waiting and a building child), all at `reason`."""
@@ -14209,7 +14209,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
     def test_slow_sync_names_it(self):
         slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(40.0, {"moved": [], "error": None}))
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
-                                          secs=40)])
+                                          secs=40, n=1, total=40)])
 
     def test_fast_tick_logs_nothing(self):
         self.assertEqual(self.tick([{"id": "001-a", "stage": "cloud"}]), [])
@@ -14222,7 +14222,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
         slow = self.tick(jobs, ended=self.costs(20.0, None))
         self.sync.assert_not_called()
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="shop.ended", project="p",
-                                          secs=40)], "one timed call over both probed shop jobs")
+                                          secs=40, n=1, total=40)], "one timed call over both probed shop jobs")
         with self.subTest("a tick that returns before any timed call logs nothing"):
             self.assertEqual(self.tick(jobs, cooling=self.costs(40.0, True)), [])
 
@@ -14230,7 +14230,7 @@ class CloudTickSlowStepTest(unittest.TestCase):
         slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(45.0, error=RuntimeError("boom")))
         self.assertEqual(self.err, "cloud-sync: p: boom\n")
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="cmd_cloud_sync", project="p",
-                                          secs=45)])
+                                          secs=45, n=1, total=45)])
 
 
 class DigestRetrySlowStepTest(unittest.TestCase):
@@ -14269,7 +14269,7 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         return self.slow
 
     def line(self, call, secs):
-        return [mock.call("Watchdog", "slow step", step="digest_retry_tick", call=call, project="reg", secs=secs)]
+        return [mock.call("Watchdog", "slow step", step="digest_retry_tick", call=call, project="reg", secs=secs, n=1, total=secs)]
 
     def test_slow_proposal_reads_name_it(self):
         self.held("001")

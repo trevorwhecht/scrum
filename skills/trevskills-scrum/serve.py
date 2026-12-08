@@ -1305,10 +1305,13 @@ def step_timer(calls, project):
 
 def log_slowest(step, calls, started):
     """When time.monotonic() is past started + SLOW_STEP_S, log the slowest of calls ((project, call, seconds)) as a
-    Watchdog `slow step` with step, its call, project and seconds (job 2155). Nothing when calls is empty."""
+    Watchdog `slow step` with step, its call, project and seconds (job 2155), plus n and total: how many calls of that
+    name the pass made and their summed seconds (job 2289). Nothing when calls is empty."""
     if calls and time.monotonic() - started > SLOW_STEP_S:
         project, name, secs = max(calls, key=lambda c: c[2])
-        board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs))
+        same = [c[2] for c in calls if c[1] == name]
+        board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs),
+                          n=len(same), total=round(sum(same)))
 
 
 def idle_claim(project, root, jobs) -> bool:
@@ -4964,6 +4967,10 @@ def claim_off_overheld(root, parent_id) -> bool:
     return False
 
 
+SWEEP_TURN_MAX = 3  # start_ready calls per project per sweep_parents pass: 3 x cmd_ready's 3 to 5 s stays under SLOW_STEP_S (job 2289)
+SWEEP_TURN: dict[str, str] = {}  # project -> the last parent a capped pass ran start_ready for; the next pass starts after it
+
+
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """_sweep_parents (below, which holds the rules), with each call timed (machine_ok, finish_first, respawn_orphans,
     parked_parent, note_held, claim_off_overheld and the alive() session scan); start_ready gets the same timer and
@@ -4995,9 +5002,15 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638).
     That fresh gate is read once per pass for every machine-waiting parent (job 2274: 10 parents took 35 to 54 s a tick);
     while it holds, the parent skips start_ready (cmd_ready reads the same gate and refuses) and takes MACHINE_WAIT plus
-    the fresh text as its reason when that differs. A usage hold, which machine_ok cannot re-check, still calls start_ready."""
+    the fresh text as its reason when that differs. A usage hold, which machine_ok cannot re-check, still calls start_ready.
+    start_ready runs for at most SWEEP_TURN_MAX parents a pass (job 2289: 19 parents took 31 to 44 s a tick); the rest
+    note sweep_turn on their ready waiting children, and the next pass starts after the last parent this one ran
+    start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
+    after = SWEEP_TURN.get(project)
+    order = [j for j in jobs if j["id"] > after] + [j for j in jobs if j["id"] <= after] if after else jobs
+    turns, skipped = [], []  # parents start_ready ran for this pass; parents the cap passed over
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
 
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
@@ -5013,6 +5026,12 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             if pass_held:
                 timed("note_held", note_held, root, held_token(pass_held[0]), ready_waiting(root, p["id"]), pass_held[0])
                 return {"ready": [], "held": pass_held[0]}
+            if len(turns) >= SWEEP_TURN_MAX:
+                skipped.append(p["id"])
+                timed("note_held", note_held, root, "sweep_turn", ready_waiting(root, p["id"]),
+                      f"sweep_turn: this pass started its {SWEEP_TURN_MAX} other parents first")
+                return None
+            turns.append(p["id"])
             out = start_ready(project, root, p["id"], timed=timed)
             if out and out.get("held"):
                 pass_held.append(out["held"])
@@ -5021,7 +5040,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
         return None
 
-    for p in jobs:
+    for p in order:
         if p.get("stage") != "running" or p.get("lane") not in ("runall", "bigboy") or not p.get("children") \
                 or p.get("paused"):
             continue
@@ -5081,6 +5100,10 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", ready_waiting(root, p["id"]))
             continue
         ready(p, why, fresh)
+    if skipped:
+        SWEEP_TURN[project] = turns[-1]
+    else:
+        SWEEP_TURN.pop(project, None)
 
 
 AUTO_CONTINUE_RE = re.compile(r"^- Auto continue: *(\d+)\s*$", re.M)
