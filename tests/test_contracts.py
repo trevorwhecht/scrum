@@ -3522,7 +3522,7 @@ class ContractTest(unittest.TestCase):
                        if l.startswith("- **`/trevskills-scrum approve <id>`**"))
         self.assertIn("On reason `prod setup needed`", approve)
         self.assertIn("`$F/jobs/<id>/prod-setup-ok.md`", approve)
-        self.assertLess(approve.index("prod-setup-ok.md"), approve.index("human-approval.md"))
+        self.assertLess(approve.index("prod-setup-ok.md"), approve.index("write `$F/jobs/<id>/human-approval.md`"))
 
     def test_prod_setup_not_manual_add(self):
         step3 = self.section(self.lane("review"), "3. **Manual checks and follow-ups.**", "4. Route:")
