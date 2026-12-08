@@ -230,6 +230,14 @@ class LaunchCpuGate(ServeBase):
         gates = self.root / "jobs" / hand / "queue-gates.txt"
         self.assertFalse([g for g in (gates.read_text().split() if gates.exists() else []) if g.startswith("cpu_queue")])
 
+    def test_cpu_first_queued_launch_leads_waiting_child_of_same_weight(self):
+        """Job 2228: a waiting child has no play_queued, so it sorted first; a queued launch of its weight now leads."""
+        child = self.waiting_child_with_gate("vm_pressure(70%)", 0)
+        queued = self.cpu_held_job("Queued fast", "fast", "2021-01-01T00:00:00+00:00")
+        self.assertEqual(tuple(self.cpu_first_here()), ("repo", queued))
+        self.edit_job(queued, stage="aborted")
+        self.assertEqual(tuple(self.cpu_first_here()), ("repo", child))
+
     def test_cpu_first_skips_memory_held_child_held_by_claim_off(self):
         """Job 2201: a memory-held waiting child whose fresh gate is claim_off:<other job> never leads (claims are off, so
         no CPU room starts it), so it does not hold another project's start as cpu_queue."""
