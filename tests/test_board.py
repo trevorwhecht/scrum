@@ -12423,7 +12423,7 @@ class RelatedTestsTest(unittest.TestCase):
 
     def test_deleted_test_file_is_not_printed(self):
         self.commit(edits=("app/other.py",), removes=("tests/test_unrelated.py",))
-        self.assertEqual(self.related(), "tests/test_other.py\n")
+        self.assertEqual(self.related(), "tests/test_guard.py\ntests/test_other.py\n")
 
     def test_hyphenated_module_maps_to_its_underscore_test(self):  # edit-check.py is tested by test_edit_check.py
         self.commit(edits=("app/edit-check.py",))
