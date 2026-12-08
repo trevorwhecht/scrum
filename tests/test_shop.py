@@ -2050,7 +2050,7 @@ CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -
          '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
          '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
          '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
-         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.TRUST)
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
 ENDED = ('ps -p 4242 -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/onewitharts/.git/scrum-shop/964-shop-x.log";'
          ' [ -f "$f" ] || exit 0; tail -c 8192 "$f"')
 
@@ -2217,7 +2217,7 @@ class DispatchTest(SetupCase):
         self.commit(work, bare, "two")
         self.assertTrue(shop.clone("onewitharts", URL)[0])
         self.assertEqual(self.head(dest), self.head(work))
-        self.git("commit", "-q", "--allow-empty", "-m", "shop only", cwd=dest)  # not on origin: no fast-forward
+        self.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "shop only", cwd=dest)  # not on origin: no fast-forward
         mine = self.head(dest)
         self.commit(work, bare, "three")
         self.assertFalse(shop.clone("onewitharts", URL)[0])
@@ -2234,6 +2234,21 @@ class DispatchTest(SetupCase):
         self.commit(work, bare, "two")
         self.assertTrue(shop.clone("onewitharts", URL)[0])
         self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("main", self.head(work)))
+
+    def test_clone_refuses_commits_on_the_default_branch(self):
+        self.origin()
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""))
+        for _ in range(2):  # a fresh clone, then an existing one
+            self.assertTrue(shop.clone("onewitharts", URL)[0])
+        before = self.head(dest)
+        r = REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "x"],
+                     cwd=dest, capture_output=True, text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual((r.returncode, r.stderr, self.head(dest)),
+                         (1, "scrum: no commits on main in a shop clone; build in the job worktree on scrum/<id>\n", before))
+        self.git("switch", "-q", "-c", "scrum/x", cwd=dest)
+        self.git("commit", "-q", "--allow-empty", "-m", "job work", cwd=dest)
+        self.assertNotEqual(self.head(dest), before)
 
     def test_clone_marks_work_folder_trusted(self):
         h = Path(self.home)
