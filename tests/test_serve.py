@@ -3955,11 +3955,14 @@ class ServeTest(unittest.TestCase):
                 nonlocal jobs
                 seen.clear()
                 jobs = self.board_jobs()
-                refused = all(jobs.get(i, {}).get("resumeRefusal") == "nope" for i in (paused, stalled))
-                # wait on the condition the asserts below read: this attempt's own resume_refusal calls (a cached board.json makes none)
-                return refused and sorted(i for i in seen if i in (paused, stalled, plain, busy)) == sorted([paused, stalled])
+                # wait on every condition the asserts below read, so a poll that raced a board write or a cached board.json
+                # just tries again until the deadline: this attempt's own resume_refusal calls, then each job's fields
+                return (sorted(i for i in seen if i in (paused, stalled, plain, busy)) == sorted([paused, stalled])
+                        and all(i in jobs and jobs[i].get("resumeRefusal") == "nope" and jobs[i].get("waitingOn") is None
+                                for i in (paused, stalled))
+                        and all(i in jobs and "resumeRefusal" not in jobs[i] and "waitingOn" not in jobs[i] for i in (plain, busy)))
             jobs = {}
-            self.wait_for(attempt, timeout=60)
+            self.assertTrue(self.wait_for(attempt, timeout=60), f"board.json never showed the refusals: {jobs}")
         self.assertEqual(sorted(i for i in seen if i in (paused, stalled, plain, busy)), sorted([paused, stalled]))
         for i in (paused, stalled):
             self.assertEqual(jobs[i]["resumeRefusal"], "nope")
