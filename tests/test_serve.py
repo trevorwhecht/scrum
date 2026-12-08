@@ -1533,6 +1533,22 @@ class ServeTest(unittest.TestCase):
             out = s.play_queue_tick("repo", self.root, jobs)
         return out, err.getvalue()
 
+    def test_play_queue_tick_notes_queue_gate_for_machine_held_resume_pick(self):
+        """Job 2211: an answered resume pick the machine guard queues names its hold in queue-gates.txt, so timing.md's
+        Queue gate is not blank; a stalled (unanswered) queued job writes none here."""
+        s, b = self.serve, self.serve.board
+        job_id = self.held_job("Answered pick", 1)
+        self.edit_job(job_id, stage="needs-human", options=[{"key": "a", "label": "Resume", "command": f"resume {job_id}"}])
+        why = f"{b.MACHINE_WAIT}swap used 80% (limit 70%). Fix: click Resume once memory or disk frees up."
+        with mock.patch.object(s, "resume_refusal", return_value=why):
+            out, _ = self.tick_ram([job_id])
+        self.assertFalse(out)
+        self.assertEqual(self.gates_file(job_id).read_text(), "swap\n")
+        stalled = self.held_job("Stalled queued", 1)
+        with mock.patch.object(s, "resume_refusal", return_value=why), mock.patch.object(b, "stalled", return_value=True):
+            self.tick_ram([stalled])
+        self.assertFalse(self.gates_file(stalled).exists())
+
     def test_play_queue_tick_starts_only_solo_holder_launch(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, play_queue_tick skips (never unqueues) every other
         queued launch, even one that sorts first, and still starts the holder's."""
@@ -14643,6 +14659,17 @@ class MemAlertTest(HogAlertTest):
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
                          [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
+
+    def test_chrome_logs_pids_and_full_commands(self):
+        """Job 2211: the Chrome group's pids and cmds reach the mem-hog line, so each --user-data-dir shows."""
+        self.holders = [{"name": "Chrome", "gb": 5.2, "pids": [31, 32],
+                         "cmds": ["Google Chrome --user-data-dir=/tmp/pw-1 --headless", "Google Chrome --user-data-dir=/Users/x/Chrome"]}]
+        self.put(("1-a", "swap"))
+        self.serve.mem_alert("2026-11-22")
+        log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
+        self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
+                         [("Chrome", [31, 32], ["Google Chrome --user-data-dir=/tmp/pw-1 --headless",
+                                                "Google Chrome --user-data-dir=/Users/x/Chrome"])])
 
     def test_named_app_holder_logs_no_pids(self):
         self.holders = [{"name": "Chrome", "gb": 5.0}, {"name": "other", "gb": 4.0, "top": "node 2.0 GB", "pids": [9], "cmds": ["node"]}]
