@@ -6233,6 +6233,8 @@ def ops_kind(text: str) -> str | None:
 OPS_KIND_CUTOFF = 0.7  # jev-gate.py kind: a confident yes
 OTHER_KIND_RE = re.compile(r"^Kind: (?:edit-(?:reel|animation|vector|photo|embroidery)|knowledge)\s*$", re.M)
 RUN_LINE_RE = re.compile(r"^Run: ", re.M)
+LANE_LINE_RE = re.compile(r"^Lane:[ \t]*\S", re.M)  # a code job names its lane; an ops job never does
+REPO_FILE_RE = re.compile(r"(?<![\w/.-])[\w.-]+(?:/[\w.-]+)*\.(?:md|py|[cm]?[jt]sx?|json|html|css|sh|ya?ml)\b")
 
 
 def jev_ops_kind(text: str, log_path: Path) -> str | None:
@@ -6256,8 +6258,9 @@ def jev_ops_kind(text: str, log_path: Path) -> str | None:
 def tag_kind(root, job_id: str) -> str | None:
     """The job's ops kind (`ops-data` or `ops-content`), else None (a code job). A feature.md `Kind:` line wins with no
     Jev call and is stored on the board job when it differs: an ops line returns it; an edit-* or knowledge line returns
-    None. Else a stored ops kind. Else jev_ops_kind over feature.md (cached in jev.log); a Jev-sorted `ops-data` with no
-    `Run: ` line in feature.md is None. A Jev answer is not stored: New job's `B set` does that. Never raises on a Jev
+    None. Else a stored ops kind. Else, with a `Lane:` line in feature.md, None with no Jev call (job 2189). Else
+    jev_ops_kind over feature.md (cached in jev.log); a Jev-sorted `ops-data` with no `Run: ` line in feature.md is
+    None, and so is a Jev-sorted `ops-content` that names a repo file path (a repo doc edit is code). A Jev answer is not stored: New job's `B set` does that. Never raises on a Jev
     problem. Call it outside the board lock."""
     job = find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job_id
@@ -6277,8 +6280,12 @@ def tag_kind(root, job_id: str) -> str | None:
         return job["kind"]
     if not text.strip():
         return None
+    if LANE_LINE_RE.search(text):
+        return None
     kind = jev_ops_kind(text, folder / "jev.log")
-    return None if kind == "ops-data" and not RUN_LINE_RE.search(text) else kind
+    if kind == "ops-data" and not RUN_LINE_RE.search(text) or kind == "ops-content" and REPO_FILE_RE.search(text):
+        return None
+    return kind
 
 
 def cmd_ops_kind(root, job_id: str) -> str:
