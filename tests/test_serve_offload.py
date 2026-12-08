@@ -71,11 +71,13 @@ class OffloadBase(unittest.TestCase):
         self.addCleanup(env.stop)
         self.projects = {}
         self.client = FakeClient()
+        self.real_start_cloud = self.cr.start_cloud
         for p in (mock.patch.object(self.board, "projects", side_effect=lambda: dict(self.projects)),
                   mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: False),
                   mock.patch.object(serve, "credit_dir", return_value=self.credits),
                   mock.patch.object(self.cr, "HttpClient", side_effect=lambda env: self.client(env)),
-                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window"))):
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal window")),
+                  mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no real claude --cloud in tests"))):
             p.start()
             self.addCleanup(p.stop)
         for d in (serve.OFFLOAD_RETRY_AT, serve.OFFLOAD_SETTLE_AT, serve.OFFLOAD_SKIP_LOGGED):
@@ -387,13 +389,35 @@ class OffloadSetupTest(OffloadBase):
         self.project("full", items=(), jobs=[{"id": f"{200 + i}-c", "stage": "cloud"} for i in range(2)])  # 2 + 2 above
         held("capped", "in-flight cap reached")
 
+    def test_base_stubs_start_cloud(self):
+        """Job 2217: with no test-local patch, the cloud-credit route reaches OffloadBase's stub, never `claude --cloud`."""
+        self.api_credit(5)  # the api credit out, the cloud credit usable
+        self.cloud_credit()
+        self.project()
+        clouds, real_run = [], subprocess.run
+
+        def run(argv, *a, **k):  # cloud_runner.subprocess is the shared module: board's git calls pass through
+            if "--cloud" in argv:
+                clouds.append(argv)
+                raise AssertionError("claude --cloud ran")
+            return real_run(argv, *a, **k)
+        with mock.patch.object(self.cr.subprocess, "run", side_effect=run):
+            self.tick()
+        self.assertEqual(clouds, [])
+        self.assertEqual(self.cr.start_cloud.call_count, 1)
+        with self.assertRaisesRegex(AssertionError, "no real claude --cloud in tests"):
+            self.cr.start_cloud()
+        self.assertEqual([j for j in self.jobs() if j["stage"] == "cloud"], [])
+        self.assertTrue(callable(self.real_start_cloud))
+        self.assertNotIsInstance(self.real_start_cloud, mock.Mock)
+
 
 class OffloadCloudRouteTest(OffloadBase):
     def setUp(self):
         super().setUp()
         self.api_credit(5)
         self.runs = []
-        real = self.cr.start_cloud
+        real = self.real_start_cloud
 
         def run(argv, **kw):
             self.runs.append(argv)
