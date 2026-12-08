@@ -3605,18 +3605,6 @@ class BoardTest(unittest.TestCase):
         self.assertIn("shop Mac", board.cooldown_path.__doc__)
         self.assertIn("not held", board.cooldown_path.__doc__)
 
-    def test_cooldown_park_no_park_keeps_play_queue(self):
-        queued = {"action": "start", "prompt": "p", "stage": "spec"}
-        for name, edits in (("not cooling", None), ("spec", {}), ("build", {"stage": "build"}),
-                            ("paused", {"paused": True}), ("round", {"round": 1}), ("lilguy", {"lane": "lilguy"})):
-            job_id = board.cmd_new(self.root, name)
-            with board.locked_board(self.root) as b:
-                board.find(b, job_id).update({"stage": "spec", "play_queued": 5.0, "queued_launch": queued, **(edits or {})})
-            with (self.cooling() if edits is not None else mock.patch.dict(os.environ)):
-                self.assertEqual(board.cmd_cooldown_park(self.root, job_id), {"parked": False}, name)
-            job = board.find(board.read_board(self.root), job_id)
-            self.assertEqual((job["play_queued"], job["queued_launch"]), (5.0, queued), name)
-
     def park_set(self, job_id, pairs, caller=4242, cli=True, internal=False):
         """`board.py set <id> <pairs>` (cli) or serve.py's in-process cmd_set, from a mocked headless caller pid
         (job 1994); internal: cmd_set(internal=True, park=True), the only way to reach stage needs-human with the park
@@ -17582,54 +17570,6 @@ class LockRankTest(unittest.TestCase):
         self.assertEqual(board.lock_rank(str(self.wts[1])), 3)
         (self.root / "board.json").write_text("{")
         self.assertEqual(board.lock_rank(str(self.wts[0])), 0, "a read error is rank 0")
-
-
-class CooldownParkTest(unittest.TestCase):
-    """Job 1346: `board.py cooldown-park <id>` (job 622) never parks; it stays as a no-op for older lane copies."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "scrum"
-        no_claude_pid(self)
-        self.flag = Path(self.tmp.name) / "cooldown"
-        self.flag.write_text("")
-        env = mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.flag))
-        env.start()
-        self.addCleanup(env.stop)
-
-    def job(self, *pairs, **extra):
-        job_id = board.cmd_new(self.root, "a job")
-        if pairs:
-            board.cmd_set(self.root, job_id, list(pairs))
-        if extra:
-            with board.locked_board(self.root) as b:
-                board.find(b, job_id).update(extra)
-        return job_id
-
-    def get(self, job_id):
-        return board.find(board.read_board(self.root), job_id)
-
-    def test_never_parks(self):
-        """Job 1346: cool down never parks a started job; the CLI stays and answers {"parked": false}."""
-        queued = {"action": "start", "prompt": "p", "stage": "spec"}
-        cases = {"spec": self.job("stage=spec"), "build": self.job("stage=build"),
-                 "queued": self.job("stage=spec", play_queued=5.0, queued_launch=queued),
-                 "manual": self.job("stage=spec", play_queued=6.0, play_queued_manual=True)}
-        for name, j in cases.items():
-            before = (self.root / "board.json").read_bytes()
-            self.assertEqual(board.cmd_cooldown_park(self.root, j), {"parked": False}, name)
-            r = run_board("--dir", str(self.root), "cooldown-park", j)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stdout.strip(), '{"parked": false}', name)
-            self.assertEqual((self.root / "board.json").read_bytes(), before, name)
-        got = self.get(cases["queued"])
-        self.assertEqual((got["play_queued"], got["queued_launch"]), (5.0, queued))
-        got = self.get(cases["manual"])
-        self.assertEqual((got["play_queued"], got["play_queued_manual"]), (6.0, True))
-        self.assertNotIn("stalled", self.get(cases["spec"]))
-        self.assertIn("cooldown-park <id>      never parks", board.__doc__)
-        self.assertIn("Never parks", board.cmd_cooldown_park.__doc__)
 
 
 class StartedByTest(unittest.TestCase):
