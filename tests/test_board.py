@@ -7524,6 +7524,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells(), ["10m", "3h00m"])
         (self.root / "runs" / f"{stamp(t0 + 100)}-resume-j.log").write_text("")  # a resume is no launch
         self.assertEqual(cells(), ["10m", "3h00m"])
+        (self.root / "runs" / f"{stamp(t0 + 100)}-resume-j.log").unlink()
         (self.root / "jobs/j/claimed-at.txt").unlink()  # no claim: the first run log stands in, a later one is no launch
         (self.root / "runs" / f"{stamp(t0 + 3 * 3600 + 300)}-start-j.log").write_text("")
         self.assertEqual(cells(), ["10m", "3h00m"])
