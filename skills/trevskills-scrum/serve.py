@@ -1187,47 +1187,54 @@ def play_queue_tick(project, root, jobs) -> bool:
     skipped and stays queued: hand_queue_tick launches it (job 1454). True when it
     started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668; a wait past
     WAIT_CLAIM_SECS since play_queued is not one either: job 1938). While RESUME_ONLY names a queued solo holder, every other job is skipped and
-    stays queued (solo_only, job 1375)."""
+    stays queued (solo_only, job 1375). When the pass runs past SLOW_STEP_S, early returns too, its slowest timed
+    call (launch_queued, resume_refusal, resume_job, mark_ram_hold, unqueue) is logged as a Watchdog `slow step` with
+    step=play_queue_tick (log_slowest, job 2292), as idle_claim does."""
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
+    t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = False
-    # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
-    for job in sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j))):
-        if solo_only(root, job["id"]):
-            continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
-        if board.hand_queued(root, job):
-            continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
-        manual = bool(job.get("play_queued_manual"))
-        if job.get("queued_launch"):
-            result = launch_queued(project, root, job, jobs)
-            if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
-                continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
-            if result in ("stop", "waits", "started"):
+    try:
+        # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
+        for job in sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j))):
+            if solo_only(root, job["id"]):
+                continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
+            if board.hand_queued(root, job):
+                continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
+            manual = bool(job.get("play_queued_manual"))
+            if job.get("queued_launch"):
+                result = timed("launch_queued", launch_queued, project, root, job, jobs)
+                if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
+                    continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
+                if result in ("stop", "waits", "started"):
+                    claim_cause(job["id"])
+                if result == "stop":
+                    return True
+                waits = waits or result == "waits"
+                started = started or result == "started"
+                continue
+            answered = job["stage"] == "needs-human" and job.get("options")  # a resume pick answer_job queued
+            if running(project, job["id"]) or not (resumable(job) or limit_held(job) or answered):
+                timed("unqueue", unqueue, root, job)
+                continue
+            refusal = timed("resume_refusal", resume_refusal, project, root, job, manual=manual)
+            if refusal and refusal.startswith(board.MACHINE_WAIT):
+                if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
+                    board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
+                timed("mark_ram_hold", mark_ram_hold, project, root, jobs)
+                break
+            if refusal:
+                continue
+            room = take_room()
+            if not room or not timed("resume_job", resume_job, project, root, job, jobs, manual=manual):
                 claim_cause(job["id"])
-            if result == "stop":
+                timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
                 return True
-            waits = waits or result == "waits"
-            started = started or result == "started"
-            continue
-        answered = job["stage"] == "needs-human" and job.get("options")  # a resume pick answer_job queued
-        if running(project, job["id"]) or not (resumable(job) or limit_held(job) or answered):
-            unqueue(root, job)
-            continue
-        refusal = resume_refusal(project, root, job, manual=manual)
-        if refusal and refusal.startswith(board.MACHINE_WAIT):
-            if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
-                board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
-            mark_ram_hold(project, root, jobs)
-            break
-        if refusal:
-            continue
-        room = take_room()
-        if not room or not resume_job(project, root, job, jobs, manual=manual):
+            timed("unqueue", unqueue, root, job)
             claim_cause(job["id"])
-            mark_ram_hold(project, root, jobs, refused=not room)
-            return True
-        unqueue(root, job)
-        claim_cause(job["id"])
-        started = True
-    return started or waits
+            started = True
+        return started or waits
+    finally:
+        log_slowest("play_queue_tick", calls, t0)
 
 
 def held_work(project, jobs) -> list[dict]:
