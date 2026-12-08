@@ -1049,6 +1049,11 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 writing |= not files and bool(job.get("cloudSpec"))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
+        if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
+            for job in board["jobs"]:
+                if job.get("stage") not in ("done", "aborted", "waiting") and (
+                        job.get("stage") in ("spec", "build", "cloud") or job.get("worktree")):
+                    taken |= child_files(Path(root) / "jobs", job.get("id", ""))
         claimed = []
         for item in sorted(items, key=priority_key):
             if blocked_all or len(claimed) >= n:
@@ -7514,10 +7519,11 @@ def repo_path(p):
 
 
 def child_files(jobs_dir, job_id):
-    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec."""
+    """A child's Likely files: from spec.md, or from feature.md (plan-apply's Parallel: paths) while it has no spec.
+    Its own `## Held files` list (other jobs' files, held_section) is dropped first (job 2170)."""
     for name in ("spec.md", "feature.md"):
         if (f := Path(jobs_dir) / job_id / name).is_file():
-            return text_files(Path(jobs_dir).parent.parent, f.read_text(encoding="utf-8", errors="replace"),
+            return text_files(Path(jobs_dir).parent.parent, drop_held(f.read_text(encoding="utf-8", errors="replace")),
                               spec=name == "spec.md")
     return set()
 

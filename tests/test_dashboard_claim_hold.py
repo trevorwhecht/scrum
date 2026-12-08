@@ -12,7 +12,7 @@ def render(boards, names=("a", "b")):
         raise unittest.SkipTest("node not on PATH")
     text = DASHBOARD.read_text()
     esc = next(l for l in text.splitlines() if l.startswith("const esc = "))
-    fn = text[text.index("function renderClaimHold("):text.index("async function poll()")]
+    fn = text[text.index("function renderClaimHold("):text.index("// Each text field Trevor typed into")]
     script = (f"const el = {{innerHTML: '', hidden: true}};\nconst $ = id => id === 'claimHold' ? el : null;\n{esc}\n{fn}\n"
               f"renderClaimHold({json.dumps(boards)}, {json.dumps(list(names))});\nconsole.log(JSON.stringify(el));")
     return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
