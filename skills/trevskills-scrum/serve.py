@@ -3579,8 +3579,8 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason.
-    pick_route's held dollars move as jobs start and settle, so they do not make a new reason."""
-    key = (project, re.sub(r"\$[\d.]+ held", "held", reason))
+    pick_route's dollar amounts and dispatched count move as jobs start and settle, so they do not make a new reason."""
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason))
     if now - OFFLOAD_SKIP_LOGGED.get(key, -OFFLOAD_SKIP_EVERY) >= OFFLOAD_SKIP_EVERY:
         OFFLOAD_SKIP_LOGGED[key] = now
         board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
@@ -3757,7 +3757,9 @@ def offload_tick(project, repo, root, jobs, now=None):
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
     missing = unready[account] if route == "api" else []
     if worker and (route != "api" or missing):
-        return skipped("no route: a worker claim needs an api credit with its keys")  # this Mac takes the work itself
+        # this Mac takes the work itself; the why is pick_route's reason, or the keys the account's cloud-runner.env lacks
+        return skipped("no route: a worker claim needs an api credit with its keys: "
+                       + (f"{account} cloud-runner.env lacks {', '.join(missing)}" if missing else reason))
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
     if route is None:
@@ -3766,13 +3768,18 @@ def offload_tick(project, repo, root, jobs, now=None):
 
     owa_behind = cloud_runner.behind_pace(credits["api"].get("owa"), datetime.now(timezone.utc))  # Trevor 2026-12-07: spend owa's credit before it expires
 
+    small = set()  # texts of the lilguy sized items skip saw: their session cap is the lilguy cap
+
     def skip(item):  # what the cloud lane would not take from here
         spec = board.spec_path(root, item["text"])
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
+        home = lilguy_home(item, text)
+        if home:
+            small.add(item["text"])
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main"
                     or board.names_main_only(item["text"] + "\n" + text, terms)
-                    or (not owa_behind and lilguy_home(item, text)))
+                    or (not owa_behind and home))
 
     def lilguy_home(item, spec):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
         if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._lilguy_verdict's order (job 1971)
@@ -3816,7 +3823,7 @@ def offload_tick(project, repo, root, jobs, now=None):
                 raise RuntimeError("origin is not a GitHub repo")
             spec = root / "jobs" / job_id / "spec.md"  # take_spec moved the item's pre-written spec here
             cap = cloud_runner.session_cap(spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else "",
-                                           credits["api"][account]["left"], held[account])
+                                           credits["api"][account]["left"], held[account], feature in small)
             acct_env = cloud_runner.account_env(env, account)
             cloud_runner.start_api(cloud_runner.HttpClient(acct_env), root, job_id, feature, slug, token=env["GH_TOKEN"],
                                    cap_usd=cap, account=account,

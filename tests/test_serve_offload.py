@@ -295,7 +295,9 @@ class OffloadClaimTest(OffloadBase):
         self.api_credit(150, expires=self.expires_in(3))  # 90% of the window gone, 25% spent
         self.lilguy_items("[1] Fix the gadget. Lane: lilguy.")
         self.tick()
-        self.assertEqual(self.assert_offloaded()["title"], "Fix the gadget. Lane: lilguy.")
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the gadget. Lane: lilguy.")
+        self.assertEqual(job["apiCap"], 4)  # the lilguy cap, not $20
 
     def test_owa_on_pace_keeps_lilguy_items_home(self):
         self.api_credit(15, expires=self.expires_in(3))  # 90% of the window gone, 92.5% spent
@@ -732,8 +734,11 @@ class OffloadWorkerTest(OffloadBase):
             self.api_credit(150, expires="2020-01-01T00:00:00Z")  # expired
             self.tick_room()
             self.assert_nothing()
-        self.assertEqual([(l["result"], l["reason"]) for l in self.logs()],  # skips now log, once an hour
-                         [("offload skipped", "no route: a worker claim needs an api credit with its keys")])
+        self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
+        pre = "no route: a worker claim needs an api credit with its keys: "
+        first, second = [l["reason"] for l in self.logs()]
+        self.assertTrue(first.startswith(pre + "owa api credit under $13 after $0.00 held"), first)
+        self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
         self.project()

@@ -374,12 +374,14 @@ class ApiRouteTest(Base):
 
     def test_cap_is_lane_cap_or_what_is_left(self):
         fast, std = SPEC.replace("# Spec\n", "# Spec\nLane: fast\n"), SPEC.replace("# Spec\n", "# Spec\nLane: standard\n")
-        self.assertEqual(cloud_runner.LANE_CAP_USD, {"fast": 8, "standard": 20})
-        for text, want in ((fast, 8), (std, 20), ("Lane: debug\n", 20), ("Lane: lilguy — mechanical\n", 20),
+        self.assertEqual(cloud_runner.LANE_CAP_USD, {"fast": 8, "standard": 20, "lilguy": 4})
+        for text, want in ((fast, 8), (std, 20), ("Lane: debug\n", 20), ("Lane: lilguy — mechanical\n", 4),
                            ("Lane: bigboy\n", 20), (SPEC, 20), ("", 20), ("Use Lane: fast here\n", 20)):
             with self.subTest(text=text):
                 self.assertEqual(cloud_runner.lane_cap(text), want)
         self.assertEqual(cloud_runner.session_cap(fast, 100, 0), 8)  # the lane cap
+        self.assertEqual(cloud_runner.session_cap(std, 100, 0, lilguy=True), 4)  # a lilguy sized item: the lilguy cap
+        self.assertEqual(cloud_runner.session_cap(std, 25, 2.5, lilguy=True), 4)
         self.assertEqual(cloud_runner.session_cap(std, 25, 2.5), 12.5)  # what is left: 25 - 2.5 - 10
         self.assertEqual(cloud_runner.session_cap(std, 23.456, 0), 13.45)  # whole cents, rounded down
         boards = [[{"id": "a", "apiSession": "s1", "apiCap": 8}, {"id": "b", "apiSession": "s2"},
