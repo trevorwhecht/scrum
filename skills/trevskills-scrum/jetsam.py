@@ -102,7 +102,7 @@ def steps_at(at: float) -> list[dict]:
             end = datetime.strptime(m[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
         except ValueError:
             continue
-        if end - float(m[4]) <= at <= end:
+        if end - float(m[4]) <= at < end + 1:  # the logged end is cut to whole seconds
             found.append({"stem": m[2], "folder": m[3], "start": end - float(m[4])})
     return found
 
