@@ -1118,7 +1118,7 @@ def hand_queue_tick() -> set[str]:
     ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
     queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
-    global RESUME_ROOM
+    global RESUME_ROOM, MACHINE_WHY
     found = []
     for project, repo in board.projects().items():
         root = repo / "scrum"
@@ -1137,6 +1137,7 @@ def hand_queue_tick() -> set[str]:
         if refused:
             if RESUME_ROOM is not None:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
+                MACHINE_WHY = refused  # job 2206: later queued launches this tick note this refusal, not tick_budget
             note_machine_hold(root, job_id, refused)
             board.note_queue_gate(root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
                                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
@@ -1386,10 +1387,11 @@ def resume_refusal(project, root, job, manual=False):
         return LILGUY_RESUME
     if board.no_pr_job(job):
         return OPS_RESUME
-    global RESUME_ROOM
+    global RESUME_ROOM, MACHINE_WHY
     machine = board.resume_gate(root, job, manual=manual)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
         RESUME_ROOM = 0  # inside watchdog_tick's resume pass: no later project resumes this tick
+        MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
     if machine:
         return f"{board.MACHINE_WAIT}{machine}. Fix: click Resume once memory or disk frees up."
     if not manual and (pick := board.pick_account(time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
