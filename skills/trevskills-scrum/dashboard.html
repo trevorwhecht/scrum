@@ -1228,9 +1228,10 @@ function reloadIfStale(m) {
 }
 
 // The meters have their own 2 s timer: single(poll) skips every tick while a poll awaits a slow board.json, which froze them (job 2089).
+// ?stamp= is the stamp this tab loaded with: serve.py note_stale_tab logs a `stale tab` line when it stays old 10 minutes.
 // One api/machine request in flight per tab: a slow server never gets a new one stacked every 2 s.
 function pollMachine() {
-  (pollMachine.inFlight ||= getJson("api/machine", null).finally(() => { pollMachine.inFlight = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); });
+  (pollMachine.inFlight ||= getJson("api/machine" + (reloadIfStale.loaded ? "?stamp=" + encodeURIComponent(reloadIfStale.loaded) : ""), null).finally(() => { pollMachine.inFlight = null; })).then(m => { renderMachine(m); renderAiUsage(m); reloadIfStale(m); });
 }
 
 async function poll() {
