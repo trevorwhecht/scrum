@@ -117,6 +117,8 @@ class EditLaneTest(unittest.TestCase):
         board.cmd_set(self.root, JOB, ["base=no-such-ref"])
         refused(f"git could not read scrum/{JOB} or its worktree")
         board.cmd_set(self.root, JOB, ["base=main"])
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 15)):
+            refused(f"git could not read scrum/{JOB} or its worktree")
         board.cmd_set(self.root, JOB, ["stage=done"])
         self.assertEqual(self.job(JOB)["stage"], "done")
 
