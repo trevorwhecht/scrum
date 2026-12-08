@@ -1307,6 +1307,16 @@ class ShopTickTest(unittest.TestCase):
                     self.assertEqual(self.job(root, "043-a")["account"], account)
                     self.assertEqual(self.sh.start.call_args.args[3], account)
 
+    def test_dispatch_passes_home_open_test_lines_to_start(self):
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        (root / "backlog.md").write_text(
+            "# Backlog\n- [ ] [2] MemAlertTest fails in tests/test_serve.py {#m9xs}\n- [x] done tests/test_old.py\n"
+            "- [ ] Reword the widget label\n  - [ ] tests/test_sub.py sub\n- [ ] Fix tests/test_board.py clock\n")
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual(self.sh.start.call_args.kwargs["backlog"],
+                         ["- [ ] [2] MemAlertTest fails in tests/test_serve.py {#m9xs}",
+                          "  - [ ] tests/test_sub.py sub", "- [ ] Fix tests/test_board.py clock"])
+
     # --- criterion 4: the steps and the mark ---
     def test_dispatch_marks_job_cloud_with_pid_and_account(self):
         with self.subTest("waiting child"):
@@ -1320,7 +1330,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.call.env_copy("mm", str(repo), alias="shopmac"),
                 mock.call.profile_copy("mm", str(repo), alias="shopmac"),
                 mock.call.start("mm", "043-a", "/trevskills-scrum cloud-job 043-a Fix the widget\n\n\n## Pre-written spec"
-                                "\n\n# Spec\n## Likely files\n- `src/a.py`\n", "owa", model="sonnet", alias="shopmac")])
+                                "\n\n# Spec\n## Likely files\n- `src/a.py`\n", "owa", model="sonnet", alias="shopmac", backlog=[])])
             job = self.job(root, "043-a")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))
@@ -1337,7 +1347,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertIs(self.tick("nn")[0], True)
             self.assertEqual(self.sh.start.call_args, mock.call(
                 "nn", "050-q", "/trevskills-scrum cloud-job 050-q Fix the widget\n", "owa", model="sonnet",
-                alias="shopmac"))
+                alias="shopmac", backlog=[]))
             job = self.job(root, "050-q")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))

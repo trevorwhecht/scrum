@@ -11,9 +11,13 @@ from pathlib import Path
 # All of one module's browser scripts together, well under the 600 s Bash cap (job 1994: 5 tests at 120 s each hit it).
 MODULE_CAP_S = 300
 SCRIPT_CAP_S = 120
-FALLBACK_ROOTS = ("/Users/trevorhecht/Developer/repos/onewitharts/node_modules", "/opt/node22/lib/node_modules")
+FALLBACK_ROOTS = ("/Users/trevorhecht/Developer/repos/onewitharts/node_modules", "/opt/node22/lib/node_modules",
+                  os.path.expanduser("~/.local/lib/node_modules"))  # the last: shop.py's playwright setup step installs here
+# On the shop Mac (no Playwright Chromium) SCRUM_CHROME names its Chrome: every chromium.launch gets that executablePath.
+LAUNCH_WRAP = ('if (process.env.SCRUM_CHROME) { const c = require("playwright").chromium, l = c.launch.bind(c);'
+               ' c.launch = o => l({...o, executablePath: process.env.SCRUM_CHROME}); }\n')
 # Bundled Chromium, else system Chrome: the fallback the backlog attach and urgency scripts take.
-PROBE = ('const {chromium} = require("playwright"); chromium.launch().catch(e => chromium.launch({channel: "chrome"})'
+PROBE = (LAUNCH_WRAP + 'const {chromium} = require("playwright"); chromium.launch().catch(e => chromium.launch({channel: "chrome"})'
          '.catch(() => { throw e; })).then(b => b.close())'
          '.then(() => process.exit(0), e => { console.log(String(e.message).split("\\n")[0]); process.exit(1); });')
 SPENT = {}  # test module -> seconds its browser scripts took in this process
@@ -71,7 +75,7 @@ def run(test, node, script, env):
     timeout = min(SCRIPT_CAP_S, left)
     start = time.monotonic()
     try:
-        out = subprocess.run([node, "-e", script], capture_output=True, text=True, env=dict(env, NODE_PATH=root),
+        out = subprocess.run([node, "-e", LAUNCH_WRAP + script], capture_output=True, text=True, env=dict(env, NODE_PATH=root),
                              timeout=timeout).stdout
     except subprocess.TimeoutExpired:
         if timeout < SCRIPT_CAP_S:

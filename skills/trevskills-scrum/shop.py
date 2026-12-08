@@ -21,7 +21,7 @@ Render auth file (and the shop's home the out-of-repo Conventions files that pro
 headless cloud-job session there (the prompt only on stdin) and ended() to read a finished session's log tail. See
 lanes/shop.md.
 """
-import argparse, io, json, os, posixpath, re, shlex, subprocess, sys, tarfile, time
+import argparse, base64, io, json, os, posixpath, re, shlex, subprocess, sys, tarfile, time
 from collections import namedtuple
 from pathlib import Path
 
@@ -73,8 +73,14 @@ RUFF_INSTALL = 'PYTHONUSERBASE="$HOME/.local" /usr/bin/python3 -m pip install --
 CODEX_VERSION = "0.166.0"
 CODEX_CHECK = "command -v codex"
 CODEX_INSTALL = 'npm install -g --prefix "$HOME/.local" @openai/codex@' + CODEX_VERSION
+# Playwright for the dashboard browser tests (tests/browser_env.py reads ~/.local/lib/node_modules); no browser download:
+# the tests launch the shop's Chrome (SCRUM_CHROME).
+PLAYWRIGHT_VERSION = "1.49.1"
+PLAYWRIGHT_CHECK = '[ -d "$HOME/.local/lib/node_modules/playwright" ]'
+PLAYWRIGHT_INSTALL = ('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@'
+                      + PLAYWRIGHT_VERSION)
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
-OPTIONAL_STEPS = {"ruff", "codex", "codex login"}
+OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright"}
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 
 # Entries of this Mac's ~/.claude-owa that are links into ~/.claude (read 2026-11-17); its credentials are not.
@@ -214,7 +220,7 @@ SHOP_ENV = (f'export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME="{CFT_BIN}" SCRUM_SHOP
             " CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; ")  # no braces: START is a str.format template
 JEV_KEY_ENV = f'[ -r "{JEV_KEY_FILE}" ] && export TYPESAFE_API_KEY="$(cat "{JEV_KEY_FILE}")"; '  # read on the shop only
 START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.prompt) || exit 1; {env}" + JEV_KEY_ENV
-         + SHOP_ENV + '[ ! -f scrum/backlog.md ] || : > scrum/backlog.md; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
+         + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
 # ponytail: liveness is `ps -p` showing claude; a reused pid of another claude keeps a dead job alive until it ends
 ENDED = ('ps -p {pid} -o command= | grep -q claude && exit 3; f="$HOME/scrum-work/{p}/{d}/{j}.log"; [ -f "$f" ] || exit 0;'
@@ -470,6 +476,7 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
              **{f"account {n}": (lambda n=n: _account_step(n, alias)) for n in _accounts(alias)},
              "codex": lambda: _install(CODEX_CHECK, CODEX_INSTALL, alias), "codex login": lambda: _codex_login(alias),
              "ruff": lambda: _install(RUFF_CHECK, RUFF_INSTALL, alias),
+             "playwright": lambda: _install(PLAYWRIGHT_CHECK, PLAYWRIGHT_INSTALL, alias),
              "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
     out = {}
     for name, step in steps.items():
@@ -633,18 +640,22 @@ def stash_dirty(project: str, job_id: str, alias: str = ALIAS) -> list[str] | No
 
 
 def start(project: str, job_id: str, prompt: str, account: str, model: str | None = None,
-          alias: str = ALIAS) -> int | None:
+          alias: str = ALIAS, backlog: list[str] | None = None) -> int | None:
     """Start a headless `claude -p` cloud-job session in the shop's ~/scrum-work/<project> on SHOP_ACCOUNTS `account`,
     in the background with its output in .git/scrum-shop/<job_id>.log: its pid, or None (a non-zero exit, output that
     is not a pid). `prompt` goes only on stdin, into a umask 077 prompt file. None with no ssh for a project off
-    PROJECT_RE, a job id off JOB_RE or an unknown account."""
+    PROJECT_RE, a job id off JOB_RE or an unknown account. `backlog` (home's open lines naming a tests/ file) replaces the
+    clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or account not in SHOP_ACCOUNTS:
         return None
-    r = run(START.format(p=project, d=SHOP_LOGS, j=job_id, env=account_env(account),
+    lines = [ln for ln in backlog or [] if isinstance(ln, str)]
+    write = (": > scrum/backlog.md" if not lines else "printf %s " + base64.b64encode(("\n".join(lines) + "\n").encode()).decode()
+             + " | (base64 -D 2>/dev/null || base64 -d) > scrum/backlog.md")
+    r = run(START.format(p=project, d=SHOP_LOGS, j=job_id, env=account_env(account), backlog=write,
                          model=f" --model {shlex.quote(model)}" if model else ""), STEP_TIMEOUT, input=prompt,
             alias=alias)
-    lines = r.stdout.split()  # the pid is the last word: a shell startup line may come first
-    return int(lines[-1]) if r.returncode == 0 and lines and re.fullmatch(r"[0-9]{1,10}", lines[-1]) else None
+    out = r.stdout.split()  # the pid is the last word: a shell startup line may come first
+    return int(out[-1]) if r.returncode == 0 and out and re.fullmatch(r"[0-9]{1,10}", out[-1]) else None
 
 
 def ended(project: str, job_id: str, pid: int, alias: str = ALIAS) -> str | None:
