@@ -3564,9 +3564,11 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 
 
 def offload_skip_log(project, repo, reason, now):
-    """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason."""
-    if now - OFFLOAD_SKIP_LOGGED.get((project, reason), -OFFLOAD_SKIP_EVERY) >= OFFLOAD_SKIP_EVERY:
-        OFFLOAD_SKIP_LOGGED[(project, reason)] = now
+    """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason.
+    pick_route's held dollars move as jobs start and settle, so they do not make a new reason."""
+    key = (project, re.sub(r"\$[\d.]+ held", "held", reason))
+    if now - OFFLOAD_SKIP_LOGGED.get(key, -OFFLOAD_SKIP_EVERY) >= OFFLOAD_SKIP_EVERY:
+        OFFLOAD_SKIP_LOGGED[key] = now
         board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
 
 
@@ -3682,14 +3684,15 @@ def offload_tick(project, repo, root, jobs, now=None):
     RAM or CPU (its held_gate in OFFLOAD_GATES): a disk or session-cap refusal never offloads. A RAM or
     CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
     a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
-    complete and proven for the account pick_route gives on the api route, else it returns with nothing claimed, asked
-    or logged. It also waits
+    complete and proven for the account pick_route gives on the api route, else it returns with nothing claimed or
+    asked. It also waits
     while any board has a needs-human CLOUD_SETUP stop or cloud_runner.MAX_IN_FLIGHT stage-cloud jobs with no shop
     key. cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
-    account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, logs one `offload skipped` line per distinct
-    reason. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
+    account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
+    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
-    proposals.json item, a `Runs on: main` item and one naming a board.main_only_terms() term. With the api route and
+    proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
+    cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
     cloud-runner.env incomplete or unproven for that account, the claimed job becomes a CLOUD_SETUP stop naming its
     missing keys. Otherwise cloud_runner.start_api (on that account's key and ids, cloud_runner.account_env; a Managed
     Agents session mounting the scrum and project repos with GH_TOKEN, its
