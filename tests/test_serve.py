@@ -9707,6 +9707,52 @@ class AutoResumeTest(unittest.TestCase):
         self.assertNotIn("p/chk", s.AUTO_RESUME)
         return resume, hold
 
+    def test_auto_resume_main_wait_holds_until_main_moves(self):
+        """Job 2179: a Typecheck or Build that fails on main waits for a new main commit; no try is spent."""
+        s = self.serve
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "mainHead": "aaa",
+                      "reason": "stalled: waiting on main: Typecheck fails on origin/main"}]
+        s.MAIN_FETCH.clear()
+        with mock.patch.object(s.board, "main_head", return_value="aaa") as head, mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s, "main_fetch_bg"):
+            resume = self.load_sweep(None)
+        resume.assert_not_called()
+        head.assert_called_once_with(self.root, self.jobs[0])
+        hold.assert_called_once_with(self.root, "chk", "main_wait")
+        with mock.patch.object(s.board, "main_head", return_value="bbb"), mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s, "main_fetch_bg"):
+            resume = self.load_sweep(None)
+        resume.assert_called_once()
+        hold.assert_not_called()
+        self.assertNotIn("p/chk", s.AUTO_RESUME)
+
+    def test_auto_resume_main_wait_hung_fetch_does_not_block(self):
+        """Review 1: a hung git fetch runs on a daemon thread, so auto_resume returns at once and starts one fetch per window."""
+        s = self.serve
+        s.MAIN_FETCH.clear()
+        release, started, calls = threading.Event(), threading.Event(), []
+
+        def head(root, job=None, fetch=False):
+            if fetch:
+                calls.append(1)
+                started.set()
+                release.wait(60)
+            return "aaa"
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "mainHead": "aaa",
+                      "reason": "stalled: waiting on main: Typecheck fails on origin/main"}]
+        try:
+            with mock.patch.object(s.board, "main_head", side_effect=head), mock.patch.object(s, "note_stall_hold"):
+                t0 = time.time()
+                resume = self.load_sweep(None)
+                self.assertTrue(started.wait(30))
+                self.load_sweep(None)
+                self.assertLess(time.time() - t0, 10)
+            resume.assert_not_called()
+            self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+            s.MAIN_FETCH.clear()
+
     def test_auto_resume_quiet_check_wait_holds_while_load_over_cores(self):
         """Job 1536: the gates let 250% through, but the checks re-run only once the load is at or under the cores."""
         resume, hold = self.quiet_sweep(250)

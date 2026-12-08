@@ -9330,6 +9330,21 @@ def _behind_main_prisma(root, job_id):
         return False
 
 
+def main_head(root, job=None, fetch=False):
+    """The commit sha of the project's default branch from local refs, "" when none resolves. fetch=True first runs
+    `git fetch -q origin <branch>` (60 s timeout; an error leaves the local ref). Used by the MAIN_WAIT hold."""
+    repo = Path(root).resolve().parent
+    try:
+        ref, sha = default_head(repo)
+        if fetch and ref.startswith("origin/"):
+            subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "--", ref[len("origin/"):]],
+                           capture_output=True, timeout=60, check=False)
+            ref, sha = default_head(repo)
+        return sha
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return ""
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -9404,6 +9419,14 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                                  "kind": kind, "unblock": n, "question": question})
             return {"unblock": True, "n": n}
         was = job["stage"]
+        if was == "check" and question.lower().startswith(MAIN_WAIT):  # main itself fails: held until main moves, no try spent
+            reason = f"{STALL}{MAIN_WAIT} {question[len(MAIN_WAIT):].strip()}"
+            for k in ("question", "options", "recommend", "stopTitle", "outcome"):
+                job.pop(k, None)
+            job.update(stalled=True, reason=reason, mainHead=main_head(root, job), updatedAt=now())
+            questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job_id,
+                                 "question": question, "reason": reason, "kind": "stall", "auto": True})
+            return {"stalled": True}
         if was == "check" and (m := QUEUE_ASK_RE.match(question)):  # a capacity wait, not a stall: no try spent
             reason = {"E2E": E2E_QUEUE_WAIT, "BUILD": BUILD_QUEUE_WAIT}.get(m[1].upper(), CHECK_QUEUE_WAIT)
             for k in ("question", "options", "recommend", "stopTitle", "outcome", "stalled"):
@@ -10574,6 +10597,7 @@ def _load_ask(question, title) -> bool:
     return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and not NOT_LOAD_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
 
 
+MAIN_WAIT = "waiting on main:"  # the Check gate's Typecheck or Build fails on the base too; serve.py auto_resume waits for a new main commit
 QUIET_CHECK_WAIT = f"{QUIET_PREFIX}: the checks ran at load5"  # serve.py auto_resume re-runs them at cpu_load_pct <= 100
 HEAVY_CHECK_STEMS = ("check", "e2e")  # heavy-steps.log stems of a Test or Typecheck (check.lock) and an E2E (e2e.lock) run
 
@@ -11725,7 +11749,7 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith(QUIET_PREFIX)
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT))
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
