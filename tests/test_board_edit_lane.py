@@ -119,6 +119,17 @@ class EditLaneTest(unittest.TestCase):
             board.main(["--dir", str(self.root), "process-health", "001"])
         self.assertEqual(json.loads(out.getvalue())["metrics"]["not_shipped"]["jobs"], ["201-plain"])
 
+    def test_verified_not_flagged_not_shipped(self):
+        self.board({"id": JOB, "stage": "done", "lane": "standard", "pr": None, "reason": "nothing to merge"})
+        (self.root / "jobs" / JOB / "verified.md").write_text("checked\n")
+        d = self.root / "digests" / "001"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text(f"{JOB}\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            board.main(["--dir", str(self.root), "process-health", "001"])
+        self.assertEqual(json.loads(out.getvalue())["metrics"]["not_shipped"]["jobs"], [])
+
     def test_edit_terms_keep_job_on_main(self):
         # No workers.txt beside SCRUM_REGISTRY: shop.workers() is the default shopmac worker, read from the real notes.
         self.assertFalse((self.base / "workers.txt").exists())
