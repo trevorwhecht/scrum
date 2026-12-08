@@ -82,6 +82,10 @@ PLAYWRIGHT_INSTALL = ('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefi
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
 OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright"}
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
+# The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
+GIT_EMAIL_CHECK = "git config --global user.email"
+GIT_EMAIL_SET = ('e=$(gh api user --jq \'"\\(.id)+\\(.login)@users.noreply.github.com"\') && [ -n "$e" ]'
+                 ' && git config --global user.email "$e"')
 
 # Entries of this Mac's ~/.claude-owa that are links into ~/.claude (read 2026-11-17); its credentials are not.
 OWA_LINKS = ("agents", "CLAUDE.md", "commands", "history.jsonl", "hooks", "plugins", "projects", "rules", "scripts",
@@ -411,6 +415,16 @@ def _gh_git(alias: str) -> tuple[str, str]:
     return _done(run("gh auth setup-git", STEP_TIMEOUT, alias=alias))
 
 
+def _git_email(alias: str) -> tuple[str, str]:
+    """"ok" when the shop's global user.email is set and not a hostname `.local` address; else one GIT_EMAIL_SET call
+    that sets the account's GitHub noreply address, read on the shop, never with an empty value."""
+    r = run(GIT_EMAIL_CHECK, STEP_TIMEOUT, alias=alias)
+    lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]  # a shell startup line may come first
+    if r.returncode == 0 and lines and not lines[-1].endswith(".local"):
+        return "ok", ""
+    return _done(run(GIT_EMAIL_SET, STEP_TIMEOUT, alias=alias))
+
+
 def _owa_links(alias: str) -> tuple[str, str]:
     r = run(OWA_CHECK, STEP_TIMEOUT, alias=alias)
     if r.returncode:
@@ -482,6 +496,7 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
     steps = {"node": lambda: ("ok", "") if tools["node"] else _done(run(NODE_INSTALL, INSTALL_TIMEOUT, alias=alias)),
              "gh": lambda: ("ok", "") if tools["gh"] else _done(run(GH_INSTALL, INSTALL_TIMEOUT, alias=alias)),
              "gh login": lambda: _gh_login(alias), "gh git": lambda: _gh_git(alias),
+             "git email": lambda: _git_email(alias),
              "permissions": lambda: _permissions(alias), "owa links": lambda: _owa_links(alias),
              **{f"account {n}": (lambda n=n: _account_step(n, alias)) for n in _accounts(alias)},
              "codex": lambda: _install(CODEX_CHECK, CODEX_INSTALL, alias), "codex login": lambda: _codex_login(alias),
