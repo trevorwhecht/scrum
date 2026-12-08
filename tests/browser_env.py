@@ -14,8 +14,11 @@ SCRIPT_CAP_S = 120
 FALLBACK_ROOTS = ("/Users/trevorhecht/Developer/repos/onewitharts/node_modules", "/opt/node22/lib/node_modules",
                   os.path.expanduser("~/.local/lib/node_modules"))  # the last: shop.py's playwright setup step installs here
 # On the shop Mac (no Playwright Chromium) SCRUM_CHROME names its Chrome: every chromium.launch gets that executablePath.
-LAUNCH_WRAP = ('if (process.env.SCRUM_CHROME) { const c = require("playwright").chromium, l = c.launch.bind(c);'
-               ' c.launch = o => l({...o, executablePath: process.env.SCRUM_CHROME}); }\n')
+# Every launched browser's newPage gets bypassCSP, so page.waitForFunction (an eval the dashboard CSP refuses without
+# unsafe-eval) works; a script that watches securitypolicyviolation keeps the real policy (run() sets KEEP_CSP for it).
+LAUNCH_WRAP = ('{ const c = require("playwright").chromium, l = c.launch.bind(c);'
+               ' c.launch = async o => { const b = await l(process.env.SCRUM_CHROME ? {...o, executablePath: process.env.SCRUM_CHROME} : o);'
+               ' if (!process.env.KEEP_CSP && b.newPage) { const np = b.newPage.bind(b); b.newPage = x => np({...x, bypassCSP: true}); } return b; }; }\n')
 # Bundled Chromium, else system Chrome: the fallback the backlog attach and urgency scripts take.
 PROBE = (LAUNCH_WRAP + 'const {chromium} = require("playwright"); chromium.launch().catch(e => chromium.launch({channel: "chrome"})'
          '.catch(() => { throw e; })).then(b => b.close())'
@@ -75,7 +78,7 @@ def run(test, node, script, env):
     timeout = min(SCRIPT_CAP_S, left)
     start = time.monotonic()
     try:
-        out = subprocess.run([node, "-e", LAUNCH_WRAP + script], capture_output=True, text=True, env=dict(env, NODE_PATH=root),
+        out = subprocess.run([node, "-e", LAUNCH_WRAP + script], capture_output=True, text=True, env=dict(env, NODE_PATH=root, **({"KEEP_CSP": "1"} if "securitypolicyviolation" in script else {})),
                              timeout=timeout).stdout
     except subprocess.TimeoutExpired:
         if timeout < SCRIPT_CAP_S:
