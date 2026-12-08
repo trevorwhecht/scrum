@@ -21499,7 +21499,7 @@ class MachineHoldTest(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test"))):
             p.start()
             self.addCleanup(p.stop)
-        for name in ("RESUME_ROOM", "RESUME_ONLY", "MACHINE_WHY"):
+        for name in ("RESUME_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY"):
             self.addCleanup(setattr, serve, name, None)
 
     def put(self, *jobs):
@@ -21631,15 +21631,49 @@ class MachineHoldTest(unittest.TestCase):
         self.assertNotIn("machine_hold", self.job("001-edit"))
 
     def test_launch_queued_stop_on_spent_budget_notes_ram_room_gate(self):
-        """Job 1942: a stop on a spent resume budget (no machine refusal, no solo_only hold) names ram_room, no machine_hold."""
+        """Job 1942: a stop on a spent resume budget (no machine refusal, no solo_only hold) names ram_room, no machine_hold.
+        Job 2197: only while spawn's RAM gate, at the job's own share, has no room."""
         job = self.approve()
         self.put(job)
         self.serve.RESUME_ROOM, self.serve.MACHINE_WHY = 0, None
         with mock.patch.object(self.serve, "spawn", return_value="log"), \
-                mock.patch.object(self.serve.board, "ram_room_reason", return_value="ram_room(free=9%)"), \
+                mock.patch.object(self.serve.board, "light_job", return_value=True), \
+                mock.patch.object(self.serve.board, "ram_room", side_effect=lambda floor=1, light=False: 0 if light and not floor else 3), \
+                mock.patch.object(self.serve.board, "ram_room_reason", side_effect=lambda light=False: f"ram_room(light={light})"), \
                 mock.patch.object(self.serve.board, "note_queue_gate") as note:
             self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
-            note.assert_called_once_with(self.root, "001-edit", "ram_room(free=9%)")
+            note.assert_called_once_with(self.root, "001-edit", "ram_room(light=True)")
+        self.assertNotIn("machine_hold", self.job("001-edit"))
+
+    def stop_gates(self, job):
+        """launch_queued's "stop" for job; returns the queue-gates.txt it left."""
+        folder = self.root / "jobs" / job["id"]
+        folder.mkdir(exist_ok=True)
+        with mock.patch.object(self.serve, "spawn", return_value="log") as spawn:
+            self.assertEqual(self.serve.launch_queued("repo", self.root, job, [job]), "stop")
+        spawn.assert_not_called()
+        return (folder / "queue-gates.txt").read_text()
+
+    def test_launch_queued_stop_beside_solo_run_notes_runs_alone(self):
+        """Job 2197: a budget resume_budget zeroed for a solo run holder names that job, not ram_room."""
+        s, job = self.serve, self.approve()
+        self.put({"id": "009-solo", "stage": "build", "soloRun": "build", "soloAt": s.board.now()}, job)
+        with mock.patch.object(s.board, "ram_room", return_value=3):
+            s.RESUME_ROOM, s.MACHINE_WHY = s.resume_budget(), None
+            self.assertEqual(self.stop_gates(job), "runs_alone:009-solo\n")
+        self.assertNotIn("machine_hold", self.job("001-edit"))
+
+    def test_launch_queued_stop_after_earlier_starts_notes_tick_budget(self):
+        """Job 2197: earlier starts spent the tick's budget while RAM has room: tick_budget, and an earlier tick's solo
+        holder is not kept."""
+        s, job = self.serve, self.approve()
+        self.put({"id": "009-solo", "stage": "build", "soloRun": "build", "soloAt": s.board.now()}, job)
+        with mock.patch.object(s.board, "ram_room", return_value=1):
+            s.resume_budget()  # a tick beside the solo run
+            self.put(job)  # the run ended
+            s.RESUME_ROOM, s.MACHINE_WHY = s.resume_budget(), None
+            self.assertTrue(s.take_room())  # an earlier start this tick
+            self.assertEqual(self.stop_gates(job), "tick_budget\n")
         self.assertNotIn("machine_hold", self.job("001-edit"))
 
     def test_machine_hold_cleared_on_start_and_unqueue(self):

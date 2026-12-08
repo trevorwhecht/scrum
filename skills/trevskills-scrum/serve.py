@@ -910,6 +910,7 @@ RESUME_ROOM: int | None = None  # watchdog_tick's per-tick resume budget (board.
 E2E_RESUMED: bool | None = None  # one E2E-queue resume per watchdog_tick across projects; None outside a tick = one per call
 RESUME_ONLY: tuple[str, str] | None = None  # (resolved scrum path, job id) of the queued solo holder (resume_budget):
 # only its own queued launch may spend RESUME_ROOM; None = any job may
+SOLO_HOLDER: str | None = None  # job 2197: id of the solo run holder resume_budget returned 0 for, None otherwise
 CLAIM_OFF_BY: list[str] | None = None  # job 1638: inside a tick, the id of the first job whose resume or Play wait, auto_play start, hand_queue_tick start, main_ff_tick resume or idle_claim start turned the claim off ([] until then); None outside a tick
 
 
@@ -952,11 +953,13 @@ def resume_budget() -> int:
     """watchdog_tick's RESUME_ROOM: 0 while board.solo_hold(waiting=False) names a solo run holder (job 1361: every
     tick resume spends take_room, so none starts beside it), else board.ram_room(). A holder still stalled on its
     LOAD_SOLO_WAIT reason with a queued_launch does not zero it: that queued launch is the solo run itself, so
-    RESUME_ONLY names that job and take_room refuses every other spender (job 1375); else RESUME_ONLY is None."""
-    global RESUME_ONLY
-    RESUME_ONLY = None
+    RESUME_ONLY names that job and take_room refuses every other spender (job 1375); else RESUME_ONLY is None.
+    SOLO_HOLDER keeps the id of the holder a 0 is returned for (job 2197), else None."""
+    global RESUME_ONLY, SOLO_HOLDER
+    RESUME_ONLY = SOLO_HOLDER = None
     holder = board.solo_hold(waiting=False)
     if holder:
+        holder_id = holder.removesuffix(" runs alone").rsplit("/", 1)[-1]
         for repo in board.projects().values():
             scrum = (repo / "scrum").resolve()
             try:
@@ -968,9 +971,11 @@ def resume_budget() -> int:
                     queued = j.get("queued_launch") and board.stalled(j) \
                         and str(j.get("reason") or "").startswith(board.STALL + board.LOAD_SOLO_WAIT)
                     if not queued:
+                        SOLO_HOLDER = holder_id
                         return 0
                     RESUME_ONLY = (str(scrum), j["id"])
                     return board.ram_room()
+        SOLO_HOLDER = holder_id
         return 0
     return board.ram_room()
 
@@ -1047,7 +1052,9 @@ def launch_queued(project, root, job, jobs) -> str:
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
     1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
-    take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes ram_room (job 1942)."""
+    take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes
+    (jobs 1942, 2197) runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, else ram_room when
+    board.ram_room(floor=0) at the job's share is below 1, else tick_budget (the tick's budget is spent)."""
     launch, manual = job["queued_launch"], bool(job.get("play_queued_manual"))
     if running(project, job["id"]) or job["stage"] != launch["stage"]:
         unqueue(root, job)
@@ -1075,7 +1082,12 @@ def launch_reserved(project, root, job, jobs, launch, manual) -> str:
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=MACHINE_WHY)
         elif MACHINE_WHY is None and RESUME_ROOM is not None and not solo_only(root, job["id"]):
-            board.note_queue_gate(root, job["id"], board.ram_room_reason(board.light_job(root, job)))  # job 1942: the spent budget, as spawn's RAM hold names it; no machine_hold
+            if SOLO_HOLDER:
+                gate = f"runs_alone:{SOLO_HOLDER}"
+            else:  # job 2197: name RAM only when spawn's own RAM gate would hold it
+                light = board.light_job(root, job)
+                gate = board.ram_room_reason(light) if board.ram_room(floor=0, light=light) < 1 else "tick_budget"
+            board.note_queue_gate(root, job["id"], gate)  # job 1942: why the budget is 0; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
@@ -6903,7 +6915,7 @@ def watchdog_tick():
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
     its own guard; Trevor 2026-11-20). A no-git project (board.no_git, job 1362) runs every pass, and each git or gh
     pass returns early for it (main_ff_tick, port_sweep_tick, e2e_full_tick, ui_sweep_tick, reclaim_disk, cloud_tick, actions_alert)."""
-    global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, MACHINE_WHY, CLAIM_OFF_BY
+    global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY, CLAIM_OFF_BY
     CLAIM_OFF_BY = []
     with SHOP_SENT_LOCK:  # job 1794: before this tick's first board read, so it then holds each job a pass takes after it
         SHOP_SENT.clear()
@@ -7034,7 +7046,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: idle claim: {e}", file=sys.stderr, flush=True)
     finally:
-        RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, MACHINE_WHY = None, None, None, None
+        RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY = None, None, None, None, None
     played = False
     if not pending and candidates and board.live_sessions() == 0:
         try:
