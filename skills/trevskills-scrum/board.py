@@ -9311,19 +9311,30 @@ def merge_refusal(job: dict) -> str | None:
     return f"not done: could not confirm PR {pr} is merged: {why}"
 
 
-def verified_without_pr(root, job) -> bool:
-    """Job 2288: True when jobs/<id>/verified.md says what was checked and neither scrum/<id> nor its worktree holds
-    work that never merged, so a headless job with no PR may finish. A git error is False."""
-    proof = Path(root) / "jobs" / job["id"] / "verified.md"
+def nothing_to_merge_refusal(root, job) -> str | None:
+    """Job 2288: why a headless job with no PR may not finish with nothing to merge, or None. scrum/<id> must hold no
+    commits beyond its base, its worktree no uncommitted change, and jobs/<id>/verified.md must say what was checked.
+    A git error or timeout refuses."""
     def git(cwd, *args):
-        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=15)
+        try:
+            r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
         return r.stdout.strip() if r.returncode == 0 else None
     branch, repo, wt = f"scrum/{job['id']}", Path(root).resolve().parent, job.get("worktree")
+    base, proof = job.get("base") or "origin/main", Path(root) / "jobs" / job["id"] / "verified.md"
     found = git(repo, "branch", "--list", branch)
-    if not (proof.is_file() and proof.read_text(errors="replace").strip()) or found is None \
-            or wt and Path(wt).is_dir() and git(wt, "status", "--porcelain") != "":
-        return False
-    return not found or git(repo, "rev-list", "--count", f"{job.get('base') or 'origin/main'}..{branch}") == "0"
+    ahead = git(repo, "rev-list", "--count", "--end-of-options", f"{base}..{branch}") if found else "0"
+    dirty = git(wt, "status", "--porcelain") if wt and Path(wt).is_dir() else ""
+    if None in (found, ahead, dirty):
+        return f"git could not read {branch} or its worktree"
+    if ahead != "0":
+        return f"{branch} has commits not on {base}, so it needs a PR"
+    if dirty:
+        return f"its worktree {wt} has uncommitted changes"
+    if not (proof.is_file() and proof.read_text(errors="replace").strip()):
+        return f"write what you verified to jobs/{job['id']}/verified.md first"
+    return None
 
 
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
@@ -9359,8 +9370,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job.update({k: given[k] or None for k in ("pr", "lane") if k in given})
             msg = merge_refusal(job)
             if msg == NO_PR_REFUSAL and job.get("runlog"):  # headless: nothing to merge is a done path
-                msg = None if verified_without_pr(root, job) else \
-                    f"{msg}; with nothing to merge, write what you verified to jobs/{job_id}/verified.md first"
+                why = nothing_to_merge_refusal(root, job)
+                msg = why and f"{msg}; with nothing to merge, {why}"
             if msg:
                 raise SystemExit(msg)
     with locked_board(root) as board:

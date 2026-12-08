@@ -91,20 +91,32 @@ class EditLaneTest(unittest.TestCase):
         self.assertEqual(self.job("201-plain")["stage"], "review")
 
     def test_headless_done_without_pr_needs_verified_md_and_no_unmerged_commits(self):
+        wt = self.base / "wt"
         def git(*args):
             subprocess.run(["git", "-C", str(self.root.parent), "-c", "user.name=t", "-c", "user.email=t@t",
                             *args], check=True, capture_output=True)
+        def refused(why):
+            with self.assertRaises(SystemExit) as cm:
+                board.cmd_set(self.root, JOB, ["stage=done"])
+            self.assertEqual(str(cm.exception), f"not done: no PR recorded; with nothing to merge, {why}")
+            self.assertEqual(self.job(JOB)["stage"], "check")
         subprocess.run(["git", "init", "-qb", "main", str(self.root.parent)], check=True)
-        self.board({"id": JOB, "stage": "check", "lane": "lilguy", "runlog": "runs/x.log", "base": "main"})
-        with self.assertRaisesRegex(SystemExit, "verified.md"):
-            board.cmd_set(self.root, JOB, ["stage=done"])
+        self.board({"id": JOB, "stage": "check", "lane": "lilguy", "runlog": "runs/x.log", "base": "main",
+                    "worktree": str(wt)})
+        refused(f"write what you verified to jobs/{JOB}/verified.md first")
         (self.root / "jobs" / JOB / "verified.md").write_text("the line is in billmeez scrum/project.md\n")
         git("commit", "-qm", "base", "--allow-empty")
         git("checkout", "-qb", f"scrum/{JOB}")
         git("commit", "-qm", "unmerged", "--allow-empty")
-        with self.assertRaises(SystemExit):
-            board.cmd_set(self.root, JOB, ["stage=done"])
+        refused(f"scrum/{JOB} has commits not on main, so it needs a PR")
         git("branch", "-qf", "main")
+        git("worktree", "add", "-q", "--detach", str(wt))
+        (wt / "left.txt").write_text("an edit never committed\n")
+        refused(f"its worktree {wt} has uncommitted changes")
+        (wt / "left.txt").unlink()
+        board.cmd_set(self.root, JOB, ["base=no-such-ref"])
+        refused(f"git could not read scrum/{JOB} or its worktree")
+        board.cmd_set(self.root, JOB, ["base=main"])
         board.cmd_set(self.root, JOB, ["stage=done"])
         self.assertEqual(self.job(JOB)["stage"], "done")
 
