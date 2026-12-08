@@ -1074,7 +1074,7 @@ class ShopTickTest(unittest.TestCase):
 
     def test_setup_failure_still_backs_off_the_worker(self):
         """Job 2195: a step about the worker itself holds every job off it until SHOP_RETRY_AT passes."""
-        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
         self.sh.setup.return_value = dict(SETUP, gh="failed")
         t0 = time.time()
         self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: setup failed on shopmac\n"))
