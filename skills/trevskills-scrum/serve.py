@@ -1287,17 +1287,21 @@ def idle_claim(project, root, jobs) -> bool:
     sends it. At this Mac's heavy cap (heavy_held, job 1314) a heavy start is not held work here either: it waits for
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
-    When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (live_sessions,
+    When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
+    stored_runs_on, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
     machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     started, timed = time.monotonic(), step_timer(calls, project)
     try:
-        held = [j for j in held_work(project, jobs) if board.stored_runs_on(root, j) != "shop"]
-        held = [j for j in held if not heavy_held(root, j)]  # job 1314: at this Mac's heavy cap a heavy start waits for the shop
-        held = [j for j in held if not shop_may_send(project, j)]  # job 1794: a shop pass may be sending it, or sent it
-        if any(not j.get("queued_launch") for j in held) and board.finish_first(root):
+        held = timed("held_work", held_work, project, jobs)
+        held = timed("stored_runs_on", lambda: [j for j in held if board.stored_runs_on(root, j) != "shop"])
+        # job 1314: at this Mac's heavy cap a heavy start waits for the shop
+        held = timed("heavy_held", lambda: [j for j in held if not heavy_held(root, j)])
+        # job 1794: a shop pass may be sending it, or sent it
+        held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
+        if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):
             held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
         if not held or timed("live_sessions", board.live_sessions) >= board.MAX_SESSIONS \
                 or timed("machine_ok", board.machine_ok, root, claim=True):
