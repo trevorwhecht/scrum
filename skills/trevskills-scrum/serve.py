@@ -3112,10 +3112,10 @@ def auto_resume(project, root, jobs):
             if other == project or e2e_command(repo / "scrum").lower() in ("", "none"):
                 continue
             try:
-                if any(check_job(j) for j in json.loads((repo / "scrum" / "board.json").read_text())["jobs"]):
+                if any(check_job(j) for j in board.read_board(repo / "scrum")["jobs"]):
                     checking = True
                     break
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit):
                 continue
     prev_id, caused = None, False
     for job in jobs:
@@ -3938,14 +3938,7 @@ def offload_tick_bg(offloads) -> bool:
                     print(f"watchdog: {project}: offload: {e}", file=sys.stderr, flush=True)
         finally:
             OFFLOAD_TICK_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="offload-tick", daemon=True)
-        t.start()
-    except BaseException:
-        OFFLOAD_TICK_LOCK.release()
-        raise
-    OFFLOAD_TICK_THREADS[:] = [x for x in OFFLOAD_TICK_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(OFFLOAD_TICK_LOCK, OFFLOAD_TICK_THREADS, "offload-tick", run)
 
 SHOP_RETRY_EVERY = 600  # seconds shop_tick calls a worker no shop function after a failed dispatch step there
 SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing (md_sync, setup, start failed)
@@ -4155,6 +4148,19 @@ SHOP_SENT = set()  # job 1794: (project, job id) a pass took since this watchdog
 SHOP_SENT_LOCK = threading.Lock()  # job 1794: SHOP_SENDING and SHOP_SENT change, and shop_may_send reads them, as one
 
 
+def start_bg(lock, threads, name, run) -> bool:
+    """Start `run` on a daemon thread called `name` and keep it in `threads` beside the still-live ones. The caller holds
+    `lock`; when the start raises, the lock is released and the error re-raised, so the next pass can start."""
+    try:
+        t = threading.Thread(target=run, name=name, daemon=True)
+        t.start()
+    except BaseException:
+        lock.release()
+        raise
+    threads[:] = [x for x in threads if x.is_alive()] + [t]
+    return True
+
+
 def shop_tick_bg(shops) -> bool:
     """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, in turn, on one daemon
     thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
@@ -4197,14 +4203,7 @@ def shop_tick_bg(shops) -> bool:
                         SHOP_SENDING.update(project=None, job=None)
         finally:
             SHOP_TICK_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="shop-tick", daemon=True)
-        t.start()
-    except BaseException:
-        SHOP_TICK_LOCK.release()
-        raise
-    SHOP_TICK_THREADS[:] = [x for x in SHOP_TICK_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(SHOP_TICK_LOCK, SHOP_TICK_THREADS, "shop-tick", run)
 
 
 def shop_may_send(project, job) -> bool:
@@ -4633,7 +4632,7 @@ def billing_release(now):
     out = {}
     for name, r in roots.items():
         try:
-            if not any(j.get("billingHold") for j in json.loads((r / "board.json").read_text()).get("jobs", [])):
+            if not any(j.get("billingHold") for j in board.read_board(r).get("jobs", [])):
                 continue
             with board.locked_board(r) as b:
                 for j in b["jobs"]:
@@ -4646,7 +4645,7 @@ def billing_release(now):
                         j.update(stalled=True, reason=board.STALL + BILLING_RELEASED.format(stage=j["stage"]),
                                  updatedAt=board.now())
                     out.setdefault(name, {})[j["id"]] = dict(j)
-        except (OSError, ValueError, AttributeError) as e:
+        except (OSError, ValueError, AttributeError, SystemExit) as e:
             print(f"watchdog: billing release: {name}: {e}", file=sys.stderr, flush=True)
     BILLING.clear()
     print(f"watchdog: billing hold released: {sum(len(v) for v in out.values())} jobs", file=sys.stderr, flush=True)
@@ -4662,10 +4661,9 @@ def respawn_exited(project, root):
     with RUNS_LOCK:
         runs = [(k, r) for k, r in RUNS.items() if k.startswith(f"{project}/") and r.get("action") in ("start", "resume")
                 and not r.get("handled") and r["proc"].poll() is not None]
-    path = root / "board.json"
-    if not runs or not path.exists():
+    if not runs or not (root / "board.json").exists():
         return []
-    jobs = json.loads(path.read_text())["jobs"]
+    jobs = board.read_board(root)["jobs"]
     alive, flagged = None, []
     for key, run in runs:
         job = next((j for j in jobs if j["id"] == key.split("/", 1)[1]), None)
@@ -5186,14 +5184,7 @@ def prune_worktrees_bg(prunes) -> bool:
                     print(f"watchdog: {project}: prune: {e}", file=sys.stderr, flush=True)
         finally:
             PRUNE_WORKTREES_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="prune-worktrees", daemon=True)
-        t.start()
-    except BaseException:
-        PRUNE_WORKTREES_LOCK.release()
-        raise
-    PRUNE_WORKTREES_THREADS[:] = [x for x in PRUNE_WORKTREES_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(PRUNE_WORKTREES_LOCK, PRUNE_WORKTREES_THREADS, "prune-worktrees", run)
 
 
 def reclaim_disk(repo: Path, jobs: list[dict]) -> int:
@@ -5560,14 +5551,7 @@ def reply_tick_bg(replies) -> bool:
                     print(f"watchdog: {project}: reply: {e}", file=sys.stderr, flush=True)
         finally:
             REPLY_TICK_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="reply-tick", daemon=True)
-        t.start()
-    except BaseException:
-        REPLY_TICK_LOCK.release()
-        raise
-    REPLY_TICK_THREADS[:] = [x for x in REPLY_TICK_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(REPLY_TICK_LOCK, REPLY_TICK_THREADS, "reply-tick", run)
 
 ACTIONS_ALERT_EVERY = 600  # seconds between one repo's actions_alert gh checks (run by the watchdog only)
 ACTIONS_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, alert or None)
@@ -6136,14 +6120,7 @@ def idle_cleanup_bg(busy: dict[str, bool]) -> bool:
             print(f"watchdog: idle cleanup: {e}", file=sys.stderr, flush=True)
         finally:
             IDLE_CLEANUP_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="idle-cleanup", daemon=True)
-        t.start()
-    except BaseException:
-        IDLE_CLEANUP_LOCK.release()
-        raise
-    IDLE_CLEANUP_THREADS[:] = [x for x in IDLE_CLEANUP_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(IDLE_CLEANUP_LOCK, IDLE_CLEANUP_THREADS, "idle-cleanup", run)
 
 LEFTOVER_GRACE_MIN = 10  # minutes a finished job's session may keep running before stop_leftovers stops it
 LEFTOVER_SESSION_RE = re.compile(r"/trevskills-scrum \S+ ([\w.-]+)(\s|$)")  # a scrum session's command: group 1 = job id
@@ -7070,7 +7047,7 @@ def watchdog_tick():
                 if not (root / "board.json").exists():
                     busy[project] = False
                     continue
-                jobs = json.loads((root / "board.json").read_text())["jobs"]
+                jobs = board.read_board(root)["jobs"]
                 by_id = {j["id"]: j for j in jobs}
                 busy[project] = board_busy(project, root, jobs, by_id, alive) or project in hand
                 seen.append((project, repo, root, jobs, flagged))
@@ -7264,14 +7241,7 @@ def window_tick_bg() -> bool:
             print(f"watchdog: window tick: {e}", file=sys.stderr, flush=True)
         finally:
             WINDOW_TICK_LOCK.release()
-    try:
-        t = threading.Thread(target=run, name="window-tick", daemon=True)
-        t.start()
-    except BaseException:
-        WINDOW_TICK_LOCK.release()
-        raise
-    WINDOW_TICK_THREADS[:] = [x for x in WINDOW_TICK_THREADS if x.is_alive()] + [t]
-    return True
+    return start_bg(WINDOW_TICK_LOCK, WINDOW_TICK_THREADS, "window-tick", run)
 
 
 def window_tick():
@@ -8962,14 +8932,14 @@ def cut_free_reset_holds(account, now):
     for name, r in board.projects().items():
         root = r / "scrum"
         try:
-            if not any(j.get("limitResetAt") for j in json.loads((root / "board.json").read_text()).get("jobs", [])):
+            if not any(j.get("limitResetAt") for j in board.read_board(root).get("jobs", [])):
                 continue
             with board.locked_board(root) as b:
                 for j in b["jobs"]:
                     at = j.get("limitResetAt")
                     if board.is_num(at) and at > now and not j.get("billingHold") and (j.get("account") or first) == account:
                         j["limitResetAt"] = board.limit_hold_until(account, at, now)
-        except (OSError, ValueError, AttributeError) as e:
+        except (OSError, ValueError, AttributeError, SystemExit) as e:
             print(f"free reset: cut holds: {name}: {e}", file=sys.stderr, flush=True)
 
 
@@ -13239,7 +13209,7 @@ class Handler(BaseHTTPRequestHandler):
             new_id = board.cmd_reopen(root, job_id, body.get("note") or "")
             started = spawn(project, root, new_id, "start", f"/trevskills-scrum start {new_id}", manual=True)
             return 202, {"id": new_id, "reopened_from": job_id, **queued(started)}
-        jobs = json.loads((root / "board.json").read_text())["jobs"] if (root / "board.json").exists() else []
+        jobs = board.read_board(root)["jobs"]
         job = next((j for j in jobs if j["id"] == job_id), None)
         if action == "view":
             return view_job(root, job)

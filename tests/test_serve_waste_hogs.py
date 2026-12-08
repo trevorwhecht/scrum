@@ -181,7 +181,8 @@ class HogsTest(unittest.TestCase):
         no_scan = (mock.patch.object(serve, "process_scan", side_effect=AssertionError("ps")),
                    mock.patch.object(serve, "proc_cwds", side_effect=AssertionError("lsof")),
                    mock.patch.object(serve, "shop_stats", return_value=[]),
-                   mock.patch.object(serve, "machine_history", return_value={}))
+                   mock.patch.object(serve, "machine_history", return_value={}),
+                   mock.patch.object(serve, "memory_holders_cached", return_value=[]))
         for p in no_scan:
             p.start()
         self.assertEqual(status(), [], "no report_hogs call yet")

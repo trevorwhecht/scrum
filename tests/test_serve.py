@@ -20686,6 +20686,74 @@ class WatchdogSlowLogTest(unittest.TestCase):
         self._loop(300).assert_not_called()
 
 
+class BadBoardSkipTest(unittest.TestCase):
+    """A project whose board.json is invalid JSON (read_board's SystemExit) is skipped; the next project is still handled."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        self.roots = {}
+        for name in ("bad", "good", "main"):
+            (base / name / "scrum").mkdir(parents=True)
+            self.roots[name] = base / name
+        (self.roots["bad"] / "scrum" / "board.json").write_text("{not json")
+        p = mock.patch.object(serve.board, "projects", return_value=self.roots)
+        p.start(); self.addCleanup(p.stop)
+
+    def test_auto_resume_billing_release_and_cut_holds_skip_the_bad_board(self):
+        s, now = self.serve, 1_800_000_000
+        good = self.roots["good"] / "scrum"
+        # auto_resume: the bad board is skipped, the good one's check job holds the E2E-waiting job
+        (self.roots["good"] / "scrum" / "board.json").write_text(json.dumps({"jobs": [{"id": "c", "stage": "check", "reason": None}]}))
+        for n in ("bad", "good"):
+            (self.roots[n] / "scrum" / "project.md").write_text("- E2E: npx playwright test\n")
+        jobs = [{"id": "q", "stage": "check", "stalled": True, "reason": "stalled: waiting on the E2E queue"}]
+        with mock.patch.object(s, "e2e_queue_free", return_value=True), mock.patch.object(s, "resume_job") as resume, \
+                mock.patch.object(s, "running", return_value=False):
+            self.assertIs(s.auto_resume("main", self.roots["main"] / "scrum", jobs), True)
+        resume.assert_not_called()
+        # billing_release: the probe run is old enough and clean; the good board's hold is released
+        (good / "board.json").write_text(json.dumps({"jobs": [{"id": "h", "stage": "build", "billingHold": True, "limitResetAt": now + 9}]}))
+        run = {"proc": mock.Mock(poll=mock.Mock(return_value=0)), "started": now, "log": None}
+        with mock.patch.dict(s.BILLING, {"probe": ("main", self.roots["main"] / "scrum", "x", now)}, clear=True), \
+                mock.patch.dict(s.RUNS, {"main/x": run}), mock.patch.object(s, "run_log_tail", return_value=("ok", 0)), \
+                mock.patch.object(s, "running", return_value=False):
+            out = s.billing_release(now + 5)
+        self.assertEqual(list(out), ["good"])
+        self.assertNotIn("billingHold", json.loads((good / "board.json").read_text())["jobs"][0])
+        # cut_free_reset_holds: the good board's hold is cut
+        (good / "board.json").write_text(json.dumps({"jobs": [{"id": "h", "stage": "build", "account": "main", "limitResetAt": now + 99999}]}))
+        with mock.patch.object(s.board, "cut_limit_marker"), mock.patch.object(s.board, "limit_hold_until", return_value=now + 7):
+            s.cut_free_reset_holds(s.board.accounts()[0].name, now)
+        self.assertEqual(json.loads((good / "board.json").read_text())["jobs"][0]["limitResetAt"], now + 7)
+
+
+class StartBgTest(unittest.TestCase):
+    def test_keeps_live_threads_and_adds_the_new_one(self):
+        import serve
+        gate = threading.Event()
+        live = threading.Thread(target=gate.wait, daemon=True); live.start()
+        done = threading.Thread(target=lambda: None); done.start(); done.join()
+        threads, lock = [done, live], threading.Lock()
+        self.assertTrue(serve.start_bg(lock, threads, "t-name", gate.wait))
+        self.addCleanup(gate.set)
+        self.assertEqual(threads[0], live)
+        self.assertEqual((len(threads), threads[1].name, threads[1].daemon), (2, "t-name", True))
+        self.assertFalse(lock.locked(), "start_bg never acquires the lock")
+
+    def test_failed_start_releases_the_lock_and_reraises(self):
+        import serve
+        lock = threading.Lock(); lock.acquire()
+        threads = [threading.Thread(target=lambda: None)]
+        with mock.patch.object(serve.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            with self.assertRaisesRegex(RuntimeError, "no threads"):
+                serve.start_bg(lock, threads, "t", lambda: None)
+        self.assertFalse(lock.locked())
+        self.assertEqual(len(threads), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
