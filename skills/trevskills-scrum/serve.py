@@ -1348,9 +1348,8 @@ def idle_claim(project, root, jobs) -> bool:
         files = {j["id"]: timed("child_files", board.child_files, jobs_dir, j["id"]) for j in held}
         ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
         for j in held:  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
-            if j not in ok and (holder := next((i for i, b in busy_by_job if not clear_of_busy(files[j["id"]], [b])), None)):
-                gate = board.overlap_gate(holder, files[j["id"]], dict(busy_by_job)[holder]) if files[j["id"]] else f"overlap:{holder}"
-                board.note_queue_gate(root, j["id"], gate)
+            if holder := busy_blocker(files[j["id"]], busy_by_job):
+                board.note_queue_gate(root, j["id"], board.overlap_gate(holder, files[j["id"]], dict(busy_by_job)[holder]))
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
