@@ -11504,7 +11504,7 @@ class SweepParentsHeldTest(unittest.TestCase):
 
     def test_child_held_sixteen_minutes_over_three_causes_starts_job_1961(self):
         self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
-        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
 
     def seed_spans(self, heads):
         """Write 002-kid's current-gates.json: {head: (held, [[start, end], ...])}, each hit just now."""
@@ -11518,7 +11518,7 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.seed_spans({"claim_off": (100, [[now - 7200, now - 7100]]),
                          "claim_off:2001-a": (100, [[now - 3600, now - 3500]]),
                          "claim_off:2002-b": (100, [[now - 60, now]])})
-        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par")
+        self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
 
     def test_recent_interleaved_claim_off_spans_stay_held_job_1974(self):
         now = time.time()

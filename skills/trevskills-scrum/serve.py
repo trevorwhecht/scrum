@@ -777,24 +777,29 @@ def cpu_hot(manual=False):
     return cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
 
 
-def start_ready(project, root, parent_id, manual=False):
+def start_ready(project, root, parent_id, manual=False, timed=None):
     """Claim the parent's startable children and start each one headless. Returns cmd_ready's output ({"ready": []}
     when CPU load holds it: cpu_hot claims nothing). Cool-down and CPU load hold the claims unless `manual`. A hold
     cmd_ready names in `held` is noted on each ready waiting child: ram_room, held_gate's token for a machine_ok
-    refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason)."""
-    if cpu_hot(manual):
-        note_held(root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
+    refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason).
+    timed is the caller's step_timer (sweep_parents; default: untimed): cpu_hot, board.cmd_ready, each note_held and
+    each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
+    so a slow one names itself in the caller's slow step (job 2248)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    if timed("start_ready.cpu_hot", cpu_hot, manual):
+        timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
         return {"ready": []}
-    out = board.cmd_ready(root, parent_id, live_ids(project), manual=manual)
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual)
     if held := out.get("held"):
         tok = held if held == "ram_room" else held_gate(held)
-        note_held(root, "usage_allowance" if tok == "other" else tok, ready_waiting(root, parent_id), held)
+        timed("start_ready.note_held", note_held, root, "usage_allowance" if tok == "other" else tok,
+              ready_waiting(root, parent_id), held)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
-        note_held(root, "runs_on_shop", out["left"])
+        timed("start_ready.note_held", note_held, root, "runs_on_shop", out["left"])
     if out.get("heavy") and not out["ready"] and not out.get("held"):  # job 1623: held at this Mac's heavy cap, not the shop-first wait
-        note_held(root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root))
+        timed("start_ready.note_held", note_held, root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root))
     for child in out["ready"]:
-        spawn(project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
+        timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
     return out
 
 
@@ -4807,7 +4812,9 @@ def claim_off_overheld(root, parent_id) -> bool:
 
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """_sweep_parents (below, which holds the rules), with each call timed (machine_ok, finish_first, respawn_orphans,
-    start_ready, parked_parent, note_held, claim_off_overheld and the alive() session scan). Past SLOW_STEP_S the slowest
+    parked_parent, note_held, claim_off_overheld and the alive() session scan); start_ready gets the same timer and
+    times its own inner calls as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and
+    start_ready.spawn (job 2248). Past SLOW_STEP_S the slowest
     is logged as a Watchdog `slow step` with step=sweep_parents, its call and project, as idle_claim does (job 2215)."""
     calls: list[tuple[str, str, float]] = []
     started, timed = time.monotonic(), step_timer(calls, project)
@@ -4854,13 +4861,13 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
                 if not board.chain_lock_live(root, p["id"]) and claim:
-                    timed("start_ready", start_ready, project, root, p["id"])  # top up free slots: cmd_ready applies the caps and file clashes
+                    start_ready(project, root, p["id"], timed=timed)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
                     timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), ready_waiting(root, p["id"]))
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
                 if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
-                    out = timed("start_ready", start_ready, project, root, p["id"])
+                    out = start_ready(project, root, p["id"], timed=timed)
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
@@ -4892,7 +4899,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                     and (not claim or board.chain_lock_live(root, p["id"])):
                 timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", ready_waiting(root, p["id"]))
             continue
-        timed("start_ready", start_ready, project, root, p["id"])
+        start_ready(project, root, p["id"], timed=timed)
 
 
 AUTO_CONTINUE_RE = re.compile(r"^- Auto continue: *(\d+)\s*$", re.M)
