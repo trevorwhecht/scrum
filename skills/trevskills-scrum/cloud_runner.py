@@ -604,8 +604,8 @@ def session_cost(info: dict) -> float:
 
 
 def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
-    """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through a temp file
-    and os.replace, other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
+    """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through board._write_json,
+    other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
     file is written (an old flat file becomes {"owa": ...}). False (nothing written) for a missing, unreadable or
     malformed file or entry, or a write that failed (an OSError: the temp file is removed)."""
     path = Path(path)
@@ -621,12 +621,9 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
             return False
         obj[key] = add(obj[key])
         obj = top
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
-            tmp.write_text(json.dumps(obj) + "\n")
-            os.replace(tmp, path)
+            board._write_json(path, obj, indent=None)
         except OSError:
-            tmp.unlink(missing_ok=True)
             return False
     return True
 

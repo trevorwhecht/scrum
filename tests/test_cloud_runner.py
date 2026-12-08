@@ -710,22 +710,22 @@ class CloudRouteTest(Base):
         path = self.base / "cloud-credit.json"
         path.write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 2}))
         run, _ = self.run_ok()
-        real = Path.write_text
+        real = os.replace
 
-        def write(p, *a, **k):
-            if p.name.startswith(".cloud-credit.json"):
+        def replace(src, dst, *a, **k):
+            if Path(dst) == path:
                 raise OSError("disk full")
-            return real(p, *a, **k)
+            return real(src, dst, *a, **k)
 
         err = io.StringIO()
-        with mock.patch.object(Path, "write_text", write), contextlib.redirect_stderr(err):
+        with mock.patch.object(cloud_runner.os, "replace", replace), contextlib.redirect_stderr(err):
             url = cloud_runner.start_cloud(self.base / "repo", self.root, job_id, "Fix it", run=run, credit_path=path,
                                            lock=HeldLock())
         self.assertEqual(url, "https://claude.ai/code/session_ABC123")
         self.assertEqual(self.job(job_id)["stage"], "cloud")
         self.assertEqual(json.loads(path.read_text())["dispatched"], 2)
         self.assertIn("dispatched not counted", err.getvalue())
-        self.assertEqual(list(self.base.glob(".cloud-credit.json*")), [])
+        self.assertEqual(list(self.base.glob("cloud-credit.json.*.tmp")), [])
 
     def test_dispatched_incremented_under_lock(self):
         job_id = self.claimed()
