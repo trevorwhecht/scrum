@@ -1,5 +1,7 @@
 # Merge
 
+**Prod setup guard** (runs first, before step 3). When `$F/jobs/$ID/decision.md` has a `## Prod setup` section holding a bullet other than `- none`, and any of those bullet lines is not a line of `$F/jobs/$ID/prod-setup-ok.md` (a missing file counts as no line), write every bullet to `stop.md` in `$F/jobs/$ID/`, then run `B ask $ID 'prod setup needed: <the first step in plain words, every single quote removed>; the change will not work on the live site until it is set, and every step is in the stop.md tab of this job.' --a "It is set, merge=approve $ID" --b "Remove this job=abort $ID --cascade" --title PROD_SETUP_NEEDED --recommend <key> '<why>'` and stop without merging. It compares line by line, never only whether the file exists, so a step a later round adds asks again. When there is no decision.md (a clean round or the fast lane), no `## Prod setup` section, or one that holds only `- none`, ask nothing and go on to step 3.
+
 3. **PR.** Run `gh pr view "scrum/$ID" --json number,url,state`:
    - `OPEN`: reuse it.
    - `MERGED`: skip steps 4–6 and go to step 7 (Clean up).
