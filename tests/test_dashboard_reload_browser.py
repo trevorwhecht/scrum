@@ -10,7 +10,8 @@ os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
 
 # Job 2161: the real dashboard in headless Chromium. pageBusy() was true on an untouched page (the volume slider, colour
 # picker and free reset inputs the page fills itself), so reloadIfStale never reloaded the tab. api/machine's
-# dashboard_stamp is rewritten in the browser (page.route) so the test can serve a new stamp mid-run. With no bundled
+# dashboard_stamp is rewritten in the browser (page.route, matching api/machine with or without the ?stamp= query the
+# page adds once it has a stamp) so the test can serve a new stamp mid-run. With no bundled
 # Chromium the script launches $SCRUM_CHROME, else the system Chrome, as browser_env's probe does.
 SCRIPT = r"""
 let chromium;
@@ -23,7 +24,7 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
     const page = await browser.newPage();
     page.setDefaultTimeout(30000);
     let suffix = "";
-    await page.route("**/api/machine", async route => {
+    await page.route(/\/api\/machine(\?|$)/, async route => {
       try {  // no If-None-Match, so the server never answers 304 with the old stamp's body left in the browser cache
         const headers = {...route.request().headers()};
         delete headers["if-none-match"];
