@@ -1903,6 +1903,18 @@ class ContractTest(unittest.TestCase):
         rule = reader[reader.index("For `## Time sinks`"):]
         rule = rule[:rule.index("\n")]
         self.assertIn("after depends_on)`, count only `<after>` as its Queue", rule)  # job 1268
+        # job 2185: every macOS out-of-memory report is a Time sinks line, whatever the 3-jobs-or-1-h rule
+        self.assertIn("Every line under timing.md's `## Out of memory` goes under `## Time sinks`, grouped by its cause"
+                      " as `- <count> × out of memory: <cause> — no time measured — jobs: <ids>`", rule)
+        self.assertIn("whatever the 3-jobs-or-1-h rule", rule)
+        block = reader[reader.index("For `## Time sinks`"):]
+        block = block[:block.index("\n\n")]
+        keep = next(l for l in block.splitlines() if l.startswith("- Keep a cause only when"))
+        self.assertIn("an out-of-memory cause is always kept", keep)
+        empty = next(l for l in reader.splitlines() if l.startswith("When `jobs.txt` is empty"))
+        self.assertIn("`## Time sinks` still lists timing.md's `## Out of memory` lines", empty)
+        read = next(l for l in reader.splitlines() if l.startswith("- `DIGEST_DIR/timing.md`, read once per digest"))
+        self.assertIn("`## Out of memory`: one line per macOS out-of-memory (JetsamEvent) report", read)
 
     def test_digest_reader_reports_two_agents(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
