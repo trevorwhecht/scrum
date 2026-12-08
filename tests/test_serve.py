@@ -14022,6 +14022,7 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
 
     def test_slow_start_ready_names_its_inner_call(self):
         """Job 2248: the real start_ready runs under a claiming sweep; a slow board.cmd_ready names itself."""
+        self.set_reason(None)  # job 2274: a machine-waiting parent no longer reaches cmd_ready while its gate holds
         self.now = [1000.0]
 
         def costs(secs, ret):
@@ -14040,6 +14041,45 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="start_ready.cmd_ready",
                                           project="p", secs=40)])
+
+    def machine_parents(self, reason):
+        """Two more runall parents shaped like 001-par (a waiting and a building child), all three at `reason`."""
+        for n in (1, 2):
+            self.jobs += [{"id": f"{n}01-par", "title": "P", "stage": "running", "lane": "runall", "reason": reason,
+                           "children": [f"{n}02-kid", f"{n}03-kid"], "updatedAt": self.board.now()},
+                          {"id": f"{n}02-kid", "title": "K", "stage": "waiting", "parent": f"{n}01-par",
+                           "updatedAt": self.board.now()},
+                          {"id": f"{n}03-kid", "title": "K", "stage": "build", "parent": f"{n}01-par",
+                           "updatedAt": self.board.now()}]
+        self.jobs[0]["reason"] = reason
+        for j in self.jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+
+    def claiming_sweep(self):
+        with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(self.serve, "cpu_hot", return_value=False), \
+                mock.patch.object(self.board, "cmd_ready", return_value={"ready": []}) as ready:
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        return ready
+
+    def test_machine_waiting_parents_read_the_gate_once_and_skip_cmd_ready_job_2274(self):
+        """Job 2274: 3 machine-waiting parents share one machine_ok read per pass, skip start_ready while it holds,
+        and take the fresh text as their reason."""
+        self.machine_parents(self.REASON)
+        self.fresh = "free RAM 3% (< 10%)"
+        self.board.machine_ok.reset_mock()
+        ready = self.claiming_sweep()
+        self.assertEqual(self.board.machine_ok.call_count, 1)
+        ready.assert_not_called()
+        reasons = {j["id"]: j.get("reason") for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+        self.assertEqual([reasons[i] for i in ("001-par", "101-par", "201-par")],
+                         ["waiting: free RAM 3% (< 10%)"] * 3)
+
+    def test_usage_hold_parents_still_call_start_ready_job_2274(self):
+        self.machine_parents("waiting: no account has room: main pace 5h 90%")
+        self.fresh = None
+        self.assertEqual(self.claiming_sweep().call_count, 3)
 
 
 class CloudTickSlowStepTest(unittest.TestCase):

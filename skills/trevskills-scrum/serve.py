@@ -4886,9 +4886,13 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
     A claim=False tick counts as claim=True for a runall parent once one of its ready waiting children has been held over
     WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
-    A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638)."""
+    A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638).
+    That fresh gate is read once per pass for every machine-waiting parent (job 2274: 10 parents took 35 to 54 s a tick);
+    while it holds, the parent skips start_ready (cmd_ready reads the same gate and refuses) and takes MACHINE_WAIT plus
+    the fresh text as its reason when that differs. A usage hold, which machine_ok cannot re-check, still calls start_ready."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
+    gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
     for p in jobs:
         if p.get("stage") != "running" or p.get("lane") not in ("runall", "bigboy") or not p.get("children") \
                 or p.get("paused"):
@@ -4897,8 +4901,12 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         claim = claim_all or (p["lane"] == "runall" and timed("claim_off_overheld", claim_off_overheld, root, p["id"]))  # job 1961
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
+        fresh = None
         if machine_wait:  # the stored reason only changes when start_ready runs (never on a claim=False tick), so re-check the gate (job 1685)
-            fresh = timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root)
+            fresh = gate()
+            if fresh and why != board.MACHINE_WAIT + fresh:  # start_ready is skipped below, so the reason follows the gate here
+                board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
+            claim = claim and not fresh  # cmd_ready would refuse on the same gate (job 2274)
             usage = why.removeprefix(board.MACHINE_WAIT).startswith("no account has room")  # a usage hold: machine_ok cannot re-check it
             held = fresh or (why.removeprefix(board.MACHINE_WAIT) if usage else None)
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
