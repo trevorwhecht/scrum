@@ -269,7 +269,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         for i in ("filter", "laneFilter"):
             self.assertGreaterEqual(got["selects"][i]["clientWidth"], got["selects"][i]["labelWidth"], got)
 
-    CONTROLS = ("checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn")  # at 1440 px and up
+    CONTROLS = ("checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "githubBtn")  # at 1440 px and up
     PHONE = ("menuBtn", "filter", "laneFilter")  # at 390 px (job 1225)
 
     def buttons_row(self, got, width):
@@ -295,7 +295,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
 
     def test_header_two_rows_1440(self):
         """Job 1171: at 1440 px the title and the two meter rows (This Mac and Shop, then Claude and Codex) sit on the
-        left, each row on one line, row 1 above row 2; the 10 buttons do not fit beside them, so they are one row of their
+        left, each row on one line, row 1 above row 2; the 11 buttons do not fit beside them, so they are one row of their
         own under the meters, flush right, 44 px tall with the same 8 px gap. The header measured 160 px."""
         got = self.browse("header", 1440)
         self.assertLessEqual(got["scrollWidth"], 1440, got)
