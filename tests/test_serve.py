@@ -14577,15 +14577,17 @@ class MemAlertTest(HogAlertTest):
     def test_restart_skips_holder_already_logged_today(self):
         """A serve.py restart empties MEM_CAUGHT; a mem-hog line for that holder on the same local date in waste.log
         still stops a second line (job 2138), while another day's line or another kind does not."""
+        day1 = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        day0 = time.strftime("%Y-%m-%d")
         noon = lambda day: int(time.mktime(time.strptime(f"{day} 12:00", "%Y-%m-%d %H:%M")))
-        earlier = [{"t": noon("2026-11-22"), "kind": "mem-hog", "name": "Chrome", "jobs": ["0-z"]},
-                   {"t": noon("2026-11-22"), "kind": "cpu-hog", "name": "Docker VM", "jobs": ["0-z"]},
-                   {"t": noon("2026-11-21"), "kind": "mem-hog", "name": "Docker VM", "jobs": ["0-z"]}]
+        earlier = [{"t": noon(day0), "kind": "mem-hog", "name": "Chrome", "jobs": ["0-z"]},
+                   {"t": noon(day0), "kind": "cpu-hog", "name": "Docker VM", "jobs": ["0-z"]},
+                   {"t": noon(day1), "kind": "mem-hog", "name": "Docker VM", "jobs": ["0-z"]}]
         (self.tmp / "waste.log").write_text("".join(json.dumps(d) + "\n" for d in earlier))
         self.put(("1-a", "swap"))
-        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.2 GB while 1-a wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert(day0), "Chrome holds 5.2 GB while 1-a wait for memory. Quit it.")
         self.holders = [{"name": "Docker VM", "gb": 6.0}]
-        self.serve.mem_alert("2026-11-22")
+        self.serve.mem_alert(day0)
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["kind"], c["name"], c["jobs"]) for c in log[3:]], [("mem-hog", "Docker VM", ["1-a"])])
 
