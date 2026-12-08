@@ -3832,7 +3832,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")):
+                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")
+                                          and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
                 continue
@@ -9310,6 +9311,21 @@ def merge_refusal(job: dict) -> str | None:
     return f"not done: could not confirm PR {pr} is merged: {why}"
 
 
+def verified_without_pr(root, job) -> bool:
+    """Job 2288: True when jobs/<id>/verified.md says what was checked and neither scrum/<id> nor its worktree holds
+    work that never merged, so a headless job with no PR may finish. A git error is False."""
+    proof = Path(root) / "jobs" / job["id"] / "verified.md"
+    def git(cwd, *args):
+        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=15)
+        return r.stdout.strip() if r.returncode == 0 else None
+    branch, repo, wt = f"scrum/{job['id']}", Path(root).resolve().parent, job.get("worktree")
+    found = git(repo, "branch", "--list", branch)
+    if not (proof.is_file() and proof.read_text(errors="replace").strip()) or found is None \
+            or wt and Path(wt).is_dir() and git(wt, "status", "--porcelain") != "":
+        return False
+    return not found or git(repo, "rev-list", "--count", f"{job.get('base') or 'origin/main'}..{branch}") == "0"
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
@@ -9342,6 +9358,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if job["stage"] != "done":
             job.update({k: given[k] or None for k in ("pr", "lane") if k in given})
             msg = merge_refusal(job)
+            if msg == NO_PR_REFUSAL and job.get("runlog"):  # headless: nothing to merge is a done path
+                msg = None if verified_without_pr(root, job) else \
+                    f"{msg}; with nothing to merge, write what you verified to jobs/{job_id}/verified.md first"
             if msg:
                 raise SystemExit(msg)
     with locked_board(root) as board:
