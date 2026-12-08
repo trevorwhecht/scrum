@@ -997,6 +997,35 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.aliases(skip=("ready",)), ["newmac"] * 6)
         self.assertEqual(self.job(root, "043-a")["worker"], "newmac")
 
+    def test_tunnel_project_goes_only_to_a_worker_with_a_fresh_tunnel(self):
+        """Job 2278: a `- Shop database: tunnel <port>` project goes to the first ready worker whose own
+        shop-tunnel-<port>-<alias>.json is fresh; one passed over says `no shop tunnel <port>` in its shop_unready gate."""
+        self.workers("shopmac 2 owa,main\nmini2 2 owa,main\n")
+        marker = lambda alias: (self.base / f"shop-tunnel-5434-{alias}.json").write_text(json.dumps({"at": time.time()}))
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+        marker("mini2")
+        got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 043-a: started on mini2 (pid 4242, account owa)\n", ""))
+        self.assertEqual(self.job(root, "043-a")["worker"], "mini2")
+        self.assertNotIn("shopmac", self.aliases(skip=("ready",)), "nothing is sent to shopmac")
+        with self.subTest("no ready worker has its own fresh marker: nothing sent, the gate says why"):
+            self.sh.reset_mock()
+            root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+            self.serve.SHOP_RETRY_AT["mini2"] = time.time() + 600  # mini2, the one with a tunnel, is backed off
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+            self.assertEqual(self.calls(), ["ready"])
+            cur = json.loads((root / "jobs" / "043-a" / "current-gates.json").read_text())
+            self.assertIn("no shop tunnel 5434", cur["shop_unready:shopmac"]["text"])
+        for line in ("- Shop database: ready\n", ""):
+            with self.subTest(line or "no Shop database line"):
+                self.sh.reset_mock()
+                self.serve.SHOP_RETRY_AT.clear()
+                root = self.project("mm", self.runall({"id": "043-a"}), profile="# Project\n- Test: x\n" + line)
+                self.assertIs(self.tick()[0], True)
+                self.assertEqual(self.job(root, "043-a")["worker"], "shopmac", "the first shop_worker() worker, as before")
+
     def test_worker_account_list_limits_pick(self):
         (self.owa / "limit_until").write_text(f"{int(time.time()) + 3600}\n")  # pick_account names only main
         self.workers("solo 1 owa\nnewmac 2 main,owa\n")

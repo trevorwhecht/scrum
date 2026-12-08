@@ -6391,28 +6391,33 @@ def shop_tunnel_port(root) -> int | None:
     return port if 0 < port < 65536 else None
 
 
-def shop_tunnel_path(port: int) -> Path:
-    """shop-tunnel-<port>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, rewritten each tick its
-    `ssh -R <port>` tunnel to a shop worker is still up (job 2275)."""
-    return registry_path().parent / f"shop-tunnel-{port}.json"
+def shop_tunnel_path(port: int, alias: str) -> Path:
+    """shop-tunnel-<port>-<alias>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, rewritten each tick
+    its `ssh <alias> -R <port>` tunnel to that shop worker is still up (jobs 2275, 2278: one per worker)."""
+    return registry_path().parent / f"shop-tunnel-{port}-{alias}.json"
 
 
-def shop_tunnel_fresh(port: int) -> bool:
-    """True when shop_tunnel_path(port) holds an "at" at most SHOP_ROOM_TTL seconds old. A missing, stale or malformed
-    file is False; so is any read under unittest with the registry not moved (SCRUM_REGISTRY unset)."""
+def shop_tunnel_fresh(port: int, alias: str | None = None) -> bool:
+    """True when shop_tunnel_path(port, alias) holds an "at" at most SHOP_ROOM_TTL seconds old; with alias None, when
+    any worker's shop-tunnel-<port>-*.json does. A missing, stale or malformed file is False; so is any read under
+    unittest with the registry not moved (SCRUM_REGISTRY unset)."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
         return False
-    try:
-        return abs(time.time() - float(json.loads(shop_tunnel_path(port).read_text())["at"])) <= SHOP_ROOM_TTL
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
+    paths = [shop_tunnel_path(port, alias)] if alias is not None else registry_path().parent.glob(f"shop-tunnel-{port}-*.json")
+    for path in paths:
+        try:
+            if abs(time.time() - float(json.loads(path.read_text())["at"])) <= SHOP_ROOM_TTL:
+                return True
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return False
 
 
 def shop_project_excluded(root, shop=False, tunnel=False) -> bool:
     """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
     shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test, and so does a
-    `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port) (job 2275), or always with tunnel=True
+    `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port), any worker's (jobs 2275, 2278), or always with tunnel=True
     (serve.py shop_tunnel_tick asking whether to open that tunnel)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")

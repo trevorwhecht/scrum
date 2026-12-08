@@ -4169,91 +4169,97 @@ def write_shop_room():
         board._write_json(path, {"at": time.time(), "workers": workers}, indent=None)
 
 
-SHOP_TUNNELS = {}  # job 2275: port -> (worker alias, subprocess.Popen) of shop_tunnel_tick's ssh -R tunnels; memory only
+SHOP_TUNNELS = {}  # jobs 2275, 2278: (port, worker alias) -> subprocess.Popen of shop_tunnel_tick's ssh -R tunnels; memory only
 
 
-def shop_tunnel_alias(root) -> str | None:
-    """The worker a project's database tunnel should reach: the worker of its first shop job (stage cloud with a
-    `shop` field; no `worker` field: shopmac), else the first worker board.shop_room_workers() lists, so the project's
-    first job can be sent; None when neither."""
+def shop_tunnel_aliases(root) -> list:
+    """Every worker a project's database tunnel should reach (job 2278): the worker of each of its shop jobs (stage cloud
+    with a `shop` field; no `worker` field: shopmac), then each worker board.shop_room_workers() lists, so any of them
+    can take the project's next job; de-duplicated in that order, [] when neither."""
     held = [j.get("worker") or "shopmac" for j in board.read_board(root)["jobs"] if j.get("stage") == "cloud" and j.get("shop")]
-    return (held or board.shop_room_workers() or [None])[0]
+    return list(dict.fromkeys(held + board.shop_room_workers()))
 
 
-def shop_tunnel_stop(port, proc):
-    """Stop tunnel `proc` and drop board.shop_tunnel_path(port), so shop dispatch stops counting the tunnel at once."""
+def shop_tunnel_stop(port, alias, proc):
+    """Stop tunnel `proc` and drop board.shop_tunnel_path(port, alias), so shop dispatch stops counting that worker's
+    tunnel at once."""
     if proc.poll() is None:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-    board.shop_tunnel_path(port).unlink(missing_ok=True)
+    board.shop_tunnel_path(port, alias).unlink(missing_ok=True)
 
 
-def shop_tunnel_leftover(port):
-    """Before a new tunnel: SIGTERM the pid in board.shop_tunnel_path(port) when `ps` shows it is still an ssh
-    forwarding that port (an earlier serve.py's tunnel, which would make ExitOnForwardFailure end every new one), then
-    drop the marker. The command is read right before the kill; any other process holding that pid is left alone."""
-    path = board.shop_tunnel_path(port)
-    try:
-        pid = int(json.loads(path.read_text())["pid"])
-    except (OSError, ValueError, TypeError, KeyError):
-        pid = 0
-    if pid > 0:
-        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
-        if out.startswith("ssh ") and f"-R {port}:127.0.0.1:{port}" in out:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-    path.unlink(missing_ok=True)
+def shop_tunnel_leftover(port, alias):
+    """Before a new tunnel to `alias`: SIGTERM the pid in board.shop_tunnel_path(port, alias), and in job 2275's
+    shop-tunnel-<port>.json, when `ps` shows it is still `ssh <alias> ` forwarding that port (an earlier serve.py's
+    tunnel, which would make ExitOnForwardFailure end every new one), then drop the file. The command is read right
+    before the kill; any other process holding that pid, an ssh to another worker included, is left alone. The legacy
+    file stays while its pid is an ssh forwarding the port to another worker, so that worker's own check stops it."""
+    for path in (board.shop_tunnel_path(port, alias), board.registry_path().parent / f"shop-tunnel-{port}.json"):
+        try:
+            pid = int(json.loads(path.read_text())["pid"])
+        except (OSError, ValueError, TypeError, KeyError):
+            pid = 0
+        out = ""
+        if pid > 0:
+            out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
+            if out.startswith(f"ssh {alias} ") and f"-R {port}:127.0.0.1:{port}" in out:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                out = ""
+        if path.name.endswith(f"-{alias}.json") or not (out.startswith("ssh ") and f"-R {port}:127.0.0.1:{port}" in out):
+            path.unlink(missing_ok=True)
 
 
 def shop_tunnel_tick():
     """Job 2275: keep one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>` (with shop.SSH_OPTS)
     open per project whose project.md has `- Shop database: tunnel <port>` (board.shop_tunnel_port) and is otherwise a
-    shop project (board.shop_project_excluded(shop=True, tunnel=True) is False), to shop_tunnel_alias's worker: while a
-    worker holds one of its jobs, or while a worker has room for its first one. A tunnel still up from the last tick
-    rewrites board.shop_tunnel_path(port) ({"at", "alias", "pid", "port"}), which board.shop_project_excluded reads as
-    the database being ready while it is under board.SHOP_ROOM_TTL seconds old; a tunnel started this tick writes none
-    yet, since its forward may still fail. One that exited prints `watchdog: shop tunnel <port> to <alias> exited
-    <code>; restarting`, loses its marker and starts again; one no longer wanted, or wanted on another worker, is
-    stopped with its marker. A project whose read fails keeps its tunnel as it is. Under unittest it runs only with
-    SCRUM_REGISTRY set."""
+    shop project (board.shop_project_excluded(shop=True, tunnel=True) is False), to every shop_tunnel_aliases worker
+    (job 2278: one per (port, alias)): each worker that holds one of its jobs, and each that has room for its next one.
+    A tunnel still up from the last tick rewrites board.shop_tunnel_path(port, alias) ({"at", "alias", "pid", "port"}),
+    which shop_tick reads as that worker having the database, and board.shop_project_excluded as the project being
+    shop-able, while it is under board.SHOP_ROOM_TTL seconds old; a tunnel started this tick writes none yet, since its
+    forward may still fail. One that exited prints `watchdog: shop tunnel <port> to <alias> exited <code>; restarting`,
+    loses its marker and starts again; one whose worker is no longer wanted is stopped with its marker, the port's other
+    workers untouched. A project whose read fails keeps every tunnel of its port as it is. Under unittest it runs only
+    with SCRUM_REGISTRY set."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
         return
-    want, keep = {}, set()
+    want, ports, keep = [], set(), set()
     for project, repo in board.projects().items():
         root = repo / "scrum"
         port = board.shop_tunnel_port(root)
-        if port is None or port in want or board.shop_project_excluded(root, shop=True, tunnel=True):
+        if port is None or port in ports or board.shop_project_excluded(root, shop=True, tunnel=True):
             continue
         try:
-            alias = shop_tunnel_alias(root)
-        except (Exception, SystemExit) as e:  # a bad board.json: leave its tunnel alone this tick
+            aliases = shop_tunnel_aliases(root)
+        except (Exception, SystemExit) as e:  # a bad board.json: leave its tunnels alone this tick
             print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
             keep.add(port)
             continue
-        if alias and shop.PROJECT_RE.fullmatch(alias):  # never an ssh option or user@host
-            want[port] = alias
-    for port in [p for p in SHOP_TUNNELS if p not in want and p not in keep]:
-        shop_tunnel_stop(port, SHOP_TUNNELS.pop(port)[1])
-    for port, alias in want.items():
-        held = SHOP_TUNNELS.get(port)
-        if held and held[0] == alias and held[1].poll() is None:
-            board._write_json(board.shop_tunnel_path(port), {"at": time.time(), "alias": alias, "pid": held[1].pid,
-                                                             "port": port}, indent=None)
+        ports.add(port)
+        want += [(port, a) for a in aliases if shop.PROJECT_RE.fullmatch(a)]  # never an ssh option or user@host
+    for key in [k for k in SHOP_TUNNELS if k not in want and k[0] not in keep]:
+        shop_tunnel_stop(*key, SHOP_TUNNELS.pop(key))
+    for port, alias in want:
+        proc = SHOP_TUNNELS.get((port, alias))
+        if proc and proc.poll() is None:
+            board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
+                                                                    "port": port}, indent=None)
             continue
-        if held:
-            if held[0] == alias:
-                print(f"watchdog: shop tunnel {port} to {alias} exited {held[1].poll()}; restarting", file=sys.stderr, flush=True)
-            shop_tunnel_stop(port, held[1])
+        if proc:
+            print(f"watchdog: shop tunnel {port} to {alias} exited {proc.poll()}; restarting", file=sys.stderr, flush=True)
+            shop_tunnel_stop(port, alias, proc)
         else:
-            shop_tunnel_leftover(port)
+            shop_tunnel_leftover(port, alias)
         argv = ["ssh", alias, *shop.SSH_OPTS, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{port}:127.0.0.1:{port}"]
-        SHOP_TUNNELS[port] = (alias, subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                      stderr=subprocess.DEVNULL))
+        SHOP_TUNNELS[(port, alias)] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                       stderr=subprocess.DEVNULL)
 
 
 def hold_start(root, job_id):
@@ -4387,7 +4393,9 @@ def shop_tick(project, repo, root) -> bool:
     vm_pressure; or naming a digest proposals.json), setup pending,
     nor any job of a board.shop_project_excluded project (a `- Base branch:` or `- Git: none` line, or docker in
     project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
-    launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed).
+    launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed); for a
+    `- Shop database: tunnel <port>` project, the first whose own board.shop_tunnel_fresh(port, alias) marker is fresh, each
+    one passed over getting `no shop tunnel <port>` in SHOP_WHY (job 2278).
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most board.SHOP_HEAVY_PER_WORKER heavy jobs (board.shop_heavy_by_worker):
@@ -4451,7 +4459,13 @@ def shop_tick(project, repo, root) -> bool:
         pool = kept
         if not pool:
             return False
-    w, account = next(shop_worker(), (None, None))  # the first with room, ready and an account
+    port, w, account = board.shop_tunnel_port(root), None, None
+    for w, account in shop_worker():  # the first with room, ready and an account
+        if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
+            break
+        SHOP_WHY[w.alias] = f"no shop tunnel {port}"
+    else:
+        w, account = None, None
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         maxed = shop_full() if pool else []
