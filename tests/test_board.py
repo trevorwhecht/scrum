@@ -12377,6 +12377,8 @@ class RelatedTestsTest(unittest.TestCase):
         for f in self.FILES:
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / f).write_text("x = 1\n")
+        (self.repo / "tests/test_guard.py").write_text('t = (SKILL / "other.py").read_text()\n')
+        (self.repo / "tests/test_noguard.py").write_text('t = (SKILL / "unrelated.py").read_text()\n')
         self.git(self.repo, "init", "-q", "-b", "main")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "base")
@@ -12407,6 +12409,10 @@ class RelatedTestsTest(unittest.TestCase):
         self.assertEqual(self.related(), "tests/cart_test.py\ntests/core/test_store_nested.py\ntests/test_store.py\n"
                                          "tests/test_store_extra.py\ntests/test_unrelated.py\n")
 
+    def test_lists_source_guard_reading_changed_file_by_bare_name(self):
+        self.commit(edits=("app/other.py",))
+        self.assertEqual(self.related(), "tests/test_guard.py\ntests/test_other.py\n")
+
     def test_docs_and_fixture_only_diff_prints_nothing(self):
         self.commit(edits=("README.md", "tests/fixture.json"))
         self.assertEqual(self.related(), "")
@@ -12417,7 +12423,7 @@ class RelatedTestsTest(unittest.TestCase):
 
     def test_deleted_test_file_is_not_printed(self):
         self.commit(edits=("app/other.py",), removes=("tests/test_unrelated.py",))
-        self.assertEqual(self.related(), "tests/test_other.py\n")
+        self.assertEqual(self.related(), "tests/test_guard.py\ntests/test_other.py\n")
 
     def test_hyphenated_module_maps_to_its_underscore_test(self):  # edit-check.py is tested by test_edit_check.py
         self.commit(edits=("app/edit-check.py",))

@@ -5346,12 +5346,14 @@ def related_tests(wt, base: str) -> list:
     """The test files a fast-lane Check gate runs for a `Test:` that is not jest (lanes/newjob.md **Fast lane Test**),
     sorted: each test_*.py or *_test.py file the diff base...HEAD adds or changes that still exists, plus every
     test_<stem>*.py under wt/tests/ (any depth) for each other .py file the diff touches, a deleted one included; a
-    stem's `-` also matches `_` (edit-check.py: test_edit_check.py, as a test module name holds no `-`).
+    stem's `-` also matches `_` (edit-check.py: test_edit_check.py, as a test module name holds no `-`),
+    plus every test_*.py under wt/tests/ whose text holds `"<file name>").read_text` for a changed non-test .py file (a
+    source guard reading it by bare name, like `(SKILL / "serve.py").read_text()`; job 2258).
     [] when nothing matches or the diff can't be read: the gate then runs the full Test."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     wt = Path(wt)
-    out, stems = set(), set()
+    out, stems, reads = set(), set(), set()
     for f in _names(wt, f"{base}...HEAD") or ():
         if not f.endswith(".py"):
             continue
@@ -5360,9 +5362,15 @@ def related_tests(wt, base: str) -> list:
                 out.add(f)
         else:
             stems.update({Path(f).stem, Path(f).stem.replace("-", "_")})
+            reads.add(f'"{Path(f).name}").read_text')
     if stems and (wt / "tests").is_dir():
-        out.update(p.relative_to(wt).as_posix() for p in (wt / "tests").rglob("test_*.py")
-                   if any(p.name.startswith(f"test_{s}") for s in stems))
+        for p in (wt / "tests").rglob("test_*.py"):
+            try:
+                text = p.read_text(errors="replace") if reads else ""
+            except OSError:
+                text = ""
+            if any(p.name.startswith(f"test_{s}") for s in stems) or any(r in text for r in reads):
+                out.add(p.relative_to(wt).as_posix())
     return sorted(out)
 
 
