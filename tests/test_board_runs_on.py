@@ -259,9 +259,10 @@ class RunsOnTest(unittest.TestCase):
         (self.root / "project.md").write_text("# Project\n- Notes: docker\n- Shop database: missing\n")
         self.assertFalse(board.shop_room(self.root), "only the word ready counts")
 
-    def tunnel_marker(self, port=5434, age=0, text=None):
-        """serve.py shop_tunnel_tick's marker beside shop-room.json, written `age` seconds ago (or raw `text`)."""
-        (self.base / f"shop-tunnel-{port}.json").write_text(text if text is not None else json.dumps({"at": time.time() - age}))
+    def tunnel_marker(self, port=5434, age=0, text=None, alias="shopmac"):
+        """serve.py shop_tunnel_tick's marker for worker `alias` beside shop-room.json, written `age` seconds ago (or raw
+        `text`)."""
+        (self.base / f"shop-tunnel-{port}-{alias}.json").write_text(text if text is not None else json.dumps({"at": time.time() - age}))
 
     def test_shop_database_tunnel_ready_only_while_marker_fresh(self):
         """Job 2275: `- Shop database: tunnel <port>` counts as ready on the shop paths only while serve.py's
@@ -290,6 +291,24 @@ class RunsOnTest(unittest.TestCase):
         with mock.patch.dict(os.environ), mock.patch.object(board, "registry_path", return_value=self.base / "projects.json"):
             del os.environ["SCRUM_REGISTRY"]  # never the real home's marker
             self.assertTrue(board.shop_project_excluded(self.root, shop=True))
+            self.assertFalse(board.shop_tunnel_fresh(5434, "shopmac"))
+        with self.subTest("per worker (job 2278)"):
+            self.assertTrue(board.shop_tunnel_fresh(5434, "shopmac"))
+            self.assertFalse(board.shop_tunnel_fresh(5434, "mini2"), "shopmac's marker alone")
+            self.assertTrue(board.shop_tunnel_fresh(5434), "any worker's marker for the port")
+            self.assertTrue(board.shop_room(self.root))
+            self.tunnel_marker(alias="mini2", age=board.SHOP_ROOM_TTL + 5)
+            self.assertFalse(board.shop_tunnel_fresh(5434, "mini2"), "stale")
+            self.tunnel_marker(alias="mini2", text="not json")
+            self.assertFalse(board.shop_tunnel_fresh(5434, "mini2"), "malformed")
+            self.tunnel_marker(port=5433, alias="mini2")
+            self.assertFalse(board.shop_tunnel_fresh(5434, "mini2"), "another port's marker")
+            self.tunnel_marker(alias="mini2")
+            self.assertTrue(board.shop_tunnel_fresh(5434, "mini2"))
+            self.tunnel_marker(text="{}")
+            self.tunnel_marker(alias="mini2", text="{}")
+            (self.base / "shop-tunnel-5434.json").write_text(json.dumps({"at": time.time()}))
+            self.assertFalse(board.shop_tunnel_fresh(5434), "job 2275's legacy marker never counts")
 
     def test_shop_database_tunnel_line_forms(self):
         self.tunnel_marker(port=5434)

@@ -22955,7 +22955,8 @@ class ApiMergeTickTest(unittest.TestCase):
 class ShopTunnelTest(unittest.TestCase):
     """Job 2275: serve.py shop_tunnel_tick keeps one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>`
     open per `- Shop database: tunnel <port>` project while a shop worker holds one of its jobs (or a worker has room
-    for its first one), restarts it when it exits, and writes shop-tunnel-<port>.json beside shop-room.json."""
+    for its first one), restarts it when it exits, and writes shop-tunnel-<port>.json beside shop-room.json. Job 2278:
+    one tunnel per (port, worker), each with its own shop-tunnel-<port>-<alias>.json."""
 
     class Proc:
         def __init__(self, pid):
@@ -23007,8 +23008,8 @@ class ShopTunnelTest(unittest.TestCase):
     def room(self, workers=("shopmac",), age=0):
         (self.base / "shop-room.json").write_text(json.dumps({"at": time.time() - age, "workers": list(workers)}))
 
-    def marker(self):
-        path = self.base / "shop-tunnel-5434.json"
+    def marker(self, alias="shopmac"):
+        path = self.base / f"shop-tunnel-5434-{alias}.json"
         return json.loads(path.read_text()) if path.exists() else None
 
     def argv(self, alias):
@@ -23038,18 +23039,52 @@ class ShopTunnelTest(unittest.TestCase):
         self.assertTrue(self.procs[0].stopped, "the tunnel moves to the worker that holds the job")
         self.assertEqual(self.argvs[1], self.argv("shopmac"))
 
+    def test_one_tunnel_per_worker_with_room_or_a_job(self):
+        """Job 2278: every worker in shop-room.json gets its own tunnel and its own marker."""
+        self.room(workers=("shopmac", "mini2"))
+        self.serve.shop_tunnel_tick()
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.argvs, [self.argv("shopmac"), self.argv("mini2")])
+        self.assertEqual((self.marker("shopmac")["alias"], self.marker("shopmac")["pid"]), ("shopmac", 1000))
+        self.assertEqual((self.marker("mini2")["alias"], self.marker("mini2")["pid"]), ("mini2", 1001))
+        self.assertEqual(set(self.serve.SHOP_TUNNELS), {(5434, "shopmac"), (5434, "mini2")})
+        self.assertFalse((self.base / "shop-tunnel-5434.json").exists())
+
+    def test_stops_only_the_worker_no_longer_wanted(self):
+        """Job 2278: mini2 holds a shop job and keeps its tunnel with shop-room.json stale; shopmac, with neither, loses
+        its tunnel and its marker, and mini2's are untouched."""
+        self.room(workers=("shopmac", "mini2"))
+        self.board({"id": "861-x", "stage": "cloud", "shop": 4321, "worker": "mini2"})
+        self.serve.shop_tunnel_tick()
+        self.serve.shop_tunnel_tick()
+        self.assertIsNotNone(self.marker("shopmac"))
+        self.room(workers=("shopmac", "mini2"), age=self.serve.board.SHOP_ROOM_TTL + 60)
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(len(self.argvs), 2)
+        self.assertEqual([self.argvs[0][1], self.argvs[1][1]], ["mini2", "shopmac"], "the job's worker first")
+        mini2, shopmac = self.procs
+        self.assertTrue(shopmac.stopped)
+        self.assertFalse(mini2.stopped)
+        self.assertIsNone(self.marker("shopmac"))
+        self.assertEqual(self.marker("mini2")["pid"], mini2.pid)
+        self.assertEqual(set(self.serve.SHOP_TUNNELS), {(5434, "mini2")})
+
     def test_restarts_a_tunnel_that_exited_and_drops_its_marker(self):
-        self.room()
+        self.room(workers=("shopmac", "mini2"))
         self.serve.shop_tunnel_tick()
         self.serve.shop_tunnel_tick()
         self.assertIsNotNone(self.marker())
         self.procs[0].code = 255  # ssh exited: link dropped or the forward failed
         self.serve.shop_tunnel_tick()
-        self.assertEqual(len(self.argvs), 2)
+        self.assertEqual(len(self.argvs), 3)
+        self.assertEqual(self.argvs[2], self.argv("shopmac"), "only shopmac's tunnel starts again")
         self.assertIsNone(self.marker(), "a dead tunnel's marker goes at once, so shop_tick sends nothing over it")
-        self.assertIn("shop tunnel 5434 to shopmac exited 255", sys.stderr.getvalue())
+        self.assertIn("watchdog: shop tunnel 5434 to shopmac exited 255; restarting", sys.stderr.getvalue())
+        self.assertNotIn("to mini2", sys.stderr.getvalue())
+        self.assertFalse(self.procs[1].stopped, "mini2's tunnel is neither stopped nor restarted")
+        self.assertEqual(self.marker("mini2")["pid"], 1001)
         self.serve.shop_tunnel_tick()
-        self.assertEqual(self.marker()["pid"], 1001)
+        self.assertEqual(self.marker()["pid"], 1002)
 
     def test_closes_when_no_worker_holds_or_has_room(self):
         self.room()
@@ -23077,20 +23112,43 @@ class ShopTunnelTest(unittest.TestCase):
         self.room(workers=("-oProxyCommand=x",))
         self.serve.shop_tunnel_tick()
         self.assertEqual(self.argvs, [])
+        self.room(workers=("-oProxyCommand=x", "mini2"))
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(self.argvs, [self.argv("mini2")], "the good alias still gets its tunnel")
+
+    def test_bad_board_keeps_every_worker_tunnel(self):
+        """Job 2278: a bad board.json keeps every (port, *) tunnel as it is that tick: none stopped, none started."""
+        self.room(workers=("shopmac", "mini2"))
+        self.serve.shop_tunnel_tick()
+        (self.root / "board.json").write_text("{not json")
+        self.room(workers=("shopmac", "mini2", "mini3"))
+        self.serve.shop_tunnel_tick()
+        self.assertEqual(len(self.argvs), 2, "nothing started")
+        self.assertFalse(any(p.stopped for p in self.procs), "nothing stopped")
+        self.assertEqual(set(self.serve.SHOP_TUNNELS), {(5434, "shopmac"), (5434, "mini2")})
 
     def test_stops_a_leftover_tunnel_from_an_earlier_serve(self):
         """A restarted serve.py finds the marker's pid still forwarding the port: it stops that ssh before its own, or
         ExitOnForwardFailure would end every new one. Another process now holding that pid is left alone."""
         self.room()
-        for command, killed in (("ssh shopmac -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", True),
-                                ("/usr/bin/python3 something else", False)):
-            with self.subTest(command):
+        legacy = self.base / "shop-tunnel-5434.json"  # job 2275's one-per-port marker
+        for name, command, killed in (
+                ("worker marker", "ssh shopmac -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", True),
+                ("legacy marker", "ssh shopmac -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", True),
+                ("another process", "/usr/bin/python3 something else", False),
+                ("an ssh to the other worker", "ssh mini2 -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", False),
+                ("an ssh forwarding another port", "ssh shopmac -N -o ExitOnForwardFailure=yes -R 5433:127.0.0.1:5433", False)):
+            with self.subTest(name):
                 self.serve.SHOP_TUNNELS.clear()
-                (self.base / "shop-tunnel-5434.json").write_text(json.dumps({"at": time.time(), "pid": 4242, "port": 5434}))
+                legacy.unlink(missing_ok=True)
+                path = legacy if name == "legacy marker" else self.base / "shop-tunnel-5434-shopmac.json"
+                path.write_text(json.dumps({"at": time.time(), "pid": 4242, "port": 5434}))
                 ps = mock.Mock(return_value=subprocess.CompletedProcess([], 0, command + "\n", ""))
                 with mock.patch.object(self.serve.subprocess, "run", ps), mock.patch.object(self.serve.os, "kill") as kill:
                     self.serve.shop_tunnel_tick()
                 self.assertEqual(ps.call_args.args[0], ["ps", "-o", "command=", "-p", "4242"])
                 self.assertEqual(kill.call_args_list, [mock.call(4242, signal.SIGTERM)] if killed else [])
                 self.assertIsNone(self.marker(), "the leftover's marker is not this tunnel's")
+                self.assertFalse(legacy.exists() and name == "legacy marker", "the legacy marker goes once checked")
+                self.assertEqual(self.argvs[-1], self.argv("shopmac"))
 
