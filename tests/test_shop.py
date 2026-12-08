@@ -422,8 +422,8 @@ HAVE_ALL = "{ 1.00 0.50 0.25 }\n4\n/u/.local/bin/node\n/u/.local/bin/gh\n/u/.loc
 DONE = (("sysctl", 0, HAVE_ALL), ("gh auth status", 0, ""),
         ("credential.https://github.com.helper", 0, "\n!/u/.local/bin/gh auth git-credential\n"),
         ('mkdir -p "$HOME/.claude-owa"', 0, ""), ("python3 -", 0, "same\n"), ("claude -p", 0, "ok\n"))
-ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "permissions: ok", "owa links: ok", "account main: ok",
-          "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]
+ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "permissions: ok", "owa links: ok",
+          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]
 CODEX_HINT = " (save a Codex access token to ~/.codex/access-token or run codex login on the shop)"
 GH_LOGIN = ("gh auth login --hostname github.com --git-protocol https --with-token --insecure-storage"
             " && chmod 600 ~/.config/gh/hosts.yml")
@@ -513,31 +513,32 @@ class SetupTest(SetupCase):
         self.shop(*answers)
         got, lines = self.setup_out()
         self.assertEqual(lines, ["node: ok (changed)", "gh: ok", "gh login: ok", "gh git: failed (exit 1)",
-                                 "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
+                                 "git email: ok", "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
                                  "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
                                  "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"])
         self.assertEqual(got, {"node": "changed", "gh": "ok", "gh login": "ok", "gh git": "failed",
-                               "permissions": "changed", "owa links": "changed", "account main": "ok",
+                               "git email": "ok", "permissions": "changed", "owa links": "changed", "account main": "ok",
                                "account owa": "not ready", "codex": "changed", "codex login": "not ready",
                                "ruff": "ok", "playwright": "ok", "chrome": "ok", "jev key": "ok"})
-        self.assertEqual(list(got), ["node", "gh", "gh login", "gh git", "permissions", "owa links", "account main",
-                                     "account owa", "codex", "codex login", "ruff", "playwright", "chrome", "jev key"])
+        self.assertEqual(list(got), ["node", "gh", "gh login", "gh git", "git email", "permissions", "owa links",
+                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "chrome", "jev key"])
         self.assertEqual([(c[0].split()[0], c[1]) for c in self.calls[1:]],
-                         [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("python3", 60), ("mkdir", 60),
+                         [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("git", 60), ("python3", 60), ("mkdir", 60),
                           ("ln", 60), ("[", 120), ("[", 120), ("command", 60), ("npm", 600), ("codex", 60),
                           ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("[", 60), ("[", 60)])
         self.assertEqual(self.calls[-1], (JEV_CHECK, 60, None))
         self.assertEqual(self.setup_out(cli=True)[0], 1)
         self.shop(("setup-git", 0, ""), *answers)
         self.assertEqual(self.setup_out(cli=True), (0, [
-            "node: ok (changed)", "gh: ok", "gh login: ok", "gh git: ok (changed)", "permissions: ok (changed)",
+            "node: ok (changed)", "gh: ok", "gh login: ok", "gh git: ok (changed)", "git email: ok",
+            "permissions: ok (changed)",
             "owa links: ok (changed)", "account main: ok",
             "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
             "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]))
 
     def test_worker_accounts_only(self):
         self.worker_file("shopmac 2 owa,main\nnewmac 1 owa\n")
-        base = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "permissions: ok", "owa links: ok"]
+        base = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "permissions: ok", "owa links: ok"]
         for alias, accounts in (("newmac", ["owa"]), ("shopmac", ["main", "owa"]), ("other", ["main", "owa"])):
             with self.subTest(alias=alias):
                 self.alias = alias
@@ -550,6 +551,62 @@ class SetupTest(SetupCase):
                 self.assertEqual([k for k in got if k.startswith("account ")], [f"account {n}" for n in accounts])
                 self.assertEqual(len(self.cmds("claude -p")), len(accounts))
                 self.assertEqual({a[1] for a in self.argv if a[0] == "ssh"}, {alias})
+
+    def test_git_email_set(self):
+        """Job 2231: an unset or hostname `.local` global user.email becomes the account's GitHub noreply address, read
+        with `gh api user` on the shop; a kept value makes no gh call; a failed read sets nothing and fails the step."""
+        addr = "170982626+trevorwhecht@users.noreply.github.com"
+        set_cmd = ('e=$(gh api user --jq \'"\\(.id)+\\(.login)@users.noreply.github.com"\') && [ -n "$e" ]'
+                   ' && git config --global user.email "$e"')
+        gh = Path(self.home, ".local", "bin", "gh")
+        gh.parent.mkdir(parents=True)
+
+        def fake_gh(body):  # the shop's gh: prints the address only for the exact `api user --jq` argv
+            gh.write_text("#!/bin/sh\n" + body)
+            gh.chmod(0o755)
+
+        def email():
+            r = REAL_RUN(["git", "config", "--global", "user.email"], capture_output=True, text=True,
+                         env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+            return r.stdout.strip()
+
+        def step():
+            self.shop(("gh api user", LOCAL, ""), ("git config --global user.email", LOCAL, ""), *DONE)
+            got, lines = self.setup_out()
+            self.assertNotIn("users.noreply", "\n".join(lines))
+            self.assertNotIn(".local", "\n".join(lines))
+            return got["git email"], [line for line in lines if line.startswith("git email")]
+
+        fake_gh('[ "$*" = \'api user --jq "\\(.id)+\\(.login)@users.noreply.github.com"\' ] || exit 9\n'
+                f'echo {addr}\n')
+        self.assertEqual(email(), "")  # unset: git config exits 1
+        self.assertEqual(step(), ("changed", ["git email: ok (changed)"]))
+        self.assertEqual(email(), addr)
+        self.assertEqual(self.cmds("gh api user"), [(set_cmd, 60, None)])
+        self.assertEqual(self.cmds("git config --global user.email")[0], ("git config --global user.email", 60, None))
+        with self.subTest("kept"):  # a second run: no gh call, no (changed)
+            self.assertEqual(step(), ("ok", ["git email: ok"]))
+            self.assertEqual(self.cmds("gh api user"), [])
+            self.assertEqual(len(self.cmds("git config --global user.email")), 1)
+        with self.subTest("kept other"):
+            REAL_RUN(["git", "config", "--global", "user.email", "me@example.com"], env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+            self.assertEqual(step(), ("ok", ["git email: ok"]))
+            self.assertEqual(email(), "me@example.com")
+        with self.subTest(".local"):  # a saved hostname address counts as unset
+            REAL_RUN(["git", "config", "--global", "user.email", "shop@Shop-Mac.local"], env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+            self.assertEqual(step(), ("changed", ["git email: ok (changed)"]))
+            self.assertEqual(email(), addr)
+            self.assertEqual(len(self.cmds("gh api user")), 1)
+        for name, body, line in (("gh fails", "exit 4\n", "git email: failed (exit 4)"),
+                                 ("gh prints nothing", "exit 0\n", "git email: failed (exit 1)")):
+            with self.subTest(name):
+                REAL_RUN(["git", "config", "--global", "--unset", "user.email"], env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+                fake_gh(body)
+                self.assertEqual(step(), ("failed", [line]))
+                self.assertEqual(email(), "")  # never set to an empty value
+                self.assertEqual(step(), ("failed", [line]))  # the next setup() retries it
+                self.assertEqual(len(self.cmds("gh api user")), 1)
+        self.assertNotIn("git email", shop.OPTIONAL_STEPS)  # a failure holds the dispatch
 
     def test_second_run_unchanged(self):
         self.shop(*DONE)
@@ -722,10 +779,10 @@ class SetupTest(SetupCase):
     def test_codex_steps_optional(self):
         self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright"})  # never holds a dispatch
         self.shop(("codex login status", 1, ""), ("--with-access-token", 3, ""), *DONE)
-        self.assertEqual(self.setup_out(cli=True), (0, ALL_OK[:9] + ["codex login: not ready" + CODEX_HINT]
-                                                    + ALL_OK[10:]))
+        self.assertEqual(self.setup_out(cli=True), (0, ALL_OK[:10] + ["codex login: not ready" + CODEX_HINT]
+                                                    + ALL_OK[11:]))
         self.shop(("command -v codex", 1, ""), ("npm install", 1, ""), *DONE)
-        self.assertEqual(self.setup_out(cli=True), (1, ALL_OK[:8] + ["codex: failed (exit 1)"] + ALL_OK[9:]))
+        self.assertEqual(self.setup_out(cli=True), (1, ALL_OK[:9] + ["codex: failed (exit 1)"] + ALL_OK[10:]))
 
     def test_playwright_installed_into_local_when_missing(self):
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), *DONE)
@@ -744,17 +801,17 @@ class SetupTest(SetupCase):
         self.assertEqual(shop.CODEX_VERSION, "0.166.0")
         self.shop(*DONE)  # `command -v codex` exits 0: nothing else runs
         got, lines = self.setup_out()
-        self.assertEqual((lines[8], got["codex"]), ("codex: ok", "ok"))
+        self.assertEqual((lines[9], got["codex"]), ("codex: ok", "ok"))
         self.assertEqual(self.cmds("command -v codex"), [("command -v codex", 60, None)])
         self.assertEqual(self.cmds("npm install"), [])
         self.shop(("command -v codex", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[8], got["codex"]), ("codex: ok (changed)", "changed"))
+        self.assertEqual((lines[9], got["codex"]), ("codex: ok (changed)", "changed"))
         self.assertEqual(self.cmds("npm install"),
                          [('npm install -g --prefix "$HOME/.local" @openai/codex@0.166.0', 600, None)])
         self.shop(("command -v codex", 1, ""), ("npm install", 1, ""), *DONE)
         rc, lines = self.setup_out(cli=True)
-        self.assertEqual((rc, lines[8]), (1, "codex: failed (exit 1)"))
+        self.assertEqual((rc, lines[9]), (1, "codex: failed (exit 1)"))
         self.assertEqual(len(self.cmds("npm install")), 1)
 
     def test_codex_login_states(self):
@@ -770,7 +827,7 @@ class SetupTest(SetupCase):
             with self.subTest(name=name):
                 self.shop(("codex login status", status, ""), ("--with-access-token", write, ""), *DONE)
                 got, lines = self.setup_out()
-                self.assertEqual((lines[9], got["codex login"]), (line, result))
+                self.assertEqual((lines[10], got["codex login"]), (line, result))
                 self.assertEqual(self.cmds("codex login"), [("codex login status", 60, None)]
                                  + ([] if write is None else [(login, 60, None)]))  # no input: no token from this Mac
                 self.assertEqual([a for a in self.argv if a[0] != "ssh"], [])  # no local read of any kind
@@ -783,12 +840,12 @@ class SetupTest(SetupCase):
         codex.write_text('#!/bin/sh\n[ "$2" = status ] && exit 1\necho "$*" > "$HOME/args"\ncat > "$HOME/stdin"\n')
         codex.chmod(0o755)
         self.shop(("codex login", LOCAL, ""), *DONE)
-        self.assertEqual(self.setup_out()[1][9], "codex login: not ready (save a Codex access token to "
+        self.assertEqual(self.setup_out()[1][10], "codex login: not ready (save a Codex access token to "
                                                  "~/.codex/access-token or run codex login on the shop)")
         self.assertEqual(sorted(os.listdir(h)), [".local"])  # exit 3 before codex login ran
         (h / ".codex").mkdir()
         (h / ".codex" / "access-token").write_text("cdx-tok-1245\n")
-        self.assertEqual(self.setup_out()[1][9], "codex login: ok (changed)")
+        self.assertEqual(self.setup_out()[1][10], "codex login: ok (changed)")
         self.assertEqual(((h / "args").read_text(), (h / "stdin").read_text()),
                          ("login --with-access-token\n", "cdx-tok-1245\n"))
         self.assertFalse([a for a in self.argv if "cdx-tok" in " ".join(a)])
@@ -852,7 +909,7 @@ class SetupTest(SetupCase):
             with self.subTest(helper=helper):
                 self.shop((shop.GIT_HELPER, 0 if helper else 1, helper or ""), *DONE)
                 self.assertEqual(self.setup_out()[1][3], line)
-                self.assertEqual(self.cmds("git config"),
+                self.assertEqual(self.cmds("--get-all"),
                                  [("git config --global --get-all credential.https://github.com.helper", 60, None)])
                 self.assertEqual(self.cmds("setup-git"), [("gh auth setup-git", 60, None)] * runs)
 
@@ -874,7 +931,7 @@ class SetupTest(SetupCase):
         (owa / ".claude.json").write_text('{"oauthAccount": 1}\n')
         (owa / ".credentials.json").write_text("{}\n")
         self.shop(('mkdir -p "$HOME/.claude-owa"', LOCAL, ""), ("ln -s", LOCAL, ""), *DONE)
-        self.assertEqual(self.setup_out()[1][5], "owa links: ok (changed)")
+        self.assertEqual(self.setup_out()[1][6], "owa links: ok (changed)")
         self.assertEqual(self.cmds("ln -s")[0][0], 'ln -s "$HOME/.claude/CLAUDE.md" "$HOME/.claude-owa/CLAUDE.md" && '
                          'ln -s "$HOME/.claude/rules" "$HOME/.claude-owa/rules" && ln -s "$HOME/.claude/settings.json" '
                          '"$HOME/.claude-owa/settings.json"')
@@ -884,11 +941,11 @@ class SetupTest(SetupCase):
                                  "settings.json": f"{h}/.claude/settings.json"})
         self.assertEqual(((owa / "commands").read_text(), (owa / ".claude.json").read_text(),
                           (owa / ".credentials.json").read_text()), ("a file\n", '{"oauthAccount": 1}\n', "{}\n"))
-        self.assertEqual(self.setup_out()[1][5], "owa links: ok")
+        self.assertEqual(self.setup_out()[1][6], "owa links: ok")
         self.assertEqual(len(self.cmds("ln -s")), 1)  # the second run linked nothing
         shutil.rmtree(owa)
         self.shop(('mkdir -p "$HOME/.claude-owa"', LOCAL, ""), ("ln -s", LOCAL, ""), *DONE)
-        self.assertEqual(self.setup_out()[1][5], "owa links: ok (changed)")  # mkdir -p made it first
+        self.assertEqual(self.setup_out()[1][6], "owa links: ok (changed)")  # mkdir -p made it first
         self.assertEqual(sorted(p.name for p in owa.iterdir()),
                          ["CLAUDE.md", "agents", "commands", "rules", "settings.json", "skills"])
 
@@ -907,13 +964,13 @@ class SetupTest(SetupCase):
         (h / ".claude-owa").mkdir()
         (h / ".claude-owa" / "oauth-token").write_text("tok-owa-962\n")
         self.shop(("claude -p", LOCAL, ""), *DONE)
-        self.assertEqual(self.setup_out()[1][6:8], ["account main: not ready (run claude setup-token in the shop GUI)",
+        self.assertEqual(self.setup_out()[1][7:9], ["account main: not ready (run claude setup-token in the shop GUI)",
                                                    "account owa: ok"])
         self.assertEqual((h / "calls").read_text(),
                          f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1\n")
         (h / ".claude").mkdir()
         (h / ".claude" / "oauth-token").write_text("tok-main-962\n")
-        self.assertEqual(self.setup_out()[1][6:8], ["account main: ok", "account owa: ok"])
+        self.assertEqual(self.setup_out()[1][7:9], ["account main: ok", "account owa: ok"])
         self.assertEqual((h / "calls").read_text().splitlines()[1:], [
             "unset|tok-main-962|-p Reply with the single word ok --model haiku --max-turns 1",
             f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1"])
@@ -932,7 +989,7 @@ class SetupTest(SetupCase):
                 self.shop((".claude-owa/oauth-token", *owa), ("claude -p", *main), *DONE)
                 rc, lines = self.setup_out(cli=True)
                 self.assertEqual(rc, 0)
-                self.assertEqual(lines[6:8], ["account main: not ready", owa_line])
+                self.assertEqual(lines[7:9], ["account main: not ready", owa_line])
 
 
 class PermissionsMergeTest(unittest.TestCase):
@@ -2504,6 +2561,11 @@ class StructureTest(unittest.TestCase):
         for phrase in ("- **codex login.**", "`CODEX_VERSION`", '`--prefix "$HOME/.local"`', "`~/.codex/access-token`",
                        "`codex login --with-access-token`", "`OPTIONAL_STEPS`"):
             self.assertIn(phrase, codex, phrase)
+        email = setup[setup.index("- **git email.**"):setup.index("- **owa links.**")]  # job 2231
+        self.assertLess(setup.index("- **gh git.**"), setup.index("- **git email.**"))
+        for phrase in ("`git config --global user.email`", "`<id>+<login>@users.noreply.github.com`", "`gh api user`",
+                       "a value ending in `.local` counts as unset", "not in `OPTIONAL_STEPS`"):
+            self.assertIn(phrase, email, phrase)
         jev = setup[setup.index("- **jev key.**"):]  # the last step
         for phrase in ("`[ -s ~/.config/typesafe/key ]`", "no Keychain read here", "goes on stdin to",
                        "so the file is mode 600", 'export TYPESAFE_API_KEY="$(cat F)"'):
