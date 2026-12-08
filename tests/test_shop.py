@@ -1113,6 +1113,117 @@ class PermissionsMergeTest(unittest.TestCase):
             self.assertNotIn(bad, text, bad)
 
 
+class StopCheckTest(unittest.TestCase):
+    """shop-stop.py, the shop's Stop hook, on a temp clone with one linked job worktree (job 2259)."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.main = Path(self.home) / "clone"
+        self.wt = self.main / ".claude" / "worktrees" / "scrum-1"
+        self.git("init", "-q", "-b", "main", str(self.main))
+        for name in ("a.txt", "b.txt"):
+            (self.main / name).write_text("one\n")
+        self.git("add", "a.txt", "b.txt", cwd=self.main)
+        self.git("commit", "-q", "-m", "one", cwd=self.main)
+        self.git("worktree", "add", "-q", "-b", "scrum/1", str(self.wt), cwd=self.main)
+
+    def git(self, *args, cwd=None):
+        r = REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, capture_output=True,
+                     text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def stop(self, payload=None, project=None, shop="1", raw=None):
+        env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if shop:
+            env["SCRUM_SHOP"] = shop
+        if project:
+            env["CLAUDE_PROJECT_DIR"] = str(project)
+        text = raw if raw is not None else json.dumps(payload if payload is not None else {"cwd": str(self.main)})
+        return REAL_RUN([sys.executable, "-I", str(SKILL / "shop-stop.py")], input=text, capture_output=True,
+                        text=True, env=env, timeout=60)
+
+    def state(self):
+        """Everything the script must leave alone: both checkouts' status, the stash list and the index bytes."""
+        return (self.git("status", "--porcelain", cwd=self.main), self.git("status", "--porcelain", cwd=self.wt),
+                self.git("stash", "list", cwd=self.main), (self.main / ".git" / "index").read_bytes())
+
+    def test_blocks_dirty_main_checkout(self):
+        cases = ("unstaged", "staged", "branch", "worktree cwd", "many")
+        for case in cases:
+            with self.subTest(case=case):
+                self.setUp()
+                files = ["a.txt"]
+                if case == "many":
+                    files = [f"f{n:02}.txt" for n in range(13)]
+                    for name in files:
+                        (self.main / name).write_text("x\n")
+                    self.git("add", *files, cwd=self.main)
+                    self.git("commit", "-q", "-m", "many", cwd=self.main)
+                for name in files:
+                    (self.main / name).write_text("changed\n")
+                if case == "staged":
+                    self.git("add", "a.txt", cwd=self.main)
+                if case == "branch":
+                    self.git("checkout", "-q", "-b", "scrum/2", cwd=self.main)
+                kwargs = {"project": self.main}
+                if case == "worktree cwd":
+                    kwargs = {"project": self.wt, "payload": {"cwd": str(self.wt), "stop_hook_active": False}}
+                before = self.state()
+                r = self.stop(**kwargs)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertEqual(self.state(), before)
+                self.assertIn(str(self.main), r.stderr)
+                if case == "many":
+                    for name in files[:10]:
+                        self.assertIn(f"  {name}\n", r.stderr)
+                    for name in files[10:]:
+                        self.assertNotIn(name, r.stderr)
+                    self.assertIn("and 3 more", r.stderr)
+                else:
+                    self.assertIn("  a.txt\n", r.stderr)
+                    self.assertNotIn("b.txt", r.stderr)
+                    self.assertNotIn("more", r.stderr)
+                for phrase in ("If this session made them", "`B new`", "when the job has no worktree yet",
+                               "`git stash push`", '`git -C "$WT" stash pop`', "through its PR",
+                               "If this session did not make them, leave them and finish"):
+                    self.assertIn(phrase, r.stderr, phrase)
+
+    def test_passes_silently(self):
+        def dirty_main():
+            (self.main / "a.txt").write_text("changed\n")
+        not_git = Path(self.home) / "plain"
+        not_git.mkdir()
+        cases = (
+            ("clean", None, {}),
+            ("untracked only", lambda: (self.main / "new.txt").write_text("x\n"), {}),
+            ("worktree dirty", lambda: (self.wt / "a.txt").write_text("changed\n"), {"project": self.wt}),
+            ("stop_hook_active", dirty_main, {"payload": {"cwd": str(self.main), "stop_hook_active": True}}),
+            ("list input", dirty_main, {"raw": "[]"}),
+            ("not json", dirty_main, {"raw": "{ nope"}),
+            ("empty input", dirty_main, {"raw": ""}),
+            ("not a git checkout", None, {"project": not_git, "payload": {"cwd": str(not_git)}}),
+            ("no SCRUM_SHOP", dirty_main, {"shop": None}),
+        )
+        for name, make, kwargs in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                if make:
+                    make()
+                kwargs = {"project": self.main, **kwargs}
+                before = self.state()
+                r = self.stop(**kwargs)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(self.state(), before)
+
+    def test_falls_back_to_input_cwd(self):
+        (self.main / "a.txt").write_text("changed\n")
+        r = self.stop(payload={"cwd": str(self.wt)})  # no CLAUDE_PROJECT_DIR
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("  a.txt\n", r.stderr)
+
+
 class ReadyTest(SetupCase):
     def ready(self):
         out = io.StringIO()
