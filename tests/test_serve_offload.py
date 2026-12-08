@@ -509,6 +509,39 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual(capped, "in-flight cap reached")
         self.assertTrue(excluded.startswith("no route: project is not offloadable"), excluded)
 
+    def test_a_restart_does_not_repeat_a_skip_line(self):
+        self.cloud_credit(usd=30, dispatched=1)
+        self.project()
+        t = time.time()
+        self.tick(now=t)
+        self.serve.OFFLOAD_SKIP_LOGGED.clear()  # a serve.py restart starts with an empty dict
+        self.tick(now=t + 128)
+        self.assertEqual(len(self.skipped()), 1)
+        self.serve.OFFLOAD_SKIP_LOGGED.clear()
+        self.tick(now=t + 3600)
+        self.assertEqual(len(self.skipped()), 2)
+
+    def test_not_offloadable_logs_once_a_day_across_restarts(self):
+        self.project(profile=AUTO.replace("- Auto continue: 1\n", ""))
+        t = time.time()
+        self.tick(now=t)
+        self.tick(now=t + 3600)
+        self.serve.OFFLOAD_SKIP_LOGGED.clear()
+        self.tick(now=t + 86399)
+        self.assertEqual(len(self.skipped()), 1)
+        self.tick(now=t + 86400)
+        self.assertEqual(len(self.skipped()), 2)
+
+    def test_a_bad_skip_file_still_logs_and_is_rewritten(self):
+        self.project(profile=AUTO.replace("- Auto continue: 1\n", ""))
+        saved = self.base / "offload-skips.json"
+        for bad in ("not json", '{"a": 1}', '[["mm"]]', '[["mm", "r", "x"]]'):
+            saved.write_text(bad)
+            self.serve.OFFLOAD_SKIP_LOGGED.clear()
+            self.tick()
+            self.assertEqual([row[0] for row in json.loads(saved.read_text())], ["mm"], bad)
+        self.assertEqual(len(self.skipped()), 4)
+
     def test_behind_pace(self):
         from datetime import datetime, timedelta, timezone
         now = datetime(2026, 12, 7, tzinfo=timezone.utc)
