@@ -1022,7 +1022,10 @@ class PermissionsMergeTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "changed\n"), r.stderr)
         self.assertEqual(json.loads(self.file.read_text()), {"hooks": {"PostToolUse": [{
             "matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "timeout": 60, "command":
-                "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}]},
+                "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}],
+            "Stop": [{"hooks": [{"type": "command", "timeout": 60, "command":
+                'if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
+                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}]},
             "permissions": {
             "allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch", "Skill",
                       f"Read(/{h}/**)", "Read(//tmp/**)", "Read(//private/tmp/**)", f"Edit(/{h}/.claude/**/*.md)",
@@ -1077,6 +1080,26 @@ class PermissionsMergeTest(unittest.TestCase):
         r = REAL_RUN(["sh", "-c", shop.EDIT_CHECK_CMD], cwd=self.home, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
+    def test_stop_check_cmd_guards(self):
+        script = self.home / ".claude" / "skills" / "trevskills-scrum" / "shop-stop.py"
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        def run(shop_env):
+            return REAL_RUN(["sh", "-c", shop.STOP_CHECK_CMD], cwd=self.home, capture_output=True, text=True,
+                            env={**env, **shop_env})
+        for shop_env in ({}, {"SCRUM_SHOP": ""}, {"SCRUM_SHOP": "1"}):  # no script yet
+            r = run(shop_env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), shop_env)
+        script.parent.mkdir(parents=True)
+        script.write_text("import sys\nprint('ran', file=sys.stderr)\nsys.exit(2)\n")
+        for shop_env in ({}, {"SCRUM_SHOP": ""}):
+            r = run(shop_env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), shop_env)
+        r = run({"SCRUM_SHOP": "1"})
+        self.assertEqual((r.returncode, r.stderr), (2, "ran\n"))
+        script.write_text("import sys\nsys.exit(0)\n")
+        self.assertEqual(run({"SCRUM_SHOP": "1"}).returncode, 0)
+
     def test_keeps_other_keys(self):
         stop = {"Stop": [{"hooks": [{"type": "command", "command": "echo é"}]}]}
         other = {"statusLine": {"type": "command", "command": "~/s.sh"}, "env": {"A": "1"}, "theme": "dark"}
@@ -1090,14 +1113,19 @@ class PermissionsMergeTest(unittest.TestCase):
             block = json.dumps({key: value}, indent=2, ensure_ascii=False)[2:-2]
             self.assertIn(block, before, key)
             self.assertIn(block, after, key)
-        self.assertEqual(json.loads(after)["hooks"]["Stop"], stop["Stop"])  # the hooks key gains PostToolUse beside it
+        mine = {"hooks": [{"type": "command", "command": shop.STOP_CHECK_CMD, "timeout": 60}]}
+        self.assertEqual(json.loads(after)["hooks"]["Stop"], [*stop["Stop"], mine])  # PostToolUse is added beside it
+        self.assertEqual(self.merge().stdout, "same\n")
+        self.file.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x/shop-stop.py"}]}]}}))
+        self.merge()
+        self.assertEqual(len(json.loads(self.file.read_text())["hooks"]["Stop"]), 1)  # shop-stop already there: no second
         self.assertIn('    "defaultMode": "acceptEdits",\n', after)
         self.assertIn('"command": "echo é"', after)
 
     def test_malformed_json_not_written(self):
         self.file.parent.mkdir()
         for bad in ("{ not json", '{"permissions": []}', '{"permissions": {"allow": "Bash"}}', "[]", "",
-                    '{"hooks": []}', '{"hooks": {"PostToolUse": {}}}'):
+                    '{"hooks": []}', '{"hooks": {"PostToolUse": {}}}', '{"hooks": {"Stop": {}}}'):
             with self.subTest(bad=bad):
                 self.file.write_text(bad)
                 r = self.merge()
@@ -1111,6 +1139,117 @@ class PermissionsMergeTest(unittest.TestCase):
         for bad in ("mcp__", "ClaudeInChromeDomain", ".env.prod", "/opt/homebrew", "gh pr merge", "safe-reset",
                     "trevorhecht", "/Users/"):
             self.assertNotIn(bad, text, bad)
+
+
+class StopCheckTest(unittest.TestCase):
+    """shop-stop.py, the shop's Stop hook, on a temp clone with one linked job worktree (job 2259)."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.main = Path(self.home) / "clone"
+        self.wt = self.main / ".claude" / "worktrees" / "scrum-1"
+        self.git("init", "-q", "-b", "main", str(self.main))
+        for name in ("a.txt", "b.txt"):
+            (self.main / name).write_text("one\n")
+        self.git("add", "a.txt", "b.txt", cwd=self.main)
+        self.git("commit", "-q", "-m", "one", cwd=self.main)
+        self.git("worktree", "add", "-q", "-b", "scrum/1", str(self.wt), cwd=self.main)
+
+    def git(self, *args, cwd=None):
+        r = REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, capture_output=True,
+                     text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def stop(self, payload=None, project=None, shop="1", raw=None):
+        env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if shop:
+            env["SCRUM_SHOP"] = shop
+        if project:
+            env["CLAUDE_PROJECT_DIR"] = str(project)
+        text = raw if raw is not None else json.dumps(payload if payload is not None else {"cwd": str(self.main)})
+        return REAL_RUN([sys.executable, "-I", str(SKILL / "shop-stop.py")], input=text, capture_output=True,
+                        text=True, env=env, timeout=60)
+
+    def state(self):
+        """Everything the script must leave alone: both checkouts' status, the stash list and the index bytes."""
+        return (self.git("status", "--porcelain", cwd=self.main), self.git("status", "--porcelain", cwd=self.wt),
+                self.git("stash", "list", cwd=self.main), (self.main / ".git" / "index").read_bytes())
+
+    def test_blocks_dirty_main_checkout(self):
+        cases = ("unstaged", "staged", "branch", "worktree cwd", "many")
+        for case in cases:
+            with self.subTest(case=case):
+                self.setUp()
+                files = ["a.txt"]
+                if case == "many":
+                    files = [f"f{n:02}.txt" for n in range(13)]
+                    for name in files:
+                        (self.main / name).write_text("x\n")
+                    self.git("add", *files, cwd=self.main)
+                    self.git("commit", "-q", "-m", "many", cwd=self.main)
+                for name in files:
+                    (self.main / name).write_text("changed\n")
+                if case == "staged":
+                    self.git("add", "a.txt", cwd=self.main)
+                if case == "branch":
+                    self.git("checkout", "-q", "-b", "scrum/2", cwd=self.main)
+                kwargs = {"project": self.main}
+                if case == "worktree cwd":
+                    kwargs = {"project": self.wt, "payload": {"cwd": str(self.wt), "stop_hook_active": False}}
+                before = self.state()
+                r = self.stop(**kwargs)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertEqual(self.state(), before)
+                self.assertIn(str(self.main), r.stderr)
+                if case == "many":
+                    for name in files[:10]:
+                        self.assertIn(f"  {name}\n", r.stderr)
+                    for name in files[10:]:
+                        self.assertNotIn(name, r.stderr)
+                    self.assertIn("and 3 more", r.stderr)
+                else:
+                    self.assertIn("  a.txt\n", r.stderr)
+                    self.assertNotIn("b.txt", r.stderr)
+                    self.assertNotIn("more", r.stderr)
+                for phrase in ("If this session made them", "`B new`", "when the job has no worktree yet",
+                               "`git stash push`", '`git -C "$WT" stash pop`', "through its PR",
+                               "If this session did not make them, leave them and finish"):
+                    self.assertIn(phrase, r.stderr, phrase)
+
+    def test_passes_silently(self):
+        def dirty_main():
+            (self.main / "a.txt").write_text("changed\n")
+        not_git = Path(self.home) / "plain"
+        not_git.mkdir()
+        cases = (
+            ("clean", None, {}),
+            ("untracked only", lambda: (self.main / "new.txt").write_text("x\n"), {}),
+            ("worktree dirty", lambda: (self.wt / "a.txt").write_text("changed\n"), {"project": self.wt}),
+            ("stop_hook_active", dirty_main, {"payload": {"cwd": str(self.main), "stop_hook_active": True}}),
+            ("list input", dirty_main, {"raw": "[]"}),
+            ("not json", dirty_main, {"raw": "{ nope"}),
+            ("empty input", dirty_main, {"raw": ""}),
+            ("not a git checkout", None, {"project": not_git, "payload": {"cwd": str(not_git)}}),
+            ("no SCRUM_SHOP", dirty_main, {"shop": None}),
+        )
+        for name, make, kwargs in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                if make:
+                    make()
+                kwargs = {"project": self.main, **kwargs}
+                before = self.state()
+                r = self.stop(**kwargs)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(self.state(), before)
+
+    def test_falls_back_to_input_cwd(self):
+        (self.main / "a.txt").write_text("changed\n")
+        r = self.stop(payload={"cwd": str(self.wt)})  # no CLAUDE_PROJECT_DIR
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("  a.txt\n", r.stderr)
 
 
 class ReadyTest(SetupCase):
@@ -2578,6 +2717,11 @@ class StructureTest(unittest.TestCase):
                       "Mac is such a queued `start` launch (`board.queue_start`, job 1312).", pool.split("\n")[0])
         self.assertIn("`SCRUM_PW_CHANNEL=chrome`, `SCRUM_CHROME` (setup's **chrome** binary)", text)
         self.assertIn("an account or `codex login` that is `not ready` never fails it", setup)
+        perms = setup[setup.index("- **permissions.**"):]
+        perms = perms[:perms.index("\n- **")]  # job 2259
+        for phrase in ("one `hooks.Stop` entry running `STOP_CHECK_CMD`", "`shop-stop.py`", "unless `shop-stop` already",
+                       "`git diff --name-only HEAD`", "`stop_hook_active`", "a non-list `Stop` fails the step"):
+            self.assertIn(phrase, perms, phrase)
         self.assertLess(setup.index("- **account main, account owa.**"), setup.index("- **codex.**"))
         self.assertLess(setup.index("- **codex.**"), setup.index("- **ruff.**"))
         codex = setup[setup.index("- **codex.**"):setup.index("- **ruff.**")]  # job 1245
@@ -2609,6 +2753,14 @@ class StructureTest(unittest.TestCase):
                       "none) and `start()`", text[text.index("## Dispatch"):])
         self.assertIn("creates `cooldown-<alias>` beside the cool-down flag", text[text.index("## Dispatch"):],
                       "each worker's own cool-down (job 1185)")
+        self.assertIn("On a shop run (`SCRUM_SHOP` set), dispatch has already written `$F/project.md` from the main "
+                      "Mac's: keep it, and still run first-run setup steps 1–3, which skip what is already there.",
+                      (SKILL / "lanes" / "cloud.md").read_text())
+        sync = text[text.index("## MD sync"):text.index("## Dispatch")]
+        for phrase in ("`python3 shop.py md-sync`", "--ff-only", "`~/.md-sync-cleanup-done`",
+                       "`~/md-sync-backup-<YYYY-MM-DD-HHMMSS>`", "`memory_key()`", "`Edit(/{home}/.claude/rules/**)`",
+                       "`CLAUDE_CODE_DISABLE_AUTO_MEMORY`", "`~/.claude/skills/<name>`"):
+            self.assertIn(phrase, sync, phrase)
 
     def test_lane_stash_waits_only_on_its_own_clone(self):
         """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""
@@ -2618,14 +2770,6 @@ class StructureTest(unittest.TestCase):
                        "`board.shop_jobs_by_worker(<repo folder>)[<alias>] == 0`",
                        "No stash or retry runs while a shop job of that project is on that worker"):
             self.assertIn(phrase, dispatch, phrase)
-        self.assertIn("On a shop run (`SCRUM_SHOP` set), dispatch has already written `$F/project.md` from the main "
-                      "Mac's: keep it, and still run first-run setup steps 1–3, which skip what is already there.",
-                      (SKILL / "lanes" / "cloud.md").read_text())
-        sync = text[text.index("## MD sync"):text.index("## Dispatch")]
-        for phrase in ("`python3 shop.py md-sync`", "--ff-only", "`~/.md-sync-cleanup-done`",
-                       "`~/md-sync-backup-<YYYY-MM-DD-HHMMSS>`", "`memory_key()`", "`Edit(/{home}/.claude/rules/**)`",
-                       "`CLAUDE_CODE_DISABLE_AUTO_MEMORY`", "`~/.claude/skills/<name>`"):
-            self.assertIn(phrase, sync, phrase)
 
     def test_channel_documented(self):
         newjob = (SKILL / "lanes" / "newjob.md").read_text()

@@ -122,7 +122,12 @@ SHOP_PERMISSIONS = {
 # The edit-check PostToolUse hook, as install.sh registers it. The path is relative to the session's cwd, so only a
 # scrum-repo clone has it; the guard stops python exiting 2 (which blocks edits) in every other project.
 EDIT_CHECK_CMD = "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"
-# Runs on the shop's python3 after a PERMS = ... and EDIT_CHECK_CMD = ... line: union, never remove; write only on a change, atomically.
+# The shop-stop Stop hook (job 2259): blocks a shop session once when its clone's main checkout has uncommitted tracked
+# edits. Silent outside shop sessions and until md_sync has pulled the script; otherwise the script's own exit code.
+STOP_CHECK_CMD = ('if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
+                  'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi')
+# Runs on the shop's python3 after PERMS = ..., EDIT_CHECK_CMD = ... and STOP_CHECK_CMD = ... lines: union, never
+# remove; write only on a change, atomically.
 MERGE_SCRIPT = r'''
 home = os.path.expanduser("~")
 path = os.path.realpath(os.path.join(home, ".claude", "settings.json"))
@@ -154,6 +159,12 @@ if not isinstance(post, list):
     sys.exit("settings.json: hooks.PostToolUse is not a list")
 if "edit-check" not in json.dumps(post):
     post.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": EDIT_CHECK_CMD, "timeout": 60}]})
+    changed = True
+stop = hooks.setdefault("Stop", [])
+if not isinstance(stop, list):
+    sys.exit("settings.json: hooks.Stop is not a list")
+if "shop-stop" not in json.dumps(stop):
+    stop.append({"hooks": [{"type": "command", "command": STOP_CHECK_CMD, "timeout": 60}]})
     changed = True
 if changed:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -385,7 +396,8 @@ def _account(name: str, alias: str) -> str:
 def _permissions_script() -> str:
     """The Python the shop runs from stdin to merge SHOP_PERMISSIONS into its ~/.claude/settings.json; prints
     `changed` or `same`, and exits non-zero without writing on malformed JSON."""
-    return f"import json, os, sys, tempfile\nPERMS = json.loads({json.dumps(SHOP_PERMISSIONS)!r})\nEDIT_CHECK_CMD = {EDIT_CHECK_CMD!r}\n{MERGE_SCRIPT}"
+    return (f"import json, os, sys, tempfile\nPERMS = json.loads({json.dumps(SHOP_PERMISSIONS)!r})\nEDIT_CHECK_CMD = {EDIT_CHECK_CMD!r}\n"
+            f"STOP_CHECK_CMD = {STOP_CHECK_CMD!r}\n{MERGE_SCRIPT}")
 
 
 def _done(r: subprocess.CompletedProcess) -> tuple[str, str]:
