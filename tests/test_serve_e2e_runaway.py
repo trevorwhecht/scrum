@@ -480,8 +480,8 @@ class FreeResetAlertTest(AlertBase):
         q.start()
         self.addCleanup(q.stop)
 
-    def usage(self, pct, folder=".claude"):
-        w = {"seven_day": {"used_percentage": pct, "resets_at": self.NOW + 900000}}
+    def usage(self, pct, folder=".claude", at=None):
+        w = {"seven_day": {"used_percentage": pct, "resets_at": self.NOW + 900000 if at is None else at}}
         (self.tmp / "home" / folder / "usage.json").write_text(json.dumps({"rate_limits": w, "written_at": self.NOW}))
 
     def tick(self):
@@ -511,6 +511,15 @@ class FreeResetAlertTest(AlertBase):
         self.assertIsNotNone(self.tick())
         self.assertIsNone(self.tick())
         self.assertEqual(len(self.sent), 2)
+
+    def test_no_text_for_a_passed_window_or_an_expiry_after_the_week(self):
+        self.usage(99.4, at=self.NOW - 60)  # last week's window, its reset already past
+        self.assertIsNone(self.tick())
+        self.usage(99.4, at=self.NOW + 3600)  # the week ends before the 14 h expiry: the reset ends nothing early
+        self.assertIsNone(self.tick())
+        self.usage(99.4)  # the burn week at 99%: its text is still owed
+        self.assertIn("Claude main is at 99% for the week", self.tick())
+        self.assertEqual(len(self.sent), 1)
 
 
 if __name__ == "__main__":

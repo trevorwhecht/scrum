@@ -4376,7 +4376,8 @@ def park_spent(root, job, stage, used):
 
 def hold_limited(root, job, reset, stage=None, fixed=False):
     """Under the board lock, keep a usage-limit-killed job in its stage (or move it back to `stage`) with
-    limitResetAt = reset (epoch seconds), at most now + SESSION_WINDOW unless the reset is fixed (an epoch or a date);
+    limitResetAt = reset (epoch seconds), at most now + SESSION_WINDOW unless the reset is fixed (an epoch or a date), and
+    at most board.limit_hold_until while the account has a free weekly reset waiting (job 2175);
     auto_resume restarts it after the reset. The job's account (none: the first) gets a board.note_limit marker with
     the same reset, and jobs/<id>/limit-holds.txt gets one `<epoch> <account>` line (job 1561: board._timing_row takes
     the pause out of its round). False when the job is gone or its stage moved on meanwhile."""
@@ -4389,10 +4390,11 @@ def hold_limited(root, job, reset, stage=None, fixed=False):
             if not live or live.get("paused") or live.get("stage") != job["stage"] \
                     and not (stage and live.get("stage") == stage and board.stalled(live)):
                 raise board._Gone
+            acc = live.get("account") or board.accounts()[0].name
+            reset = board.limit_hold_until(acc, reset, time.time())  # a free weekly reset waiting: retry soon (job 2175)
             live.update(limitResetAt=reset, updatedAt=board.now(), stage=stage or live["stage"])
             live.pop("stalled", None)  # a new-shape stall is now a limit hold in the same stage
             live.pop("billingHold", None)  # a usage-limit hold replaces a billing hold (billing_hold)
-            acc = live.get("account") or board.accounts()[0].name
             board.note_limit(acc, reset)
     except board._Gone:
         return False
@@ -8040,7 +8042,8 @@ FREE_RESET_ALERT_PCT = 99  # free_reset_alert_tick: text once the account's week
 
 
 def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
-    """Text Trevor once per account and free weekly reset (board.free_reset_at) when its seven_day used % reaches
+    """Text Trevor once per account and free weekly reset (board.free_reset_at) that ends the week early (its expiry before
+    claude_usage's weekly_resets_at; a passed window reads null) when that weekly used % reaches
     FREE_RESET_ALERT_PCT, so he clicks Reset for free at once (Trevor 2026-12-07: burn it first, then reset). Only he can
     click it: Claude in Chrome is refused on claude.ai Settings. Sent texts are keyed `<account> <expiry epoch>` in
     free-reset-alert.json beside pulse.log (stuck_mark). Returns the text sent inline, else None (one text a pulse)."""
@@ -8051,9 +8054,11 @@ def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
         sent = {}
     for acc in board.accounts():
         end = board.free_reset_at(acc.name, now)
-        pct = (board.seven_day_window(acc.name) or {}).get("used_percentage")
+        u = claude_usage(now, acc.name)
+        pct, week = u["weekly"], u["weekly_resets_at"]
         key = f"{acc.name} {int(end)}" if end is not None else ""
-        if not key or key in sent or not board.is_num(pct) or pct < FREE_RESET_ALERT_PCT:
+        if not key or key in sent or not board.is_num(pct) or pct < FREE_RESET_ALERT_PCT \
+                or not board.is_num(week) or end >= week:
             continue
         text = (f"Claude {acc.name} is at {round(pct)}% for the week. Click Reset for free now, before"
                 f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage")

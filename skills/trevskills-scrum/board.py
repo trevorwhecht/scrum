@@ -7147,10 +7147,12 @@ def limit_path(account):
 
 
 def note_limit(account, reset):
-    """Mark the account limited until `reset` (epoch seconds), tmp file + os.replace. No folder to write in (tests'
-    SCRUM_USAGE=/dev/null/...) skips it; a failed write is logged to stderr and skipped: the marker only saves retries."""
+    """Mark the account limited until `reset` (epoch seconds; limit_hold_until caps it while a free weekly reset waits),
+    tmp file + os.replace. No folder to write in (tests' SCRUM_USAGE=/dev/null/...) skips it; a failed write is logged
+    to stderr and skipped: the marker only saves retries."""
     if reset > time.time() + 8 * 86400:  # a reset that far out is a misread, not a limit
         return
+    reset = limit_hold_until(account, reset, time.time())
     try:
         path = limit_path(account)
         if not path.parent.is_dir():
@@ -7244,6 +7246,16 @@ def effective_reset(account, at, now):
         return at
     end = free_reset_at(account, now)
     return min(at, end) if end is not None else at
+
+
+FREE_RESET_RETRY_SECS = 30 * 60  # limit_hold_until: a limit hit while a free weekly reset stands retries this soon
+
+
+def limit_hold_until(account, reset, now):
+    """The epoch a usage-limit hold on `account` and its note_limit marker keep: `reset`, or at most now +
+    FREE_RESET_RETRY_SECS while the account has a free weekly reset waiting (free_reset_at). The refusal names the old
+    week's reset, days away, and Trevor's click starts a new week at once (job 2175)."""
+    return min(reset, int(now) + FREE_RESET_RETRY_SECS) if free_reset_at(account, now) is not None else reset
 
 
 def primary_account(now):

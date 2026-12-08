@@ -9430,6 +9430,37 @@ class AutoResumeTest(unittest.TestCase):
         self.assertTrue(s.hold_limited(self.root, jobs[1], reset + 5, fixed=True))  # no account: the first
         self.assertEqual(s.board.limited_until("main", time.time()), reset + 5)
 
+    def test_free_reset_caps_a_dated_weekly_limit_hold(self):
+        """Job 2175: main burns to 100% under a free weekly reset and a session is refused naming the old week's dated
+        reset; the hold and its marker retry within 30 min, so once Trevor clicks Reset for free main is offered again."""
+        s, now = self.serve, 1_800_000_000
+        self.two_accounts()
+        resets = self.root / "free-resets.json"
+        env = mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(resets))
+        env.start()
+        self.addCleanup(env.stop)
+
+        def use(folder, pct, at, written):
+            (folder / "usage.json").write_text(json.dumps(
+                {"rate_limits": {"seven_day": {"used_percentage": pct, "resets_at": at}}, "written_at": written}))
+        week = now + 4 * 86400  # "resets Dec NN at ...": the old week's reset, days away
+        use(self.main, 100, week, now)
+        use(self.owa, 100, now + 6 * 86400, now)  # owa used up too: no other account has room
+        resets.write_text(json.dumps({"main": {"expires_at": "2027-01-17T08:00:00Z"}}))  # now + 2 days
+        job = {"id": "a", "stage": "build", "account": "main"}
+        (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+        with mock.patch.object(s.time, "time", return_value=now):
+            self.assertIsNone(s.board.pick_account(now)[0])
+            self.assertTrue(s.hold_limited(self.root, job, week, fixed=True))
+            self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["limitResetAt"], now + 1800)
+            self.assertEqual(s.board.limited_until("main", now), now + 1800)
+            s.board.note_limit("main", week)  # the cloud-sync path marks the account the same way
+            self.assertEqual(s.board.limited_until("main", now), now + 1800)
+        use(self.main, 0, now + 7 * 86400, now + 1801)  # Trevor clicked Reset for free: a new week
+        use(self.owa, 100, now + 6 * 86400, now + 1801)
+        self.assertEqual(s.board.pick_account(now + 1801)[0], "main")
+        self.assertFalse(resets.exists() and json.loads(resets.read_text()).get("main"), "the click cleared the entry")
+
     def held_sweep(self, jobs):
         """auto_resume over `jobs` written to board.json, with board.spawn's Popen mocked: [(id, env)] it started."""
         s = self.serve
