@@ -23137,11 +23137,12 @@ class ShopTunnelTest(unittest.TestCase):
                 ("legacy marker", "ssh shopmac -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", True),
                 ("another process", "/usr/bin/python3 something else", False),
                 ("an ssh to the other worker", "ssh mini2 -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", False),
+                ("legacy marker of the other worker", "ssh mini2 -N -o ExitOnForwardFailure=yes -R 5434:127.0.0.1:5434", False),
                 ("an ssh forwarding another port", "ssh shopmac -N -o ExitOnForwardFailure=yes -R 5433:127.0.0.1:5433", False)):
             with self.subTest(name):
                 self.serve.SHOP_TUNNELS.clear()
                 legacy.unlink(missing_ok=True)
-                path = legacy if name == "legacy marker" else self.base / "shop-tunnel-5434-shopmac.json"
+                path = legacy if name.startswith("legacy") else self.base / "shop-tunnel-5434-shopmac.json"
                 path.write_text(json.dumps({"at": time.time(), "pid": 4242, "port": 5434}))
                 ps = mock.Mock(return_value=subprocess.CompletedProcess([], 0, command + "\n", ""))
                 with mock.patch.object(self.serve.subprocess, "run", ps), mock.patch.object(self.serve.os, "kill") as kill:
@@ -23149,6 +23150,7 @@ class ShopTunnelTest(unittest.TestCase):
                 self.assertEqual(ps.call_args.args[0], ["ps", "-o", "command=", "-p", "4242"])
                 self.assertEqual(kill.call_args_list, [mock.call(4242, signal.SIGTERM)] if killed else [])
                 self.assertIsNone(self.marker(), "the leftover's marker is not this tunnel's")
-                self.assertFalse(legacy.exists() and name == "legacy marker", "the legacy marker goes once checked")
+                self.assertEqual(legacy.exists(), name == "legacy marker of the other worker",
+                                 "the legacy marker goes once checked, unless it is mini2's ssh, left for mini2's own check")
                 self.assertEqual(self.argvs[-1], self.argv("shopmac"))
 
