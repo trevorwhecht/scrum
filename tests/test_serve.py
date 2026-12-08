@@ -1563,6 +1563,26 @@ class ServeTest(unittest.TestCase):
             self.tick_ram([stalled])
         self.assertFalse(self.gates_file(stalled).exists())
 
+    def test_play_queue_tick_slow_resume_refusal_logs_slow_step(self):
+        """Job 2292: a play_queue_tick pass past SLOW_STEP_S logs its slowest timed call; a 40 s resume_refusal names
+        itself as call=resume_refusal. A fake monotonic clock advances by the mocked call's cost."""
+        s, b, now = self.serve, self.serve.board, [1000.0]
+        job_id = self.held_job("Slow refusal", 1)
+        self.edit_job(job_id, options=[{"key": "a", "label": "Resume", "command": f"resume {job_id}"}])  # answered: resumable
+
+        def refusal(*a, **kw):
+            now[0] += 40.0
+            return "a sibling holds the file"
+        # the bare function, so the watchdog_tick wrapper's own call-less slow step line stays out
+        with mock.patch.object(s, "play_queue_tick", getattr(s.play_queue_tick, "__wrapped__", s.play_queue_tick)), \
+                mock.patch.object(s, "resume_refusal", side_effect=refusal), \
+                mock.patch.object(b, "log_process") as log, mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            out, _ = self.tick_ram([job_id])
+        self.assertFalse(out)
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="resume_refusal",
+                                          project="repo", secs=40, n=1, total=40)])
+
     def test_play_queue_tick_starts_only_solo_holder_launch(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, play_queue_tick skips (never unqueues) every other
         queued launch, even one that sorts first, and still starts the holder's."""
