@@ -14081,6 +14081,41 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         self.fresh = None
         self.assertEqual(self.claiming_sweep().call_count, 3)
 
+    def held_sweep(self, out):
+        """A claiming sweep over three parents with the real start_ready returning `out` (cmd_ready's output), note_held mocked."""
+        with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(self.serve, "start_ready", return_value=out) as ready, \
+                mock.patch.object(self.serve, "note_held") as note:
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        return ready, note
+
+    def test_parent_without_ready_waiting_child_skips_start_ready_job_2277(self):
+        self.machine_parents(None)
+        self.fresh = None
+        for j in self.jobs:  # 101-par's waiting kid depends on an unfinished job, 201-par's on a done one
+            if j["id"] == "102-kid":
+                j["depends_on"] = ["103-kid"]
+            if j["id"] == "202-kid":
+                j["depends_on"] = ["999-done"]
+        self.jobs.append({"id": "999-done", "title": "D", "stage": "done", "updatedAt": self.board.now()})
+        ready, _ = self.held_sweep({"ready": []})
+        self.assertEqual([c.args[2] for c in ready.call_args_list], ["001-par", "201-par"])
+
+    def test_held_start_ready_is_skipped_for_the_rest_of_the_pass_job_2277(self):
+        self.machine_parents(None)
+        self.fresh = None
+        ready, note = self.held_sweep({"ready": [], "held": "ram_room"})
+        self.assertEqual([c.args[2] for c in ready.call_args_list], ["001-par"])
+        self.assertEqual([c.args for c in note.call_args_list],
+                         [(self.root, "ram_room", ["102-kid"], "ram_room"), (self.root, "ram_room", ["202-kid"], "ram_room")])
+
+    def test_unheld_start_ready_runs_for_every_parent_job_2277(self):
+        self.machine_parents(None)
+        self.fresh = None
+        ready, note = self.held_sweep({"ready": []})
+        self.assertEqual(ready.call_count, 3)
+        note.assert_not_called()
+
 
 class CloudTickSlowStepTest(unittest.TestCase):
     """Job 2248: a cloud_tick run past SLOW_STEP_S logs its slowest timed call as a Watchdog `slow step` with
