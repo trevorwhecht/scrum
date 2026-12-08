@@ -7187,6 +7187,21 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", {}, {})[0]
         self.assertEqual((cells[3], cells[6]), ("5h10m", "40m"))  # 10m to the start plus the 5h wait; the round keeps 40m
 
+    def test_timing_dep_wait_ends_at_shop_dispatch(self):
+        """A shop job's dep-waits.txt span ends at shop-at.txt, never at the next run log: the cloud run is not Queue."""
+        t0 = 1_700_000_000
+        self.write("j/feature.md", "f\n")
+        os.utime(self.root / "jobs" / "j" / "feature.md", (t0, t0))
+        for at, rel in ((3600, "spec.md"), (9000, "round-1/head.txt")):
+            os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
+        self.write("j/shop-at.txt", f"{t0 + 3600}\n")
+        self.write("j/dep-waits.txt", f"{t0 + 600} 354\n")
+        (self.root / "runs").mkdir()
+        stamp = datetime.fromtimestamp(t0 + 8000, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        (self.root / "runs" / f"{stamp}-resume-j.log").write_text("x")
+        cells = board._timing_row(self.root, "j", {"shop": "m"}, {})[0]
+        self.assertEqual(cells[3], "1h00m")  # feature.md to dispatch only: the cloud run to the home run log is not Queue
+
     def test_timing_human_wait_overlap(self):
         t0 = 1_700_000_000
         self.timing_two_hour(t0)
@@ -15208,6 +15223,13 @@ class PipelineFitTest(unittest.TestCase):
                 self.put(job, "promoted.md", line + "\n")
                 self.digest(job)
                 self.assertEqual(self.fit()["jobs"][0]["fit"], fit)
+
+    def test_pipeline_fit_api_run_stays_fast(self):
+        job = self.small_standard(lines=10, files=1)
+        board.cmd_set(self.root, job, ["lane=fast"])
+        self.put(job, "api-result.json", "{}\n")
+        self.digest(job)
+        self.assertEqual(self.fit()["jobs"][0]["fit"], "fast")  # the API runner has no lilguy route
 
     def test_pipeline_fit_fast_ui_job_stays_fast(self):
         self.root.mkdir()
