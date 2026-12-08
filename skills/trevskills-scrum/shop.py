@@ -203,13 +203,23 @@ for f in (os.path.expanduser("~/.claude-owa/.claude.json"), os.path.expanduser("
     os.replace(f + ".tmp", f)
 """
 TRUST = "python3 -c '" + TRUST_PY + "' \"$d\""
+# The clone's pre-commit hook, shared by its job worktrees: a commit on the default branch (job 2171) stops every later
+# dispatch from fast-forwarding the clone. No single quote and no brace, as TRUST_PY.
+HOOK_SH = """#!/bin/sh
+b=$(git symbolic-ref --short -q HEAD)
+[ "$b" = "$(git symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" ] || exit 0
+echo "scrum: no commits on $b in a shop clone; build in the job worktree on scrum/<id>" >&2
+exit 1
+"""
+HOOK = ("mkdir -p \"$d/.git/hooks\" && printf %s '" + HOOK_SH + "' > \"$d/.git/hooks/pre-commit\""
+        " && chmod 755 \"$d/.git/hooks/pre-commit\"")
 # An existing clone is put back on origin's default branch first (a lilguy shop job leaves it on scrum/<id>).
 # The raw origin URL (config, not `remote get-url`, which expands insteadOf) must equal the one asked for. Never resets.
 # lowSpeed: git gives up on a fetch or clone under 1 KB/s for 60 s. fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
 CLONE = ('d="$HOME/scrum-work/{p}"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
          ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
          ' | sed "s,^origin/,,")" && git -C "$d" merge --ff-only refs/remotes/origin/HEAD;'
-         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi && ' + TRUST)
+         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi && ' + HOOK + " && " + TRUST)
 WHY_MAX = 300  # clone()'s why: git's stderr on one line, cut here so a shop line stays one line
 # The clone's modified or staged tracked files go into one named stash (git diff HEAD); untracked files stay. Never
 # resets, cleans, checks files out, pops or drops. Paths follow the STASHED marker, so shell startup output is skipped.
