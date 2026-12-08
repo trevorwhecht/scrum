@@ -29,7 +29,9 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
       // Hold the bare first poll() and the first single(poll) tick; a third request only comes if that tick's run ended.
       await page.route("**/api/projects", route => { if (++requests > 2) { answered++; route.continue(); } });
       await page.goto(process.env.DASH_URL);
-      await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Can't reach the server"));
+      // Poll from node: page.waitForFunction evals in the page, which a CSP without unsafe-eval refuses (shop Mac).
+      for (const end = Date.now() + 30000; !(await page.textContent("#status")).startsWith("Can't reach the server"); await new Promise(r => setTimeout(r, 50)))
+        if (Date.now() > end) throw new Error("status never showed the server message");
       const before = {status: await page.textContent("#status"), board: await page.textContent("#board"), requests, answered};
       await page.waitForSelector(".card[data-key]", {timeout: 20000});
       const after = await page.evaluate(() => ({options: document.getElementById("colPick").options.length,
