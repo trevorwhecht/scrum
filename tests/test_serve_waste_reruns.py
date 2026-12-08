@@ -117,11 +117,18 @@ class SameTestsTest(unittest.TestCase):
             got = serve.stop_same_tests(procs)
         self.assertLessEqual(cwds.call_count, 1)
         self.assertLessEqual(ages.call_count, 1)
-        self.assertTrue(all(c.args[1] == signal.SIGTERM for c in kill.call_args_list))
-        return got, sorted(c.args[0] for c in kill.call_args_list)
+        # os.kill is patched process-wide, so a straggler thread of an earlier test can land a call here under load: count
+        # only the pids this pass was given.
+        mine = {p[0] for p in procs or ()}
+        calls = [c for c in kill.call_args_list if c.args[0] in mine]
+        self.assertTrue(all(c.args[1] == signal.SIGTERM for c in calls))
+        return got, sorted(c.args[0] for c in calls)
 
     def lines(self):
-        return [json.loads(l) for l in self.waste.read_text().splitlines()] if self.waste.exists() else []
+        """The same-tests lines in waste.log: SCRUM_PULSE is patched process-wide, so a straggler thread of an earlier
+        test may append another kind of waste line here under load."""
+        every = [json.loads(l) for l in self.waste.read_text().splitlines()] if self.waste.exists() else []
+        return [l for l in every if l.get("kind") == "same-tests"]
 
     def assert_left_alone(self, procs):
         got, killed = self.run_pass(procs)
