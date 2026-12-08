@@ -3671,7 +3671,7 @@ def offload_boards():
 def offload_held(project, root, jobs):
     """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
-    pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES or `shop_full:<alias>`, a
+    pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES, `shop_full:<alias>` or `shop_heavy:<alias>`, a
     spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
     (board.stored_runs_on), not kept home by board.shop_excluded (a lilguy job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
@@ -3683,7 +3683,7 @@ def offload_held(project, root, jobs):
         if not child and (launch.get("action") != "start" or job.get("stage") != "spec") or job.get("paused") \
                 or job.get("setup") == "pending" \
                 or job.get("cloudClaim") or shop_may_send(project, job) \
-                or not any(g in OFFLOAD_GATES or g.startswith("shop_full:") for g in gate_heads(root, job)):
+                or not any(g in OFFLOAD_GATES or g.startswith(("shop_full:", "shop_heavy:")) for g in gate_heads(root, job)):
             continue
         spec, feature = jobs_dir / job["id"] / "spec.md", jobs_dir / job["id"] / "feature.md"
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
@@ -3796,7 +3796,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU or shop_full gate, with
+    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full or shop_heavy gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
