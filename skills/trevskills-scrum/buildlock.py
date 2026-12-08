@@ -11,6 +11,8 @@ While board.py's cool-down flag is on, waiters go in board.lock_rank order (near
 arrival; the waiting marker holds `<cwd>\n<rank>`.
 On a HEAVY_LOCKS lock (build.lock, check.lock, e2e.lock) it also waits, marker written and no slot taken, while board.heavy_hold()
 gives a reason (machine_hold, re-read every HOLD_POLL s), up to the same timeout.
+On check.lock, while another Check holds a slot, it also waits that way until board.free_ram_pct() reads at least
+SECOND_CHECK_FREE_RAM_PCT (take_slot; job 2185: two Checks' node processes ran macOS out of memory).
 Each run that took a slot appends one line to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it; log_step).
 Exits with the command's exit code, 124 on a lock timeout, 127 when the command is not found.
 """
@@ -19,7 +21,8 @@ from pathlib import Path
 
 DEFAULT_TIMEOUT = 1800.0
 HEAVY_LOCKS = ("build", "check", "e2e")  # lock stems held while board.heavy_hold gives a reason (jobs 1227, 1312); check.lock keeps its 2 slots
-HOLD_POLL = 5  # seconds at least between heavy_hold reads while waiting
+HOLD_POLL = 5  # seconds at least between heavy_hold (and free RAM) reads while waiting
+SECOND_CHECK_FREE_RAM_PCT = 50  # free RAM a Check needs to start beside another Check (job 2185)
 LOG_MAX, LOG_KEEP = 10000, 5000  # heavy-steps.log past LOG_MAX lines is trimmed to its last LOG_KEEP
 
 
@@ -108,6 +111,53 @@ def machine_hold(board) -> str | None:
         return None
 
 
+def free_ram_reader():
+    """A function giving board.free_ram_pct(), read at most every HOLD_POLL s (the last reading in between); None when
+    board.py cannot be imported or the call raises, so a step never fails or holds over it."""
+    last = {"at": None, "pct": None}
+
+    def read():
+        if last["at"] is None or time.monotonic() - last["at"] >= HOLD_POLL:
+            try:
+                board = board_module()
+                last["pct"] = board.free_ram_pct() if board else None
+            except (Exception, SystemExit):
+                last["pct"] = None
+            last["at"] = time.monotonic()
+        return last["pct"]
+    return read
+
+
+def start_path(lock: Path) -> Path:
+    """The flock every check.lock taker holds across its slot probe, free RAM read and slot take (take_slot)."""
+    return lock.with_name(lock.name + ".start")
+
+
+def take_slot(lock: Path, free_ram) -> tuple:
+    """(the open file of the slot taken, None), (None, None) when every slot is held, or (None, why) while another
+    Check holds a check.lock slot and free_ram() reads under SECOND_CHECK_FREE_RAM_PCT. On check.lock the probe, the
+    read and the take run under one flock on start_path(lock), so two Checks that both find both slots free never
+    both start; a first Check, an unknown reading and every other lock take a slot as take() does."""
+    paths = slot_paths(lock)
+    if lock.stem != "check" or len(paths) < 2:
+        return take(paths), None
+    with open(start_path(lock), "a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)  # held for a probe and one free RAM read: milliseconds (memory_pressure)
+        held = 0
+        for p in paths:
+            probe = take([p])
+            if probe is None:
+                held += 1
+            else:
+                probe.close()
+        if held == len(paths):
+            return None, None
+        free = free_ram() if held else None
+        if free is not None and free < SECOND_CHECK_FREE_RAM_PCT:
+            return None, f"free RAM {free:g}% (< {SECOND_CHECK_FREE_RAM_PCT}%) for a second check"
+        return take(paths), None
+
+
 def marker_rank(m: Path) -> int:
     """A waiting marker's second line as its rank; 0 when it has none or it is not a number."""
     try:
@@ -190,11 +240,13 @@ def main(argv: list[str]) -> int:
     asked = time.monotonic()
     heavy = path.stem in HEAVY_LOCKS
     why = machine_hold(board_module()) if heavy else None  # a hot machine holds Build, Check and E2E even with a slot free
-    f = None if why else take(slot_paths(path))  # only a live flock holds a slot, so a leftover file never blocks
+    free_ram = free_ram_reader()
+    # only a live flock holds a slot, so a leftover file never blocks
+    f, ram_why = (None, None) if why else take_slot(path, free_ram)
     if f is None:
-        print(f"buildlock: holding for the machine: {why} ({path})" if why else
+        print(f"buildlock: holding for the machine: {why or ram_why} ({path})" if why or ram_why else
               f"buildlock: waiting for the build lock ({path})", file=sys.stderr, flush=True)
-        told, read_at = bool(why), time.monotonic()
+        told, told_ram, read_at = bool(why), bool(ram_why), time.monotonic()
         limit = timeout_s()
         deadline = time.monotonic() + limit
         marker = waiting_dir(path) / str(os.getpid())  # the dashboard reads this to show the Check is queued
@@ -218,7 +270,10 @@ def main(argv: list[str]) -> int:
                         print(f"buildlock: holding for the machine: {why} ({path})", file=sys.stderr, flush=True)
                         told = True
                 # cool down: a job nearer the finish line goes first
-                f = None if why or outranked(board, marker, rank) else take(slot_paths(path))
+                f, ram_why = (None, None) if why or outranked(board, marker, rank) else take_slot(path, free_ram)
+                if ram_why and not told_ram:
+                    print(f"buildlock: holding for the machine: {ram_why} ({path})", file=sys.stderr, flush=True)
+                    told_ram = True
                 if f is None and time.monotonic() >= deadline:
                     print(f"buildlock: timed out after {limit:g} s waiting for the build lock ({path})",
                           file=sys.stderr)

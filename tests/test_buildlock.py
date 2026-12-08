@@ -29,6 +29,7 @@ class BuildLockTest(unittest.TestCase):
                     "SCRUM_COOLDOWN": str(self.dir / "no-cooldown"),  # never Trevor's real cool-down flag
                     "SCRUM_CPU_LOAD_PCT": "0", "SCRUM_SWAP_PCT": "0",  # calm: no test holds on this machine's readings
                     "SCRUM_VM_PRESSURE": "1",  # kernel memory pressure normal: heavy_hold never runs sysctl
+                    "SCRUM_FREE_RAM": "100",  # a second Check never holds on this machine's free RAM (job 2185)
                     "SCRUM_HEAVY_STEPS_LOG": str(self.dir / "heavy-steps.log")}  # never the real heavy-steps.log
         self.env.pop("SCRUM_BUILD_LOCK_TIMEOUT", None)
         self.procs = []
@@ -565,6 +566,118 @@ class HeavyHoldTest(unittest.TestCase):
                 board = self.board(boom)
                 self.assertIsNone(load().machine_hold(board))
                 self.assertEqual(self.main_inproc(board, code=6), (6, "", True))
+
+
+class SecondCheckTest(unittest.TestCase):
+    """Job 2185: a Check that would run beside another Check takes the second check.lock slot only with
+    SECOND_CHECK_FREE_RAM_PCT (50%) free RAM; the probe, the RAM read and the take share one flock on check.lock.start."""
+    setUp, tearDown, run_wrap, hold_path = BuildLockTest.setUp, BuildLockTest.tearDown, BuildLockTest.run_wrap, BuildLockTest.hold_path
+    board, seen_now, main_inproc = HeavyHoldTest.board, HeavyHoldTest.seen_now, HeavyHoldTest.main_inproc
+    LOW = "free RAM 45% (< 50%) for a second check"
+
+    def ram_board(self, *readings, seen=None):
+        """A calm fake board whose free_ram_pct gives `readings` in turn (the last for ever after), raising an exception
+        reading; each call first appends (check.lock.1 flocked, this process's waiting marker exists) to `seen`."""
+        fake = self.board(None)
+
+        def free_ram_pct():
+            fake.ram_calls += 1
+            if seen is not None:
+                sub = self.dir / "sub"
+                with open(sub / "check.lock.1", "a") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = False
+                    except BlockingIOError:
+                        locked = True
+                seen.append((locked, (sub / "check.lock.waiting" / str(os.getpid())).exists()))
+            r = readings[min(fake.ram_calls, len(readings)) - 1]
+            if isinstance(r, BaseException):
+                raise r
+            return r
+        fake.ram_calls, fake.free_ram_pct = 0, free_ram_pct
+        return fake
+
+    def test_second_check_waits_on_low_free_ram(self):
+        lock = self.dir / "sub" / "check.lock"
+        self.hold_path(self.dir / "sub" / "check.lock.0")  # the first Check
+        seen = []
+        board = self.ram_board(45.0, 45.0, 80.0, seen=seen)
+        self.assertEqual(self.main_inproc(board, "check.lock", code=4),
+                         (4, f"buildlock: holding for the machine: {self.LOW} ({lock})\n", True))  # one line
+        self.assertEqual(seen, [(False, False), (False, True), (False, True)], "slot 1 free yet untaken, marker written")
+        self.assertEqual(list((self.dir / "sub" / "check.lock.waiting").glob("*")), [])
+        (self.dir / "ran").unlink()
+        board = self.ram_board(45.0)
+        got = self.main_inproc(board, "check.lock", poll=30, SCRUM_BUILD_LOCK_TIMEOUT="1")
+        self.assertEqual(got, (124, f"buildlock: holding for the machine: {self.LOW} ({lock})\n"
+                                    f"buildlock: timed out after 1 s waiting for the build lock ({lock})\n", False))
+        self.assertEqual(board.ram_calls, 1, "re-read at most every HOLD_POLL s")
+        ran = self.dir / "ran-real"  # the real board.free_ram_pct, SCRUM_FREE_RAM standing in for the reading
+        r = self.run_wrap(sys.executable, "-c", f"open({str(ran)!r}, 'w')", SCRUM_BUILD_LOCK=str(lock),
+                          SCRUM_FREE_RAM="45", SCRUM_BUILD_LOCK_TIMEOUT="1")
+        self.assertEqual((r.returncode, r.stderr), (124, f"buildlock: holding for the machine: {self.LOW} ({lock})\n"
+                         f"buildlock: timed out after 1 s waiting for the build lock ({lock})\n"))
+        self.assertFalse(ran.exists())
+
+    def test_second_check_runs_with_enough_free_ram(self):
+        self.hold_path(self.dir / "sub" / "check.lock.0")
+        for reading in (50.0, 93.0, None, RuntimeError("boom"), SystemExit("board says no")):
+            with self.subTest(reading=reading):
+                board = self.ram_board(reading)
+                self.assertEqual(self.main_inproc(board, "check.lock", code=4), (4, "", True))
+                self.assertEqual(board.ram_calls, 1)
+        r = self.run_wrap(sys.executable, "-c", "raise SystemExit(3)", SCRUM_BUILD_LOCK=str(self.dir / "sub" / "check.lock"),
+                          SCRUM_FREE_RAM="50", SCRUM_BUILD_LOCK_TIMEOUT="1")
+        self.assertEqual((r.returncode, r.stderr), (3, ""))
+
+    def test_first_check_ignores_the_second_slot_floor(self):
+        for lock in ("check.lock", "build.lock", "e2e.lock", "x.lock"):
+            with self.subTest(lock=lock):
+                board = self.ram_board(10.0)
+                self.assertEqual(self.main_inproc(board, lock, code=4), (4, "", True))
+                self.assertEqual(board.ram_calls, 0, "no other Check runs, so free RAM is never read")
+        self.hold_path(self.dir / "sub" / "build.lock")  # one-slot locks wait as before, never on free RAM
+        (self.dir / "ran").unlink()
+        board = self.ram_board(10.0)
+        build = self.dir / "sub" / "build.lock"
+        self.assertEqual(self.main_inproc(board, "build.lock", SCRUM_BUILD_LOCK_TIMEOUT="1"),
+                         (124, f"buildlock: waiting for the build lock ({build})\n"
+                               f"buildlock: timed out after 1 s waiting for the build lock ({build})\n", False))
+        self.assertEqual(board.ram_calls, 0)
+
+    def test_two_checks_racing_under_low_ram_start_one(self):
+        """Both find both slots free and free RAM at 45%: one starts, the other holds for the machine."""
+        bl = load()
+        lock = self.dir / "sub" / "check.lock"
+        lock.parent.mkdir(parents=True)
+        real_take, both = bl.take, threading.Barrier(2)
+
+        def take(paths):
+            if len(paths) > 1:  # the take after the probe: wait for the other Check to get here too
+                try:
+                    both.wait(timeout=2)
+                except threading.BrokenBarrierError:
+                    pass  # it never came: it waited on check.lock.start, then saw this slot held
+            return real_take(paths)
+        got = [None, None]
+
+        def check(i):
+            got[i] = bl.take_slot(lock, lambda: 45.0)
+        with mock.patch.dict(os.environ, {}), mock.patch.object(bl, "take", take):
+            os.environ.pop("SCRUM_CHECK_LOCK_SLOTS", None)
+            threads = [threading.Thread(target=check, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        files = [f for f, _ in got if f is not None]
+        try:
+            self.assertEqual(len(files), 1, got)
+            self.assertEqual([why for _, why in got if why], [self.LOW])
+        finally:
+            for f in files:
+                f.close()
 
 
 class HeavyStepsLogTest(unittest.TestCase):
