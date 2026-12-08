@@ -3832,7 +3832,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")):
+                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")
+                                          and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
                 continue
@@ -9310,6 +9311,32 @@ def merge_refusal(job: dict) -> str | None:
     return f"not done: could not confirm PR {pr} is merged: {why}"
 
 
+def nothing_to_merge_refusal(root, job) -> str | None:
+    """Job 2288: why a headless job with no PR may not finish with nothing to merge, or None. scrum/<id> must hold no
+    commits beyond its base, its worktree no uncommitted change, and jobs/<id>/verified.md must say what was checked.
+    A git error or timeout refuses."""
+    def git(cwd, *args):
+        try:
+            r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+    branch, repo, wt = f"scrum/{job['id']}", Path(root).resolve().parent, job.get("worktree")
+    base, proof = job.get("base") or "origin/main", Path(root) / "jobs" / job["id"] / "verified.md"
+    found = git(repo, "branch", "--list", branch)
+    ahead = git(repo, "rev-list", "--count", "--end-of-options", f"{base}..{branch}") if found else "0"
+    dirty = git(wt, "status", "--porcelain") if wt and Path(wt).is_dir() else ""
+    if None in (found, ahead, dirty):
+        return f"git could not read {branch} or its worktree"
+    if ahead != "0":
+        return f"{branch} has commits not on {base}, so it needs a PR"
+    if dirty:
+        return f"its worktree {wt} has uncommitted changes"
+    if not (proof.is_file() and proof.read_text(errors="replace").strip()):
+        return f"write what you verified to jobs/{job['id']}/verified.md first"
+    return None
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
@@ -9342,6 +9369,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if job["stage"] != "done":
             job.update({k: given[k] or None for k in ("pr", "lane") if k in given})
             msg = merge_refusal(job)
+            if msg == NO_PR_REFUSAL and job.get("runlog"):  # headless: nothing to merge is a done path
+                why = nothing_to_merge_refusal(root, job)
+                msg = why and f"{msg}; with nothing to merge, {why}"
             if msg:
                 raise SystemExit(msg)
     with locked_board(root) as board:

@@ -2,7 +2,7 @@
 lane=edit (lanes/edit.md), which has no worktree, PR, Check gate or Merge; board.py stores the lane and the kind, lets
 a PR-less edit job finish as done, keeps it out of process-health's not_shipped, and the shop Mac's `## Cannot run`
 list keeps it on the main Mac. A project whose project.md says `- Git: none` is a no-git project (board.no_git)."""
-import io, json, os, sys, tempfile, unittest
+import io, json, os, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -90,6 +90,38 @@ class EditLaneTest(unittest.TestCase):
         self.assertEqual(str(cm.exception), "not done: no PR recorded")
         self.assertEqual(self.job("201-plain")["stage"], "review")
 
+    def test_headless_done_without_pr_needs_verified_md_and_no_unmerged_commits(self):
+        wt = self.base / "wt"
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.root.parent), "-c", "user.name=t", "-c", "user.email=t@t",
+                            *args], check=True, capture_output=True)
+        def refused(why):
+            with self.assertRaises(SystemExit) as cm:
+                board.cmd_set(self.root, JOB, ["stage=done"])
+            self.assertEqual(str(cm.exception), f"not done: no PR recorded; with nothing to merge, {why}")
+            self.assertEqual(self.job(JOB)["stage"], "check")
+        subprocess.run(["git", "init", "-qb", "main", str(self.root.parent)], check=True)
+        self.board({"id": JOB, "stage": "check", "lane": "lilguy", "runlog": "runs/x.log", "base": "main",
+                    "worktree": str(wt)})
+        refused(f"write what you verified to jobs/{JOB}/verified.md first")
+        (self.root / "jobs" / JOB / "verified.md").write_text("the line is in billmeez scrum/project.md\n")
+        git("commit", "-qm", "base", "--allow-empty")
+        git("checkout", "-qb", f"scrum/{JOB}")
+        git("commit", "-qm", "unmerged", "--allow-empty")
+        refused(f"scrum/{JOB} has commits not on main, so it needs a PR")
+        git("branch", "-qf", "main")
+        git("worktree", "add", "-q", "--detach", str(wt))
+        (wt / "left.txt").write_text("an edit never committed\n")
+        refused(f"its worktree {wt} has uncommitted changes")
+        (wt / "left.txt").unlink()
+        board.cmd_set(self.root, JOB, ["base=no-such-ref"])
+        refused(f"git could not read scrum/{JOB} or its worktree")
+        board.cmd_set(self.root, JOB, ["base=main"])
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 15)):
+            refused(f"git could not read scrum/{JOB} or its worktree")
+        board.cmd_set(self.root, JOB, ["stage=done"])
+        self.assertEqual(self.job(JOB)["stage"], "done")
+
     def test_edit_not_flagged_not_shipped(self):
         self.board({"id": JOB, "stage": "done", "lane": "edit", "pr": None, "reason": "approved"},
                    {"id": "201-plain", "stage": "done", "lane": "standard", "pr": None, "reason": "merged"})
@@ -100,6 +132,17 @@ class EditLaneTest(unittest.TestCase):
         with redirect_stdout(out):
             board.main(["--dir", str(self.root), "process-health", "001"])
         self.assertEqual(json.loads(out.getvalue())["metrics"]["not_shipped"]["jobs"], ["201-plain"])
+
+    def test_verified_not_flagged_not_shipped(self):
+        self.board({"id": JOB, "stage": "done", "lane": "standard", "pr": None, "reason": "nothing to merge"})
+        (self.root / "jobs" / JOB / "verified.md").write_text("checked\n")
+        d = self.root / "digests" / "001"
+        d.mkdir(parents=True)
+        (d / "jobs.txt").write_text(f"{JOB}\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            board.main(["--dir", str(self.root), "process-health", "001"])
+        self.assertEqual(json.loads(out.getvalue())["metrics"]["not_shipped"]["jobs"], [])
 
     def test_edit_terms_keep_job_on_main(self):
         # No workers.txt beside SCRUM_REGISTRY: shop.workers() is the default shopmac worker, read from the real notes.
