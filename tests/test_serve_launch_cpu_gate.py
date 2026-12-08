@@ -146,6 +146,19 @@ class LaunchCpuGate(ServeBase):
         with mock.patch.object(b, "projects", return_value={}):
             self.assertIsNone(self.serve.cpu_first())
 
+    def test_cpu_first_runs_alone_gate_counts_only_while_holder_holds(self):
+        """Job 2207: a fresh runs_alone:<id> line keeps a CPU-held job from leading only while a solo run holds."""
+        job = self.cpu_held_job("Solo gated", "standard", "2020-01-01T00:00:00+00:00", gate="cpu_load(600%) runs_alone:9-solo")
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        (base / "scrum").symlink_to(self.root)
+        b = self.serve.board
+        with mock.patch.object(b, "projects", return_value={"repo": base}), mock.patch.object(b, "ram_room", return_value=1):
+            with mock.patch.object(b, "solo_hold", return_value="repo/9-solo runs alone"):
+                self.assertIsNone(self.serve.cpu_first())
+            with mock.patch.object(b, "solo_hold", return_value=None):
+                self.assertEqual(tuple(self.serve.cpu_first()), ("repo", job))
+
     def test_cpu_first_light_memory_held_leads(self):
         std = self.cpu_held_job("Mem std", "standard", "2020-01-01T00:00:00+00:00")
         light = self.cpu_held_job("Mem fast", "fast", "2021-01-01T00:00:00+00:00", gate="vm_pressure")
@@ -289,7 +302,8 @@ class LaunchCpuGate(ServeBase):
         path = self.root / "jobs" / old / "queue-gates.txt"
         for extra in ("runs_alone:9", "overlap:9", "depends_on:9", "hard_stop", "claim_off:9", "claim_off"):
             path.write_text(f"cpu_load(600%) {extra}\n")
-            self.assertEqual(tuple(self.cpu_first_here()), ("repo", new), extra)
+            with mock.patch.object(self.serve.board, "solo_hold", return_value="repo/9 runs alone"):  # job 2207: runs_alone needs a holder
+                self.assertEqual(tuple(self.cpu_first_here()), ("repo", new), extra)
         path.write_text("cpu_load(600%) shop_full:shopmac\n")
         self.assertEqual(tuple(self.cpu_first_here()), ("repo", old))
 

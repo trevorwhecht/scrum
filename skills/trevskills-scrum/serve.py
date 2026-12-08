@@ -448,8 +448,13 @@ def cpu_first():
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
     (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
     its project (job 1499): idle_claim starts none then. finish_first is read at most once per project, and only for
-    such a candidate. spawn holds every other non-manual start while one waits."""
-    best = None
+    such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
+    solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""
+    best, solo = None, []  # solo: [board.solo_hold(waiting=False)], read once on first need
+
+    def solo_held():
+        solo or solo.append(board.solo_hold(waiting=False))
+        return bool(solo[0])
     for project, repo in board.projects().items():
         root = repo / "scrum"
         try:
@@ -460,7 +465,8 @@ def cpu_first():
         for job in jobs:
             if ((cpu_held(root, job) or job["id"] in held and mem_held(root, job)) and not running(project, job["id"])
                     and board.ram_room(floor=0, light=board.light_job(root, job)) >= 1
-                    and not any(g.startswith(CPU_BLIND_HEADS) for g in gate_heads(root, job))):
+                    and not any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or solo_held())
+                                for g in gate_heads(root, job))):
                 if not job.get("queued_launch"):  # a waiting child: idle_claim starts none while finish_first holds
                     fin = (board.finish_first(root) or "") if fin is None else fin
                     if fin:
