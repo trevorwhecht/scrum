@@ -13806,6 +13806,13 @@ class IdleClaimSlowStepTest(unittest.TestCase):
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="machine_ok", project="ic",
                                           secs=31)])
 
+    def test_slow_held_work_with_nothing_held_names_it(self):
+        with mock.patch.object(self.serve, "held_work", self.costs(31.0, [])):
+            got, spawn, slow = self.run_claim()
+        self.assertEqual((got, spawn.call_args_list), (False, []))
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="idle_claim", call="held_work", project="ic",
+                                          secs=31)])
+
 
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)
