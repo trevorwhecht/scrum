@@ -3764,14 +3764,15 @@ def offload_tick(project, repo, root, jobs, now=None):
     if worker and not ready:
         return skipped("no route: cloud-runner.env incomplete for every account")  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
     boards = offload_boards()
-    if any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP" for js in boards for j in js):
-        return skipped("no route: a CLOUD_SETUP stop is open")  # the api credit waits on Trevor: the cloud credit never goes ahead of it
     if sum(j.get("stage") == "cloud" and not j.get("shop") for js in boards for j in js) >= cloud_runner.MAX_IN_FLIGHT:
         return skipped("in-flight cap reached")
     held = cloud_runner.held_by_account(boards)
     credits = credit_status()
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
     missing = unready[account] if route == "api" else []
+    if (route != "api" or missing) and any(j.get("stage") == "needs-human" and j.get("stopTitle") == "CLOUD_SETUP"
+                                           for js in boards for j in js):
+        return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
     if worker and (route != "api" or missing):
         # this Mac takes the work itself; the why is pick_route's reason, or the keys the account's cloud-runner.env lacks
         return skipped("no route: a worker claim needs an api credit with its keys: "

@@ -356,15 +356,30 @@ class OffloadSetupTest(OffloadBase):
             self.assertNotIn(value, json.dumps(self.jobs()))
         self.assertEqual(self.client.prompts, [])
 
-    def test_open_setup_stop_holds_offload(self):
+    def stop_board(self):
         self.project("other", items=(), jobs=[{"id": "100-x", "stage": "needs-human", "stopTitle": "CLOUD_SETUP",
                                                "question": "q", "options": []}])
+
+    def test_open_setup_stop_lets_a_ready_account_offload(self):
+        self.stop_board()
         self.project()
         self.tick()
-        self.assert_nothing()
+        self.assert_offloaded()
+
+    def test_open_setup_stop_holds_the_cloud_credit(self):
+        self.stop_board()
+        self.project()
         self.api_credit(5)  # the api credit out: the open stop still holds the cloud credit
         self.cloud_credit()
         self.tick()
+        self.assert_nothing()
+
+    def test_open_setup_stop_holds_an_account_without_keys(self):
+        self.stop_board()
+        self.project()
+        (self.credits / "api-credit.json").write_text(json.dumps({"main": {
+            "grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 0}}))  # only main's credit, no main keys
+        self.tick()  # an overload claim, the RAM gate holds: a second setup stop waits behind the first
         self.assert_nothing()
 
 
