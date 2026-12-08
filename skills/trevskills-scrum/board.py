@@ -8210,10 +8210,11 @@ def cooldown_eta(jobs, medians, now):
     return max(ends, default=None)
 
 
-def shop_jobs_by_worker():
+def shop_jobs_by_worker(clone=None):
     """Counter of the jobs in flight on the shop Macs per worker alias: every registered board's jobs in stage cloud
-    with a `shop` field (no `worker` field: shopmac, the alias jobs ran under before workers.txt)."""
-    return Counter(j.get("worker") or "shopmac" for r in projects().values()
+    with a `shop` field (no `worker` field: shopmac, the alias jobs ran under before workers.txt). `clone`: only the boards whose repo folder has that name, the jobs
+    in the worker's ~/scrum-work/<clone>."""
+    return Counter(j.get("worker") or "shopmac" for r in projects().values() if clone in (None, r.name)
                                for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop"))
 
 
