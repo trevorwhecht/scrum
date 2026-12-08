@@ -154,6 +154,11 @@ class JetsamTest(unittest.TestCase):
         self.dec4_steps("2026-12-05T01:12:00Z check scrum-99-past wait=0.1s run=309.8s load5=1.00 cores=8",  # +5.06 s
                         "2026-12-05T01:12:00Z check scrum-88-edge wait=0.1s run=309.9s load5=1.00 cores=8")  # +4.96 s
         self.assertEqual(jetsam.cause(event, jetsam.steps_at(event["at"])), "scrum node in check scrum-88-edge")
+        # the log cuts a step's end to whole seconds: one logged in the event's own second (01:11:35.14) still held it
+        self.steps("2026-12-05T01:11:35Z check scrum-4-same wait=0.1s run=290.0s load5=1.00 cores=8",
+                   "2026-12-05T01:11:34Z check scrum-5-prior wait=0.1s run=290.0s load5=1.00 cores=8")
+        self.assertEqual(jetsam.cause(event, jetsam.steps_at(event["at"])), "scrum node in check scrum-4-same")
+        self.assertEqual([s["folder"] for s in jetsam.steps_at(event["at"])], ["scrum-4-same"])
 
     def test_cause_outside_any_step(self):
         self.report("2026-12-03-205659", "2026-12-03 20:56:59.72 -0800",
