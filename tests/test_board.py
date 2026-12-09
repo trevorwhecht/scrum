@@ -14919,9 +14919,16 @@ class DigestQuestionsTest(unittest.TestCase):
         self.runs(*(f"20261115-003000-resume-{n}.log" for n in ("701-a", "702-b", "703-c", "704-d", "705-e", "706-f")))
         _, text = self.run_q()
         self.assertEqual(self.section(text, "## Stops"), self.HEADER + [
-            "| stalled: at since | 2 | 703-c, 704-d | resume 2 | no |",
-            "| stalled: before since | 2 | 701-a, 702-b | resume 2 | no |",
             "| stalled: one after since | 2 | 705-e, 706-f | resume 2 | yes |"])
+
+    def test_stops_none_when_all_before_since(self):
+        self.since(self.at(10))
+        self.write(self.stop("721-a", "stall", "stalled: all before since", date=self.at(1)),
+                   self.stop("722-b", "stall", "stalled: all before since", date=self.at(10)),
+                   self.ask("723-c", "Old ask?", date=self.at(3)), self.pick("723-c", "Yes", date=self.at(4)))
+        got, text = self.run_q()
+        self.assertEqual(self.section(text, "## Stops"), ["None"])
+        self.assertEqual(got, {"id": "138", "questions": 0, "stops": 0})
 
     def test_digest_138_regression(self):
         """Digest 138: a stale "wrong project" question listed 9 times, `blocked` unblock lines in a Stops row, and the
@@ -14966,13 +14973,12 @@ class DigestQuestionsTest(unittest.TestCase):
                                "## Stops\n"
                                "| Cause | Count | Jobs | Picks | Automate |\n"
                                "|---|---|---|---|---|\n"
-                               "| wrong project: this job edits the | 9 | 1153-e, 1222-f, 1301-g | close it here 9 | no |\n"
                                "| Merge with the failing check? | 3 | 1780-a, 1781-b, 1782-c | merge anyway 3 | yes |\n"
                                "| waiting: swap used | 2 | 1770-a, 1771-b | resume 2 | yes |\n")
         self.assertNotIn("wrong project", "\n".join(self.section(text, "## Repeated questions")))
         self.assertNotIn("project .claude edits", text)
         self.assertFalse([l for l in self.section(text, "## Stops") if l.startswith("| blocked")])
-        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 3})
+        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 2})
 
 
 class PipelineFitTest(unittest.TestCase):

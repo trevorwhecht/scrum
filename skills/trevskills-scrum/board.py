@@ -112,7 +112,8 @@
                                    {"id","chat","quotes","backlog","notes"}; a failed source is a one-line note
   board.py digest-questions <NNN>  write digests/<NNN>/questions.md: the ## Repeated questions lines and ## Stops table
                                    computed from questions.log's last 7 days, runs/ names and trevor.md's Since: line
-                                   (run after digest-trevor), print {"id","questions","stops"}
+                                   (run after digest-trevor; a Stops row needs a stop after Since), print
+                                   {"id","questions","stops"}
   board.py process-health <NNN>    write and print digests/<NNN>/health.json {"digest","previous","metrics"}: 10 fixed
                                    metrics for the listed jobs, each with the previous digest's value, its limit and a
                                    flag ("worse", "over twice" or null) (Digest step 1)
@@ -3545,8 +3546,8 @@ def _pick_counts(labels):
 def cmd_digest_questions(root, digest_id) -> dict:
     """Write digests/<NNN>/questions.md, the `## Repeated questions` lines and `## Stops` table the digest reader copies
     as written, from this project's questions.log (only lines dated within QUESTIONS_WINDOW_DAYS of its newest date),
-    runs/ file names and trevor.md's `Since:` line (missing or unparseable: any date counts as after it). Same inputs,
-    same bytes. Returns {"id", "questions": entries listed, "stops": table rows}."""
+    runs/ file names and trevor.md's `Since:` line (missing or unparseable: any date counts as after it). A Stops row
+    needs at least one stop dated after Since. Same inputs, same bytes. Returns {"id", "questions": entries listed, "stops": table rows}."""
     root = Path(root)
     d = root / "digests" / str(digest_id)
     if not DIGEST_RE.fullmatch(str(digest_id)) or not d.is_dir():
@@ -3608,6 +3609,8 @@ def cmd_digest_questions(root, digest_id) -> dict:
         rows.setdefault(cause.casefold(), []).append(i)
     table = []
     for idx in rows.values():
+        if not after_since(idx):
+            continue  # every stop came before the previous digest, which already listed it
         cause, stopped = causes[idx[0]], [log[i][1] for i in idx]
         labels = [label(joined[i]) if i in joined else "resume" if resumed.get(jobs[i], log[i][0]) > log[i][0]
                   else "unanswered" for i in idx]
