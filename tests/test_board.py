@@ -9300,6 +9300,46 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._iso(0, "minutes"), "1970-01-01T00:00+00:00")
 
 
+class HoistHeadersTest(unittest.TestCase):
+    setUp, tearDown, write = BoardTest.setUp, BoardTest.tearDown, BoardTest.write
+    BELOW = "Title line\n\n## Tests\nLane: fast\nComplex: no\nmore\n"
+
+    def test_moves_both_lines_above_first_heading(self):
+        out = board.hoist_headers(self.BELOW)
+        self.assertEqual(out, "Title line\nLane: fast\nComplex: no\n\n## Tests\nmore\n")
+        self.assertEqual(board.header_in(out, "Lane", board.LANES), "fast")
+        self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
+
+    def test_quoted_lines_stay(self):
+        for body in ("```\nLane: fast\n```\n", "> Lane: fast\n", "run `Lane: fast` here\n", "x `a\nLane: fast\nb`\n"):
+            text = "Title\n\n## Tests\n" + body
+            self.assertEqual(board.hoist_headers(text), text, body)
+            self.assertIsNone(board.header_in(board.hoist_headers(text), "Lane", board.LANES))
+
+    def test_existing_header_and_no_heading_unchanged(self):
+        for text in ("T\nLane: debug\n\n## A\nLane: fast\n", "T\nLane: fast\n", "T\n\n## A\nLane: sideways\n"):
+            self.assertEqual(board.hoist_headers(text), text)
+
+    def test_feature_text_hoists(self):
+        out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
+        self.assertEqual(board.header_in(out, "Lane", board.LANES), "debug")
+
+    def test_hoist_feature_idempotent(self):
+        p = self.write("001-a/feature.md", self.BELOW)
+        self.assertTrue(board.hoist_feature(p.parent))
+        first = p.read_bytes()
+        self.assertFalse(board.hoist_feature(p.parent))
+        self.assertEqual(p.read_bytes(), first)
+        self.assertFalse(board.hoist_feature(p.parent / "nope"))
+
+    def test_cmd_set_stage_hoists(self):
+        job_id = board.cmd_new(self.root, "hoist me")
+        p = self.write(f"{job_id}/feature.md", self.BELOW)
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        self.assertEqual(board.header_in(p.read_text(), "Lane", board.LANES), "fast")
+        self.assertEqual(board.header_in(p.read_text(), "Complex", ("yes", "no")), "no")
+
+
 class CurrentGateTextTest(unittest.TestCase):
     def test_note_current_gate_stores_text(self):
         """Job 1437: each head keeps {"at", "text"}: the reason, else the full gate string; a second call updates it."""

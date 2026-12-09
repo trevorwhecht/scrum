@@ -6168,6 +6168,52 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
     return m[1].lower() if m else None  # `Lane: lilguy or fast.` names two words: pins neither (job 1560)
 
 
+def hoist_headers(text: str) -> str:
+    """text with a `Lane:` / `Complex:` line that sits only below the first `## ` heading moved to the header block, as
+    its own line after the first line (where feature_text writes it), since header_in reads only above that heading. A key
+    with a valid line above the heading is left alone (the pinned one wins). The last valid `<key>: <word>` line below
+    wins; a line inside a ``` fence, a `>` quote or a backtick span is no header. No `## ` heading: text unchanged."""
+    lines = text.split("\n")
+    heading = next((i for i, ln in enumerate(lines) if ln.startswith("## ")), None)
+    if heading is None:
+        return text
+    above = "\n".join(lines[:heading])
+    found, fenced, ticks = {}, False, 0
+    for i in range(heading, len(lines)):
+        ln = lines[i]
+        if ln.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        for key, words in (("Lane", LANES), ("Complex", ("yes", "no"))):
+            if ticks % 2 == 0 and header_in(ln, key, words) and re.match(rf"{key}:", ln, re.I):
+                found[key] = i
+        ticks += ln.count("`")
+    found = {k: i for k, i in found.items() if not header_in(above, k, LANES if k == "Lane" else ("yes", "no"))}
+    if not found:
+        return text
+    moved = [lines[i] for k, i in sorted(found.items(), key=lambda kv: kv[0] != "Lane")]
+    for i in sorted(found.values(), reverse=True):
+        del lines[i]
+    at = 1 if heading > 0 else 0
+    return "\n".join(lines[:at] + moved + lines[at:])
+
+
+def hoist_feature(folder) -> bool:
+    """Rewrites <folder>/feature.md through hoist_headers; True only when that changed it. A missing or unreadable file is False."""
+    path = Path(folder) / "feature.md"
+    try:
+        old = path.read_text(encoding="utf-8")
+        new = hoist_headers(old)
+        if new == old:
+            return False
+        path.write_text(new, encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
 def in_quote(text: str, pos: int) -> bool:
     """True when pos lies inside a single or double quoted span of text. A `"` toggles; a `'` opens only before a word
     character after a non-word one and closes only after a non-space character before a non-word one, so an apostrophe
@@ -6214,7 +6260,7 @@ def feature_text(text: str, points: int | None = None) -> str:
     lead = f"Kind: {kind[1]}\n" if kind else ""
     if lead and not first:  # nothing after the kind on its line (`Kind: edit-photo.`): the kind line is the first line
         lead, first = "", lead.rstrip("\n")
-    return lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else "")
+    return hoist_headers(lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else ""))
 
 
 def job_complex(root: Path, job_id: str) -> bool:
@@ -9443,6 +9489,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     files, div = job_files(d), diverged(d)
     given = dict(pair.partition("=")[::2] for pair in pairs)
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
+    if "stage" in given:
+        hoist_feature(d)  # a Lane:/Complex: line below the first `## ` heading moves above it before a gate reads it (job 2338)
     park_pid = feature_at = None
     if park and "stage" in given and cooling_down():
         park_pid = headless_caller_pid()  # ps before the lock, never under it
