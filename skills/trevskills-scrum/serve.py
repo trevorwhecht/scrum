@@ -1783,14 +1783,15 @@ def note_terminal_open(root, job_id):
         pass  # timing.md only: an open never fails on its note
 
 
-def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False):
+def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text; other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
     cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
-    (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded."""
+    (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded.
+    by: who picked for Trevor (auto_answer_tick passes "auto-answer"); the pick line carries "by": by."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
@@ -1803,6 +1804,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 409, {"error": board.COOLDOWN_CHAT}
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
+    typed.update({"by": by} if by else {})
     if option_command(opt.get("command"))[0] == "resume" and (refusal := resume_refusal(project, root, job, manual=True)):
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
@@ -5617,6 +5619,127 @@ def prod_errors_fetch(repo, project) -> list[dict] | None:
     return rows
 
 
+AUTO_ANSWER_EVERY = 3600  # one auto-answer sweep an hour per project
+AUTO_ANSWER_MIN_AGE = 1800  # Trevor gets 30 minutes with a needs-human ask before the watchdog may answer it
+AUTO_ANSWER_TITLES = {"BUILDER_BLOCKED", "CHECKS_FAILING", "MERGE_BLOCKED", "REVIEW_ESCALATED", "DEPENDENCY"}  # closed set
+AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup")  # plus `abort --requeue`; never shell, datafix, apply, lilguy
+AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
+
+
+def auto_answer_option(job):
+    """The option dict whose key equals job["recommend"]["key"], else None."""
+    rec = job.get("recommend")
+    opts = job.get("options")
+    if not isinstance(rec, dict) or not isinstance(opts, list):
+        return None
+    return next((o for o in opts if isinstance(o, dict) and isinstance(rec.get("key"), str) and o.get("key") == rec["key"]), None)
+
+
+def auto_answer_candidate(job, now, project=None):
+    """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
+    updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle in AUTO_ANSWER_TITLES, a recommended command that is
+    rework, resume, approve, followup or `abort --requeue` (option_command), lane not edit, and (given project) no
+    running session. Any other title or command is refused: the allowed sets are closed."""
+    if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
+        return False
+    if job.get("stopTitle") not in AUTO_ANSWER_TITLES or not (opt := auto_answer_option(job)):
+        return False
+    at = board._epoch(job.get("updatedAt"))
+    if at is None or now - at < AUTO_ANSWER_MIN_AGE:
+        return False
+    parsed = option_command(opt.get("command"))
+    if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS or parsed == ("abort", "requeue")):
+        return False
+    return not (project is not None and running(project, job.get("id")))
+
+
+def auto_answer_gate(root, text):
+    """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; an empty set on any error, timeout or bad output."""
+    try:
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("jev-gate.py")), "safe-pick", str(root)], input=text,
+                           capture_output=True, text=True, timeout=AUTO_ANSWER_GATE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(r.stdout.split()) if r.returncode == 0 else set()
+
+
+def auto_answer_tick(project, root, jobs, now=None):
+    """Hourly per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
+    to Jev's safe-pick in one batch, then answer every job Jev named yes through answer_job(auto=True, by="auto-answer")
+    with its recommend key, after re-reading the live job under the board lock (still needs-human, same updatedAt and
+    recommend key). Makes no launch decision itself: answer_job keeps its own gates, and a refused pick stays open.
+    Logs one `Auto answer` processes line when anything was answered."""
+    now = time.time() if now is None else now
+    path = Path(root) / "auto-answer.json"
+    try:
+        last = json.loads(path.read_text()).get("lastSweep")
+    except (OSError, ValueError, AttributeError):
+        last = None
+    if isinstance(last, (int, float)) and not isinstance(last, bool) and now - last < AUTO_ANSWER_EVERY:
+        return
+    cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
+    if not cands:
+        return
+    board._write_json(path, {"lastSweep": now})
+    flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
+    blocks = []
+    for j in cands:
+        o = auto_answer_option(j)
+        blocks.append("\n".join([str(j["id"]), flat(j.get("question"), 800), f"{flat(o.get('label'), 200)} | {flat(o.get('command'), 300)}",
+                                 flat(j["recommend"].get("why"), 800)]))
+    yes = auto_answer_gate(root, "\n---\n".join(blocks))
+    done = []
+    for j in cands:
+        if j["id"] not in yes:
+            continue
+        with board.locked_board(root) as b:
+            live = board.find(b, j["id"])
+            live = dict(live) if live else None
+            fresh = [dict(x) for x in b.get("jobs", [])]  # answer_job's gates see the board as it is after the Jev call
+        key = j["recommend"]["key"]
+        if not live or live.get("stage") != "needs-human" or live.get("updatedAt") != j.get("updatedAt") \
+                or (live.get("recommend") or {}).get("key") != key or not auto_answer_candidate(live, now, project):
+            continue
+        label = auto_answer_option(live).get("label")
+        try:
+            code, _ = answer_job(project, root, live, fresh, key, auto=True, by="auto-answer")
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: auto answer {j['id']}: {e}", file=sys.stderr, flush=True)
+            continue
+        if code in (200, 202):
+            done.append((j["id"], label))
+    if done:
+        ids, picks = ", ".join(i for i, _ in done), "; ".join(f"{i}: {l}" for i, l in done)
+        board.log_process("Auto answer", "answered", project=project, jobs=ids, picks=picks)
+        print(f"watchdog: {project}: auto answered {picks}", file=sys.stderr, flush=True)
+
+
+AUTO_ANSWER_LOCK = threading.Lock()  # held while auto_answer_bg's thread runs its passes; one at a time, every project
+AUTO_ANSWER_THREADS: list[threading.Thread] = []  # auto_answer_bg's threads still alive at the last start (tests join them)
+
+
+def auto_answer_bg(answers) -> bool:
+    """Run auto_answer_tick(project, root, jobs) for each (project, root) of `answers`, in turn, on one daemon thread,
+    so a slow or hung Jev gate (up to AUTO_ANSWER_GATE_TIMEOUT per project) never holds the watchdog thread, as
+    reply_tick_bg does. The thread reads each board itself, so jobs are as fresh as the pass. One thread at a time
+    (AUTO_ANSWER_LOCK, non-blocking): while the last one runs this returns False and starts nothing. A pass that fails
+    prints `watchdog: <project>: auto answer: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not answers or not AUTO_ANSWER_LOCK.acquire(blocking=False):
+        return False
+    tick = auto_answer_tick
+
+    def run():
+        try:
+            for project, root in answers:
+                try:
+                    tick(project, root, board.read_board(root)["jobs"])
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: auto answer: {e}", file=sys.stderr, flush=True)
+        finally:
+            AUTO_ANSWER_LOCK.release()
+    return start_bg(AUTO_ANSWER_LOCK, AUTO_ANSWER_THREADS, "auto-answer", run)
+
+
 def prod_errors_tick(project, repo, root, now=None) -> None:
     """Once a day per project with `- Prod errors: yes` and a linked repo/.vercel/project.json, while board.machine_ok
     allows: fetch production errors (prod_errors_fetch), record each signature in root/prod-errors.json and add one
@@ -7101,7 +7224,7 @@ def timed_step(name, fn, *args, clock=None, **kw):
 
 TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_busy", "hand_queue_tick", "play_queue_tick", "auto_resume",
                "main_ff_tick", "port_sweep_tick", "terminal_batch_tick", "e2e_full_tick", "ui_sweep_tick", "idle_claim", "sweep_parents",
-               "cloud_tick", "project_notes_tick", "shop_tick", "prune_worktrees", "prod_errors_tick", "digest_retry_tick",
+               "cloud_tick", "project_notes_tick", "shop_tick", "prune_worktrees", "prod_errors_tick", "auto_answer_tick", "digest_retry_tick",
                "actions_alert", "idle_cleanup", "stop_leftovers", "report_hogs", "auto_continue_tick", "window_tick",
                "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick")  # watchdog_tick steps timed_step names when slow
 
@@ -7206,7 +7329,8 @@ def watchdog_tick():
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
        (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
-       on prune_worktrees_bg's one thread after the loop, job 2115), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
+       on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
+       the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -7384,6 +7508,7 @@ def watchdog_tick():
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
+    answers = []  # job 2328: (project, root) for auto_answer_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -7419,6 +7544,7 @@ def watchdog_tick():
                 prod_errors_tick(project, repo, root)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: prod errors: {e}", file=sys.stderr, flush=True)
+            answers.append((project, root))  # job 2328: auto_answer_tick runs on auto_answer_bg's thread (Jev gate call)
             try:  # its own guard: a digest retry failure must not skip actions_alert or the next project
                 digest_retry_tick(project, repo, root)
             except (Exception, SystemExit) as e:
@@ -7447,6 +7573,10 @@ def watchdog_tick():
         prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: prune: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        auto_answer_bg(answers)  # job 2328: every project's auto_answer_tick, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: auto answer: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
