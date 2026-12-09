@@ -2198,6 +2198,16 @@ class ContractTest(unittest.TestCase):
         for phrase in ("## Trevor asked", "`fixed by: none`", "Trevor asked:", "lowest ids", "**Backlog fallback**"):
             self.assertIn(phrase, rule, phrase)
 
+    def test_digest_runs_e2e_weekly(self):
+        """Job 2346: digest step 1 runs `B e2e-weekly` after process-health, inside the never-stops sentence, and
+        quotes its line in the report."""
+        step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
+        health, weekly = step1.index("B process-health <id>"), step1.index("`B e2e-weekly > $D/e2e.json`")
+        never = step1.index("a non-zero exit of any of them is named in the report only and never stops the digest")
+        self.assertLess(health, weekly)
+        self.assertLess(weekly, never)
+        self.assertIn("quote its `line` in the digest report", step1[weekly:never])
+
     def test_digest_reads_questions(self):
         """Job 1279: `B digest-questions` computes ## Repeated questions and ## Stops; the reader copies both."""
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
