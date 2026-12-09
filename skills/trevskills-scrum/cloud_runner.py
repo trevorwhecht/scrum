@@ -210,13 +210,8 @@ def redact(text: str, env: dict) -> str:
 
 def _when(v):
     """An aware datetime for an ISO 8601 string (a trailing Z allowed, a naive one read as UTC), else None."""
-    if not isinstance(v, str):
-        return None
-    try:
-        d = datetime.fromisoformat(v.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    e = board.free_reset_epoch(v)
+    return None if e is None else datetime.fromtimestamp(e, timezone.utc)
 
 
 def _num(v) -> bool:
