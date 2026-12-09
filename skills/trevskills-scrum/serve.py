@@ -1356,7 +1356,7 @@ def idle_claim(project, root, jobs) -> bool:
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
-    stored_runs_on, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
+    stored_runs_on, heavy_cap_reason, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
     machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
@@ -1368,12 +1368,12 @@ def idle_claim(project, root, jobs) -> bool:
         # job 1314: at this Mac's heavy cap a heavy start waits for the shop
         # one cap read per pass: a held job is never in heavy_ids, so the per-job skip changed nothing (job 2201)
         # job 2227: the cap read is timed here, and each child's parent lane comes from the `jobs` in hand, not board.json
-        def heavy_filter():
-            cap = board.heavy_cap_reason(root)
-            by_id = {j["id"]: j for j in jobs}
-            return [j for j in held if not heavy_held(
-                root, j, cap, board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None)]
-        held = timed("heavy_held", heavy_filter)
+        # job 2300: the cap read, each parent lane and each heavy_held are their own timed calls, so slow step names the slow one
+        cap = timed("heavy_cap_reason", board.heavy_cap_reason, root)
+        by_id = {j["id"]: j for j in jobs}
+        def lane_of(j):
+            return timed("job_lane", board.job_lane, root, by_id[j["parent"]]) if j.get("parent") in by_id else None
+        held = [j for j in held if not timed("heavy_held", heavy_held, root, j, cap, lane_of(j))]
         # job 1794: a shop pass may be sending it, or sent it
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):
