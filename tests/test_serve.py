@@ -14328,6 +14328,40 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
                                           project="p", secs=11, n=3, total=33)])
 
 
+class WindowTickSlowStepTest(SweepParentsHeldTest):
+    """Job 2383: when window_tick runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog `slow step` with
+    step=window_tick, the call and the project. A fake monotonic clock advances by each mocked call's cost."""
+
+    def tick_slow(self, **secs):
+        s, b, self.now = self.serve, self.board, [1000.0]
+
+        def costs(name, ret):
+            def call(*a, **kw):
+                self.now[0] += secs.get(name, 0.1)
+                return ret
+            return mock.Mock(side_effect=call)
+        with mock.patch.object(b, "projects", return_value={"p": self.root.parent}), \
+                mock.patch.object(b, "cmd_window_report", costs("cmd_window_report", [{"window": "seven_day"}])), \
+                mock.patch.object(s, "weekly_reset_play", costs("weekly_reset_play", None)), \
+                mock.patch.object(s, "note_run_limits", costs("note_run_limits", None)), \
+                mock.patch.object(b, "cmd_digest_due", costs("cmd_digest_due", {"reason": "bad window five_hour-1.json"})), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "pick_account", return_value=("main", None)), \
+                mock.patch.object(s, "digest_now", costs("digest_now", None)), \
+                mock.patch.object(b, "log_process") as log, \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: self.now[0]):
+            getattr(s.window_tick, "__wrapped__", s.window_tick)()
+        return [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_slow_digest_now_names_itself(self):
+        self.assertEqual(self.tick_slow(digest_now=1372.0),
+                         [mock.call("Watchdog", "slow step", step="window_tick", call="digest_now", project="p",
+                                    secs=1372, n=1, total=1372)])
+
+    def test_fast_tick_logs_nothing(self):
+        self.assertEqual(self.tick_slow(), [])
+
+
 class CloudTickSlowStepTest(unittest.TestCase):
     """Job 2248: a cloud_tick run past SLOW_STEP_S logs its slowest timed call as a Watchdog `slow step` with
     step=cloud_tick, from a finally (early returns and raising calls too). A fake monotonic clock advances by each

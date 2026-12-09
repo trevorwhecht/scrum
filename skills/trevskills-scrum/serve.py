@@ -7782,21 +7782,29 @@ def window_tick():
     while one runs), so a busy or failed start is retried next tick. Cool-down skips it: the scorecard is still
     written, the skipped digest waits for cool-down to end (the dashboard Digest button is not held). Each tick first
     runs note_run_limits, and no digest starts while board.pick_account finds no account with room, so the next one
-    fails over to another account."""
-    for project, repo in board.projects().items():
-        try:
-            root = repo / "scrum"
-            scores = board.cmd_window_report(root)
-            if any(isinstance(c, dict) and c.get("window") == "seven_day" for c in scores or []):
-                weekly_reset_play(project, root, board.read_board(root)["jobs"])
-            note_run_limits(project, root)
-            now = time.time()
-            if not board.cooling_down() \
-                    and str(board.cmd_digest_due(root)["reason"]).startswith("bad window") \
-                    and board.pick_account(now)[0] is not None:
-                digest_now(project, root)
-        except (Exception, SystemExit) as e:
-            print(f"watchdog: {project}: window report: {e}", file=sys.stderr, flush=True)
+    fails over to another account. Each call is timed (cmd_window_report, weekly_reset_play, note_run_limits,
+    cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
+    its call and project, as sweep_parents does (job 2383)."""
+    calls: list[tuple[str, str, float]] = []
+    started = time.monotonic()
+    try:
+        for project, repo in board.projects().items():
+            timed = step_timer(calls, project)
+            try:
+                root = repo / "scrum"
+                scores = timed("cmd_window_report", board.cmd_window_report, root)
+                if any(isinstance(c, dict) and c.get("window") == "seven_day" for c in scores or []):
+                    timed("weekly_reset_play", weekly_reset_play, project, root, board.read_board(root)["jobs"])
+                timed("note_run_limits", note_run_limits, project, root)
+                now = time.time()
+                if not board.cooling_down() \
+                        and str(timed("cmd_digest_due", board.cmd_digest_due, root)["reason"]).startswith("bad window") \
+                        and board.pick_account(now)[0] is not None:
+                    timed("digest_now", digest_now, project, root)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: window report: {e}", file=sys.stderr, flush=True)
+    finally:
+        log_slowest("window_tick", calls, started)
 
 
 def note_run_limits(project, root):
