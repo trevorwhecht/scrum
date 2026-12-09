@@ -20081,7 +20081,7 @@ class ProdErrorsTest(unittest.TestCase):
         texts = [i["text"] for i in self.backlog()]
         self.assertEqual([t.split(":")[0] for t in texts[:5]], [f"Prod error on `/r{c}`" for c in "hgfed"])
         self.assertEqual(texts[5], "Prod error sweep: 3 more new production error signatures in the last 24 h were not "
-                                   "backlogged (cap 5 a day); see scrum/prod-errors.json")
+                                   "backlogged (cap 5 a day); see scrum/prod-errors.json Runs on: main.")
         self.assertEqual(len(texts), 6)
         self.assertEqual(len(self.state()["seen"]), 8)
         self.sweep(rows, now=self.NOW + 86400)

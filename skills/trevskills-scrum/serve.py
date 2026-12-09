@@ -5623,7 +5623,7 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         added += bool(board.cmd_backlog_add(root, [text], unless_open=f"(sig {sig})"))
     if over:
         board.cmd_backlog_add(root, [f"Prod error sweep: {over} more new production error signatures in the last 24 h "
-                                     f"were not backlogged (cap {PROD_ERRORS_CAP} a day); see scrum/prod-errors.json"],
+                                     f"were not backlogged (cap {PROD_ERRORS_CAP} a day); see scrum/prod-errors.json Runs on: main."],
                               unless_open="Prod error sweep:")
     board.log_process("Prod error sweep", "error" if rows is None else "pass", repo=str(repo), signatures=len(groups),
                       added=added)
