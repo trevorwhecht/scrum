@@ -14087,6 +14087,57 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="alive", project="p",
                                           secs=40, n=1, total=40)])
 
+    def orphan_parents(self, more=2):
+        """Parents 001-par plus `more` more, each with one old build child no session holds (an orphan candidate)."""
+        old = "2026-01-01T00:00:00+00:00"
+        self.jobs[:] = [j for j in self.jobs if j["id"] == "001-par"]
+        self.jobs[0].update(reason=None, children=["002-kid"])
+        self.jobs.append({"id": "002-kid", "title": "K", "stage": "build", "parent": "001-par", "updatedAt": old})
+        for n in range(1, more + 1):
+            self.jobs += [{"id": f"{n}01-par", "title": "P", "stage": "running", "lane": "runall",
+                           "children": [f"{n}02-kid"], "updatedAt": self.board.now()},
+                          {"id": f"{n}02-kid", "title": "K", "stage": "build", "parent": f"{n}01-par", "updatedAt": old}]
+        for j in self.jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+
+    def test_refused_orphans_read_free_ram_once_per_pass_job_2321(self):
+        """Job 2321: 3 parents whose orphan child resume_refusal refuses read free RAM once in one pass."""
+        self.orphan_parents()
+        runs = []
+
+        def refuse(project, root, kid, manual=False):
+            self.board.free_ram_pct()  # what board.machine_ok does inside the real resume_refusal
+            return "free RAM 3% (< 10%)"
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=refuse), \
+                mock.patch.object(self.serve, "spawn") as spawn, \
+                mock.patch.object(self.board.subprocess, "run",
+                                  side_effect=lambda *a, **kw: runs.append(a[0]) or mock.Mock(stdout="")), \
+                mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": ""}), \
+                mock.patch.dict(self.serve.ORPHAN_RESPAWN, clear=True):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: False), claim=False)
+        spawn.assert_not_called()
+        self.assertEqual(runs, [["/usr/bin/memory_pressure"]])
+
+    def test_slow_resume_refusal_names_respawn_orphans_call_job_2321(self):
+        self.orphan_parents(more=0)
+        self.now = [1000.0]
+
+        def refuse(*a, **kw):
+            self.now[0] += 40.0
+            return "free RAM 3% (< 10%)"
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=refuse), \
+                mock.patch.object(self.serve, "spawn") as spawn, \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]), \
+                mock.patch.dict(self.serve.ORPHAN_RESPAWN, clear=True):
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                "p", self.root, self.jobs, alive=lambda: (lambda j: False), claim=False)
+        spawn.assert_not_called()
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents",
+                                          call="respawn_orphans.resume_refusal", project="p", secs=40, n=1, total=40)])
+
     def test_slow_note_held_names_it(self):
         slow = self.sweep_slow(note_held=35.0)
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="note_held", project="p",
