@@ -2922,8 +2922,8 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, render, phrase)
         ui = next(l for l in (ROOT / "agents" / "scrum-review-ui.md").read_text().splitlines()
                   if l.startswith("**Shared render.**"))
-        self.assertIn("Each page's manifest `fails` entry is a `[blocking]` finding you report as given (UB-15 or UB-8) "
-                      "and need not look for; UB-3 and UB-4 stay yours.", ui)
+        self.assertIn("Each page's manifest `fails` entry is a `[blocking]` finding you report as given (touch target or "
+                      "mobile dialog width) and need not look for; the judgment rules stay yours.", ui)
         self.assertLess(steps.index("write `round-$N/dev-url.txt` containing exactly"), steps.index("B render-paths $ID"))
         step3 = self.section(text, "3. Spawn **in ONE message**", "4. **WAIT FOR ALL.**")
         self.assertIn("When step 2's **Shared render** exited 0, the `scrum-review-ui` and `scrum-review-ux` spawns, and "
