@@ -2378,6 +2378,7 @@ PROCESSES = (
     ("Full E2E on main", ("e2e_full_tick", "e2e_full_run", "hot_stop_tick"), ("e2e-full.json", "e2e-full.log", "e2e-full-rerun.log")),
     ("UI sweep", ("ui_sweep_tick", "cmd_ui_sweep_record", "hot_stop_tick"), ("ui-sweep.json", "ui-sweep/*/review.md")),
     ("Prod error sweep", ("prod_errors_tick",), ("prod-errors.json",)),
+    ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
     ("Port sweep", ("port_sweep_tick", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert",), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
@@ -9847,9 +9848,10 @@ def cmd_unblock_log(root, job_id):
     return {"verdict": verdict, "blocker": blocker, "kind": kind, "n": n}
 
 
-def cmd_answer(root, job_id, key, note=None, auto=False):
+def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
     """Log Trevor's pick on the job's open question and return that option; the stage is left to the command it names.
-    A non-blank note he typed with the pick goes on the same line; auto (the scrum picked it) adds "auto": true."""
+    A non-blank note he typed with the pick goes on the same line; auto (the scrum picked it) adds "auto": true;
+    by (who picked it for him, e.g. "auto-answer") adds "by": by."""
     with locked_board(root) as board:
         job = find(board, check_id(job_id))
         if job["stage"] != "needs-human" or not job.get("options"):
@@ -9862,6 +9864,8 @@ def cmd_answer(root, job_id, key, note=None, auto=False):
             entry["note"] = note
         if auto:
             entry["auto"] = True
+        if by:
+            entry["by"] = by
         questions_log(root, entry)
     return option
 
