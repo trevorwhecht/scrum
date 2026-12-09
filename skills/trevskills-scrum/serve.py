@@ -30,7 +30,7 @@ as the redacted content the item view shows (Markdown too: its secret-looking va
 docs and replies with suggested edits. Its log lands in the scrum/runs/ of the registered project serve.py runs from;
 nothing is applied except by hand in the editor.
 """
-import argparse, base64, collections, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -549,7 +549,7 @@ def slim_prompt(root, job, action, prompt):
 
 
 def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "acceptEdits"), manual=False, idle=False,
-          account=None, nice=None):
+          account=None, nice=None, timed=None):
     """board.spawn (detached `claude -p`, runs/ log, runlog=, outcome cleared), plus the RUNS entry the dashboard
     shows as running; it covers a job that isn't on the board. Returns the log path relative to root. A GATED action
     on a board job starts only while board.ram_room(floor=0, light=board.light_job(...)) >= 1 (every session ps sees,
@@ -570,34 +570,38 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle).
-    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675)."""
+    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675).
+    `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
+    launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
     niced = {} if nice is None else {"nice": nice}
     if action in GATED:
         try:
-            job = board.find(board.read_board(root), job_id)
+            job = board.find(timed("launch_queued.spawn.read_board", board.read_board, root), job_id)
             reason, queued_at = job.get("reason"), job.get("play_queued")
             on_board = True
         except (SystemExit, OSError, ValueError):
             pass
     if on_board:
         net_short = not manual and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
-        with LAUNCH_LOCK:
+        timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
+        try:
             cpu = None if manual else board.cpu_load_pct()
             light = board.light_job(root, job)
             ram_short = not idle and board.ram_room(floor=0, light=light) < 1
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
             exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
-                      and cpu_exempt(root, job))
+                      and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
-            first = None if manual or exempt or cpu_short or action != "start" else cpu_first()
+            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             if ram_short or cpu_short or behind or net_short:
                 proc = None
                 gates = (["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
                          if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
                 for gate in gates:
-                    board.note_queue_gate(root, job_id, gate, reason=(
+                    timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, gate, reason=(
                         f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
                         else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down" else None))
                 if ram_short and not net_short:
@@ -608,7 +612,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
                 try:
-                    proc, log = board.spawn(root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     claude_missing_clear()
                 except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
                     claude_missing_note(time.time())
@@ -618,14 +622,17 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 except (board.HeldStart, board.HardStop) as e:  # job 1312: a hot Mac queued this start for the shop Mac
                     proc, held = None, e  # a HardStop stays queued the same way, so it starts once the stop lifts
                     if isinstance(e, board.HardStop):  # job 1780: board.spawn notes a HeldStart's gate itself
-                        board.note_queue_gate(root, job_id, "hard_stop", reason=str(e))
+                        timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, "hard_stop", reason=str(e))
+        finally:
+            LAUNCH_LOCK.release()
         if refused_live:  # not started and not queued: play_queue_tick would retry it every tick
             print(f"spawn refused: {project}/{job_id} {action}: {refused_live}", file=sys.stderr, flush=True)
             unqueue(root, job)
             return None
         if held:  # board.spawn queued the launch (queue_start); the block below marks it manual for a click
             print(f"spawn held: {project}/{job_id} {action}: {held}", file=sys.stderr, flush=True)
-        with board.locked_board(root) as b:  # the live job, re-read under the lock
+        with contextlib.ExitStack() as stack:  # the lock wait is in __enter__, so enter_context is what gets timed
+            b = timed("launch_queued.spawn.locked_board", stack.enter_context, board.locked_board(root))  # the live job, re-read under the lock
             live = next((j for j in b["jobs"] if j["id"] == job_id), {})  # {}: removed meanwhile, nothing to mark
             if proc is None:  # setdefault: a second click keeps the first time and launch
                 live.setdefault("play_queued", board.now())
@@ -1124,7 +1131,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
             board.find(b, job["id"]).pop("machine_hold", None)
     # job 1356: held past RAM_HOLD_SECS while machine_ok(claim=True) has room, it skips the RAM gate as idle_claim's does
     idle = held_over(job.get("play_queued")) and not timed("launch_queued.machine_ok", board.machine_ok, root, claim=True)
-    if timed("launch_queued.spawn", spawn, project, root, job["id"], launch["action"], launch["prompt"], manual=manual, idle=idle) is None:
+    if spawn(project, root, job["id"], launch["action"], launch["prompt"], manual=manual, idle=idle, timed=timed) is None:
         give_room()  # the gate held it: nothing started, so idle_claim may still use the session
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, skip=job["id"])
         try:

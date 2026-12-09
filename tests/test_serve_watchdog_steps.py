@@ -1,6 +1,6 @@
 """Job 1429: watchdog_tick times its steps (a slow one is named on stderr), and pulse_tick runs from pulse_loop's own
 60 s timer instead of inside the tick, so a blocked tick step never delays stuck_alert."""
-import io, sys, threading, time, unittest
+import contextlib, io, sys, threading, time, unittest
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_PS, SCRUM_FREE_RAM, ...) apply first
@@ -350,7 +350,7 @@ class IdleClaimHeavySlowCallTest(unittest.TestCase):
     def test_slow_job_lane_is_named(self):
         log, lane, held, sms = self.run_claim(lane_secs=34.0)
         lane.assert_called_once_with("/tmp/scrum-2300", {"id": "1", "stage": "plan"})
-        held.assert_called_once_with("/tmp/scrum-2300", {"id": "2", "parent": "1"}, "cap", "bigboy")
+        held.assert_called_once_with("/tmp/scrum-2300", {"id": "2", "parent": "1"}, "cap", "bigboy", [])
         sms.assert_not_called()  # a heavy held job is dropped, as before
         log.assert_any_call("Watchdog", "slow step", step="idle_claim", call="job_lane", project="app",
                                     secs=34, n=1, total=34)
@@ -443,35 +443,66 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
 
 class PlayQueueTickLaunchCallsTest(unittest.TestCase):
     """Job 2318: a held launch's slow call is named launch_queued.<call>, not just launch_queued."""
-    def test_slow_spawn_is_named(self):
+    def held_pass(self, slow_call):
+        """One play_queue_tick pass over a held start whose real spawn runs; returns the (project, call, secs) the pass logged."""
         job = {"id": "1", "stage": "plan", "play_queued": "2026-01-01T00:00:00Z",
-               "queued_launch": {"stage": "plan", "action": "resume", "prompt": "p"}}
+               "queued_launch": {"stage": "plan", "action": "start", "prompt": "p"}}
         clock = [0.0]
         logged = []
-        spawn = lambda *a, **k: clock.__setitem__(0, clock[0] + 40) or None  # a held launch whose spawn takes 40 s
-        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: clock[0]), \
-                mock.patch.object(serve, "running", return_value=False), \
-                mock.patch.object(serve.board, "stored_runs_on", return_value=None), \
-                mock.patch.object(serve, "shop_may_send", return_value=False), \
-                mock.patch.object(serve.board, "cooling_down", return_value=False), \
-                mock.patch.object(serve, "reserve_launch", return_value=True), \
-                mock.patch.object(serve, "release_launch"), \
-                mock.patch.object(serve, "take_room", return_value=True), \
-                mock.patch.object(serve, "held_over", return_value=False), \
-                mock.patch.object(serve, "spawn", spawn), \
-                mock.patch.object(serve, "give_room"), mock.patch.object(serve, "mark_ram_hold"), \
-                mock.patch.object(serve, "note_hold"), mock.patch.object(serve, "gate_heads", return_value=set()), \
-                mock.patch.object(serve.board, "read_board", return_value={"jobs": [job]}), \
-                mock.patch.object(serve, "cpu_held", return_value=False), \
-                mock.patch.object(serve, "held_order", return_value=("1",)), \
-                mock.patch.object(serve, "solo_only", return_value=False), \
-                mock.patch.object(serve.board, "hand_queued", return_value=False), \
-                mock.patch.object(serve, "claim_cause"), \
-                mock.patch.object(serve, "log_slowest", side_effect=lambda step, calls, started: logged.append((step, calls))):
+        def cpu_first():  # another project's job is the CPU holder
+            clock[0] += 40 if slow_call == "cpu_first" else 0
+            return ("app", "2")
+
+        class Lock:  # a LAUNCH_LOCK another thread holds for 40 s
+            def acquire(self):
+                clock[0] += 40 if slow_call == "launch_lock" else 0
+            def release(self):
+                pass
+        locked = mock.MagicMock()
+        locked.__enter__.return_value = {"jobs": [job]}
+        patches = [
+            mock.patch.object(serve.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(serve, "running", return_value=False),
+            mock.patch.object(serve.board, "stored_runs_on", return_value=None),
+            mock.patch.object(serve, "shop_may_send", return_value=False),
+            mock.patch.object(serve.board, "cooling_down", return_value=False),
+            mock.patch.object(serve, "reserve_launch", return_value=True),
+            mock.patch.object(serve, "release_launch"),
+            mock.patch.object(serve, "take_room", return_value=True),
+            mock.patch.object(serve, "held_over", return_value=False),
+            mock.patch.object(serve, "give_room"), mock.patch.object(serve, "mark_ram_hold"),
+            mock.patch.object(serve, "note_hold"), mock.patch.object(serve, "gate_heads", return_value=set()),
+            mock.patch.object(serve.board, "read_board", return_value={"jobs": [job]}),
+            mock.patch.object(serve, "cpu_held", return_value=False),
+            mock.patch.object(serve, "held_order", return_value=("1",)),
+            mock.patch.object(serve, "solo_only", return_value=False),
+            mock.patch.object(serve.board, "hand_queued", return_value=False),
+            mock.patch.object(serve, "claim_cause"),
+            mock.patch.object(serve, "net_down", return_value=False),
+            mock.patch.object(serve.board, "cpu_load_pct", return_value=10),
+            mock.patch.object(serve.board, "light_job", return_value=False),
+            mock.patch.object(serve.board, "ram_room", return_value=5),
+            mock.patch.object(serve, "cpu_exempt", return_value=False),
+            mock.patch.object(serve, "cpu_first", cpu_first), mock.patch.object(serve, "LAUNCH_LOCK", Lock()),
+            mock.patch.object(serve.board, "note_queue_gate"),
+            mock.patch.object(serve.board, "locked_board", return_value=locked),
+            mock.patch.object(serve, "log_slowest", side_effect=lambda step, calls, started: logged.append((step, calls))),
+        ]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
             serve.play_queue_tick("app", "/tmp/scrum-2318", [job])
         self.assertEqual(logged[0][0], "play_queue_tick")
-        slow = max(logged[0][1], key=lambda c: c[2])
-        self.assertEqual(slow[:2], ("app", "launch_queued.spawn"))
+        return max(logged[0][1], key=lambda c: c[2])
+
+    def test_slow_spawn_is_named(self):
+        slow = self.held_pass("cpu_first")
+        self.assertEqual(slow[:2], ("app", "launch_queued.spawn.cpu_first"))
+        self.assertGreaterEqual(slow[2], 40)
+
+    def test_slow_launch_lock_wait_is_named(self):
+        slow = self.held_pass("launch_lock")
+        self.assertEqual(slow[:2], ("app", "launch_queued.spawn.launch_lock"))
         self.assertGreaterEqual(slow[2], 40)
 
 
