@@ -431,7 +431,7 @@ class BoardTest(unittest.TestCase):
                 self.assertIsNone(board.ASK_COMMAND_RE.fullmatch(bad))
 
     # --- ask: behind main with a prisma diff ---
-    def behind_repo(self, prisma=True, behind=True):
+    def behind_repo(self, prisma=True, behind=True, branch_prisma=False):
         repo = Path(self.tmp.name) / "wt"
         def g(*a):
             subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
@@ -445,6 +445,10 @@ class BoardTest(unittest.TestCase):
             (repo / ("prisma" if prisma else "src") / "x.prisma").write_text("x")
             g("add", "-A"); g("commit", "-qm", "b")
         g("checkout", "-q", "feat")
+        if branch_prisma:
+            (repo / "prisma").mkdir()
+            (repo / "prisma" / "y.prisma").write_text("y")
+            g("add", "-A"); g("commit", "-qm", "c")
         return repo
 
     def ask_db(self, repo, rework=None):
@@ -465,6 +469,11 @@ class BoardTest(unittest.TestCase):
         job = self.jobs()[0]
         self.assertEqual(job["stage"], "merging")
         self.assertNotIn("question", job)
+
+    def test_ask_database_change_allowed_when_only_branch_edits_prisma(self):
+        _, ask = self.ask_db(self.behind_repo(prisma=False, branch_prisma=True))
+        ask()
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
 
     def test_ask_database_change_allowed_when_up_to_date(self):
         _, ask = self.ask_db(self.behind_repo(behind=False))
