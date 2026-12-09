@@ -7059,7 +7059,7 @@ class DigestTest(unittest.TestCase):
             self.assertFalse((d / "error.md").exists(), "just written: inside the grace")
             self.aged(d)
             _, lines = processes_logged(lambda: self.serve.digest_ended("reg", self.scrum))
-            self.assertEqual(lines, [{"process": "Digest", "result": "failed", "digest": "001",
+            self.assertEqual(lines, [{"process": "Digest", "result": "failed", "repo": os.path.realpath(self.reg), "digest": "001",
                                       "reason": "session ended without proposals.json"}])
             self.assertEqual(self.serve.digest_alerts("reg", self.scrum),
                              ["Digest 001: session ended without proposals.json"])
