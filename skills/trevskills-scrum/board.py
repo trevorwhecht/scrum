@@ -7921,19 +7921,31 @@ def merge_limits(old, new, now):
     return merged
 
 
-def save_limits(path, limits):
-    """Merge limits into the usage.json at path (merge_limits, written_at now) under its lock: temp file + os.replace."""
+def save_limits(path, limits, probe=False):
+    """Merge limits into the usage.json at path (merge_limits, written_at now) under its lock: temp file + os.replace.
+    probe=True (refresh_usage only, a live API reading): each window the probe carries replaces the stored one outright,
+    even when lower on the same resets_at (a free reset); windows it lacks keep the merge rule. It sets probed_at; every
+    write carries the stored probed_at forward."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(f"{path.name}.lock")
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # pid: several sessions may write at once
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # read old, merge, write as one step
+        probed = None
         try:
-            old = json.loads(path.read_text()).get("rate_limits")
+            stored = json.loads(path.read_text())
+            old, probed = stored.get("rate_limits"), stored.get("probed_at")
         except (OSError, ValueError, AttributeError):
             old = None
         now = int(time.time())
-        tmp.write_text(json.dumps({"rate_limits": merge_limits(old, limits, now), "written_at": now}))
+        merged = merge_limits(old, limits, now)
+        if probe:
+            merged.update({k: limits[k] for k, _ in WINDOWS if isinstance(limits.get(k), dict)})
+            probed = now
+        out = {"rate_limits": merged, "written_at": now}
+        if is_num(probed):
+            out["probed_at"] = probed
+        tmp.write_text(json.dumps(out))
         os.replace(tmp, path)
         # ponytail: unlinking under the lock can let a racing session lock a new inode; the worst case is one lost merge
         lock.unlink(missing_ok=True)
@@ -7963,10 +7975,15 @@ def usage_from_stream(text):
 USAGE_REFRESH_SECS = 180  # a usage.json older than this is due a headless refresh
 
 
+USAGE_PROBE_SECS = 1800  # a live probe at least this often, even while chats keep written_at fresh
+
+
 def usage_refresh_due(acc, now):
-    """True when the account's usage.json is missing or its written_at is older than USAGE_REFRESH_SECS."""
-    at = (read_usage(acc.name) or {}).get("written_at")
-    return not is_num(at) or now - at > USAGE_REFRESH_SECS
+    """True when the account's usage.json is missing, its written_at is older than USAGE_REFRESH_SECS, or its probed_at
+    is missing or older than USAGE_PROBE_SECS."""
+    u = read_usage(acc.name) or {}
+    at, probed = u.get("written_at"), u.get("probed_at")
+    return not is_num(at) or now - at > USAGE_REFRESH_SECS or not is_num(probed) or now - probed > USAGE_PROBE_SECS
 
 
 def account_env(acc, env=None):
@@ -7994,7 +8011,7 @@ def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
         limits = usage_from_stream(r.stdout)
         if not limits:
             return False
-        save_limits(usage_path(acc.name), limits)
+        save_limits(usage_path(acc.name), limits, probe=True)
         return True
     except Exception:
         return False

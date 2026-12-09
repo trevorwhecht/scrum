@@ -52,7 +52,7 @@ claude.ai sometimes grants an account a free weekly reset that must be used befo
 
 | Number | Source | Written by |
 |---|---|---|
-| 5h and 7d used %, `resets_at` per account | `<account dir>/usage.json` | the status line (`board.py statusline`) of any chat on that account, and `serve.usage_refresh_tick` (a headless haiku turn, `refresh_usage`) when the file is over `USAGE_REFRESH_SECS = 180` s old |
+| 5h and 7d used %, `resets_at` per account | `<account dir>/usage.json` | the status line (`board.py statusline`) of any chat on that account, and `serve.usage_refresh_tick` (a headless haiku turn, `refresh_usage`) when the file is over `USAGE_REFRESH_SECS = 180` s old or its `probed_at` is over `USAGE_PROBE_SECS = 1800` s old (at least every 30 min); a probe replaces a lower same-window reading, the status line never lowers it |
 | Limit marker | `<account dir>/limit_until` | `note_limit` after a usage-limit exit |
 | Free reset expiry | `~/.claude/trevskills-scrum/free-resets.json` | Trevor, dashboard Usage dialog |
 | API grant and spend | `~/.claude/trevskills-scrum/api-credit.json` | Trevor (grant), `cloud_runner.settle` (spend) |
