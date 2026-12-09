@@ -5630,5 +5630,24 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("--profile-directory=", applescript)
 
 
+    def test_lilguy_render_proof(self):
+        """Job 2335: a lilguy UI change is rendered at 390 and 1440 px and fails on a console error or an error page."""
+        text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
+        step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
+        self.assertEqual(step.count("**Render proof.**"), 1)
+        for phrase in ("`B render-paths $ID`", "render.py <url>", '"$F/jobs/$ID/proof"', "`- Render auth:`",
+                       "**Render auth refresh**", "**Shared dev server**", "1440", "390",
+                       "`console_errors`", "`http_error`", "a login redirect",
+                       "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
+            self.assertIn(phrase, step)
+
+    def test_merge_pr_body_proof_line(self):
+        """Job 2335: a UI job's PR body links its screenshots on any lane, and a job with none gets no Proof line."""
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        line = next(l for l in text.splitlines() if l.startswith("   - No PR, or reusing one:"))
+        for phrase in ("`Proof: scrum/jobs/$ID/proof/ (<the png file names>)`", "any lane",
+                       "last `round-N/render/*.png`", "no screenshots gets no Proof line"):
+            self.assertIn(phrase, line)
+
 if __name__ == "__main__":
     unittest.main()
