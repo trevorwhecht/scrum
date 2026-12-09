@@ -2092,11 +2092,26 @@ def e2e_full_durations(output, test_dir) -> dict[str, float]:
     return {spec: round(secs, 3) for spec, secs in out.items()}
 
 
-def e2e_full_perf_log(root, head, at, durations) -> None:
-    """Append one JSON line {"at", "head", "specs"} to root/e2e-perf.jsonl; an OSError is logged, never raised."""
+E2E_PAGE_LOAD_RE = re.compile(r"^\s*E2E-PAGE-LOAD\s+(\S+)\s+(\d+(?:\.\d+)?)\s*$")
+
+
+def e2e_full_loads(output, test_dir) -> dict[str, float]:
+    """First-page load seconds per spec (e2e_full_spec path) from project helpers' `E2E-PAGE-LOAD <spec> <ms>` lines;
+    the first line per spec wins, and malformed or other lines are ignored."""
+    out: dict[str, float] = {}
+    for line in ANSI_RE.sub("", output).splitlines():
+        if m := E2E_PAGE_LOAD_RE.match(line):
+            out.setdefault(e2e_full_spec(test_dir, m[1]), round(float(m[2]) / 1000, 4))
+    return out
+
+
+def e2e_full_perf_log(root, head, at, durations, loads=None) -> None:
+    """Append one JSON line {"at", "head", "specs"} to root/e2e-perf.jsonl, plus "loads" when `loads` is non-empty;
+    an OSError is logged, never raised."""
     try:
         with open(Path(root) / "e2e-perf.jsonl", "a") as f:
-            f.write(json.dumps({"at": at, "head": head, "specs": durations}) + "\n")
+            row = {"at": at, "head": head, "specs": durations, **({"loads": loads} if loads else {})}
+            f.write(json.dumps(row) + "\n")
     except OSError as e:
         print(f"e2e_full_perf_log: {e!r}", file=sys.stderr)
 
@@ -2948,7 +2963,8 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         write_e2e_full(root, rec)
         if result in ("pass", "fail") and not hot:  # a loaded, busy or error run's timings are skewed or partial
             try:
-                e2e_full_perf_log(root, head, at, e2e_full_durations(output, test_dir))
+                e2e_full_perf_log(root, head, at, e2e_full_durations(output, test_dir),
+                                  e2e_full_loads(output, test_dir))
                 e2e_full_perf_backlog(root, e2e_full_slower(root))
             except Exception as e:  # the speed log never changes the run's recorded result
                 print(f"e2e_full perf: {e!r}", file=sys.stderr)
