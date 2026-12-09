@@ -18140,6 +18140,71 @@ class E2ePerfTest(unittest.TestCase):
         self.assertEqual(rec["result"], "pass")
 
 
+class E2ePageLoadTest(unittest.TestCase):
+    """serve.py e2e_full_loads and the optional "loads" key of e2e_full_perf_log (job 2352)."""
+
+    setUp = E2eFullTest.setUp
+    tearDown = E2eFullTest.tearDown
+    git = E2eFullTest.git
+    run_suite = E2eFullTest.run_suite
+    perf = E2ePerfTest.perf
+
+    def rows(self):
+        return [json.loads(line) for line in self.perf().read_text().splitlines()]
+
+    def test_loads_parsed(self):
+        one = "E2E-PAGE-LOAD e2e/a.spec.ts 1250\n"
+        self.assertEqual(self.serve.e2e_full_loads(one, "e2e"), {"e2e/a.spec.ts": 1.25})
+        out = ("\x1b[2mE2E-PAGE-LOAD e2e/a.spec.ts 812.5\x1b[0m\n"
+               "E2E-PAGE-LOAD e2e/a.spec.ts 4000\n"
+               "  E2E-PAGE-LOAD admin/b.spec.ts 90\n")
+        self.assertEqual(self.serve.e2e_full_loads(out, "e2e"), {"e2e/a.spec.ts": 0.8125, "e2e/admin/b.spec.ts": 0.09})
+
+    def test_loads_ignores_malformed(self):
+        out = ("E2E-PAGE-LOAD e2e/a.spec.ts\n"
+               "E2E-PAGE-LOAD e2e/b.spec.ts slow\n"
+               "E2E-PAGE-LOAD e2e/c.spec.ts -40\n"
+               "E2E-PAGE-LOAD e2e/d.spec.ts 40 extra\n"
+               "E2E-PAGE-LOAD\n"
+               "E2E-PAGE-LOADS e2e/e.spec.ts 40\n"
+               "  ✓  1 [chromium] › e2e/f.spec.ts:1:1 › t (2.0s)\n"
+               "  1 passed (2.0s)\n")
+        self.assertEqual(self.serve.e2e_full_loads(out, "e2e"), {})
+        self.assertEqual(self.serve.e2e_full_loads("", "e2e"), {})
+
+    def test_perf_log_loads_optional(self):
+        self.serve.e2e_full_perf_log(self.root, "h", 1.0, {"e2e/a.spec.ts": 2.0}, {"e2e/a.spec.ts": 1.25})
+        self.serve.e2e_full_perf_log(self.root, "h", 2.0, {"e2e/a.spec.ts": 2.0}, {})
+        self.serve.e2e_full_perf_log(self.root, "h", 3.0, {"e2e/a.spec.ts": 2.0})
+        rows = self.rows()
+        self.assertEqual(rows[0], {"at": 1.0, "head": "h", "specs": {"e2e/a.spec.ts": 2.0},
+                                   "loads": {"e2e/a.spec.ts": 1.25}})
+        self.assertEqual(rows[1], {"at": 2.0, "head": "h", "specs": {"e2e/a.spec.ts": 2.0}})
+        self.assertEqual(rows[2], {"at": 3.0, "head": "h", "specs": {"e2e/a.spec.ts": 2.0}})
+
+    def test_durations_and_slower_unaffected(self):
+        out = ("  ✓  1 [chromium] › e2e/a.spec.ts:14:5 › one (416ms)\n"
+               "E2E-PAGE-LOAD e2e/a.spec.ts 1250\n"
+               "  ✓  2 [chromium] › e2e/a.spec.ts:20:5 › two (3.6s)\n")
+        self.assertEqual(self.serve.e2e_full_durations(out, "e2e"), {"e2e/a.spec.ts": 4.016})
+        s = "e2e/a.spec.ts"
+        lines = [{"at": 0, "head": "h", "specs": {s: 10}},
+                 {"at": 1, "head": "h", "specs": {s: 10}, "loads": {s: 1.0}},
+                 {"at": 2, "head": "h", "specs": {s: 10}},
+                 {"at": 3, "head": "h", "specs": {s: 13}, "loads": {s: 1.0}},
+                 {"at": 4, "head": "h", "specs": {s: 13}, "loads": {s: 1.1}}]
+        self.perf().write_text("".join(json.dumps(r) + "\n" for r in lines))
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [{"spec": s, "base": 10.0, "last": [13.0, 13.0]}])
+
+    def test_tick_logs_loads(self):
+        out = ("  ✓  1 [chromium] › e2e/a.spec.ts:1:1 › t (2.0s)\n"
+               "E2E-PAGE-LOAD e2e/a.spec.ts 640\n")
+        self.assertEqual(self.run_suite(out, 0)["result"], "pass")
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["specs"], rows[0]["loads"]), ({"e2e/a.spec.ts": 2.0}, {"e2e/a.spec.ts": 0.64}))
+
+
 class HotStopTest(unittest.TestCase):
     """serve.py hot_stop_tick and stop_group (job 1312): a hot Mac stops a running UI sweep and a full E2E on main, and
     nothing else. SCRUM_CPU_LOAD_PCT=400 is the hot reading; the groups are real `sleep`/python processes."""
