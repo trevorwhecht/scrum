@@ -47,6 +47,7 @@ import cloud_runner  # noqa: E402
 import render  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
+import jetsam  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -8079,6 +8080,8 @@ def memory_holders() -> list[dict]:
             if name == "other":
                 others[prog] = others.get(prog, 0.0) + top_gb(m)
             named_rows.setdefault((name, prog), []).append((top_gb(m), int(m.group(1)), cmd))
+    jetsam.record_nodes(sorted(((int(m.group(1)), top_gb(m), cmds[int(m.group(1))]) for m in rows
+                                if hog_name(cmds.get(int(m.group(1)), "")) == "node"), key=lambda r: -r[1])[:5])  # job 2362
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
     for h in out:
