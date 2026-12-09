@@ -13382,6 +13382,44 @@ class SkipMarkersTest(unittest.TestCase):
         self.assertFalse((self.wt / "x").exists())
 
 
+class BuildCriteriaTest(unittest.TestCase):
+    """board.py build-criteria (job 2369): spec.md criteria that build.md leaves unanswered."""
+
+    SPEC = "# t\n## Acceptance criteria\n1. one\n2. two\n3. three\n4. four\n\n## Other\n5. not a criterion\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.job = board.cmd_new(self.root, "Build criteria")
+        self.jd = self.root / "jobs" / self.job
+        (self.jd / "spec.md").write_text(self.SPEC)
+
+    def build(self, lines):
+        (self.jd / "build.md").write_text("STATUS: READY\n## Acceptance criteria\n" + lines + "\n## Rulings\n9. x\n")
+        return board.cmd_build_criteria(self.root, self.job)
+
+    def test_all_answered(self):
+        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed")
+        self.assertEqual(r, {"missing": []})
+
+    def test_missing_partial_and_not_run(self):
+        r = self.build("1. a - PASS\n2. b - partial PASS\n4. d - NOT RUN, no time")
+        self.assertEqual(r, {"missing": [{"n": 2, "why": "partial"}, {"n": 3, "why": "no build.md line"},
+                                          {"n": 4, "why": "NOT RUN without a command"}]})
+
+    def test_no_build_md_lists_every_criterion(self):
+        r = board.cmd_build_criteria(self.root, self.job)
+        self.assertEqual([m["n"] for m in r["missing"]], [1, 2, 3, 4])
+
+    def test_cli(self):
+        self.build("1. a - PASS")
+        r = run_board("--dir", str(self.root), "build-criteria", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["n"] for m in json.loads(r.stdout)["missing"]], [2, 3, 4])
+        self.assertNotEqual(run_board("--dir", str(self.root), "build-criteria", "999-nope").returncode, 0)
+
+
 class LilguyPromptTest(unittest.TestCase):
     """board.lilguy_prompt (job 1927): the slim lilguy prompt serve.slim_prompt and `B spawn <id> start` both run."""
 
