@@ -196,6 +196,22 @@ class WasteDigestTest(unittest.TestCase):
         self.assertIn("\nSince: the start\n", text)
         self.assertIn("- same-tests: 2\n", text)
 
+    def test_other_projects_newer_digest_leaves_older_catch_out(self):
+        """waste.log is machine-wide: a catch before another registered project's newer digest was reported there."""
+        self.digest("001", S)
+        lib = Path(self.tmp.name) / "reg" / "lib"
+        (lib / "scrum" / "digests" / "004").mkdir(parents=True)
+        (lib / "scrum" / "digests" / "004" / "jobs.txt").write_text("")
+        os.utime(lib / "scrum" / "digests" / "004" / "jobs.txt", (S + 100, S + 100))
+        self.log.with_name("projects.json").write_text(json.dumps([str(lib)]))
+        self.write_log({"t": S + 50, "kind": "leftover", "project": "lib", "jobs": ["7-x"], "pids": [1], "cpu_min": 1},
+                       {"t": S + 150, "kind": "orphan", "project": "app", "jobs": ["8-y"], "pids": [2], "cpu_min": 2})
+        text = self.waste()
+        self.assertIn("Since: 2023-11-14T22:15+00:00\n", text)
+        self.assertIn("- leftover: 0\n", text)
+        self.assertIn("- orphan: 1\n", text)
+        self.assertNotIn("7-x", text)
+
     def test_failed_digest_keeps_cutoff(self):
         self.digest("001", S)
         self.digest("002", S + 100, error=True)
