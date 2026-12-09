@@ -1142,10 +1142,12 @@ class ShopTickTest(unittest.TestCase):
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             self.join_shop_ticks()
             for t in list(self.serve.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
+            for t in list(self.serve.CLOUD_TICK_THREADS): t.join(30)  # job 2307: cloud_tick's thread
         mm, nn = self.projects["mm"], self.projects["nn"]
-        self.assertEqual([o for o in order if o[0] != "prune"],
-                         [("cloud", "mm"), ("cloud", "nn"),
-                          ("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
+        self.assertEqual([o for o in order if o[0] == "cloud"], [("cloud", "mm"), ("cloud", "nn")],
+                         "job 2307: cloud_tick runs each project in turn on its own thread")
+        self.assertEqual([o for o in order if o[0] == "shop"],
+                         [("shop", "mm", mm, mm / "scrum"), ("shop", "nn", nn, nn / "scrum")],
                          "one shop thread runs every project's pass in turn, after the per-project loop")
         self.assertEqual([o for o in order if o[0] == "prune"], [("prune", mm), ("prune", nn)],
                          "job 2115: prune_worktrees runs each project in turn on its own thread")
