@@ -400,7 +400,7 @@ class ProcessCoverageTest(unittest.TestCase):
                   "weekly_tick", "stuck_alert"):
             self.assertIn(c, codes)
         self.assertEqual([p[0] for p in procs], [
-            "Session starts", "Stalls and exits", "Full E2E on main", "UI sweep", "Prod error sweep", "Port sweep", "Actions alerts",
+            "Session starts", "Stalls and exits", "Full E2E on main", "UI sweep", "Prod error sweep", "Auto answer", "Port sweep", "Actions alerts",
             "Disk reclaim", "Idle cleanup", "Leftover sessions", "Two sessions", "Same tests", "CPU hogs", "E2E lock reaps", "E2E runaway stop", "Agent links", "Digest retry", "Digest",
             "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Watchdog", "Held items",
             "Vendor replies", "Manual checks"])
