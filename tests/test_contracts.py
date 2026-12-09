@@ -1142,7 +1142,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
             self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 31850, "newjob.md")  # +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 31900, "newjob.md")  # +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_one_way_door_check_gate(self):  # job 2332
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -1153,6 +1153,24 @@ class ContractTest(unittest.TestCase):
                        "makes `CHECK: FAIL` with the check.md line `One way door: <path>: <added line>`", "step 4 resumes the builder", "never `B ask`",
                        "never needs-human", "archives the row (soft delete) unless feature.md says delete"):
             self.assertIn(phrase, para, phrase)
+
+    def test_check_gate_runs_skip_markers(self):  # job 2333
+        newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        step = next(l for l in newjob.splitlines() if l.startswith("2. **Runtime files**"))
+        para = step[step.index("**Skip markers:**"):]
+        for phrase in ("`B skip-markers $ID`", "a non-empty `found` makes `CHECK: FAIL`", "one check.md line",
+                       "`Skip markers: <file>:<line> <marker>`", "`unreadable` is recorded and fails nothing"):
+            self.assertIn(phrase, para, phrase)
+
+    def test_digester_proposes_check_kind_first(self):  # job 2333
+        text = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertEqual(text.count('"kind": "check"'), 1)
+        self.assertEqual(text.count("no_check"), 1)
+        fallback = next(l for l in text.splitlines() if '"kind": "check"' in l)
+        for phrase in ("seen 2 or more times", "test, lint rule, Check gate grep or hook with its test",
+                       "a kind `edit` for it carries"):
+            self.assertIn(phrase, fallback, phrase)
+        self.assertEqual(text.count('{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}'), 2)
 
     def test_approver_one_way_door_bullet(self):  # job 2332
         text = (ROOT / "agents" / "scrum-approver.md").read_text()
@@ -4959,7 +4977,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 31850)  # +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 31900)  # +skip markers, job 2333; +one way doors, job 2332
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5298,7 +5316,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 31850)  # +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 31900)  # +skip markers, job 2333; +one way doors, job 2332
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""

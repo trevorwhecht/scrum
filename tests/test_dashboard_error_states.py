@@ -148,5 +148,18 @@ class WriteErrors(unittest.TestCase):
         self.assertNotIn("Is serve.py running?", text)
 
 
+class DigestRows(unittest.TestCase):
+    def test_check_proposal_has_badge_and_no_revert(self):
+        text = DASHBOARD.read_text()
+        helpers = "\n".join(line(text, s) for s in ("const esc = ", "const shortPath = "))
+        src = line(text, "const diffHtml = ")
+        row = text[text.index("const propRow = "):text.index("function renderDigests()")]
+        got = node_run(helpers + "\n" + src + "\n" + row + "\n"
+                       "const r = k => propRow('1', {id: 'p1', status: 'applied', kind: k, backlog: 'b', why: 'w', target: 't', old: 'o', new: 'n'});\n"
+                       "console.log(JSON.stringify(['check', 'backlog', 'edit'].map(k => { const h = r(k);"
+                       " return [h.includes('>check</span>'), h.includes('data-revert')]; })));")
+        self.assertEqual(got, [[True, False], [False, False], [False, True]])
+
+
 if __name__ == "__main__":
     unittest.main()

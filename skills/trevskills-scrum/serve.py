@@ -2079,6 +2079,7 @@ E2E_FULL_UNIT_SECS = {"ms": 0.001, "s": 1.0, "m": 60.0}
 E2E_PERF_RUNS = 5  # e2e_full_slower's median covers up to this many runs before the last 2
 E2E_PERF_FACTOR = 1.2  # a spec is slower when each of the last 2 runs is over this times that median
 E2E_PERF_MIN_SECS = 1.0  # a median under this is noise: sub-second timings swing more than 20% run to run
+E2E_LOAD_MIN_SECS = 0.5  # the same floor for a first-page load median, which runs far below a spec's duration
 
 
 def e2e_full_durations(output, test_dir) -> dict[str, float]:
@@ -2133,40 +2134,56 @@ def e2e_full_perf_runs(root) -> list[dict]:
     return runs
 
 
-def e2e_full_slower(root) -> list[dict]:
-    """Specs whose time in each of the last 2 logged runs is over E2E_PERF_FACTOR x the median of up to
-    E2E_PERF_RUNS runs before those two (at least 2 of them holding the spec; a median under E2E_PERF_MIN_SECS is
-    skipped): [{"spec", "base", "last": [second last, last]}]."""
+def e2e_full_regressed(root, key, min_base) -> list[dict]:
+    """Specs whose value under run[key] (a dict of spec -> seconds) in each of the last 2 logged runs is over
+    E2E_PERF_FACTOR x the median of up to E2E_PERF_RUNS runs before those two (at least 2 of them holding the spec; a
+    median under min_base is skipped; a run without the key never counts as 0): [{"spec", "base", "last": [a, b]}]."""
     runs = e2e_full_perf_runs(root)
     if len(runs) < 4:
         return []
     earlier, last2 = runs[-2 - E2E_PERF_RUNS:-2], runs[-2:]
 
     def secs(run, spec):
-        v = run["specs"].get(spec)
+        table = run.get(key)
+        v = table.get(spec) if isinstance(table, dict) else None
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
+    newest = last2[1].get(key)
     out = []
-    for spec in last2[1]["specs"]:
+    for spec in (newest if isinstance(newest, dict) else {}):
         before = [v for r in earlier if (v := secs(r, spec)) is not None]
         last = [secs(r, spec) for r in last2]
         if len(before) < 2 or None in last:
             continue
         base = statistics.median(before)
-        if base >= E2E_PERF_MIN_SECS and all(v > E2E_PERF_FACTOR * base for v in last):
+        if base >= min_base and all(v > E2E_PERF_FACTOR * base for v in last):
             out.append({"spec": spec, "base": round(base, 1), "last": [round(v, 1) for v in last]})
     return out
 
 
-def e2e_full_perf_backlog(root, slower) -> None:
-    """One backlog item per slower spec (e2e_full_slower), skipping a spec a live job names (e2e_full_owned) or an
-    open backlog line already names."""
+def e2e_full_slower(root) -> list[dict]:
+    """Specs whose time in each of the last 2 logged runs is over E2E_PERF_FACTOR x the median of up to
+    E2E_PERF_RUNS runs before those two (e2e_full_regressed over "specs", median at least E2E_PERF_MIN_SECS)."""
+    return e2e_full_regressed(root, "specs", E2E_PERF_MIN_SECS)
+
+
+def e2e_full_loads_slower(root) -> list[dict]:
+    """The same rule over each run's first-page "loads", with a median of at least E2E_LOAD_MIN_SECS."""
+    return e2e_full_regressed(root, "loads", E2E_LOAD_MIN_SECS)
+
+
+def e2e_full_perf_backlog(root, slower, loads=False) -> None:
+    """One backlog item per slower spec (e2e_full_slower, or e2e_full_loads_slower when `loads`), skipping a spec a
+    live job names (e2e_full_owned) or an open backlog line of the same kind already names: a "page load" line
+    for `loads`, any other line for durations."""
     owned = e2e_full_owned(root, {s["spec"] for s in slower})
     for s in slower:
-        if s["spec"] in owned or any(s["spec"] in i["text"] for i in board.read_backlog(root)[1] if not i["done"]):
+        if s["spec"] in owned or any(s["spec"] in i["text"] and ("page load" in i["text"]) == loads
+                                     for i in board.read_backlog(root)[1] if not i["done"]):
             continue
+        what = "page load got slower" if loads else "got slower"
         board.cmd_backlog_add(root, [
-            f"E2E spec {s['spec']} got slower: median {s['base']}s over the earlier full runs, "
+            f"E2E spec {s['spec']} {what}: median {s['base']}s over the earlier full runs, "
             f"{s['last'][0]}s and {s['last'][1]}s in the last 2 (e2e-perf.jsonl); find the merge that slowed it"])
 
 
@@ -2966,6 +2983,7 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
                 e2e_full_perf_log(root, head, at, e2e_full_durations(output, test_dir),
                                   e2e_full_loads(output, test_dir))
                 e2e_full_perf_backlog(root, e2e_full_slower(root))
+                e2e_full_perf_backlog(root, e2e_full_loads_slower(root), loads=True)
             except Exception as e:  # the speed log never changes the run's recorded result
                 print(f"e2e_full perf: {e!r}", file=sys.stderr)
         named = lock or stopped
@@ -3790,6 +3808,9 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 OFFLOAD_SKIP_DAY = 86400  # the same for `project is not offloadable`, which no tick changes
 
 
+OFFLOAD_WORKER_PREFIX = "a worker claim needs an api credit with its keys: "  # left out of offload_skip_log's dedupe key
+
+
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable`. pick_route's dollar amounts and dispatched count move as jobs start
@@ -3805,7 +3826,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "")))
     every = OFFLOAD_SKIP_DAY if "project is not offloadable" in reason else OFFLOAD_SKIP_EVERY
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
         return
@@ -4030,7 +4051,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete, proven keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
     if worker and (route != "api" or missing):
         # this Mac takes the work itself; the why is pick_route's reason, or the keys the account's cloud-runner.env lacks
-        return skipped("no route: a worker claim needs an api credit with its keys: "
+        return skipped("no route: " + OFFLOAD_WORKER_PREFIX
                        + (f"{account} cloud-runner.env lacks {', '.join(missing)}" if missing else reason))
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
@@ -12368,6 +12389,7 @@ def ai_research(item_id):
 # edit becomes a backlog item instead, so main stays clean.
 DIGEST_LOCK = threading.Lock()
 PROPOSAL_KEYS = ("id", "target", "why", "old", "new")
+BACKLOG_KINDS = ("backlog", "check")  # one queued backlog line, no file (job 2333: a check is a test, lint rule or Check gate grep to build)
 PROPOSAL_STATUSES = ("pending", "applied", "queued", "rejected", "skipped", "reverted")
 PROPOSAL_ID_RE = re.compile(r"[\w-]+")  # the id lands in a URL path segment and in backlog item text
 DIGEST_DENIED_NAMES = ("settings.json", "settings.local.json")  # permissions and hooks: never a digest edit
@@ -12376,9 +12398,9 @@ SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
 def valid_proposal(p):
-    """The proposal with its status, kind and any stored reason or companion test path (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
-    or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
-    if isinstance(p, dict) and p.get("kind") == "backlog":  # one queued backlog line: no file, so no target, old or new
+    """The proposal with its status, kind and any stored reason, companion test path or no_check string (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
+    a BACKLOG_KINDS one has no backlog line, or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
+    if isinstance(p, dict) and p.get("kind") in BACKLOG_KINDS:  # one queued backlog line: no file, so no target, old or new
         if not isinstance(p.get("backlog"), str) or not p["backlog"].strip():
             return None
         p = {"target": "", "old": "", "new": "", **p}
@@ -12389,13 +12411,14 @@ def valid_proposal(p):
     if not PROPOSAL_ID_RE.fullmatch(p["id"]) or p.get("status", "pending") not in PROPOSAL_STATUSES:
         return None
     kind = p.get("kind", "edit")
-    if kind not in ("edit", "skill", "backlog") or kind == "skill" and (
+    if kind not in ("edit", "skill", *BACKLOG_KINDS) or kind == "skill" and (
             p["old"] or not p["new"].startswith("---\n") or len(p["new"].splitlines()) > SKILL_MAX_LINES):
         return None
-    reason, companion = p.get("reason"), p.get("companion")
+    reason, companion, no_check = p.get("reason"), p.get("companion"), p.get("no_check")
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
-            | ({"backlog": p["backlog"]} if kind == "backlog" else {}) | ({"reason": reason} if isinstance(reason, str) else {})
-            | ({"companion": companion} if isinstance(companion, str) else {}) | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
+            | ({"backlog": p["backlog"]} if kind in BACKLOG_KINDS else {}) | ({"reason": reason} if isinstance(reason, str) else {})
+            | ({"companion": companion} if isinstance(companion, str) else {}) | ({"no_check": no_check} if isinstance(no_check, str) else {})
+            | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
 
 
 def read_proposals(path):
@@ -12863,8 +12886,8 @@ def digest_revert(root: Path, digest_id: str, pid: str) -> tuple[int, dict]:
         return 404, {"error": "no such proposal"}
     if entry["status"] != "applied":
         return 409, {"error": f"proposal is {entry['status']}, not applied"}
-    if entry["kind"] == "backlog":
-        return 409, {"error": "a backlog proposal can't be reverted"}
+    if entry["kind"] in BACKLOG_KINDS:
+        return 409, {"error": f"a {entry['kind']} proposal can't be reverted"}
     if digest_denied(entry["target"]):  # proposals.json is untrusted: never edit a settings or hooks file
         return 409, {"error": "target is not editable"}
     rev = entry | {"old": entry["new"], "new": entry["old"]}
@@ -12928,7 +12951,7 @@ def digest_auto(root, digest_id):
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
     absent = [x for x in pending if x["kind"] == "skill" and not os.path.lexists(x["target"])]
     for p in pending:
-        if p["kind"] in ("backlog", "skill") or digest_denied(p["target"]):
+        if p["kind"] in (*BACKLOG_KINDS, "skill") or digest_denied(p["target"]):
             continue
         refs = [x for x in absent if x["target"] in p["new"] and x["target"] not in p["old"]]
         if not refs:
@@ -12949,7 +12972,7 @@ def digest_auto(root, digest_id):
             else:
                 many = "," in skill_pid
                 skip(p, f"references skill{'s' if many else ''} {skill_pid}, which do{'' if many else 'es'} not exist yet")
-        elif p["kind"] == "backlog":
+        elif p["kind"] in BACKLOG_KINDS:
             home = research_home() if PIPELINE_LINE_RE.search(p["backlog"]) else None  # pipeline lines belong on the scrum board
             try:
                 board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=3)
@@ -13117,7 +13140,7 @@ def _digest_retry(project, repo, root, timed):
     for d, raw in timed("read_proposals", read_all):
         for v in raw:
             e, v = v, valid_proposal(v)
-            if not (v and v["status"] == "queued" and v["kind"] not in ("backlog", "skill") and not digest_denied(v["target"])
+            if not (v and v["status"] == "queued" and v["kind"] not in (*BACKLOG_KINDS, "skill") and not digest_denied(v["target"])
                     and (r := repo_of(v["target"]))):
                 continue
             if v.get("reason") == "uncommitted changes":
