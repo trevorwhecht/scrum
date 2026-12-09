@@ -5953,6 +5953,15 @@ def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
+def reviewer_specs(job_dir) -> set[str]:
+    """Repo paths named on the `Specs added: <n> — <files>|none` line of any round-*/review-e2e.md in the job folder."""
+    out = set()
+    for f in Path(job_dir).glob("round-*/review-e2e.md"):
+        for m in re.finditer(r"^\s*Specs added:\s*\d+\s*—\s*(.+)$", f.read_text(encoding="utf-8", errors="replace"), re.M):
+            out.update(t for t in re.split(r"[\s,]+", m.group(1)) if t)
+    return out
+
+
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
     """{"promote", "clean_round", "approver_sonnet"} for the job's latest round. Whatever can't be read counts against
     the shortcut: an unreadable diff promotes a passed fast job and gives neither a clean round nor a Sonnet approver."""
@@ -5979,7 +5988,10 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     if lane == "fast" and check == "FAIL" and check_fails >= 2:
         promote = "check failed twice"
     elif lane == "fast" and check == "PASS":
-        promote = _promote_trigger(*diff) if diff else "diff unreadable"
+        # a spec the e2e reviewer added counts toward no size limit; a binary one (a is None) and names still do
+        specs = reviewer_specs(d) if diff else set()
+        promote = _promote_trigger([r for r in diff[0] if r[2] not in specs or r[0] is None], diff[1]) \
+            if diff else "diff unreadable"
     elif lane == "lilguy" and not job.get("worktree"):
         promote = "worktree unset"
     elif lane == "lilguy":

@@ -12877,6 +12877,43 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promotes_on_over_100_lines(self):
         self.assertEqual(self.promote({"src/a.py": "x\n" * 60, "src/b.py": "y\n" * 41}), "diff over 100 lines (101)")
 
+    def e2e_note(self, line, n=1):
+        d = self.jd / f"round-{n}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "review-e2e.md").write_text(f"VERDICT: PASS\n{line}\n")
+
+    def test_fast_reviewer_added_spec_not_counted(self):
+        self.e2e_note("Specs added: 1 — e2e/new.spec.ts")
+        self.assertIsNone(self.promote({"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}))
+
+    def test_fast_unlisted_file_still_counted(self):
+        self.e2e_note("Specs added: 1 — e2e/other.spec.ts")
+        self.assertEqual(self.promote({"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}),
+                         "diff over 100 lines (130)")
+
+    def test_fast_listed_spec_keeps_binary_and_path_triggers(self):
+        self.e2e_note("Specs added: 1 — e2e/shot.bin")
+        self.assertEqual(self.promote({"e2e/shot.bin": b"\x00\x01\xff" * 10}), "binary file e2e/shot.bin")
+        self.e2e_note("Specs added: 1 — src/auth.spec.ts")
+        self.commit({"src/auth.spec.ts": "z\n"})
+        self.assertEqual(self.route()["promote"], "binary file e2e/shot.bin")  # earlier binary still in the diff
+        self.git("rm", "-q", "e2e/shot.bin")
+        self.git("commit", "-q", "-m", "drop")
+        self.assertEqual(self.route()["promote"], "sensitive path src/auth.spec.ts")
+
+    def test_fast_specs_added_none_or_missing(self):
+        files = {"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}
+        self.assertEqual(self.promote(files), "diff over 100 lines (130)")  # no review-e2e.md
+        self.e2e_note("Specs added: none")
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (130)")
+        self.e2e_note("Specs added e2e/new.spec.ts")
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (130)")
+
+    def test_fast_builder_lines_over_limit_still_promote(self):
+        self.e2e_note("Specs added: 1 — e2e/new.spec.ts")
+        self.assertEqual(self.promote({"src/a.py": "x\n" * 101, "e2e/new.spec.ts": "y\n" * 5}),
+                         "diff over 100 lines (101)")
+
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
 
