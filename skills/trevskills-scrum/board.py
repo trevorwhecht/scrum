@@ -9853,7 +9853,7 @@ def _behind_main_prisma(root, job_id):
     try:
         if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", base, "HEAD"], capture_output=True, timeout=60).returncode == 0:
             return False
-        return bool(_git(wt, "diff", "--name-only", "HEAD", base, "--", "prisma").strip())
+        return bool(_git(wt, "diff", "--name-only", f"HEAD...{base}", "--", "prisma").strip())
     except (ValueError, OSError, subprocess.SubprocessError):
         return False
 
