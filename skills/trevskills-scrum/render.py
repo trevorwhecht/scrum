@@ -10,7 +10,11 @@ to out_dir/console.log as `<path> <width> <level>: <text>`, and out_dir/manifest
 {"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors", "fails"}]}.
 At 430 px, after the load settles and again after a --click sequence, every visible button, a[href], input (not
 hidden), select and [role=dialog] is measured: a control under 44 px wide or tall (an inline a excepted) or a dialog
-narrower than innerWidth - 32 is a FAIL string like `button "Save" 30x30 (min 44x44)`, kept once in the page's
+narrower than innerWidth - 32 is a FAIL string like `button "Save" 30x30 (min 44x44)`. Two more measurements (job 2374): a
+page h1 or dialog title that wraps past TITLE_MAX_LINES, takes over TITLE_MAX_VH of the viewport height or is clipped
+sideways (`h1 "Order" 4 lines (max 2)`), and the fixed/sticky bar(s) at the bottom of the viewport taking over
+BOTTOM_MAX_VH of its height or covering the main button or the last row of content (`fixed bar 31% of viewport height
+(max 20%)`). Each FAIL string is kept once in the page's
 "fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
 --click <path>=<selector> (repeatable, CSS only, the path is one of the paths): after that page has loaded and settled
 at a width, click each selector given for it in order (the first visible match), let the page settle again and save
@@ -454,6 +458,14 @@ def _route(url: str) -> tuple[str, str]:
     return u.path.rstrip("/") or "/", u.query
 
 
+# Phone layout limits (job 2374). MEASURE_JS reads them as line counts / fractions of the 739 px viewport height.
+# Calibration: onewitharts 2694 (Set Up Costs and Order Totals makeover, 7dc8d3b21) and 1815 (footer spacing,
+# eff0107c8) change neither an h1/dialog title nor a fixed/sticky element (git show <commit> | grep), so neither
+# measurement can catch them; the limits come from the fixture cases in tests/test_render.py CALIBRATION instead.
+TITLE_MAX_LINES = 2  # 1 and 2 line titles (2 x 32 px = 9% of 739) pass; a 3 line title (96 px = 13%) fails on lines
+TITLE_MAX_VH = 0.15  # 3 lines at 48 px line-height = 144 px = 19% fails; 2 lines at 48 px = 96 px = 13% passes
+BOTTOM_MAX_VH = 0.20  # a 64 px bar (9%) and a 96 px bar of two stacked buttons (13%) pass; a 180 px bar (24%) fails
+
 MEASURE_JS = r"""(() => {
   const name = (e, tag) => tag + (e.id ? '#' + e.id : e.classList.length ? '.' + e.classList[0] : '');
   const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
@@ -469,12 +481,67 @@ MEASURE_JS = r"""(() => {
     const w = Math.round(e.getBoundingClientRect().width);
     if (shown(e) && w < min) out.push(`${name(e, 'dialog')} ${w} px wide (min ${min} at viewport ${innerWidth})`);
   }
+  const vh = innerHeight, pct = x => Math.round(x * 100);
+  const label = e => (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+  const titles = new Set([...document.querySelectorAll('h1')].filter(h => !h.closest('[role=dialog]')));
+  for (const d of document.querySelectorAll('[role=dialog]')) {
+    const h = d.querySelector('h1, h2, h3, h4, h5, h6, [role=heading]');
+    if (h && shown(d)) titles.add(h);
+  }
+  for (const h of titles) {
+    if (!shown(h)) continue;
+    const r = h.getBoundingClientRect(), cs = getComputedStyle(h), t = h.closest('[role=dialog]') ? 'dialog title' : 'h1';
+    const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2, lines = Math.max(1, Math.round(r.height / lh));
+    const tag = `${t} "${label(h)}"`;
+    if (lines > __TITLE_MAX_LINES__) out.push(`${tag} ${lines} lines (max __TITLE_MAX_LINES__)`);
+    if (r.height > __TITLE_MAX_VH__ * vh) out.push(`${tag} ${pct(r.height / vh)}% of viewport height (max ${pct(__TITLE_MAX_VH__)}%)`);
+    const clip = /hidden|clip/.test(cs.overflowX) && h.scrollWidth > h.clientWidth;
+    if (clip) out.push(`${tag} clipped sideways (scrollWidth ${h.scrollWidth} > clientWidth ${h.clientWidth})`);
+    else if (r.left < 0 || r.right > innerWidth) out.push(`${tag} outside the viewport (left ${Math.round(r.left)}, right ${Math.round(r.right)} of ${innerWidth})`);
+  }
+  const pinned = e => { for (let a = e; a && a !== document.documentElement; a = a.parentElement) if (getComputedStyle(a).position === 'fixed') return true; return false; };
+  const bars = () => {
+    const found = [];
+    for (const e of document.querySelectorAll('body *')) {
+      const p = getComputedStyle(e).position;
+      if ((p !== 'fixed' && p !== 'sticky') || !shown(e)) continue;
+      const r = e.getBoundingClientRect();
+      if (r.height <= 0 || r.top <= 0 || r.top >= vh || r.bottom < vh - 4) continue;
+      if (found.some(f => f.contains(e))) continue;
+      found.push(e);
+    }
+    return found;
+  };
+  const atBottom = bars();
+  if (atBottom.length) {
+    const sum = atBottom.reduce((n, e) => n + e.getBoundingClientRect().height, 0);
+    if (sum > __BOTTOM_MAX_VH__ * vh) out.push(`fixed bar ${pct(sum / vh)}% of viewport height (max ${pct(__BOTTOM_MAX_VH__)}%)`);
+    const btn = [...document.querySelectorAll('button[type=submit]')].find(b => shown(b) && !pinned(b))
+      || [...document.querySelectorAll('main button')].find(b => shown(b) && !pinned(b));
+    if (btn) {
+      const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (atBottom.some(e => { const b = e.getBoundingClientRect(); return cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom; }))
+        out.push(`fixed bar covers the main button "${label(btn)}"`);
+    }
+    const y = scrollY;
+    scrollTo(0, document.documentElement.scrollHeight);
+    const end = bars(), host = document.querySelector('main') || document.body;
+    const row = [...host.children].filter(c => shown(c) && !/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(c.tagName)
+      && !end.some(b => c === b || c.contains(b)) && !['fixed', 'sticky'].includes(getComputedStyle(c).position)).pop();
+    if (row) {
+      const r = row.getBoundingClientRect();
+      if (end.some(e => { const b = e.getBoundingClientRect(); return r.bottom > b.top + 1 && r.top < b.bottom && r.right > b.left && r.left < b.right; }))
+        out.push(`fixed bar covers the last row of content "${label(row)}" at scroll end`);
+    }
+    scrollTo(0, y);
+  }
   return out;
-})()"""
+})()""".replace("__TITLE_MAX_LINES__", str(TITLE_MAX_LINES)).replace("__TITLE_MAX_VH__", str(TITLE_MAX_VH)).replace(
+    "__BOTTOM_MAX_VH__", str(BOTTOM_MAX_VH))
 
 
 def _measure(cdp: CDP) -> list[str]:
-    """The page's touch-target and dialog-width FAIL strings (MEASURE_JS); [] when they cannot be read."""
+    """The page's touch-target, dialog-width, title and bottom-bar FAIL strings (MEASURE_JS); [] when they cannot be read."""
     try:
         r = cdp.call("Runtime.evaluate", {"expression": MEASURE_JS, "returnByValue": True}, timeout=10)
     except (RuntimeError, TimeoutError):
