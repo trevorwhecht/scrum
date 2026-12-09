@@ -8742,6 +8742,33 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.statuses(), ["skipped", "applied"])
         self.assertEqual([(e["id"], e["reason"]) for e in out["skipped"]], [("b1", "backlog add failed")])
 
+    def test_valid_proposal_check_kind(self):  # job 2333: a repeat finding becomes a check, queued like a backlog line
+        check = {"id": "c1", "kind": "check", "why": "seen 3 times", "backlog": "Add a Check gate grep for skip markers"}
+        self.assertEqual(self.serve.valid_proposal(check),
+                         {"id": "c1", "why": "seen 3 times", "target": "", "old": "", "new": "", "status": "pending",
+                          "kind": "check", "backlog": "Add a Check gate grep for skip markers"})
+        for bad in ("", "  \n", None, 5):
+            self.assertIsNone(self.serve.valid_proposal(dict(check, backlog=bad)))
+        missing = dict(check)
+        del missing["backlog"]
+        self.assertIsNone(self.serve.valid_proposal(missing))
+        rule = str(self.rule())
+        edit = {"id": "p2", "target": rule, "why": "w", "old": "a", "new": "b", "no_check": "no test can read intent"}
+        self.assertEqual(self.serve.valid_proposal(edit)["no_check"], "no test can read intent")
+        self.assertNotIn("no_check", self.serve.valid_proposal(dict(edit, no_check=5)))
+
+    def test_digest_auto_queues_check_proposal(self):  # job 2333
+        job_id = self.done_job()
+        self.digest([self.bl("c1", kind="check", backlog="Add a lint rule for skipped tests")], jobs=[job_id])
+        out = self.serve.digest_auto(self.scrum, "001")
+        items = self.board.backlog_items(self.scrum)
+        self.assertEqual([(i["text"], i["priority"], i["done"]) for i in items], [("Add a lint rule for skipped tests", 3, False)])
+        self.assertEqual(self.statuses(), ["applied"])
+        self.assertEqual([e["id"] for e in out["applied"]], ["c1"])
+        before = ((self.scrum / "digests" / "001" / "proposals.json").read_text(), (self.scrum / "backlog.md").read_text())
+        self.assertEqual(self.serve.digest_revert(self.scrum, "001", "c1"), (409, {"error": "a check proposal can't be reverted"}))
+        self.assertEqual(before, ((self.scrum / "digests" / "001" / "proposals.json").read_text(), (self.scrum / "backlog.md").read_text()))
+
     def test_digest_revert_backlog_proposal_returns_409(self):
         self.digest([self.bl("b1", status="applied")])
         self.board.cmd_backlog_add(self.scrum, ["x"])

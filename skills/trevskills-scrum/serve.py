@@ -12352,6 +12352,7 @@ def ai_research(item_id):
 # edit becomes a backlog item instead, so main stays clean.
 DIGEST_LOCK = threading.Lock()
 PROPOSAL_KEYS = ("id", "target", "why", "old", "new")
+BACKLOG_KINDS = ("backlog", "check")  # one queued backlog line, no file (job 2333: a check is a test, lint rule or Check gate grep to build)
 PROPOSAL_STATUSES = ("pending", "applied", "queued", "rejected", "skipped", "reverted")
 PROPOSAL_ID_RE = re.compile(r"[\w-]+")  # the id lands in a URL path segment and in backlog item text
 DIGEST_DENIED_NAMES = ("settings.json", "settings.local.json")  # permissions and hooks: never a digest edit
@@ -12360,9 +12361,9 @@ SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
 def valid_proposal(p):
-    """The proposal with its status, kind and any stored reason or companion test path (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
-    or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
-    if isinstance(p, dict) and p.get("kind") == "backlog":  # one queued backlog line: no file, so no target, old or new
+    """The proposal with its status, kind and any stored reason, companion test path or no_check string (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
+    a BACKLOG_KINDS one has no backlog line, or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
+    if isinstance(p, dict) and p.get("kind") in BACKLOG_KINDS:  # one queued backlog line: no file, so no target, old or new
         if not isinstance(p.get("backlog"), str) or not p["backlog"].strip():
             return None
         p = {"target": "", "old": "", "new": "", **p}
@@ -12373,13 +12374,14 @@ def valid_proposal(p):
     if not PROPOSAL_ID_RE.fullmatch(p["id"]) or p.get("status", "pending") not in PROPOSAL_STATUSES:
         return None
     kind = p.get("kind", "edit")
-    if kind not in ("edit", "skill", "backlog") or kind == "skill" and (
+    if kind not in ("edit", "skill", *BACKLOG_KINDS) or kind == "skill" and (
             p["old"] or not p["new"].startswith("---\n") or len(p["new"].splitlines()) > SKILL_MAX_LINES):
         return None
-    reason, companion = p.get("reason"), p.get("companion")
+    reason, companion, no_check = p.get("reason"), p.get("companion"), p.get("no_check")
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
-            | ({"backlog": p["backlog"]} if kind == "backlog" else {}) | ({"reason": reason} if isinstance(reason, str) else {})
-            | ({"companion": companion} if isinstance(companion, str) else {}) | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
+            | ({"backlog": p["backlog"]} if kind in BACKLOG_KINDS else {}) | ({"reason": reason} if isinstance(reason, str) else {})
+            | ({"companion": companion} if isinstance(companion, str) else {}) | ({"no_check": no_check} if isinstance(no_check, str) else {})
+            | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
 
 
 def read_proposals(path):
@@ -12847,8 +12849,8 @@ def digest_revert(root: Path, digest_id: str, pid: str) -> tuple[int, dict]:
         return 404, {"error": "no such proposal"}
     if entry["status"] != "applied":
         return 409, {"error": f"proposal is {entry['status']}, not applied"}
-    if entry["kind"] == "backlog":
-        return 409, {"error": "a backlog proposal can't be reverted"}
+    if entry["kind"] in BACKLOG_KINDS:
+        return 409, {"error": f"a {entry['kind']} proposal can't be reverted"}
     if digest_denied(entry["target"]):  # proposals.json is untrusted: never edit a settings or hooks file
         return 409, {"error": "target is not editable"}
     rev = entry | {"old": entry["new"], "new": entry["old"]}
@@ -12912,7 +12914,7 @@ def digest_auto(root, digest_id):
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
     absent = [x for x in pending if x["kind"] == "skill" and not os.path.lexists(x["target"])]
     for p in pending:
-        if p["kind"] in ("backlog", "skill") or digest_denied(p["target"]):
+        if p["kind"] in (*BACKLOG_KINDS, "skill") or digest_denied(p["target"]):
             continue
         refs = [x for x in absent if x["target"] in p["new"] and x["target"] not in p["old"]]
         if not refs:
@@ -12933,7 +12935,7 @@ def digest_auto(root, digest_id):
             else:
                 many = "," in skill_pid
                 skip(p, f"references skill{'s' if many else ''} {skill_pid}, which do{'' if many else 'es'} not exist yet")
-        elif p["kind"] == "backlog":
+        elif p["kind"] in BACKLOG_KINDS:
             home = research_home() if PIPELINE_LINE_RE.search(p["backlog"]) else None  # pipeline lines belong on the scrum board
             try:
                 board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=3)
@@ -13101,7 +13103,7 @@ def _digest_retry(project, repo, root, timed):
     for d, raw in timed("read_proposals", read_all):
         for v in raw:
             e, v = v, valid_proposal(v)
-            if not (v and v["status"] == "queued" and v["kind"] not in ("backlog", "skill") and not digest_denied(v["target"])
+            if not (v and v["status"] == "queued" and v["kind"] not in (*BACKLOG_KINDS, "skill") and not digest_denied(v["target"])
                     and (r := repo_of(v["target"]))):
                 continue
             if v.get("reason") == "uncommitted changes":
