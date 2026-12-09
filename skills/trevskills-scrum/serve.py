@@ -1332,14 +1332,24 @@ def step_timer(calls, project):
 
 
 def log_slowest(step, calls, started):
-    """When time.monotonic() is past started + SLOW_STEP_S, log the slowest of calls ((project, call, seconds)) as a
-    Watchdog `slow step` with step, its call, project and seconds (job 2155), plus n and total: how many calls of that
-    name the pass made and their summed seconds (job 2289). Nothing when calls is empty."""
-    if calls and time.monotonic() - started > SLOW_STEP_S:
-        project, name, secs = max(calls, key=lambda c: c[2])
-        same = [c[2] for c in calls if c[1] == name]
+    """When time.monotonic() is past started + SLOW_STEP_S, log the call name with the largest summed seconds of
+    calls ((project, call, seconds)) as a Watchdog `slow step` with step, call, project, secs (the slowest single call
+    of that name), n (calls of that name) and total (their summed seconds); job 2316: a call made once per held job
+    (heavy_held, job 2300) outweighs one slow single call. `untimed` is the run's seconds outside every timed call,
+    added only when more than total. Nothing when calls is empty."""
+    elapsed = time.monotonic() - started
+    if calls and elapsed > SLOW_STEP_S:
+        sums: dict[str, float] = {}
+        for _, name, secs in calls:
+            sums[name] = sums.get(name, 0.0) + secs
+        name = max(sums, key=sums.get)
+        same = [c for c in calls if c[1] == name]
+        project, _, secs = max(same, key=lambda c: c[2])
+        extra = {}
+        if (untimed := elapsed - sum(sums.values())) > sums[name]:
+            extra["untimed"] = round(untimed)
         board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs),
-                          n=len(same), total=round(sum(same)))
+                          n=len(same), total=round(sums[name]), **extra)
 
 
 def idle_claim(project, root, jobs) -> bool:
