@@ -6713,7 +6713,7 @@ def cmd_move_ratio(root: Path, job_id: str) -> dict:
 
 
 # --- one-way-doors: the Check gate's block on an unnamed send, charge, hard delete or publish (lanes/newjob.md) ---
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+ONE_WAY_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 DELETE_WORD_RE = re.compile(r"\bdelet(?:e|es|ed|ing|ion)\b", re.I)
 
 
@@ -6780,7 +6780,7 @@ def one_way_door_hits(wt, base: str, patterns, feature: str) -> dict:
             path, header = None, True
         elif header and line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else None
-        elif m := HUNK_RE.match(line):
+        elif m := ONE_WAY_HUNK_RE.match(line):
             header, lineno = False, int(m[1])
         elif not header and line.startswith("+"):
             text = line[1:]
