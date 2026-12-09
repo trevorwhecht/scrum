@@ -1271,7 +1271,8 @@ REQUEUE_MARKS = ("priority", "by", "needs", "setup")  # the claimed line's marke
 
 def requeue_job(root, job, folder, feature):
     """Put an aborted job's item back on the backlog: its claimed line reopened in place when there is no feature.md,
-    else a new line with feature.md's text (the title with neither) and the claimed line's REQUEUE_MARKS when there is
+    else a new line with feature.md's whole text, even over ITEM_MAX (the title with neither), the job's points
+    (_job_points) and the claimed line's REQUEUE_MARKS when there is
     one (its id moves from the done line to the new one). Caller holds the lock. job["requeued"] records the
     item_key of the line put back, as the next read parses it, for requeue_loop. A `requeue: depends on jobs ...`
     reason adds an {after <repo>:<job>} marker for each named job on this board that is not done (requeue_after).
@@ -1288,17 +1289,17 @@ def requeue_job(root, job, folder, feature):
             spec_path(root, claimed["text"]).parent.mkdir(exist_ok=True)
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
-        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], ITEM_MAX) or job["title"]
+        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], None) or job["title"]  # never cut to ITEM_MAX
         if job.get("shop") and MAIN_MAC_RE.search(str(job.get("reason") or "")) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
-            text += " Runs on: main."  # after the cut, so ITEM_MAX never drops it
+            text += " Runs on: main."
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
         if claimed and claimed.get("id"):  # the id moves to the new line, so {needs #id} items keep waiting on the work
             marks["id"] = claimed["id"]
             claimed["id"] = None
             lines[claimed["line"]] = format_item(claimed)
-        lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None, "after": after,
-                                  **marks}))
+        lines.append(format_item({"done": False, "points": _job_points(root, job["id"]), "text": text, "job": None,
+                                  "why": None, "after": after, **marks}))
         at = len(lines) - 1
     write_backlog(root, lines)
     if back := next((i for i in read_backlog(root)[1] if i["line"] == at), None):
