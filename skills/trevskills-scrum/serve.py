@@ -47,7 +47,6 @@ import cloud_runner  # noqa: E402
 import render  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
-import jetsam  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -8080,8 +8079,6 @@ def memory_holders() -> list[dict]:
             if name == "other":
                 others[prog] = others.get(prog, 0.0) + top_gb(m)
             named_rows.setdefault((name, prog), []).append((top_gb(m), int(m.group(1)), cmd))
-    jetsam.record_nodes(sorted(((int(m.group(1)), top_gb(m), cmds[int(m.group(1))]) for m in rows
-                                if hog_name(cmds.get(int(m.group(1)), "")) == "node"), key=lambda r: -r[1])[:5])  # job 2362
     top3 = sorted(groups.items(), key=lambda g: -g[1])[:3]
     out = [{"name": n, "gb": round(gb, 1)} for n, gb in top3]
     for h in out:
@@ -8096,11 +8093,49 @@ def memory_holders() -> list[dict]:
     return out
 
 
+HOLDER_LOG_MAX, HOLDER_LOG_KEEP = 4000, 2000  # memory-holders.log past HOLDER_LOG_MAX lines keeps its newest HOLDER_LOG_KEEP
+HOLDER_LOG_REPEAT_S = 3600  # the same pid and command is logged again after this many seconds
+HOLDER_LOGGED: dict[int, tuple[str, float]] = {}  # pid -> (command, epoch s) last written to memory-holders.log
+
+
+def log_holder_commands(value: list[dict], now: float | None = None) -> None:
+    """Job 2362: append `<iso UTC> <pid> <command>` to memory-holders.log (SCRUM_MEMORY_HOLDERS_LOG, else
+    ~/.claude/trevskills-scrum/) for each pid in each holder's pids/cmds, so jetsam.py can name a killed process (a report
+    holds no command line). A pid with the same command is skipped for HOLDER_LOG_REPEAT_S. Trims to the newest
+    HOLDER_LOG_KEEP lines past HOLDER_LOG_MAX. Under unittest with no env var: writes nothing. Never raises."""
+    env = os.environ.get("SCRUM_MEMORY_HOLDERS_LOG")
+    if "unittest" in sys.modules and not env:
+        return
+    try:
+        at = time.time() if now is None else now
+        rows = []
+        for h in value:
+            for pid, cmd in zip(h.get("pids") or [], h.get("cmds") or []):
+                cmd = " ".join(str(cmd).split())
+                last = HOLDER_LOGGED.get(pid)
+                if cmd and not (last and last[0] == cmd and at - last[1] < HOLDER_LOG_REPEAT_S):
+                    rows.append((pid, cmd))
+                    HOLDER_LOGGED[pid] = (cmd, at)
+        if not rows:
+            return
+        path = Path(env) if env else Path.home() / ".claude" / "trevskills-scrum" / "memory-holders.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with path.open("a", encoding="utf-8") as f:
+            f.write("".join(f"{stamp} {pid} {cmd}\n" for pid, cmd in rows))
+        old = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(old) > HOLDER_LOG_MAX:
+            path.write_text("\n".join(old[-HOLDER_LOG_KEEP:]) + "\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001 - a log failure never fails the refresh
+        pass
+
+
 def refresh_memory_holders():
-    """memory_holders_cached's background read: stores memory_holders() and when it ended."""
+    """memory_holders_cached's background read: stores memory_holders() and when it ended, and logs its commands."""
     value = []
     try:
         value = memory_holders()
+        log_holder_commands(value)
     finally:
         with MEMORY_HOLDERS_LOCK:
             MEMORY_HOLDERS.update(at=time.monotonic(), busy=False, value=value)

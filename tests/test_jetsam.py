@@ -36,7 +36,7 @@ class JetsamTest(unittest.TestCase):
         self.steps_log.parent.mkdir()
         env = mock.patch.dict(os.environ, {"SCRUM_JETSAM_DIR": str(self.reports),
                                            "SCRUM_HEAVY_STEPS_LOG": str(self.steps_log),
-                                           "SCRUM_NODE_HOLDERS_LOG": str(self.dir / "machine" / "node-holders.log"),
+                                           "SCRUM_MEMORY_HOLDERS_LOG": str(self.dir / "machine" / "memory-holders.log"),
                                            "SCRUM_REGISTRY": str(self.dir / "machine" / "projects.json"),
                                            "SCRUM_PULSE": str(self.dir / "machine" / "pulse.log"),
                                            "SCRUM_FREE_RAM": "80"})
@@ -293,33 +293,51 @@ class JetsamTest(unittest.TestCase):
         self.report(name, when.strftime("%Y-%m-%d %H:%M:%S.%f")[:-4] + " +0000", procs)
         return when.isoformat(timespec="minutes")
 
-    def test_cause_names_the_node_command_outside_any_heavy_step(self):
-        """Job 2362: record_nodes logs each node's command; cause adds the killed node's, read up to NODE_LOG_AGE_S before."""
-        event = {"at": 10_000.0, "pid": 42, "name": "node", "started": 9_000.0, "scrum_node": True}
-        base = "scrum node outside any heavy step"
-        self.assertEqual(jetsam.cause(event, []), base)  # no log yet
-        jetsam.record_nodes([(42, 2.7, "node  /x/jest\n--runInBand"), (7, 0.5, "node other")], now=9_900)
-        jetsam.record_nodes([(42, 2.9, "node /x/jest --runInBand")], now=9_990)
-        jetsam.record_nodes([(42, 3.0, "node later")], now=10_001)  # after the report: never used
-        self.assertEqual(jetsam.cause(event, []), base + ": node /x/jest --runInBand")
-        self.assertEqual(jetsam.cause({**event, "pid": 7}, []), base + ": node other")  # read 100 s before: in the window
-        self.assertEqual(jetsam.cause({**event, "pid": 7, "at": 10_600.0}, []), base)  # 700 s: too old
-        self.assertEqual(jetsam.cause({**event, "pid": 8}, []), base)
-        self.assertEqual(jetsam.cause({**event, "pid": None}, []), base)
-        steps = [{"stem": "check", "folder": "f", "start": 9_000.0}]
-        self.assertEqual(jetsam.cause(event, steps), "scrum node in check f")  # a heavy step wins: no command
-        jetsam.record_nodes([], now=1)
-        log = jetsam.node_log()
-        with mock.patch.object(jetsam, "NODE_LOG_MAX", 10):
-            jetsam.record_nodes([(5, 1.0, "node new")], now=11_000)
-        self.assertEqual(log.read_text().splitlines()[-1], "11000 5 1.0 node new")
-        self.assertLess(len(log.read_text().splitlines()), 6)
+    def test_event_carries_the_largest_pid(self):
+        path = self.report("p", "2026-12-04 17:11:35.14 -0800", [
+            {**proc("node", 208353, 1020, 290), "pid": 4242}, proc("claude.exe", 30000, 1020)])
+        self.assertEqual(jetsam.read_event(path)["pid"], 4242)
 
-    def test_record_nodes_writes_nothing_under_unittest_without_the_env(self):
-        with mock.patch.dict(os.environ):
-            os.environ.pop("SCRUM_NODE_HOLDERS_LOG")
-            jetsam.record_nodes([(1, 1.0, "node x")], now=5)
-        self.assertFalse(jetsam.node_log().exists())
+    # --- job 2362: the command of the killed process, from serve.py's memory-holders.log ---
+    OUTSIDE = "scrum node outside any heavy step"
+
+    def holder_event(self, **kw):
+        return {"at": 1_000_000.0, "pid": 42, "name": "node", "gb": 2.7, "node_gb": 2.7, "started": 999_000.0,
+                "scrum_node": True, **kw}
+
+    def holder_log(self, *lines):
+        jetsam.holder_log().write_text("".join(f"{l}\n" for l in lines))
+
+    def stamp(self, epoch):
+        return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_line_names_command_outside_heavy_step(self):
+        self.holder_log(f"{self.stamp(999_000)} 42 node /old.js", f"{self.stamp(999_900)} 42 node /x/foo.js --a",
+                        f"{self.stamp(999_950)} 7 node /other.js", f"{self.stamp(1_000_100)} 42 node /after.js")
+        self.assertTrue(jetsam.line(self.holder_event(), []).endswith(
+            " · cause: scrum node outside any heavy step · cmd: node /x/foo.js --a"))
+        got = jetsam.line(self.holder_event(scrum_node=False, name="Slack", pid=7), [])
+        self.assertTrue(got.endswith(" · cause: Slack (not a scrum process) · cmd: node /other.js"), got)
+
+    def test_line_without_logged_command_unchanged(self):
+        want = jetsam.line(self.holder_event(), [])
+        self.assertTrue(want.endswith("cause: " + self.OUTSIDE), want)  # no log file
+        self.holder_log("garbage", f"{self.stamp(999_900)} 42", "notatime 42 node x", f"{self.stamp(999_900)} 9 node y",
+                        f"{self.stamp(1_000_100)} 42 node later")
+        self.assertEqual(jetsam.line(self.holder_event(), []), want)
+        self.assertEqual(jetsam.line(self.holder_event(pid=None), []), want)
+        self.assertIsNone(jetsam.holder_command(42, 1_000_000.0))
+
+    def test_line_no_command_inside_heavy_step(self):
+        self.holder_log(f"{self.stamp(999_900)} 42 node /x/foo.js")
+        steps = [{"stem": "check", "folder": "f", "start": 999_000.0}]
+        got = jetsam.line(self.holder_event(), steps)
+        self.assertTrue(got.endswith("cause: scrum node in check f"), got)
+
+    def test_command_cut(self):
+        self.holder_log(f"{self.stamp(999_900)} 42 " + "a" * 300)
+        got = jetsam.line(self.holder_event(), [])
+        self.assertTrue(got.endswith(" · cmd: " + "a" * 200), got)
 
     def test_check_exit_codes(self):
         scrum = [proc("claude.exe", 30000, 1020), proc("node", 208353, 1020, 290), proc("node", 100000, 7, 9)]
