@@ -30,7 +30,8 @@ RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
 RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
 API_FLOOR_USD = 1  # the API route keeps this much of the credit unspent (list_cost can land a little past a cap) ...
 API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
-API_MIN_CAP_USD = 8  # ... and starts a session only when at least this is left for its cap
+API_MIN_CAP_USD = 2.5  # ... and starts a session only when at least this is left for its cap (half of 102 past
+# sessions cost under $3.11, so the last dollars of an expiring grant still run a job; one that hits its cap goes back home)
 API_MAX_HOURS = 2  # settle interrupts an API session not ended this long after it started (the longest of 100 ran 0.98 h)
 LANE_CAP_USD = {"fast": 8, "standard": 20, "lilguy": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
@@ -294,7 +295,7 @@ def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[st
             usable.append((_when(a["expires_at"]), ready is not None and name not in ready, name,
                            f"{name} api credit ${a['left']:.2f} left, ${h:.2f} held"))
         else:
-            why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${h:.2f} held")
+            why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD:.2f} after ${h:.2f} held")
     if usable:
         _, _, name, reason = min(usable, key=lambda u: (u[1], u[0], API_ACCOUNTS.index(u[2])))
         return "api", reason, name
