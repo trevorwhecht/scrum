@@ -1997,13 +1997,13 @@ const diffHtml = (old, now) => `<div class="diff"><div><span class="note">Old</s
 // A proposal target for display: the repos folder dropped, any other home folder as ~/ (the full path stays in title).
 const shortPath = t => String(t ?? "").replace(/^\/Users\/[^/]+\/Developer\/repos\//, "").replace(/^\/(Users|home)\/[^/]+\//, "~/");
 // One proposal as a log row. pending and rejected only appear in digests from before digest_auto.
-const propRow = (digestId, p, readOnly = false) => `<div class="prop" data-digest="${esc(digestId)}" data-pid="${esc(p.id)}">
-    <span class="id">${esc(p.id)} <span class="chip ${esc(p.status)}">${esc(p.status)}</span></span>
-    ${p.kind === "backlog" ? "" : `<span class="path" title="${esc(p.target)}">${esc(shortPath(p.target))}</span>`}<span>${esc(p.why)}</span>
-    ${p.kind === "backlog" ? `<span>${esc(p.backlog)}</span>` : ""}
+const propRow = (digestId, p, readOnly = false, queued = p.kind === "backlog" || p.kind === "check") => `<div class="prop" data-digest="${esc(digestId)}" data-pid="${esc(p.id)}">
+    <span class="id">${esc(p.id)} <span class="chip ${esc(p.status)}">${esc(p.status)}</span>${p.kind === "check" ? ' <span class="chip">check</span>' : ""}</span>
+    ${queued ? "" : `<span class="path" title="${esc(p.target)}">${esc(shortPath(p.target))}</span>`}<span>${esc(p.why)}</span>
+    ${queued ? `<span>${esc(p.backlog)}</span>` : ""}
     ${["skipped", "queued"].includes(p.status) && p.reason ? `<span class="note">${esc(p.reason)}</span>` : ""}
-    ${p.kind === "backlog" ? "" : diffHtml(p.old ?? "", p.new ?? "")}
-    ${!readOnly && p.status === "applied" && p.kind !== "backlog" ? `<div class="acts"><button class="btn" type="button" data-revert data-agent-hint="Puts the old text back through the path that applied it: a repo file gets its own commit after the contract tests, any other file is restored after a backup. It stays applied when the file has changed since.">Revert</button></div>` : ""}
+    ${queued ? "" : diffHtml(p.old ?? "", p.new ?? "")}
+    ${!readOnly && p.status === "applied" && !queued ? `<div class="acts"><button class="btn" type="button" data-revert data-agent-hint="Puts the old text back through the path that applied it: a repo file gets its own commit after the contract tests, any other file is restored after a backup. It stays applied when the file has changed since.">Revert</button></div>` : ""}
     <p class="error" role="alert"></p></div>`;
 
 function renderDigests() {
