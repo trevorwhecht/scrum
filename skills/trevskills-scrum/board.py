@@ -145,6 +145,9 @@
                                    when none maps (lanes/review.md step 2 Shared render)
   board.py ui-sweep-record <review.md>  file a UI sweep review's findings and unrendered screens as p4 Trevor backlog
                                    items and close scrum/ui-sweep.json (lanes/uisweep.md)
+  board.py one-way-doors <id>      print {"hits": [{"path","line","lineno","pattern","named"}], "unnamed": [...]}: the job
+                                   diff's added lines (no test or .md file) matching project.md's `- One way doors:`
+                                   regexes, `named` when feature.md names the door (lanes/newjob.md Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
                                    round-(n-1)/head.txt, else null (Check gate step 1)
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
@@ -6708,6 +6711,103 @@ def cmd_move_ratio(root: Path, job_id: str) -> dict:
     except (ValueError, OSError, SystemExit, subprocess.SubprocessError) as e:
         return {"ok": False, "error": str(e)}
 
+
+# --- one-way-doors: the Check gate's block on an unnamed send, charge, hard delete or publish (lanes/newjob.md) ---
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+DELETE_WORD_RE = re.compile(r"\bdelet(?:e|es|ed|ing|ion)\b", re.I)
+
+
+def _alternatives(pattern):
+    """The top-level `|` alternatives of a regex (a `|` inside (...) or [...] or escaped stays in its alternative)."""
+    out, cur, depth, cls, esc = [], "", 0, False, False
+    for ch in pattern:
+        if esc:
+            cur, esc = cur + ch, False
+            continue
+        if ch == "\\":
+            esc = True
+        elif cls:
+            cls = ch != "]"
+        elif ch == "[":
+            cls = True
+        elif ch in "()":
+            depth += 1 if ch == "(" else -1
+        elif ch == "|" and depth == 0:
+            out.append(cur)
+            cur = ""
+            continue
+        cur += ch
+    return [a for a in out + [cur] if a]
+
+
+def _door_named(alt, matched, feature):
+    """True when feature.md (lowercased) names the door: the alternative as written or unescaped, its first alphabetic
+    token, or, for a hard delete (the matched text holds `delete` or `drop`), any form of the word delete."""
+    plain = re.sub(r"\\(.)", r"\1", re.sub(r"\\[A-Za-z]", " ", alt))
+    plain = " ".join(re.sub(r"[()\[\]{}?*+^$|]", " ", plain).split()).lower()
+    token = m[0].lower() if (m := re.search(r"[A-Za-z]+", plain)) else ""
+    if any(t and t in feature for t in (alt.lower(), plain, token)):
+        return True
+    return bool(re.search(r"delete|drop", matched, re.I)) and bool(DELETE_WORD_RE.search(feature))
+
+
+def one_way_door_hits(wt, base: str, patterns, feature: str) -> dict:
+    """{"hits": [{"path","line","lineno","pattern","named"}], "unnamed": [...]} for the added lines of `git diff
+    base...HEAD` in wt that match one of the `patterns` regexes (case-insensitive), test files (is_test_path) and .md
+    files skipped; `pattern` is the matching top-level alternative and `named` is _door_named against feature.md's text.
+    One hit per added line (the first pattern that matches). SystemExit on a bad base, a bad regex or an unreadable diff."""
+    if base.startswith("-"):
+        raise SystemExit(f"one-way-doors: base {base!r} starts with '-'")
+    alts = []
+    for p in patterns or ():
+        for a in _alternatives(p):
+            try:
+                alts.append((a, re.compile(a, re.I)))
+            except re.error as e:
+                raise SystemExit(f"one-way-doors: bad regex {a!r} on project.md's One way doors line: {e}")
+    hits = []
+    if not alts:
+        return {"hits": hits, "unnamed": []}
+    try:
+        out = _git(wt, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-renames", "-U0",
+                   "--src-prefix=a/", "--dst-prefix=b/", f"{base}...HEAD", "--").decode(errors="replace")
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        raise SystemExit(f"one-way-doors: cannot read the diff {base}...HEAD in {wt}: {e}")
+    feature = feature.lower()
+    path, lineno, header = None, 0, True
+    for line in out.splitlines():
+        if line.startswith("diff --git "):
+            path, header = None, True
+        elif header and line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif m := HUNK_RE.match(line):
+            header, lineno = False, int(m[1])
+        elif not header and line.startswith("+"):
+            text = line[1:]
+            if path and not is_test_path(path) and not path.lower().endswith(".md"):
+                for a, rx in alts:
+                    if mt := rx.search(text):
+                        hits.append({"path": path, "line": text.strip(), "lineno": lineno, "pattern": a,
+                                     "named": _door_named(a, mt[0], feature)})
+                        break
+            lineno += 1
+    return {"hits": hits, "unnamed": [h for h in hits if not h["named"]]}
+
+
+def cmd_one_way_doors(root, job_id) -> dict:
+    """one_way_door_hits for the job's worktree and base, with project.md's `- One way doors:` regexes (_project_list:
+    no line or `none` scans nothing) and jobs/<id>/feature.md (missing: every hit is unnamed)."""
+    job = worktree_job(root, job_id)
+    try:
+        project = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        project = ""
+    try:
+        feature = (Path(root) / "jobs" / job["id"] / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        feature = ""
+    return one_way_door_hits(job["worktree"], job["base"], _project_list(project, "One way doors"), feature)
+
 # --- artifacts: what a cloud job may push to scrum-artifacts/<id> (SKILL.md Cloud lane); files are left out whole ---
 ARTIFACT_MAX = 1024 * 1024
 SKIPPED = "skipped-secrets.txt"
@@ -11989,6 +12089,7 @@ def main(argv=None):
     sub.add_parser("process-health").add_argument("digest")
     sub.add_parser("window-report")
     sub.add_parser("move-ratio").add_argument("id")
+    sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("lilguy-fit").add_argument("id")
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
@@ -12232,6 +12333,8 @@ def main(argv=None):
     elif a.cmd == "lilguy-tests":
         if files := cmd_lilguy_tests(a.dir, a.id):
             print("\n".join(files))
+    elif a.cmd == "one-way-doors":
+        print(json.dumps(cmd_one_way_doors(a.dir, a.id)))
     elif a.cmd == "render-paths":
         print(json.dumps(cmd_render_paths(a.dir, a.id)))
     elif a.cmd == "ui-sweep-record":
