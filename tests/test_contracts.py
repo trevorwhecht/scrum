@@ -1142,7 +1142,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
             self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 30750, "newjob.md")  # +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 31450, "newjob.md")  # +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_check_gate_dev_migrate(self):
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -4861,19 +4861,39 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertLess(check.index("B check-reuse $ID"), check.index("2. **Runtime files**"))
         self.assertNotIn("a full run outlasts the 600 s Bash timeout", check)
 
-    def test_e2e_runs_only_in_standard_and_bigboy_children(self):
+    def test_e2e_runs_in_standard_bigboy_children_and_scoped_fast(self):
         check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
         step2 = self.section(check, "2. **Runtime files**", "3. Write `round-$N/check.md`")
-        rule = "E2E runs only for a job whose `lane` is `standard` (or unset), or whose `parent` on the board is a `bigboy` job."
+        rule = "E2E runs only for a job whose `lane` is `standard` (or unset), or whose `parent` on the board is a `bigboy` job, or a `fast` job"
         self.assertIn(rule, step2)
         self.assertIn("`E2E: skipped, <lane> lane`", step2)
-        self.assertIn("Any other job (`fast`, `debug`) runs no `B e2e-specs`, E2E command or spec file but the debug exception", step2)
+        self.assertIn("and a `debug` job, runs no `B e2e-specs`, E2E command or spec file but the debug exception", step2)
         self.assertLess(step2.index(rule), step2.index("run `B e2e-specs $ID`"))
         fast = self.section(skill_text(), "## Fast lane", "## Check gate")
         self.assertIn("`scrum-review-e2e` when the Check gate's **E2E lanes** rule allows E2E", fast)
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
         step3 = self.section(review, "3. Spawn **in ONE message**", "4. **WAIT FOR ALL.**")
         self.assertIn("also spawn `scrum-review-e2e` only when the **Check gate**'s **E2E lanes** rule lets the job run E2E", step3)
+
+    def test_fast_lane_runs_scoped_e2e_only(self):
+        check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
+        step2 = self.section(check, "2. **Runtime files**", "3. Write `round-$N/check.md`")
+        for phrase in ("`fast` job when `project.md` has an `E2E:` line that isn't `none` and a runtime file matches `UI globs`",
+                       "A `fast` job runs `B e2e-specs $ID` and its `command` through the `e2e.lock` wrapper only for `mode` `scoped`, never `full`",
+                       "`E2E: skipped, fast lane, full suite`",
+                       "A `fast` job with no UI-glob runtime file or no `E2E:` line",
+                       "`E2E: skipped, <lane> lane`", "with neither, step 3 writes `E2E: skipped, debug lane`"):
+            self.assertIn(phrase, step2, phrase)
+        fast = self.section(skill_text(), "## Fast lane", "## Check gate")
+        for phrase in ("`scrum-review-e2e` when the Check gate's **E2E lanes** rule allows E2E",
+                       "does not skip it as already checked",
+                       "`uncovered` is empty has every spec the diff maps to already run by Check, so it spawns neither here",
+                       "gets the 5 lines without `LANE=fast` and adds one spec file for the changed screen"):
+            self.assertIn(phrase, fast, phrase)
+        agent = (ROOT / "agents" / "scrum-review-e2e.md").read_text()
+        for phrase in ("`lane` (read from `JOB_DIR/../../board.json`) is `fast`, add exactly one spec file for the changed screen",
+                       "commit it, and list it under `Specs added:`"):
+            self.assertIn(phrase, agent, phrase)
 
     def test_debug_lane_runs_named_e2e_specs(self):
         check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
@@ -4911,7 +4931,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 30750)
+        self.assertLessEqual(len(self.lane("newjob")), 31450)
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5250,7 +5270,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 30750)
+        self.assertLessEqual(len(self.lane("newjob")), 31450)
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""
