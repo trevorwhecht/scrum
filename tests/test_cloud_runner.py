@@ -116,22 +116,23 @@ class PickRouteTest(unittest.TestCase):
     def test_api_floor_ten_dollars(self):
         self.assertEqual(cloud_runner.pick_route({"api": apis(api(10)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
         self.assertEqual(cloud_runner.pick_route({"api": apis(api(10.01)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(13)), "cloud": cloud(100)}, NOW, {})[0], "api")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(13)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(18)), "cloud": cloud(100)}, NOW, {})[0], "api")
 
     def test_api_floor_counts_in_flight(self):
         # the hold is dollars: each uncosted API job's apiCap, per account
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": cloud(100)}, NOW, {"owa": 5})[0], "api")  # 20-5-10 = 5
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": cloud(100)}, NOW, {"owa": 8})[0], "cloud")  # 2 < 3
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": None}, NOW, {"owa": 8})[0], None)
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(20)), "cloud": None}, NOW, {"main": 8})[0], "api",
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": cloud(100)}, NOW, {"owa": 5})[0], "api")  # 25-5-10 = 10
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": cloud(100)}, NOW, {"owa": 8})[0], "cloud")  # 7 < 8
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": None}, NOW, {"owa": 8})[0], None)
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": None}, NOW, {"main": 8})[0], "api",
                          "main's holds never count against owa")
 
     def test_api_needs_min_cap_after_holds(self):
         pick = lambda left, held: cloud_runner.pick_route({"api": apis(api(left)), "cloud": None}, NOW, {"owa": held})[0]
-        self.assertEqual(pick(13, 0), "api")  # 13 - 0 - 10 = 3, the smallest cap a session gets
-        self.assertEqual(pick(12.99, 0), None)
-        self.assertEqual(pick(40, 27), "api")
-        self.assertEqual(pick(40, 27.01), None)
+        self.assertEqual(pick(18, 0), "api")  # 18 - 0 - 10 = 8, the smallest cap a session gets
+        self.assertEqual(pick(17.99, 0), None)
+        self.assertEqual(pick(40, 22), "api")
+        self.assertEqual(pick(40, 22.01), None)
         route, why, account = cloud_runner.pick_route({"api": apis(api(40)), "cloud": None}, NOW, {"owa": 28})
         self.assertIn("$28.00 held", why)
         self.assertIsNone(account)
