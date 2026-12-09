@@ -53,7 +53,8 @@ OWA_API_EXPIRES = "2026-12-13T18:27:00Z"  # ... which reads as its Console expir
 MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the opus roles
 WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
 ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
-                 "raw.githubusercontent.com", "api.typesafe.ai")  # api.typesafe.ai: the container's Jev questions (job 1946)
+                 "raw.githubusercontent.com", "api.typesafe.ai",
+                 "binaries.prisma.sh")  # api.typesafe.ai: the container's Jev questions (job 1946); binaries.prisma.sh: prisma generate (job 2314)
 JEV_SECRET = "TYPESAFE_API_KEY"  # a cloud-runner.env name (optional) and the vault credential's env var in the container
 TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
           "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]

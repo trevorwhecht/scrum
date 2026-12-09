@@ -816,6 +816,7 @@ class JevVaultTest(Base):
         self.assertEqual(auth["networking"], {"type": "limited", "allowed_hosts": ["api.typesafe.ai"]})
         self.assertEqual(auth["injection_location"], {"header": True})
         self.assertIn("api.typesafe.ai", cloud_runner.ALLOWED_HOSTS)
+        self.assertIn("binaries.prisma.sh", cloud_runner.ALLOWED_HOSTS)
 
     def run_jev(self, text, client):
         path = self.base / "cloud-runner.env"
@@ -951,7 +952,7 @@ class SetupTest(Base):
                            "type": "limited", "allow_package_managers": True,
                            "allowed_hosts": ["github.com", "api.github.com", "codeload.github.com",
                                              "objects.githubusercontent.com", "raw.githubusercontent.com",
-                                             "api.typesafe.ai"]}}}
+                                             "api.typesafe.ai", "binaries.prisma.sh"]}}}
         self.assertEqual(fake.calls, [("agent", worker), ("agent", coordinator), ("environment", environment)])
         self.assertEqual(path.read_text(), self.HEAD + "PROVEN=0\nMANAGED_WORKER_AGENT_ID=agent_worker1\n"
                          "MANAGED_AGENT_ID=agent_coord1\nMANAGED_ENVIRONMENT_ID=env_new1\n")
