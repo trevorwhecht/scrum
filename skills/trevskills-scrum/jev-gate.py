@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe approver reviewer-security reviewer-ui rank critical prod-error runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -28,6 +28,9 @@ STEPS = {
                  "normal"),  # prints critical or normal
     "prod-error": ("Does this output show the run failed, crashed, or lost or corrupted data, rather than a problem the "
                    "script reported and worked around (skipped, kept, retried)?", 0.3, "real"),  # prints real or handled
+    "safe-pick": ("Is the recommended option safe to take without Trevor: it touches no production data, money, auth, "
+                  "migration, business or pricing rule or words under his name, and it removes no work?", 1, ""),
+    # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the yes ids
     "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
     "kind": ("Does this job only run an existing data script against production, with no code change", 0.7,
@@ -121,6 +124,23 @@ def kind_of(text, asked):
         "ops-data" if data and not content else "ops-content" if content and not data else "code"
 
 
+def safe_pick(text, asked):
+    """(question, raw answers, decision) for safe-pick stdin: blocks split by a `---` line, each starting with a job id
+    line. One jev.ask_many call, a noul question per id; the decision is the space-separated ids at or over the cutoff
+    ('' when none, or no block). Any Jev error reaches run(), which prints the empty fallback."""
+    q, cut, _ = STEPS["safe-pick"]
+    blocks = {}
+    for block in re.split(r"^---$", text, flags=re.M):
+        jid, _, body = block.strip().partition("\n")
+        if re.fullmatch(r"[\w.-]+", jid.strip()) and jid.strip() not in blocks:
+            blocks[jid.strip()] = body.strip()
+    if not blocks:
+        return "-", "-", ""
+    asked.append(q)
+    a = jev.ask_many(blocks, {i: {"type": "noul", "instructions": f"Job {i}: {q}"} for i in blocks})
+    return q, {i: raw for i, (_, raw) in a.items()}, " ".join(i for i, (v, _) in a.items() if v >= cut)
+
+
 def bigboy_child(job):
     """True when the board entry of job (a jobs/<id> folder) has a `parent` whose lane is `bigboy`: its planner ticket
     already names its files. False on any read problem."""
@@ -169,6 +189,8 @@ def decide(step, job, asked):
         return rank_ticket(stdin, job.parent.parent, asked)
     if step == "critical":
         return critical_ticket(stdin, asked)
+    if step == "safe-pick":
+        return safe_pick(stdin, asked)
     if step == "prod-error":
         if not stdin:
             return "-", "-", "real"
