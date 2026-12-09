@@ -5695,13 +5695,14 @@ def auto_answer_tick(project, root, jobs, now=None):
         with board.locked_board(root) as b:
             live = board.find(b, j["id"])
             live = dict(live) if live else None
+            fresh = [dict(x) for x in b.get("jobs", [])]  # answer_job's gates see the board as it is after the Jev call
         key = j["recommend"]["key"]
         if not live or live.get("stage") != "needs-human" or live.get("updatedAt") != j.get("updatedAt") \
                 or (live.get("recommend") or {}).get("key") != key or not auto_answer_candidate(live, now, project):
             continue
         label = auto_answer_option(live).get("label")
         try:
-            code, _ = answer_job(project, root, live, jobs, key, auto=True, by="auto-answer")
+            code, _ = answer_job(project, root, live, fresh, key, auto=True, by="auto-answer")
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: auto answer {j['id']}: {e}", file=sys.stderr, flush=True)
             continue
@@ -5711,6 +5712,32 @@ def auto_answer_tick(project, root, jobs, now=None):
         ids, picks = ", ".join(i for i, _ in done), "; ".join(f"{i}: {l}" for i, l in done)
         board.log_process("Auto answer", "answered", project=project, jobs=ids, picks=picks)
         print(f"watchdog: {project}: auto answered {picks}", file=sys.stderr, flush=True)
+
+
+AUTO_ANSWER_LOCK = threading.Lock()  # held while auto_answer_bg's thread runs its passes; one at a time, every project
+AUTO_ANSWER_THREADS: list[threading.Thread] = []  # auto_answer_bg's threads still alive at the last start (tests join them)
+
+
+def auto_answer_bg(answers) -> bool:
+    """Run auto_answer_tick(project, root, jobs) for each (project, root) of `answers`, in turn, on one daemon thread,
+    so a slow or hung Jev gate (up to AUTO_ANSWER_GATE_TIMEOUT per project) never holds the watchdog thread, as
+    reply_tick_bg does. The thread reads each board itself, so jobs are as fresh as the pass. One thread at a time
+    (AUTO_ANSWER_LOCK, non-blocking): while the last one runs this returns False and starts nothing. A pass that fails
+    prints `watchdog: <project>: auto answer: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not answers or not AUTO_ANSWER_LOCK.acquire(blocking=False):
+        return False
+    tick = auto_answer_tick
+
+    def run():
+        try:
+            for project, root in answers:
+                try:
+                    tick(project, root, board.read_board(root)["jobs"])
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: auto answer: {e}", file=sys.stderr, flush=True)
+        finally:
+            AUTO_ANSWER_LOCK.release()
+    return start_bg(AUTO_ANSWER_LOCK, AUTO_ANSWER_THREADS, "auto-answer", run)
 
 
 def prod_errors_tick(project, repo, root, now=None) -> None:
@@ -7302,7 +7329,8 @@ def watchdog_tick():
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
        (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
-       on prune_worktrees_bg's one thread after the loop, job 2115), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
+       on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
+       the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -7480,6 +7508,7 @@ def watchdog_tick():
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
+    answers = []  # job 2328: (project, root) for auto_answer_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -7515,10 +7544,7 @@ def watchdog_tick():
                 prod_errors_tick(project, repo, root)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: prod errors: {e}", file=sys.stderr, flush=True)
-            try:  # its own guard: a Jev or answer failure must not skip actions_alert or the next project
-                auto_answer_tick(project, root, jobs)
-            except (Exception, SystemExit) as e:
-                print(f"watchdog: {project}: auto answer: {e}", file=sys.stderr, flush=True)
+            answers.append((project, root))  # job 2328: auto_answer_tick runs on auto_answer_bg's thread (Jev gate call)
             try:  # its own guard: a digest retry failure must not skip actions_alert or the next project
                 digest_retry_tick(project, repo, root)
             except (Exception, SystemExit) as e:
@@ -7547,6 +7573,10 @@ def watchdog_tick():
         prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: prune: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        auto_answer_bg(answers)  # job 2328: every project's auto_answer_tick, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: auto answer: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:

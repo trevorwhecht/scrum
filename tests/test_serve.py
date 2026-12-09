@@ -23532,3 +23532,86 @@ class AutoAnswerTest(unittest.TestCase):
         a = self.ask()
         _, ans = self.tick(yes={a}, answer=mock.Mock(return_value=(409, {"error": "x"})))
         self.log.assert_not_called()
+
+    def join_auto_answers(self):
+        """Wait for every auto_answer_tick thread auto_answer_bg started, up to 30 s each."""
+        for t in list(self.serve.AUTO_ANSWER_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "auto_answer_tick thread finished")
+
+    def test_watchdog_tick_returns_while_auto_answer_blocks(self):
+        """Round 1: a hung Jev gate never holds the watchdog thread; auto_answer_tick runs on auto_answer_bg's thread,
+        so watchdog_tick returns while it still blocks and the steps after it (digest_retry_tick) run in that tick."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def tick(project, root, jobs, now=None):
+            runs.append((project, Path(root)))
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s.board, "projects", return_value={"reg": self.root.parent}), \
+                mock.patch.object(s, "auto_answer_tick", side_effect=tick), mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "spawn"), mock.patch.object(s, "digest_retry_tick") as digest, \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
+            self.assertTrue(started.wait(30), "auto_answer_tick started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while auto_answer_tick still blocks")
+            digest.assert_called_once()
+            release.set()
+            self.join_auto_answers()
+        self.assertEqual(runs, [("reg", self.root)])
+
+    def test_auto_answer_bg_one_at_a_time_and_failure_does_not_skip_next(self):
+        """auto_answer_bg returns False while its last thread runs; a project whose tick fails prints
+        `watchdog: <project>: auto answer: <e>` and the next project still gets its tick."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def tick(project, root, jobs, now=None):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+            if project == "a":
+                raise RuntimeError("jev broke")
+
+        with mock.patch.object(s, "auto_answer_tick", side_effect=tick), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertTrue(s.auto_answer_bg([("a", self.root), ("b", self.root)]))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(s.auto_answer_bg([("c", self.root)]), "first pass still in flight")
+            release.set()
+            self.join_auto_answers()
+            self.assertTrue(s.auto_answer_bg([("d", self.root)]), "lock released after the pass")
+            self.join_auto_answers()
+        self.assertEqual(runs, ["a", "b", "d"])
+        self.assertIn("watchdog: a: auto answer: jev broke\n", err.getvalue())
+
+    def test_auto_answer_bg_reads_jobs_on_its_thread(self):
+        """The thread reads the board itself, so a job added after the watchdog read its board is seen."""
+        s = self.serve
+        jid = self.ask()
+        seen = []
+        with mock.patch.object(s, "auto_answer_tick", side_effect=lambda p, r, jobs, now=None: seen.append([j["id"] for j in jobs])):
+            self.assertTrue(s.auto_answer_bg([("reg", self.root)]))
+            self.join_auto_answers()
+        self.assertEqual(seen, [[jid]])
+
+    def test_answer_job_gets_fresh_jobs(self):
+        """answer_job gets the jobs list re-read under the board lock after the Jev call, not the one passed in."""
+        a = self.ask()
+        stale = self.jobs()
+        late = {}
+
+        def gate(root, text):
+            late["id"] = self.ask()
+            return {a}
+        ans = mock.Mock(return_value=(202, {}))
+        with mock.patch.object(self.serve, "auto_answer_gate", gate), mock.patch.object(self.serve, "answer_job", ans), \
+                mock.patch.object(self.serve, "running", return_value=False), mock.patch.object(self.serve.board, "log_process"), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            self.serve.auto_answer_tick("reg", self.root, stale, self.NOW)
+        self.assertEqual(sorted(j["id"] for j in ans.call_args.args[3]), sorted([a, late["id"]]))
