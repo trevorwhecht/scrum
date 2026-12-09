@@ -15836,6 +15836,19 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual(counts("002", new), [(1, ["101-alpha"])] * 3, "dated after 001's birth time")
         self.assertEqual(counts("002", None), [(1, ["101-alpha"])] * 3, "no date: still counts")
 
+    def test_process_health_counts_stop_before_previous_since_of_job_first_listed_now(self):
+        # Job 2322: a job that stopped before the previous digest and finished after it was in no earlier jobs.txt,
+        # so its old ask still counts; only a job an earlier digest listed keeps the Since cutoff.
+        self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
+        old = "2020-01-01T00:00:00+00:00"
+        ask = {"kind": "ask", "date": old, "question": "See .claude/skills/x/SKILL.md first?"}
+        self.lines("questions.log", [{**ask, "job": j, "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]}
+                                     for j in ("101-alpha", "102-beta")])
+        self.digest("001", "101-alpha")
+        self.digest("002", "101-alpha", "102-beta")
+        m = self.run_health("002")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-beta"]))
+
     def test_followup_option_not_resume_abort_stop(self):
         self.board(("101-alpha", "done", "standard", None, "merged"))
         self.digest("001", "101-alpha")

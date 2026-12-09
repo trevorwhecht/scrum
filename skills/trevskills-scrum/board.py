@@ -3748,7 +3748,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     pulse.log (unused_windows skips a window whose pulse lines all have Auto continue off in every project) and
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
-    A questions.log line dated at or before the previous digest's Since (cmd_digest_trevor's) is skipped.
+    A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
     d = root / "digests" / str(digest_id)
@@ -3773,10 +3773,14 @@ def cmd_process_health(root, digest_id: str) -> dict:
     auto_stalls = []  # one job id per auto stall line: cleared without Trevor, shown on its own line
     earlier = _trevor_previous(root, digest_id)  # cmd_digest_trevor's Since: a job listed again keeps no old lines
     since = getattr(earlier.stat(), "st_birthtime", earlier.stat().st_mtime) if earlier else None
+    seen = set()  # jobs an earlier digest listed: only they have old lines already counted; a job first listed now keeps all
+    for p in (root / "digests").iterdir():
+        if DIGEST_RE.fullmatch(p.name) and int(p.name) < int(digest_id) and (p / "jobs.txt").is_file():
+            seen.update((p / "jobs.txt").read_text(errors="replace").split())
     for q in _json_lines(root / "questions.log"):
         job, kind = q.get("job"), q.get("kind")
-        if since is not None and (at := _epoch(q.get("date"))) is not None and at <= since:
-            continue  # counted by an earlier digest; a dateless line still counts
+        if since is not None and str(job) in seen and (at := _epoch(q.get("date"))) is not None and at <= since:
+            continue  # counted by an earlier digest that listed this job; a dateless line still counts
         if q.get("auto") is True:  # cleared without Trevor (log_stop auto): never a stop
             if kind == "stall" and str(job) in claimed:
                 auto_stalls.append(job)
