@@ -13260,6 +13260,82 @@ class RouteCheckTest(unittest.TestCase):
             self.assertFalse(board.glob_match(path, globs), path)
 
 
+# job 2333: the markers are built by concatenation, so this file's own lines never trip the Check gate's skip-markers scan
+IT_SKIP, TS_IGNORE, ESLINT_OFF, TS_EXPECT = "it" + ".skip", "@ts" + "-ignore", "eslint" + "-disable", "@ts" + "-expect-error"
+
+
+class SkipMarkersTest(unittest.TestCase):
+    """board.py skip-markers: the Check gate's scan for a test skip or lint/type silencer the job's diff adds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root, self.wt = base / "scrum", base / "wt"
+        self.wt.mkdir()
+        self.commit({"README.md": "readme\n"})
+        self.job = board.cmd_new(self.root, "Skip markers")
+        self.jd = self.root / "jobs" / self.job
+        board.cmd_set(self.root, self.job, [f"worktree={self.wt}", f"base={self.head()}"])
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.wt), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
+
+    def commit(self, files):
+        if not (self.wt / ".git").exists():
+            self.git("init", "-q", "-b", "main")
+        for rel, text in files.items():
+            (self.wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.wt / rel).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    def found(self):
+        return board.cmd_skip_markers(self.root, self.job)
+
+    def test_skip_markers_flags_added_lines(self):
+        self.commit({"src/a.test.ts": "describe('a', () => {\n  " + IT_SKIP + "('x', () => {})\n})\n",
+                     "src/b.ts": "const a = 1\n// " + TS_IGNORE + "\nconst b: number = 'x'\n",
+                     "src/c.js": "/* " + ESLINT_OFF + " */\nmodule.exports = 1\n"})
+        self.assertEqual(self.found(), {"found": [{"file": "src/a.test.ts", "line": 2, "marker": IT_SKIP},
+                                                  {"file": "src/b.ts", "line": 2, "marker": TS_IGNORE},
+                                                  {"file": "src/c.js", "line": 1, "marker": ESLINT_OFF}]})
+
+    def test_skip_markers_ignores_context_and_removed_lines(self):
+        self.commit({"src/b.ts": "one\n// " + TS_IGNORE + "\ntwo\n// " + ESLINT_OFF + "-next-line\nthree\n"})
+        board.cmd_set(self.root, self.job, [f"base={self.head()}"])
+        self.commit({"src/b.ts": "one changed\n// " + TS_IGNORE + "\ntwo changed\nthree\n"})
+        self.assertEqual(self.found(), {"found": []})
+        self.commit({"src/b.ts": "one changed\n// " + TS_IGNORE + "\ntwo changed\nthree\n// " + TS_EXPECT + "\n"})
+        self.assertEqual(self.found(), {"found": [{"file": "src/b.ts", "line": 5, "marker": TS_EXPECT}]})
+
+    def test_skip_markers_allowed_by_spec(self):
+        self.commit({"src/b.ts": "// " + TS_IGNORE + "\n/* " + ESLINT_OFF + " */\n  " + IT_SKIP + "(1)\n"})
+        (self.jd / "spec.md").write_text("# Spec\nThe vendored file keeps its `" + TS_IGNORE + "` line.\n")
+        (self.jd / "feature.md").write_text("Allow " + ESLINT_OFF + " on the generated file.\n")
+        self.assertEqual(self.found(), {"found": [{"file": "src/b.ts", "line": 3, "marker": IT_SKIP}]})
+
+    def test_skip_markers_cli_and_unreadable(self):
+        self.commit({"src/b.ts": "// " + TS_IGNORE + "\n"})
+        r = run_board("--dir", str(self.root), "skip-markers", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"found": [{"file": "src/b.ts", "line": 1, "marker": TS_IGNORE}]})
+        self.assertEqual(r.stdout.count("\n"), 1)
+        r = run_board("--dir", str(self.root), "skip-markers", "999-nope")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("999-nope", r.stderr)
+        for base in ("no-such-branch", "--output=x"):
+            board.cmd_set(self.root, self.job, [f"base={base}"])
+            r = run_board("--dir", str(self.root), "skip-markers", self.job)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {"found": [], "unreadable": True})
+        self.assertFalse((self.wt / "x").exists())
+
+
 class LilguyPromptTest(unittest.TestCase):
     """board.lilguy_prompt (job 1927): the slim lilguy prompt serve.slim_prompt and `B spawn <id> start` both run."""
 

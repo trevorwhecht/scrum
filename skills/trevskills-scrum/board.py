@@ -152,6 +152,9 @@
   board.py one-way-doors <id>      print {"hits": [{"path","line","lineno","pattern","named"}], "unnamed": [...]}: the job
                                    diff's added lines (no test or .md file) matching project.md's `- One way doors:`
                                    regexes, `named` when feature.md names the door (lanes/newjob.md Check gate step 2)
+  board.py skip-markers <id>       print {"found": [{"file","line","marker"}]}: the job diff's added lines holding a test
+                                   skip or lint/type silencer (SKIP_MARKERS) that feature.md and spec.md never name;
+                                   {"found": [], "unreadable": true} when the diff can't be read (Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
                                    round-(n-1)/head.txt, else null (Check gate step 1)
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
@@ -6812,6 +6815,45 @@ def cmd_one_way_doors(root, job_id) -> dict:
         feature = ""
     return one_way_door_hits(job["worktree"], job["base"], _project_list(project, "One way doors"), feature)
 
+
+# --- skip-markers: the Check gate's block on a test skip or lint/type silencer the job did not ask for (job 2333) ---
+SKIP_MARKERS = ("test.skip", "it.skip", "test.fixme", "@ts-ignore", "@ts-expect-error", "eslint-disable")
+
+
+def cmd_skip_markers(root, job_id) -> dict:
+    """{"found": [{"file", "line", "marker"}]}: every SKIP_MARKERS string (a substring, so eslint-disable-next-line counts)
+    on an added line of `git diff base...HEAD` in the job's worktree, test files included, minus each marker whose exact
+    string jobs/<id>/feature.md or spec.md holds. {"found": [], "unreadable": true} when the worktree, base or diff can't
+    be read; SystemExit for a job not on the board."""
+    job = find(read_board(root), check_id(job_id))
+    wt, base = job.get("worktree"), job.get("base")
+    if not wt or not base or base.startswith("-"):
+        return {"found": [], "unreadable": True}
+    try:
+        out = _git(wt, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-color", "--no-renames", "-U0",
+                   "--src-prefix=a/", "--dst-prefix=b/", f"{base}...HEAD", "--").decode(errors="replace")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"found": [], "unreadable": True}
+    asked = ""
+    for name in ("feature.md", "spec.md"):
+        try:
+            asked += (Path(root) / "jobs" / job["id"] / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    markers = [m for m in SKIP_MARKERS if m not in asked]
+    found, path, lineno, header = [], None, 0, True
+    for line in out.splitlines():
+        if line.startswith("diff --git "):
+            path, header = None, True
+        elif header and line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif m := ONE_WAY_HUNK_RE.match(line):
+            header, lineno = False, int(m[1])
+        elif not header and line.startswith("+"):
+            found += [{"file": path, "line": lineno, "marker": k} for k in markers if path and k in line[1:]]
+            lineno += 1
+    return {"found": found}
+
 # --- artifacts: what a cloud job may push to scrum-artifacts/<id> (SKILL.md Cloud lane); files are left out whole ---
 ARTIFACT_MAX = 1024 * 1024
 SKIPPED = "skipped-secrets.txt"
@@ -12157,6 +12199,7 @@ def main(argv=None):
     sub.add_parser("window-report")
     sub.add_parser("move-ratio").add_argument("id")
     sub.add_parser("one-way-doors").add_argument("id")
+    sub.add_parser("skip-markers").add_argument("id")
     sub.add_parser("lilguy-fit").add_argument("id")
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
@@ -12406,6 +12449,8 @@ def main(argv=None):
             print("\n".join(files))
     elif a.cmd == "one-way-doors":
         print(json.dumps(cmd_one_way_doors(a.dir, a.id)))
+    elif a.cmd == "skip-markers":
+        print(json.dumps(cmd_skip_markers(a.dir, a.id)))
     elif a.cmd == "render-paths":
         print(json.dumps(cmd_render_paths(a.dir, a.id)))
     elif a.cmd == "ui-sweep-record":
