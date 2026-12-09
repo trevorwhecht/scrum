@@ -4639,6 +4639,15 @@ def shop_tick(project, repo, root) -> bool:
         pool = kept
         if not pool:
             return False
+    def pin_lilguy(job_id):  # job 2200: the home lilguy verdict, pinned so the shop run's Lilguy route reads it
+        feature = jobs_dir / job_id / "feature.md"
+        try:
+            if board.cmd_lilguy_fit(root, job_id)["fit"] and board.header_value(feature, "Lane", board.LANES) is None:
+                first, sep, rest = feature.read_text(encoding="utf-8").partition("\n")
+                feature.write_text(f"{first}\nLane: lilguy\n{rest}")
+        except (Exception, SystemExit) as e:
+            print(f"shop: {project}: {job_id}: lilguy-fit failed: {e}", file=sys.stderr, flush=True)
+
     port, w, account = board.shop_tunnel_port(root), None, None
     for w, account in shop_worker():  # the first with room, ready and an account
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
@@ -4696,16 +4705,13 @@ def shop_tick(project, repo, root) -> bool:
             return False
         feature = jobs_dir / out["id"] / "feature.md"
         feature.write_text(board.feature_text(out["feature"], out.get("points")))  # as Run now writes it
-        try:  # job 2200: the home lilguy verdict, pinned so the shop run's Lilguy route reads it
-            if board.cmd_lilguy_fit(root, out["id"])["fit"] and board.header_value(feature, "Lane", board.LANES) is None:
-                first, sep, rest = feature.read_text(encoding="utf-8").partition("\n")
-                feature.write_text(f"{first}\nLane: lilguy\n{rest}")
-        except (Exception, SystemExit) as e:
-            print(f"shop: {project}: {out['id']}: lilguy-fit failed: {e}", file=sys.stderr, flush=True)
+        pin_lilguy(out["id"])
         job, child = {"id": out["id"], "stage": "spec"}, False
         if board.tag_runs_on(root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
+    if child and by_id.get(job.get("parent"), {}).get("lane") == "runall":  # job 2366: a Run-all child's home verdict, as new work
+        pin_lilguy(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
     took = {}  # dispatch step -> seconds, in run order; a step not reached is left out
