@@ -60,6 +60,35 @@ LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
                   "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
                   "</div>')\">Go</button>",
 }.items()}
+TITLE_CSS = "margin:0;font:32px/32px sans-serif"  # a 32 px line: 3 lines = 96 px (13% of 739), 2 lines = 64 px (9%)
+BAR_CSS = "position:fixed;left:0;right:0;bottom:0;background:#ccc"
+PAD_MAIN = '<main style="padding-bottom:100px">'  # keeps the last row clear of a 100 px bar at scroll end
+LAYOUT_PAGES.update({k: (LAYOUT_HEAD + '<body style="margin:0">' + v).encode() for k, v in {
+    "/lay-title3": f'<h1 style="{TITLE_CSS}">A<br>B<br>C</h1>',
+    "/lay-title2": f'<h1 style="{TITLE_CSS}">A<br>B</h1>',
+    "/lay-title1": f'<h1 style="{TITLE_CSS}">Order</h1>',
+    "/lay-dialog-title": f'<div role=dialog style="width:398px"><h2 style="{TITLE_CSS}">A<br>B<br>C</h2></div>',
+    "/lay-title-clipped": '<h1 style="margin:0;font:20px/24px sans-serif;width:200px;overflow:hidden;white-space:nowrap">'
+                          'A very long title that does not fit</h1>',
+    "/lay-bar-over": f'<div style="{BAR_CSS};height:240px">bar</div>',
+    "/lay-bar-under": f'<div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-button": PAD_MAIN + '<div style="height:660px"></div><button type=submit style="width:100px;height:50px">'
+                       f'Save</button><div style="height:1200px"></div></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-lastrow": f'<main><p style="height:1500px;margin:0">Long</p></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-clear": PAD_MAIN + '<button type=submit style="width:100px;height:44px">Save</button>'
+                      f'<p style="height:1500px;margin:0">Long</p></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-top-static": '<div style="position:fixed;top:0;left:0;right:0;height:300px">head</div>'
+                       '<div style="height:739px">static</div>',
+    "/lay-nothing": "<p>hello</p>",
+}.items()})
+# Calibration (job 2374): (case, path that must fail, the FAIL string it gets, path that must pass). onewitharts 2694
+# and 1815 are not here: neither commit changes an h1, a dialog title or a fixed/sticky element, so no measurement
+# here sees them (build.md says what would).
+CALIBRATION = (
+    ("title 3 lines at 32px, 2 lines passes", "/lay-title3", 'h1 "A B C" 3 lines (max 2)', "/lay-title2"),
+    ("bar 240px = 32% fails, 100px = 14% passes", "/lay-bar-over", "fixed bar 32% of viewport height (max 20%)",
+     "/lay-bar-under"),
+)
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -684,6 +713,61 @@ class RenderChromeTest(unittest.TestCase):
                                          "dialog#late 300 px wide (min 398 at viewport 430)"])
         self.assertEqual(lines, ['/lay-click 430: button#tiny "X" 20x20 (min 44x44)',
                                  "/lay-click 430: dialog#late 300 px wide (min 398 at viewport 430)"])
+
+    def _fails(self, path):
+        code, page, lines, err = self._layout(path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(lines, [f"{path} 430: {f}" for f in page["fails"]])
+        return page["fails"]
+
+    def test_title_three_lines_fails(self):
+        self.assertEqual(self._fails("/lay-title3"), ['h1 "A B C" 3 lines (max 2)'])
+
+    def test_title_one_line_passes(self):
+        self.assertEqual(self._fails("/lay-title1"), [])
+
+    def test_dialog_title_wraps_fails(self):
+        self.assertEqual(self._fails("/lay-dialog-title"), ['dialog title "A B C" 3 lines (max 2)'])
+
+    def test_title_clipped_sideways_fails(self):
+        fails = self._fails("/lay-title-clipped")
+        self.assertEqual(len(fails), 1, fails)
+        self.assertRegex(fails[0], r'^h1 "A very long title that does no" clipped sideways \(scrollWidth \d+ > clientWidth 200\)$')
+
+    def test_bottom_bar_over_limit_fails(self):
+        self.assertEqual(self._fails("/lay-bar-over"), ["fixed bar 32% of viewport height (max 20%)"])
+
+    def test_bottom_bar_under_limit_passes(self):
+        self.assertEqual(self._fails("/lay-bar-under"), [])
+
+    def test_bottom_bar_covers_main_button_fails(self):
+        self.assertEqual(self._fails("/lay-bar-button"), ['fixed bar covers the main button "Save"'])
+
+    def test_bottom_bar_covers_last_row_fails(self):
+        self.assertEqual(self._fails("/lay-bar-lastrow"), ['fixed bar covers the last row of content "Long" at scroll end'])
+
+    def test_bottom_bar_clear_passes(self):
+        self.assertEqual(self._fails("/lay-bar-clear"), [])
+
+    def test_top_fixed_and_static_ignored(self):
+        self.assertEqual(self._fails("/lay-top-static"), [])
+
+    def test_no_title_no_bar_no_fails(self):
+        self.assertEqual(self._fails("/lay-nothing"), [])
+
+    def test_new_fails_keep_exit_code(self):
+        code, page, lines, err = self._layout("/lay-bar-over")
+        self.assertEqual((code, page["status"], len(page["fails"])), (0, "ok", 1), err)
+
+    def test_calibration_cases(self):
+        for case, before, fail, after in CALIBRATION:
+            with self.subTest(case):
+                self.assertEqual(self._fails(before), [fail])
+                self.assertEqual(self._fails(after), [])
+        self.assertEqual((render.TITLE_MAX_LINES, render.TITLE_MAX_VH, render.BOTTOM_MAX_VH), (2, 0.15, 0.20))
+        src = (ROOT / "skills" / "trevskills-scrum" / "render.py").read_text()
+        for case in ("2694", "1815"):
+            self.assertIn(case, src.split("MEASURE_JS = ")[0].split("TITLE_MAX_LINES = ")[0])
 
     def test_cookie_file_missing_is_noted(self):
         missing = Path(self.tmp.name) / "auth.json"
