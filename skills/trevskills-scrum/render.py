@@ -16,6 +16,11 @@ sideways (`h1 "Order" 4 lines (max 2)`), and the fixed/sticky bar(s) at the bott
 BOTTOM_MAX_VH of its height or covering the main button or the last row of content (`fixed bar 31% of viewport height
 (max 20%)`). Each FAIL string is kept once in the page's
 "fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
+Busy check (UB-47, job 2375): each --click step, and at 430 px each enabled button in a dialog or form (a probe, last
+at that width), is clicked with its fetch/XHR requests held HOLD s; a click that started a request and did not navigate
+must show, BUSY_WITHIN s after it, a spinner in the button, disabled or aria-busy, else it FAILs as
+`UB-47 busy: "<button text>" on <path>`, and a `<path> <width> hold:` line goes to console.log. A probe never clicks a
+button reading as delete, remove, send, pay or charge, also holds navigations, and aborts what it held (never submits).
 --click <path>=<selector> (repeatable, CSS only, the path is one of the paths): after that page has loaded and settled
 at a width, click each selector given for it in order (the first visible match), let the page settle again and save
 <slug>-clicked-<width>.png as well; the manifest page gets "clicks": [<selector>...]. A selector that matches no visible
