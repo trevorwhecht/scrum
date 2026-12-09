@@ -10808,7 +10808,7 @@ HOG_CAUGHT: set[tuple[int, str]] = set()  # (pid, local date) pairs hog_alert al
 
 def hog_alert(today: str | None = None) -> str | None:
     """The machine-wide alert while HOGS is non-empty and a job on any board is held on cpu_load or cpu_busy (gate_held):
-    `<top hog> is using <pct>% of one core while <ids, at most 3> wait for the CPU. Quit it.`, else None. Each hog is
+    `<ids, at most 3>[ and N more] wait for the CPU. <top hog> uses <pct>% of one core, quit it to start them.`, else None. Each hog is
     logged once per pid per local date as a cpu-hog waste line (caught=True, the held ids); never signalled."""
     hogs = list(HOGS)  # report_hogs' watchdog thread replaces HOGS whole; one read serves the whole call
     if not hogs:
@@ -10830,7 +10830,7 @@ def hog_alert(today: str | None = None) -> str | None:
                             name=h["name"], pid=h["pid"], pct=h["pct"], caught=True)
     top = hogs[0]
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
-    return f"{top['name']} is using {top['pct']}% of one core while {', '.join(held[:3])}{more} wait for the CPU. Quit it."
+    return f"{', '.join(held[:3])}{more} wait for the CPU. {top['name']} uses {top['pct']}% of one core, quit it to start them."
 
 
 MEM_CAUGHT: set[tuple[str, str]] = set()  # (holder name, local date) pairs mem_alert already logged: one mem-hog catch per holder per day
@@ -10840,7 +10840,7 @@ MEM_ALERT_GB = 3.0  # mem_alert's floor: the largest non-scrum memory holder mus
 def mem_alert(today: str | None = None) -> str | None:
     """hog_alert's memory twin: while a job on any board is held on swap, vm_pressure or ram_room (gate_held) and the
     largest non-scrum holder in memory_holders_cached() (Chrome, claude chats, Docker VM, or the other group's top
-    program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<holder> holds <GB> GB while <ids, at most 3> wait for memory. Quit it.`,
+    program, which stands in for the group before the largest is picked) holds MEM_ALERT_GB or more: `<ids, at most 3>[ and N more] wait for memory. <holder> uses <GB> GB, quit it to start them.`,
     else None. Each holder is logged once per local date as a mem-hog waste line (caught=True, the held ids, and for the other
     group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
     claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006,
@@ -10880,7 +10880,7 @@ def mem_alert(today: str | None = None) -> str | None:
         if not logged:  # a serve.py restart empties MEM_CAUGHT; waste.log still holds today's line (job 2138)
             board.log_waste("mem-hog", project=None, jobs=held, pids=pids, cpu_min=0, name=name, gb=gb, caught=True, cmds=cmds)
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
-    return f"{name} holds {gb:.1f} GB while {', '.join(held[:3])}{more} wait for memory. Quit it."
+    return f"{', '.join(held[:3])}{more} wait for memory. {name} uses {gb:.1f} GB, quit it to start them."
 
 
 JOB_COST_TTL = 300  # seconds one board.transcript_tokens read serves every project's job costs

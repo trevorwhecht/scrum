@@ -15103,7 +15103,7 @@ class HogAlertTest(unittest.TestCase):
     def test_names_app_pct_and_held_jobs(self):
         self.put(("1-a", "cpu_load(95%)"), ("2-b", "cpu_busy(91%)"), ("3-c", "ram_room"))
         self.assertEqual(self.serve.hog_alert("2026-11-22"),
-                         "Spotify Helper is using 110% of one core while 1-a, 2-b wait for the CPU. Quit it.")
+                         "1-a, 2-b wait for the CPU. Spotify Helper uses 110% of one core, quit it to start them.")
         self.assertIn("1-a, 2-b", self.serve.board_with_activity(self.root, "p")["hogAlert"])
         self.put(*[(f"{n}-x", "cpu_load") for n in range(1, 6)])
         self.assertIn("1-x, 2-x, 3-x and 2 more wait", self.serve.hog_alert("2026-11-22"))
@@ -15140,7 +15140,7 @@ class MemAlertTest(HogAlertTest):
 
     def test_held_names_holder_and_jobs(self):
         self.put(("1-a", "swap(40%)"), ("2-b", "vm_pressure"), ("3-c", "ram_room"), ("4-d", "cpu_load"))
-        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.2 GB while 1-a, 2-b, 3-c wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "1-a, 2-b, 3-c wait for memory. Chrome uses 5.2 GB, quit it to start them.")
         self.assertIn("1-a", self.serve.board_with_activity(self.root, "p")["memAlert"])
         self.put(*[(f"{n}-x", "swap") for n in range(1, 6)])
         self.assertIn("1-x, 2-x, 3-x and 2 more wait", self.serve.mem_alert("2026-11-22"))
@@ -15148,7 +15148,7 @@ class MemAlertTest(HogAlertTest):
     def test_other_group_names_its_top_program(self):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB"}, {"name": "Chrome", "gb": 3.5}]
         self.put(("1-a", "swap"))
-        self.assertEqual(self.serve.mem_alert("2026-11-22"), "node holds 4.5 GB while 1-a wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "1-a wait for memory. node uses 4.5 GB, quit it to start them.")
 
     def test_other_top_logs_pids_and_full_commands(self):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 4.5 GB", "pids": [41, 42],
@@ -15164,7 +15164,7 @@ class MemAlertTest(HogAlertTest):
                          "cmds": ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"]},
                         {"name": "other", "gb": 3.5, "top": "node 3.5 GB", "pids": [9], "cmds": ["node"]}]
         self.put(("1-a", "swap"))
-        self.assertEqual(self.serve.mem_alert("2026-11-22"), "claude chats holds 4.0 GB while 1-a wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "1-a wait for memory. claude chats uses 4.0 GB, quit it to start them.")
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
                          [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
@@ -15190,7 +15190,7 @@ class MemAlertTest(HogAlertTest):
     def test_other_top_program_swapped_before_largest_pick(self):
         self.holders = [{"name": "other", "gb": 7.0, "top": "node 2.0 GB"}, {"name": "Chrome", "gb": 5.0}]
         self.put(("1-a", "swap"))
-        self.assertEqual(self.serve.mem_alert("2026-11-22"), "Chrome holds 5.0 GB while 1-a wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert("2026-11-22"), "1-a wait for memory. Chrome uses 5.0 GB, quit it to start them.")
 
     def test_not_held_is_none(self):
         self.put(("1-a", "cpu_load"), ("2-b", "manual"))
@@ -15221,7 +15221,7 @@ class MemAlertTest(HogAlertTest):
                    {"t": noon(day1), "kind": "mem-hog", "name": "Docker VM", "jobs": ["0-z"]}]
         (self.tmp / "waste.log").write_text("".join(json.dumps(d) + "\n" for d in earlier))
         self.put(("1-a", "swap"))
-        self.assertEqual(self.serve.mem_alert(day0), "Chrome holds 5.2 GB while 1-a wait for memory. Quit it.")
+        self.assertEqual(self.serve.mem_alert(day0), "1-a wait for memory. Chrome uses 5.2 GB, quit it to start them.")
         self.holders = [{"name": "Docker VM", "gb": 6.0}]
         self.serve.mem_alert(day0)
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
