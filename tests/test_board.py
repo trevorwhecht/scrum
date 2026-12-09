@@ -13108,6 +13108,25 @@ class RouteCheckTest(unittest.TestCase):
         board.cmd_set(self.root, self.job, ["lane=standard"])
         self.assertTrue(self.route(clean_start=True)["clean_round"])
 
+    def build_md(self, line):
+        (self.jd / "build.md").write_text(f"# Build\n## Acceptance criteria\n1. PASS `cmd`\n2. {line}\n")
+
+    def test_route_check_fast_build_md_not_run_promotes(self):
+        self.build_md("NOT RUN: needs the live site")
+        self.assertEqual(self.promote({"src/util.py": "x = 1\n"}), "build.md NOT RUN")
+
+    def test_route_check_standard_build_md_not_run_no_clean_round(self):
+        self.clean_setup()
+        board.cmd_set(self.root, self.job, ["lane=standard"])
+        self.build_md("NOT RUN: needs the live site")
+        self.assertFalse(self.route(clean_start=True)["clean_round"])
+
+    def test_route_check_build_md_all_pass_unchanged(self):
+        self.build_md("PASS `cmd`")
+        self.assertIsNone(self.promote({"src/util.py": "x = 1\n"}))
+        board.cmd_set(self.root, self.job, ["lane=standard"])
+        self.assertTrue(self.route(clean_start=True)["clean_round"])
+
     def test_route_check_clean_round_false_lane(self):
         self.clean_setup()
         for lane in ("fast", "debug", "bigboy"):
