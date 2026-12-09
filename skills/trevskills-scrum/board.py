@@ -226,7 +226,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, fcntl, functools, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -8015,6 +8015,40 @@ MAX_YOUNG_SESSIONS = 2  # ram_room: at most this many sessions younger than SESS
 FREE_RAM_RE = re.compile(r"System-wide memory free percentage: (\d+(?:\.\d+)?)%")  # memory_pressure; serve.py: the shop Mac
 
 
+_READINGS = threading.local()  # machine_readings(): .cache is a dict on a thread inside the block, None outside
+
+
+@contextmanager
+def machine_readings():
+    """While open on this thread, free_ram_pct, swap_used_pct, vm_pressure_level, session_ages and session_rss_pct keep
+    their first value (a None too), so a pass that checks several held launches runs memory_pressure, sysctl and ps once
+    (job 2309). spawn drops the values when it starts a session, so a start later in the pass is still counted (job 624).
+    Nested blocks share the outer one's values."""
+    outer = getattr(_READINGS, "cache", None)
+    if outer is None:
+        _READINGS.cache = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _READINGS.cache = None
+
+
+def _once_per_readings(fn):
+    """Return fn's first value while machine_readings() is open on this thread (a list result is copied)."""
+    @functools.wraps(fn)
+    def wrapper():
+        cache = getattr(_READINGS, "cache", None)
+        if cache is None:
+            return fn()
+        if fn.__name__ not in cache:
+            cache[fn.__name__] = fn()
+        got = cache[fn.__name__]
+        return list(got) if isinstance(got, list) else got
+    return wrapper
+
+
+@_once_per_readings
 def free_ram_pct():
     """System-wide free memory in percent, or None when unknown (no memory_pressure, as on Linux). SCRUM_FREE_RAM
     stands in for the reading."""
@@ -8029,6 +8063,7 @@ def free_ram_pct():
     return float(m.group(1)) if m else None
 
 
+@_once_per_readings
 def swap_used_pct():
     """Swap in use as a percent of physical RAM, or None when unknown (no sysctl, as on Linux, or unreadable output).
     SCRUM_SWAP_PCT stands in for the reading."""
@@ -8044,6 +8079,7 @@ def swap_used_pct():
     return float(m.group(1)) * 1048576 / int(m.group(2)) * 100 if m and int(m.group(2)) else None
 
 
+@_once_per_readings
 def vm_pressure_level() -> int | None:
     """The kernel's memory pressure level (1 normal, 2 warn, 4 critical), or None when unknown (no sysctl, as on Linux,
     or a non-integer reading). Unlike free_ram_pct it does not count inactive pages as free: on 2026-11-17 it read 2
@@ -8666,6 +8702,7 @@ SESSION_RE = re.compile(r"(\S*/)?claude -p /trevskills-scrum [a-z-]+")
 ETIME_RE = re.compile(r"\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+) (.*)")  # ps etime: [[dd-]hh:]mm:ss, then the command
 
 
+@_once_per_readings
 def session_ages():
     """Age in seconds of every headless `/trevskills-scrum <action>` session (start, resume, approve, run-all, ...) on
     this machine, any project and any launcher (ps sees them all; serve.py's RUNS only knows its own). SCRUM_PS names
@@ -8689,6 +8726,7 @@ def session_ages():
     return ages
 
 
+@_once_per_readings
 def session_rss_pct():
     """The mean RSS of the running sessions SESSION_RE matches, as a percent of physical RAM (ps rss is KB), or None
     when no session runs or ps/sysctl fails. SCRUM_SESSION_RSS_PCT stands in for the reading; with SCRUM_PS set and
@@ -12660,6 +12698,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     except OSError:  # never started (e.g. the claude CLI missing mid-update): no empty log that reads like a dead session
         log.unlink(missing_ok=True)
         raise
+    if getattr(_READINGS, "cache", None) is not None:
+        _READINGS.cache.clear()  # job 2309: the new session changes the machine readings (job 624)
     try:  # job 958: below Trevor's apps (its tools inherit it); not taskpolicy -b, which pins to the efficiency cores
         os.setpriority(os.PRIO_PROCESS, proc.pid, nice)
     except (OSError, TypeError):  # already exited, or a test's mock pid

@@ -364,5 +364,46 @@ class IdleClaimHeavySlowCallTest(unittest.TestCase):
         log.assert_not_called()
 
 
+class PlayQueueTickMachineReadingsTest(unittest.TestCase):
+    """Job 2309: held launches in one play_queue_tick pass read free RAM once; a start between two re-reads it."""
+    def run_pass(self, results):
+        reads = []
+        env = {k: v for k, v in serve.os.environ.items() if k != "SCRUM_FREE_RAM"}
+        jobs = [{"id": str(i), "stage": "plan", "play_queued": "2026-01-01T00:00:0%dZ" % i, "queued_launch": True}
+                for i in range(len(results))]
+        answers = iter(results)
+
+        def launch(project, root, job, all_jobs):
+            serve.board.free_ram_pct()  # as ram_room does for each held launch
+            result = next(answers)
+            if result == "started":
+                serve.board._READINGS.cache.clear()  # what board.spawn does once it starts a session
+            return result
+
+        def memory_pressure(*a, **k):
+            reads.append(a[0])
+            return mock.Mock(stdout="System-wide memory free percentage: 40%")
+        with mock.patch.dict(serve.os.environ, env, clear=True), \
+                mock.patch.object(serve.board.subprocess, "run", side_effect=memory_pressure), \
+                mock.patch.object(serve, "launch_queued", launch), \
+                mock.patch.object(serve, "cpu_held", return_value=False), \
+                mock.patch.object(serve, "held_order", side_effect=lambda r, j: (j["id"],)), \
+                mock.patch.object(serve, "solo_only", return_value=False), \
+                mock.patch.object(serve.board, "hand_queued", return_value=False), \
+                mock.patch.object(serve, "claim_cause"), mock.patch.object(serve, "held_over", return_value=False):
+            serve.play_queue_tick("app", "/tmp/scrum-2309", jobs)
+            outside = serve.board.free_ram_pct()
+        self.assertIsNone(serve.board._READINGS.cache)
+        return reads, outside
+
+    def test_three_held_launches_read_free_ram_once(self):
+        reads, _ = self.run_pass(["waits", "waits", "waits"])
+        self.assertEqual(reads, [["/usr/bin/memory_pressure"]] * 2)  # one in the pass, one for the call after it
+
+    def test_a_start_between_two_launches_reads_again(self):
+        reads, _ = self.run_pass(["waits", "started", "waits"])
+        self.assertEqual(len(reads), 3)  # job 0, job 2 after the start, and the call after the pass
+
+
 if __name__ == "__main__":
     unittest.main()
