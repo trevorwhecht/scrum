@@ -34,6 +34,11 @@ class ExitedRunTest(unittest.TestCase):
         guard = mock.patch.object(board, "merge_refusal", return_value=None)
         guard.start()
         self.addCleanup(guard.stop)
+        # resume_refusal reaches these two: a real usage limit or machine load must not refuse the resume (job 2299)
+        for name, value in (("pick_account", ("main", None)), ("resume_gate", None)):
+            patch = mock.patch.object(board, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def job(self, job_id):
         return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
