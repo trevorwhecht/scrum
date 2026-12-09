@@ -2734,12 +2734,13 @@ def write_processes(root, digest_id):
 
 
 def write_waste(root, digest_id):
-    """digests/<NNN>/waste.md: every project's waste.log catches since the last digest (_pulse_since; none: every
-    line). A catch counts when its t is numeric (not a bool) and at or after the cutoff and its kind is in WASTE_KINDS.
+    """digests/<NNN>/waste.md: every project's waste.log catches since the last digest (_pulse_since_any, as write_pulse
+    takes it: waste.log is machine-wide, so a catch another project's newer digest already reported is left out; none:
+    every line). A catch counts when its t is numeric (not a bool) and at or after the cutoff and its kind is in WASTE_KINDS.
     `## Counts` gives each kind's catches in WASTE_KINDS order (zeros too; a catch naming two jobs counts once), then
     `## Catches` one line per catch, oldest first (file order on ties): `- <UTC time> <kind>` and every other key as
     key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`."""
-    since = _pulse_since(root, digest_id)
+    since = _pulse_since_any(root, digest_id)
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     catches = [l for l in _json_lines(waste_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
                and isinstance(l.get("kind"), str) and l["kind"] in WASTE_KINDS]
