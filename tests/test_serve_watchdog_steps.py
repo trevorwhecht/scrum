@@ -409,7 +409,7 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
                 for i in range(len(results))]
         answers = iter(results)
 
-        def launch(project, root, job, all_jobs):
+        def launch(project, root, job, all_jobs, timed=None):
             serve.board.free_ram_pct()  # as ram_room does for each held launch
             result = next(answers)
             if result == "started":
@@ -439,6 +439,40 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
     def test_a_start_between_two_launches_reads_again(self):
         reads, _ = self.run_pass(["waits", "started", "waits"])
         self.assertEqual(len(reads), 3)  # job 0, job 2 after the start, and the call after the pass
+
+
+class PlayQueueTickLaunchCallsTest(unittest.TestCase):
+    """Job 2318: a held launch's slow call is named launch_queued.<call>, not just launch_queued."""
+    def test_slow_spawn_is_named(self):
+        job = {"id": "1", "stage": "plan", "play_queued": "2026-01-01T00:00:00Z",
+               "queued_launch": {"stage": "plan", "action": "resume", "prompt": "p"}}
+        clock = [0.0]
+        logged = []
+        spawn = lambda *a, **k: clock.__setitem__(0, clock[0] + 40) or None  # a held launch whose spawn takes 40 s
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(serve, "running", return_value=False), \
+                mock.patch.object(serve.board, "stored_runs_on", return_value=None), \
+                mock.patch.object(serve, "shop_may_send", return_value=False), \
+                mock.patch.object(serve.board, "cooling_down", return_value=False), \
+                mock.patch.object(serve, "reserve_launch", return_value=True), \
+                mock.patch.object(serve, "release_launch"), \
+                mock.patch.object(serve, "take_room", return_value=True), \
+                mock.patch.object(serve, "held_over", return_value=False), \
+                mock.patch.object(serve, "spawn", spawn), \
+                mock.patch.object(serve, "give_room"), mock.patch.object(serve, "mark_ram_hold"), \
+                mock.patch.object(serve, "note_hold"), mock.patch.object(serve, "gate_heads", return_value=set()), \
+                mock.patch.object(serve.board, "read_board", return_value={"jobs": [job]}), \
+                mock.patch.object(serve, "cpu_held", return_value=False), \
+                mock.patch.object(serve, "held_order", return_value=("1",)), \
+                mock.patch.object(serve, "solo_only", return_value=False), \
+                mock.patch.object(serve.board, "hand_queued", return_value=False), \
+                mock.patch.object(serve, "claim_cause"), \
+                mock.patch.object(serve, "log_slowest", side_effect=lambda step, calls, started: logged.append((step, calls))):
+            serve.play_queue_tick("app", "/tmp/scrum-2318", [job])
+        self.assertEqual(logged[0][0], "play_queue_tick")
+        slow = max(logged[0][1], key=lambda c: c[2])
+        self.assertEqual(slow[:2], ("app", "launch_queued.spawn"))
+        self.assertGreaterEqual(slow[2], 40)
 
 
 if __name__ == "__main__":
