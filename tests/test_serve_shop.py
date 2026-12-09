@@ -1459,6 +1459,16 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
                          "Reword the billing widget label\nPoints: 1\n")
 
+    def test_runall_child_claim_pins_lilguy_only_when_fit(self):
+        """job 2366: a Run-all child dispatched with no Lane: line gets Lane: lilguy when its home verdict is fit."""
+        for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: lilguy\n"), ("nn", False, "Reword src/a.py label\n")):
+            with self.subTest(fit=fit):
+                root = self.project(name, self.runall({"id": "043-a", "feature": "Reword src/a.py label\n", "likely": ["src/a.py"]}))
+                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                    got, out, err = self.tick(name)
+                self.assertEqual((got, err), (True, ""))
+                self.assertEqual((root / "jobs" / "043-a" / "feature.md").read_text(), want)
+
     def test_new_work_claim_fit_error_never_stops_dispatch(self):
         for exc in (RuntimeError("boom"), SystemExit("no such job")):
             with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_lilguy_fit", side_effect=exc):
