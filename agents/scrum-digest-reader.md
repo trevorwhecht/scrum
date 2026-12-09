@@ -151,7 +151,7 @@ For `## Processes`, use `DIGEST_DIR/processes.md`:
 
 For `## Waste`, use `DIGEST_DIR/waste.md`:
 - Write one line for every kind caught 2 or more times, in `## Counts` order, counted by catch, not by job (a catch naming two jobs counts once).
-- Leave out of that count a mem-hog catch named `Chrome` or `claude chats` whose `cmds` show no scrum run (no `--headless`, `--user-data-dir`, `/tmp/scrum-` or worktree path): it is Trevor's own browser or chats, serve.py `mem_alert` already told him to quit it, and no scrum edit stops it (castatsea digest 004).
+- Leave out of that count a mem-hog catch for an app that is not `node`, `next-server` or another dev or test process (such as `Chrome`, `claude chats`, `claude.exe`, `Spotify Helper (Renderer)`) whose `cmds` are empty or show no scrum run (no `--headless`, `-p /trevskills-scrum`, `/tmp/scrum-`, worktree path or `--user-data-dir` outside `~/Library`): it is Trevor's own app, serve.py `mem_alert` already told him to quit it, and no scrum edit stops it (castatsea digest 004; boisepartyco digest 046 counted 4 Spotify and 1 claude.exe catches).
 - `projects` and `jobs` list the distinct names and ids from its catch lines (`null` as `none`); `CPU` is the sum of their `cpu_min`.
 - Write `None` when the file is missing, says `No catches` or no kind has 2 or more catches.
 - This section is exempt from the 2 or more different jobs rule.
