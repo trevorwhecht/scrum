@@ -91,6 +91,19 @@ class OneWayDoorScanTest(unittest.TestCase):
         self.assertEqual([(h["pattern"], h["named"]) for h in out["hits"]],
                          [("messages\\.create", False), ("stripe\\.refunds\\.create", True)])
 
+    def test_class_group_and_short_token_do_not_name_a_door(self):  # job 2354
+        self.project("- One way doors: [Pp]ublish\\(|(?:ab)?send_sms")
+        self.feature("Show the app header on the order card.\n")
+        self.write("src/pub.ts", "publish(post);\n")
+        self.commit()
+        self.assertEqual([(h["pattern"], h["named"]) for h in self.run_cli()["hits"]], [("[Pp]ublish\\(", False)])
+        self.feature("Publish the post when the owner taps the button.\n")
+        self.assertEqual([h["named"] for h in self.run_cli()["hits"]], [True])
+        self.feature("Show the sms count.\n")
+        self.write("src/pub.ts", "publish(post);\nsend_sms(to);\n")
+        self.commit()
+        self.assertEqual([h["named"] for h in self.run_cli()["hits"]], [False, False])
+
     def test_context_deleted_tests_docs_skip(self):
         self.project("- One way doors: messages\\.create")
         self.feature("Tidy\n")

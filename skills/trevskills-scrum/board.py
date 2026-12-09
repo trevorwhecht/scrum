@@ -6761,10 +6761,12 @@ def _alternatives(pattern):
 
 def _door_named(alt, matched, feature):
     """True when feature.md (lowercased) names the door: the alternative as written or unescaped, its first alphabetic
-    token, or, for a hard delete (the matched text holds `delete` or `drop`), any form of the word delete."""
-    plain = re.sub(r"\\(.)", r"\1", re.sub(r"\\[A-Za-z]", " ", alt))
+    token of 3+ letters (`[...]` groups and `(?...)` openers stripped first, so `[Pp]ublish` is `publish`, never `pp`),
+    or, for a hard delete (the matched text holds `delete` or `drop`), any form of the word delete."""
+    bare = re.sub(r"\(\?[:=!<>A-Za-z]*", " ", re.sub(r"(?<!\\)\[[^\]]*\]", " ", alt))
+    plain = re.sub(r"\\(.)", r"\1", re.sub(r"\\[A-Za-z]", " ", bare))
     plain = " ".join(re.sub(r"[()\[\]{}?*+^$|]", " ", plain).split()).lower()
-    token = m[0].lower() if (m := re.search(r"[A-Za-z]+", plain)) else ""
+    token = m[0].lower() if (m := re.search(r"[A-Za-z]{3,}", plain)) else ""
     if any(t and t in feature for t in (alt.lower(), plain, token)):
         return True
     return bool(re.search(r"delete|drop", matched, re.I)) and bool(DELETE_WORD_RE.search(feature))
