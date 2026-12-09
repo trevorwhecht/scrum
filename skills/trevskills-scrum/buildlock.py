@@ -12,7 +12,7 @@ arrival; the waiting marker holds `<cwd>\n<rank>`.
 On a HEAVY_LOCKS lock (build.lock, check.lock, e2e.lock) it also waits, marker written and no slot taken, while board.heavy_hold()
 gives a reason (machine_hold, re-read every HOLD_POLL s), up to the same timeout.
 On check.lock, while another Check holds a slot, it also waits that way until board.free_ram_pct() reads at least
-SECOND_CHECK_FREE_RAM_PCT (take_slot; job 2185: two Checks' node processes ran macOS out of memory).
+SECOND_CHECK_FREE_RAM_PCT and while swap is pressing at half board.MAX_SWAP_PCT (take_slot; job 2185: two Checks' node processes ran macOS out of memory).
 Each run that took a slot appends one line to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it; log_step).
 Exits with the command's exit code, 124 on a lock timeout, 127 when the command is not found.
 """
@@ -128,14 +128,37 @@ def free_ram_reader():
     return read
 
 
+def swap_pressing_reader():
+    """A function giving the hold text `swap used <n:.1f>% of RAM (> <limit:g>%)` while board.swap_pressing(free RAM,
+    swap used, board.MAX_SWAP_PCT / 2) is true (the half limit board.ram_room sizes sessions with), else None; read at
+    most every HOLD_POLL s. None when board.py cannot be imported or a reading is missing or raises, so a step never
+    fails or holds over it."""
+    last = {"at": None, "why": None}
+
+    def read():
+        if last["at"] is None or time.monotonic() - last["at"] >= HOLD_POLL:
+            try:
+                board = board_module()
+                limit = board.MAX_SWAP_PCT / 2
+                swap = board.swap_used_pct()
+                pressing = swap is not None and board.swap_pressing(board.free_ram_pct(), swap, limit)
+                last["why"] = f"swap used {swap:.1f}% of RAM (> {limit:g}%)" if pressing else None
+            except (Exception, SystemExit):
+                last["why"] = None
+            last["at"] = time.monotonic()
+        return last["why"]
+    return read
+
+
 def start_path(lock: Path) -> Path:
     """The flock every check.lock taker holds across its slot probe, free RAM read and slot take (take_slot)."""
     return lock.with_name(lock.name + ".start")
 
 
-def take_slot(lock: Path, free_ram) -> tuple:
+def take_slot(lock: Path, free_ram, swap_pressing=None) -> tuple:
     """(the open file of the slot taken, None), (None, None) when every slot is held, or (None, why) while another
-    Check holds a check.lock slot and free_ram() reads under SECOND_CHECK_FREE_RAM_PCT. On check.lock the probe, the
+    Check holds a check.lock slot and free_ram() reads under SECOND_CHECK_FREE_RAM_PCT or swap_pressing() (when given)
+    returns a hold text (the free RAM text wins). On check.lock the probe, the
     read and the take run under one flock on start_path(lock), so two Checks that both find both slots free never
     both start; a first Check, an unknown reading and every other lock take a slot as take() does."""
     paths = slot_paths(lock)
@@ -155,6 +178,9 @@ def take_slot(lock: Path, free_ram) -> tuple:
         free = free_ram() if held else None
         if free is not None and free < SECOND_CHECK_FREE_RAM_PCT:
             return None, f"free RAM {free:g}% (< {SECOND_CHECK_FREE_RAM_PCT}%) for a second check"
+        why = swap_pressing() if held and swap_pressing else None
+        if why:
+            return None, f"{why} for a second check"
         return take(paths), None
 
 
@@ -240,9 +266,9 @@ def main(argv: list[str]) -> int:
     asked = time.monotonic()
     heavy = path.stem in HEAVY_LOCKS
     why = machine_hold(board_module()) if heavy else None  # a hot machine holds Build, Check and E2E even with a slot free
-    free_ram = free_ram_reader()
+    free_ram, swap = free_ram_reader(), swap_pressing_reader()
     # only a live flock holds a slot, so a leftover file never blocks
-    f, ram_why = (None, None) if why else take_slot(path, free_ram)
+    f, ram_why = (None, None) if why else take_slot(path, free_ram, swap)
     if f is None:
         print(f"buildlock: holding for the machine: {why or ram_why} ({path})" if why or ram_why else
               f"buildlock: waiting for the build lock ({path})", file=sys.stderr, flush=True)
@@ -270,7 +296,7 @@ def main(argv: list[str]) -> int:
                         print(f"buildlock: holding for the machine: {why} ({path})", file=sys.stderr, flush=True)
                         told = True
                 # cool down: a job nearer the finish line goes first
-                f, ram_why = (None, None) if why or outranked(board, marker, rank) else take_slot(path, free_ram)
+                f, ram_why = (None, None) if why or outranked(board, marker, rank) else take_slot(path, free_ram, swap)
                 if ram_why and not told_ram:
                     print(f"buildlock: holding for the machine: {ram_why} ({path})", file=sys.stderr, flush=True)
                     told_ram = True
