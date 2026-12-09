@@ -5741,91 +5741,126 @@ class BoardTest(unittest.TestCase):
         self.codex_line(b, outcome="skipped", runner="skip", secs=0)
         self.codex_line(c, outcome="invalid-artifact")
         self.assertEqual(board.pipeline_health_counts(self.root, [a, b, c])["codex-review"], [c])
+        self.scrum_backlog()
         self.assertEqual(board.pipeline_health(self.root, "001", [a, b]), [])
 
+    def scrum_backlog(self):
+        """Register a temp trevskills-scrum repo as the only project; returns a reader of its open backlog lines."""
+        repo = Path(self.tmp.name) / "trevskills-scrum"
+        (repo / "scrum").mkdir(parents=True)
+        reg = Path(self.tmp.name) / "health-reg.json"
+        reg.write_text(json.dumps([str(repo)]))
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lambda: [i["text"] for i in board.read_backlog(repo / "scrum")[1] if not i["done"]]
+
     def test_pipeline_health_threshold(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(10)
         for j in ids[:4]:
             self.codex_line(j)
         self.assertEqual(board.pipeline_health(self.root, "001", ids), [])
-        self.assertEqual(self.health_jobs(), [])
+        self.assertEqual(open_items(), [])
         self.codex_line(ids[4])
-        created = board.pipeline_health(self.root, "001", ids)
-        self.assertEqual(len(created), 1)
-        self.assertEqual([j["title"] for j in self.health_jobs()], ["Pipeline health: codex-review"])
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        self.assertEqual(len(open_items()), 1)
         one = self.done_jobs(1)  # a single failing job never flags, even at 1 of 1
         self.round_file(one[0], 1, "check.md", "timed out\n")
         self.assertEqual(board.pipeline_health(self.root, "002", one), [])
 
-    def test_pipeline_health_raises_needs_human(self):
+    def test_pipeline_health_adds_backlog_item_not_a_job(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(10)
         for j in ids[:6]:
             self.codex_line(j)
-        (created,) = board.pipeline_health(self.root, "001", ids)
-        job = board.find(board.read_board(self.root), created)
-        self.assertEqual(job["title"], "Pipeline health: codex-review")
-        self.assertEqual(job["stage"], "needs-human")
-        self.assertEqual(job["question"], "pipeline health: codex-review failed in 6 of 10 jobs in digest 001, 60 min lost")
-        self.assertEqual(job["stopTitle"], "DIGEST")
-        self.assertEqual(job["options"], [
-            {"key": "a", "label": "Got it", "command": f"abort {created}"},
-            {"key": "b", "label": "Add a fix to the backlog", "command": f"abort {created} --requeue"}])
-        feature = (self.root / "jobs" / created / "feature.md").read_text()
-        self.assertIn("digest 001", feature)
+        before = board.read_board(self.root)["jobs"]
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        self.assertEqual(board.read_board(self.root)["jobs"], before)  # no job created, nothing asked
+        (item,) = open_items()
+        self.assertTrue(item.startswith("Pipeline health: codex-review failed in 6 of 10 jobs of "))
+        self.assertIn("in digest 001, 60 min lost.", item)
         for j in ids[:6]:
-            self.assertIn(j, feature)
+            self.assertIn(j, item)
         for j in ids[6:]:
-            self.assertNotIn(j, feature)
+            self.assertNotIn(j, item)
         e2e = self.done_jobs(2)
         for j in e2e:
             self.round_file(j, 1, "review-e2e.md", "Reviewer produced no output.\n")
-        (other,) = board.pipeline_health(self.root, "002", e2e)
-        self.assertEqual(board.find(board.read_board(self.root), other)["question"],
-                         "pipeline health: review-e2e failed in 2 of 2 jobs in digest 002, time lost not logged")
+        self.assertEqual(board.pipeline_health(self.root, "002", e2e), ["review-e2e"])
+        self.assertIn("in digest 002, time lost not logged.", open_items()[-1])
 
     def test_pipeline_health_runs_from_digest_start(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(2)
         for j in ids:
             self.codex_line(j)
         self.assertEqual(self.cli("digest-start"), {"id": "001", "jobs": ids, "windows": []})
-        (job,) = self.health_jobs()
-        self.assertEqual((job["title"], job["stage"]), ("Pipeline health: codex-review", "needs-human"))
+        self.assertEqual(len(open_items()), 1)
+        self.assertTrue(open_items()[0].startswith("Pipeline health: codex-review"))
         healthy = self.done_jobs(2)
         self.assertEqual(self.cli("digest-start"), {"id": "002", "jobs": healthy, "windows": []})
-        self.assertEqual(len(self.health_jobs()), 1)
+        self.assertEqual(len(open_items()), 1)
 
     def test_pipeline_health_no_duplicate_while_open(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(2)
         for j in ids:
             self.codex_line(j)
-        (first,) = board.pipeline_health(self.root, "001", ids)
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
         self.assertEqual(board.pipeline_health(self.root, "002", ids), [])  # re-claimed after a failed digest
-        self.assertEqual(len(self.health_jobs()), 1)
-        board.cmd_abort(self.root, first, requeue=False)
-        (second,) = board.pipeline_health(self.root, "003", ids)
-        self.assertNotEqual(second, first)
-        self.assertEqual(board.find(board.read_board(self.root), second)["stage"], "needs-human")
+        self.assertEqual(len(open_items()), 1)
+        board.cmd_backlog_add(self.root, ["unrelated"])  # another project's item never blocks it
+        self.assertEqual(len(open_items()), 1)
+
+    def test_pipeline_health_refiles_after_item_is_done(self):
+        open_items = self.scrum_backlog()
+        ids = self.done_jobs(2)
+        for j in ids:
+            self.codex_line(j)
+        board.pipeline_health(self.root, "001", ids)
+        repo_scrum = Path(self.tmp.name) / "trevskills-scrum" / "scrum"
+        path = repo_scrum / "backlog.md"
+        path.write_text(path.read_text().replace("- [ ]", "- [x]", 1))
+        self.assertEqual(open_items(), [])
+        self.assertEqual(board.pipeline_health(self.root, "003", ids), ["codex-review"])
+        self.assertEqual(len(open_items()), 1)
+
+    def test_pipeline_health_caps_a_long_job_list(self):
+        open_items = self.scrum_backlog()
+        ids = [f"{n:03d}-" + "x" * 60 for n in range(60)]
+        for j in ids:
+            self.codex_line(j)
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        (item,) = open_items()
+        self.assertLess(len(item), board.ITEM_MAX)
+        self.assertTrue(item.endswith(", ..."))
+
+    def test_pipeline_health_without_scrum_project_files_nothing(self):
+        reg = Path(self.tmp.name) / "empty-reg.json"
+        reg.write_text("[]")
+        ids = self.done_jobs(2)
+        for j in ids:
+            self.codex_line(j)
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)}):
+            self.assertEqual(board.pipeline_health(self.root, "001", ids), [])
 
     def test_pipeline_health_missing_files_and_errors(self):
+        self.scrum_backlog()
         ids = self.done_jobs(3)
         shutil.rmtree(self.root / "jobs" / ids[0])  # no folder
         (self.root / "jobs" / ids[1] / "spec.md").write_text("trimmed\n")  # no routing.log, no round-*
         self.assertEqual(board.pipeline_health(self.root, "001", ids + ["999-never-existed"]), [])
         self.assertEqual(self.cli("digest-start"), {"id": "001", "jobs": ids, "windows": []})
-        self.assertEqual(self.health_jobs(), [])
-        for target in ("cmd_new", "cmd_ask"):
-            for err in (SystemExit("board says no"), OSError("disk says no")):
-                more = self.done_jobs(2)  # fresh done jobs each pass, so digest-start claims something
-                for j in more:
-                    self.codex_line(j)
-                with self.subTest(target=target, err=err), mock.patch.object(board, target, side_effect=err), \
-                        redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", io.StringIO()) as errout:
-                    board.main(["--dir", str(self.root), "digest-start"])  # no SystemExit: exit status 0
-                    self.assertEqual(json.loads(out.getvalue())["jobs"], more)
-                    self.assertIn(str(err), errout.getvalue())
-                for j in self.health_jobs():  # a job cmd_ask failed on is left behind; clear it for the next pass
-                    if j["stage"] != "aborted":
-                        board.cmd_abort(self.root, j["id"], requeue=False)
+        for err in (SystemExit("board says no"), OSError("disk says no")):
+            more = self.done_jobs(2)  # fresh done jobs each pass, so digest-start claims something
+            for j in more:
+                self.codex_line(j)
+            with self.subTest(err=err), mock.patch.object(board, "cmd_backlog_add", side_effect=err), \
+                    redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", io.StringIO()) as errout:
+                board.main(["--dir", str(self.root), "digest-start"])  # no SystemExit: exit status 0
+                self.assertEqual(json.loads(out.getvalue())["jobs"], more)
+                self.assertIn(str(err), errout.getvalue())
 
     def test_digest_start_claims_account_window(self):
         self.done_jobs(1)
