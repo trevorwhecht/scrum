@@ -80,7 +80,7 @@ Rules:
 - **Self-review.** Re-read the spec for placeholders, contradictions and criteria with two readings; pick one and record it under Assumptions.
 - **Work already built.** First check earlier jobs (`build.md`, board.json `pr`) and `git log $BASE`; take `OBSOLETE:` if built; an in-flight job's scope is a bare Out line.
 - **Do not restate `RULES_RE`.** Never re-explain the Merge agent-rules guard (`RULES_RE`, `HUMAN_ONLY_FILES`, rule 8) or whether it will fire, Assumptions included; CLAUDE.md says specs need not.
-- **Do not restate the prod-data rule.** Merge's `prod-ok` already holds prod runs until the same change passed on dev, so no Assumption or criterion re-states it; a `## Prod runs` bullet is enough.
+- **Never restate `prod-ok`.** It refuses a read-only report's `:prod` run (no dev apply): file that as an Out `Follow-up: Kind: ops-data run: npm run <script>:prod`, not a `## Prod runs` bullet.
 - **List every test file the build edits** (for example `tests/test_serve.py`) under `## Likely files`.
 - When a criterion changes what an existing function returns or counts, grep `tests/` for that function and name under `## Scope` In each existing test whose expectation the change flips; never write that existing tests pass unchanged without that grep.
 - **Scrum map edits.** A needed `~/.claude/scrum-map.md` edit is one line under `## Assumptions`, shaped `Scrum map: <section heading> — <one-line edit>`. It is never an acceptance criterion, a Likely file or a manual step.
