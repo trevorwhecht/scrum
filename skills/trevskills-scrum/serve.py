@@ -1313,15 +1313,15 @@ def clear_of_busy(files, busy) -> bool:
     return all(b and not board.shared_files(files, b) for b in busy) if files else not busy
 
 
-def heavy_held(root, job, cap, parent_lane=None) -> bool:
+def heavy_held(root, job, cap, parent_lane=None, items=None) -> bool:
     """True when `cap` (board.heavy_cap_reason(root), read once by the caller) is set and job is a heavy (board.heavy_job)
     `start` launch or waiting child: this Mac takes no more heavy work (job 1314), so it stays queued or waiting for
     shop_tick. A resume or other queued launch never is. `parent_lane` (the caller's lane of job's parent) goes to
-    heavy_job so it never re-reads board.json per child (job 2227)."""
+    heavy_job so it never re-reads board.json per child (job 2227); `items` (read_backlog list) so it never re-parses backlog.md per child (job 2323)."""
     launch = job.get("queued_launch")
     if not cap or launch and launch.get("action") != "start":
         return False
-    return board.heavy_job(root, job, parent_lane=parent_lane)
+    return board.heavy_job(root, job, parent_lane=parent_lane, items=items)
 
 
 def step_timer(calls, project):
@@ -1391,7 +1391,8 @@ def idle_claim(project, root, jobs) -> bool:
         by_id = {j["id"]: j for j in jobs}
         def lane_of(j):
             return timed("job_lane", board.job_lane, root, by_id[j["parent"]]) if j.get("parent") in by_id else None
-        held = [j for j in held if not timed("heavy_held", heavy_held, root, j, cap, lane_of(j))]
+        items = timed("read_backlog", lambda: board.read_backlog(root)[1]) if cap else None  # job 2323: one parse per pass
+        held = [j for j in held if not timed("heavy_held", heavy_held, root, j, cap, lane_of(j), items)]
         # job 1794: a shop pass may be sending it, or sent it
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):

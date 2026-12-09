@@ -13660,6 +13660,16 @@ class IdleClaimTest(unittest.TestCase):
         self.assertEqual(held.call_count, 3)
         self.assertEqual(reads, [])
 
+    def test_heavy_held_reads_backlog_once(self):
+        """Job 2323: at the heavy cap, 3 held no-lane children make one board.read_backlog call."""
+        self.write(kids={"002-a": ["a.py"], "003-b": ["b.py"], "004-c": ["c.py"]})
+        real = self.board.read_backlog
+        with mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy_cap(2/2)"), \
+                mock.patch.object(self.board, "job_lane", return_value=None), \
+                mock.patch.object(self.board, "read_backlog", side_effect=real) as read:
+            self.claim()
+        self.assertEqual(read.call_count, 1)
+
     def cause(self, cause):
         s = self.serve
         with mock.patch.object(s, "CLAIM_OFF_BY", cause):
