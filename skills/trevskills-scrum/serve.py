@@ -12796,7 +12796,7 @@ def digest_ended(project, root, now: float | None = None) -> None:
             if key == "weekly":  # log_process takes a literal name (tests/test_processes.py)
                 board.log_process("Weekly digest", "failed", digest=f.name, reason=DIGEST_ENDED_LINE)
             else:
-                board.log_process("Digest", "failed", digest=f.name, reason=DIGEST_ENDED_LINE)
+                board.log_process("Digest", "failed", repo=str(Path(root).parent), digest=f.name, reason=DIGEST_ENDED_LINE)
         except OSError as e:
             print(f"watchdog: {project}: {name} ended: {e}", file=sys.stderr, flush=True)
 
