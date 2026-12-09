@@ -1087,10 +1087,13 @@ def launch_queued(project, root, job, jobs) -> str:
         unqueue(root, job)
         return "dropped"
     if launch["action"] == "start" and board.stored_runs_on(root, job) == "shop":
+        board.note_queue_gate(root, job["id"], "runs_on_shop")  # job 2297: each skip names its own gate
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
     if shop_may_send(project, job):
+        board.note_queue_gate(root, job["id"], "shop_may_send")
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
     if launch["action"] == "start" and not manual and not board.hand_queued(root, job) and board.cooling_down():
+        board.note_queue_gate(root, job["id"], held_gate(board.COOLING), reason=board.COOLING)  # job 2297: cool_down
         return "skip"  # job 1994: a start Trevor did not queue (a failed shop claim's hold_start) is new work: it waits
     if not reserve_launch(root, job["id"]):
         return "dropped"  # job 1928: offload_take sent it to the API runner after this tick's snapshot, or it was unqueued
@@ -1175,6 +1178,18 @@ def hand_queue_tick() -> set[str]:
     return pending
 
 
+def note_left_queued(root, left, refusal=None):
+    """Job 2297: note_queue_gate on each queued launch (queued_launch) in `left` that play_queue_tick's stop or machine
+    wait leaves behind, so timing.md's Queue gate is never blank: held_gate(`refusal`) with the refusal as its reason
+    (a machine-guard break, or a "stop" while MACHINE_WHY names one), else the job's budget_gate. A hand-queued or
+    solo_only job is skipped (hand_queue_tick and the solo holder own those)."""
+    for job in left:
+        if not job.get("queued_launch") or board.hand_queued(root, job) or solo_only(root, job["id"]):
+            continue
+        why = refusal or MACHINE_WHY
+        board.note_queue_gate(root, job["id"], held_gate(why) if why else budget_gate(root, job), reason=why)
+
+
 def play_queue_tick(project, root, jobs) -> bool:
     """Start the Play clicks the machine guard or a sibling queued, CPU-held launches (cpu_held) first, then light jobs
     first then oldest (held_order), before any other start this tick. A
@@ -1195,7 +1210,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     started = waits = False
     try:
         # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
-        for job in sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j))):
+        order = sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j)))
+        for n, job in enumerate(order):
             if solo_only(root, job["id"]):
                 continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
             if board.hand_queued(root, job):
@@ -1208,6 +1224,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if result in ("stop", "waits", "started"):
                     claim_cause(job["id"])
                 if result == "stop":
+                    note_left_queued(root, order[n + 1:])  # job 2297
                     return True
                 waits = waits or result == "waits"
                 started = started or result == "started"
@@ -1221,6 +1238,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
                     board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs)
+                note_left_queued(root, order[n + 1:], refusal)  # job 2297
                 break
             if refusal:
                 continue
