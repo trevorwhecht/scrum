@@ -3808,6 +3808,9 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 OFFLOAD_SKIP_DAY = 86400  # the same for `project is not offloadable`, which no tick changes
 
 
+OFFLOAD_WORKER_PREFIX = "a worker claim needs an api credit with its keys: "  # left out of offload_skip_log's dedupe key
+
+
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable`. pick_route's dollar amounts and dispatched count move as jobs start
@@ -3823,7 +3826,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "")))
     every = OFFLOAD_SKIP_DAY if "project is not offloadable" in reason else OFFLOAD_SKIP_EVERY
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
         return
@@ -4048,7 +4051,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("no route: a CLOUD_SETUP stop is open")  # only an account with complete, proven keys offloads beside it: the cloud credit and a second setup stop wait on Trevor
     if worker and (route != "api" or missing):
         # this Mac takes the work itself; the why is pick_route's reason, or the keys the account's cloud-runner.env lacks
-        return skipped("no route: a worker claim needs an api credit with its keys: "
+        return skipped("no route: " + OFFLOAD_WORKER_PREFIX
                        + (f"{account} cloud-runner.env lacks {', '.join(missing)}" if missing else reason))
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"

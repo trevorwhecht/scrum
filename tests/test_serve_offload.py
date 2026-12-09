@@ -475,6 +475,13 @@ class OffloadCloudRouteTest(OffloadBase):
         self.tick()
         self.assertEqual(len(self.skipped()), 2)
 
+    def test_worker_claim_prefix_is_the_same_reason_once_an_hour(self):
+        log = self.serve.offload_skip_log
+        t = time.time()
+        log("mm", self.base, "cloud credit unknown", t)
+        log("mm", self.base, "no route: " + self.serve.OFFLOAD_WORKER_PREFIX + "cloud credit unknown", t + 1)
+        self.assertEqual(len(self.skipped()), 1)
+
     def test_machine_hold_logs_once_while_its_reading_moves(self):
         self.project()
         for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
