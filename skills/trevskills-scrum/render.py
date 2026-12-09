@@ -50,6 +50,11 @@ QUIET = 0.5  # seconds with no request in flight, started or finished, before a 
 SETTLE_CAP = 10  # seconds after the load event at most, so a request that never ends cannot stall the run
 OUR_FILES = ("manifest.json", "console.log", "layout-fails.md")
 CLOUDINARY = "https://res.cloudinary.com/"
+CACHE_PATTERNS = [{"urlPattern": CLOUDINARY + "*", "requestStage": "Request"}]
+# UB-47 busy check (job 2375): a click's fetch/XHR requests are held HOLD s; by BUSY_WITHIN s after the click the
+# clicked button must show a spinner, be disabled or be aria-busy. PROBE_MAX dialog/form buttons are probed per page.
+HOLD, BUSY_WITHIN, PROBE_MAX = 0.8, 0.15, 8
+HOLD_KINDS = ("Fetch", "XHR", "Document")  # Document only while probing (_hold(nav=True)): a probe never navigates
 COOKIE_KEYS = ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
 
 
@@ -201,22 +206,29 @@ class CDP:
     def __init__(self, ws: WebSocket):
         self.ws, self.n, self.events = ws, 0, deque()
         self.fetch_n = 1_000_000  # ids for Fetch replies, apart from call()'s so a reply never matches a waiting call
+        self.held = None  # during a busy check (_hold): the paused fetch/XHR/document requests, answered by _unhold
+
+    def reply(self, method: str, params: dict):
+        self.fetch_n += 1  # fire and forget: the reply has an id no call() waits for
+        self.ws.send(json.dumps({"id": self.fetch_n, "method": method, "params": params}))
 
     def _paused(self, msg: dict) -> bool:
-        """Answer a Fetch.requestPaused for a Cloudinary image from the disk cache; True when msg was one."""
+        """Hold a fetch/XHR/document request during a busy check, else answer a Fetch.requestPaused for a Cloudinary
+        image from the disk cache; True when msg was one."""
         if msg.get("method") != "Fetch.requestPaused":
             return False
         p = msg.get("params", {})
+        if self.held is not None and p.get("resourceType") in HOLD_KINDS:
+            self.held.append(p)
+            return True
         got = cached_image(p.get("request", {}).get("url", "")) if p.get("request", {}).get("method") == "GET" else None
-        self.fetch_n += 1  # fire and forget: the reply has an id no call() waits for
         if got:
             body, ctype = got
-            cmd = ("Fetch.fulfillRequest", {"requestId": p["requestId"], "responseCode": 200,
-                                            "responseHeaders": [{"name": "Content-Type", "value": ctype}],
-                                            "body": base64.b64encode(body).decode()})
+            self.reply("Fetch.fulfillRequest", {"requestId": p["requestId"], "responseCode": 200,
+                                                "responseHeaders": [{"name": "Content-Type", "value": ctype}],
+                                                "body": base64.b64encode(body).decode()})
         else:
-            cmd = ("Fetch.continueRequest", {"requestId": p["requestId"]})
-        self.ws.send(json.dumps({"id": self.fetch_n, "method": cmd[0], "params": cmd[1]}))
+            self.reply("Fetch.continueRequest", {"requestId": p["requestId"]})
         return True
 
     def call(self, method: str, params: dict | None = None, timeout: float = 30):
@@ -556,15 +568,109 @@ CLICK_JS = """(() => {{
   let e; try {{ e = [...document.querySelectorAll({sel})].find(n => n.getClientRects().length > 0); }}
   catch (x) {{ return false; }}
   if (!e) return false;
+  const t = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
+  if ({probe} && (e.disabled || /\\b(delete|remove|send|pay|charge)/i.test(t + ' ' + e.getAttribute('aria-label'))))
+    return false;
+  Object.assign(window, {{__scrumClicked: e, __scrumText: t.slice(0, 30), __scrumHref: location.href}});
   e.click(); return true;
 }})()"""
+# The clicked button's busy state BUSY_WITHIN s after the click: a spinner inside it (role=status, aria-busy or the
+# shared spinner: billmeez LoadingSpinner's [data-loading-pack], .animate-spin), disabled, or aria-busy on it, a region
+# around it or the region its aria-controls names. null (not checked) when it left the page or the URL changed.
+BUSY_CHECK_JS = """(() => {
+  const b = window.__scrumClicked;
+  if (!b || !b.isConnected || location.href !== window.__scrumHref || b.closest('a[href]')) return null;
+  const ctl = b.getAttribute('aria-controls'), region = ctl && document.getElementById(ctl);
+  return !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || b.closest('[aria-busy=true]')
+    || b.querySelector('[role=status],[aria-busy=true],[data-loading-pack],.animate-spin')
+    || (region && region.getAttribute('aria-busy') === 'true'));
+})()"""
+PROBE_JS = """(() => { let n = 0;
+  for (const b of document.querySelectorAll('[role=dialog] button, form button'))
+    if (!b.disabled && b.getAttribute('aria-disabled') !== 'true' && b.getClientRects().length > 0) b.dataset.scrumProbe = n++;
+  return n; })()"""
+NAV_EVENTS = ("Page.frameRequestedNavigation", "Page.frameStartedLoading", "Page.navigatedWithinDocument")
 
 
-def _click(cdp: CDP, selector: str) -> bool:
-    """Click the first visible element matching selector; False when there is none or the selector is bad."""
-    r = cdp.call("Runtime.evaluate", {"expression": CLICK_JS.format(sel=json.dumps(selector)), "returnByValue": True},
-                 timeout=10)
-    return r.get("result", {}).get("value") is True
+def _eval(cdp: CDP, js: str):
+    return cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True}, timeout=10).get("result", {}).get("value")
+
+
+def _click(cdp: CDP, selector: str, probe: bool = False) -> bool:
+    """Click the first visible element matching selector; False when there is none or the selector is bad, or for a
+    probe when it is disabled or its text reads as delete, remove, send, pay or charge."""
+    return _eval(cdp, CLICK_JS.format(sel=json.dumps(selector), probe=json.dumps(probe))) is True
+
+
+def _hold(cdp: CDP, nav: bool):
+    """Start holding fetch/XHR requests (and navigations when nav) in cdp.held until _unhold."""
+    cdp.held = []
+    kinds = HOLD_KINDS if nav else HOLD_KINDS[:2]
+    cdp.call("Fetch.enable", {"patterns": CACHE_PATTERNS + [{"urlPattern": "*", "resourceType": k,
+                                                             "requestStage": "Request"} for k in kinds]})
+
+
+def _answer(cdp: CDP, held: list, abort: bool):
+    for p in held:
+        cdp.reply(*(("Fetch.failRequest", {"requestId": p["requestId"], "errorReason": "Aborted"}) if abort else
+                    ("Fetch.continueRequest", {"requestId": p["requestId"]})))
+
+
+def _unhold(cdp: CDP, abort: bool):
+    """Stop holding, then let every held request go on, or abort each one (a probe never submits for real)."""
+    cdp.call("Fetch.enable", {"patterns": CACHE_PATTERNS})  # a request paused before this reply lands in held
+    held, cdp.held = cdp.held or [], None
+    _answer(cdp, held, abort)
+
+
+def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: bool = False):
+    """Click selector with its requests held (_hold already on); (clicked, UB-47 FAIL string or None). A click that
+    starts no request or navigates is not checked; a checked one writes a `<path> <width> hold:` line to log. The
+    held requests are answered HOLD s after the click: a probe aborts them, a --click step lets them go on."""
+    t0 = time.monotonic()
+    if not _click(cdp, selector, probe):
+        return False, None
+    events = []
+    while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
+        if (ev := cdp.event(left)) is not None:
+            events.append(ev)
+    busy, held = _eval(cdp, BUSY_CHECK_JS), list(cdp.held)
+    nav = busy is None or any(e.get("method") in NAV_EVENTS for e in events) or any(
+        p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
+        or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
+    fail = None
+    if held:
+        text = _eval(cdp, "window.__scrumText") or ""
+        verdict = "navigates, not checked" if nav else "busy shown" if busy else "no spinner, disabled or aria-busy"
+        log.write(f"{path} {width} hold: {len(held)} request{'s' * (len(held) > 1)} held {round(HOLD * 1000)} ms "
+                  f"after \"{text}\": {verdict}\n")
+        fail = None if nav or busy else f'UB-47 busy: "{text}" on {path}'
+        while (left := t0 + HOLD - time.monotonic()) > 0:
+            if (ev := cdp.event(left)) is not None:
+                events.append(ev)
+    if not probe:
+        cdp.events.extend(events)  # console lines raised meanwhile go to log through _settle
+    else:  # abort what this probe started now; one paused later is aborted by the next probe or _unhold
+        _answer(cdp, cdp.held, True)
+        cdp.held.clear()
+    return True, fail
+
+
+def _probe(cdp: CDP, path: str, width: int, deadline: float, log) -> list[str]:
+    """Busy-check each enabled button in a dialog or form (at most PROBE_MAX); the UB-47 FAIL strings."""
+    fails = []
+    n = _eval(cdp, PROBE_JS)
+    _hold(cdp, True)
+    try:
+        for i in range(min(n if isinstance(n, int) else 0, PROBE_MAX)):
+            if time.monotonic() >= deadline:
+                break
+            fail = _checked_click(cdp, f'[data-scrum-probe="{i}"]', path, width, log, probe=True)[1]
+            if fail and fail not in fails:
+                fails.append(fail)
+    finally:
+        _unhold(cdp, True)
+    return fails
 
 
 def _settle(cdp: CDP, deadline: float, path: str, width: int, log) -> int:
@@ -607,7 +713,7 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
             cdp = CDP(ws)
             for domain in ("Page", "Runtime", "Log", "Network"):
                 cdp.call(f"{domain}.enable")
-            cdp.call("Fetch.enable", {"patterns": [{"urlPattern": CLOUDINARY + "*", "requestStage": "Request"}]})
+            cdp.call("Fetch.enable", {"patterns": CACHE_PATTERNS})
         except (OSError, RuntimeError, TimeoutError) as e:
             manifest["error"] = f"cannot connect to the CDP websocket: {e}"
             return manifest
@@ -620,8 +726,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                 page = {"path": path, "final_url": None, "http_status": None, "status": "ok", "shots": [],
                         "console_errors": 0, "fails": []}
 
-                def measure(width):
-                    for f in _measure(cdp):
+                def measure(width, found=None):
+                    for f in _measure(cdp) if found is None else found:
                         if f not in page["fails"]:
                             page["fails"].append(f)
                             fails_md.write(f"{path} {width}: {f}\n")
@@ -642,9 +748,15 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                                 measure(width)
                             if clicks and clicks.get(path):
                                 for sel in clicks[path]:
-                                    if not _click(cdp, sel):
+                                    _hold(cdp, False)
+                                    try:
+                                        clicked, miss = _checked_click(cdp, sel, path, width, log)
+                                    finally:
+                                        _unhold(cdp, False)
+                                    if not clicked:
                                         res["status"] = "click_failed"
                                         break
+                                    measure(width, [miss] if miss else [])
                                     res["errors"] += _settle(cdp, deadline, path, width, log)
                                 else:
                                     if mobile:
@@ -653,6 +765,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                                     name = f"{slug(path)}-clicked-{width}.png"
                                     (out_dir / name).write_bytes(base64.b64decode(shot))
                                     page["shots"].append(name)
+                            if mobile:  # last at this width: the probes click and change the page
+                                measure(width, _probe(cdp, path, width, deadline, log))
                     except (TimeoutError, RuntimeError, KeyError, ValueError):
                         res = {"status": "timeout", "errors": 0, "http_status": None, "final_url": None}
                     log.flush()

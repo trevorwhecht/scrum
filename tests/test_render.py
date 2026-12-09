@@ -89,6 +89,22 @@ CALIBRATION = (
     ("bar 240px = 32% fails, 100px = 14% passes", "/lay-bar-over", "fixed bar 32% of viewport height (max 20%)",
      "/lay-bar-under"),
 )
+# UB-47 busy check (job 2375): billmeez's shared spinner is LoadingSpinner's `<span data-loading-pack class=animate-spin>`.
+SPIN = "this.insertAdjacentHTML('beforeend','<span data-loading-pack=ring class=animate-spin></span>');"
+SAVE = "fetch('/hit-save').then(() => console.error('saved'))"
+BUSY_PAGES = {k: (LAYOUT_HEAD + "<style>button{min-width:44px;min-height:44px}</style>" + v).encode() for k, v in {
+    "/busy-none": f'<form><button type=button id=save onclick="{SAVE}">Save and continue</button></form>',
+    "/busy-spinner": f'<form><button type=button onclick="{SPIN}{SAVE}">Save and continue</button></form>',
+    "/busy-late": f'<form><button type=button onclick="setTimeout(() => {{ {SPIN.replace("this.", "save.")} }}, 400);'
+                  f'{SAVE}" id=save>Save and continue</button></form>',
+    "/busy-click": "<button id=go onclick=\"const t = Date.now(); fetch('/hit-save').then(() => "
+                   "console.error('held ' + (Date.now() - t >= 800)))\">Save and continue</button>"
+                   "<button id=off onclick=\"this.disabled = true; fetch('/hit-off')\">Next</button>",
+    "/busy-skip": "<div role=dialog style=\"width:398px\"><button onclick=\"fetch('/hit-delete')\">Delete order</button>"
+                  "<button onclick=\"fetch('/hit-pay')\" aria-label=\"Pay now\">$5</button>"
+                  "<button onclick=\"this.textContent = 'Shown'\">Show more</button>"
+                  "<button disabled onclick=\"fetch('/hit-disabled')\">Saved</button></div>",
+}.items()}
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -109,7 +125,8 @@ class Page(BaseHTTPRequestHandler):
             self.server.release.wait(90)  # held open until the test ends
             self.server.hangs_ended += 1
             return
-        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES}.get(self.path, PAGE)
+        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES,
+                **BUSY_PAGES}.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -768,6 +785,44 @@ class RenderChromeTest(unittest.TestCase):
         src = (ROOT / "skills" / "trevskills-scrum" / "render.py").read_text()
         for case in ("2694", "1815"):
             self.assertIn(case, src.split("MEASURE_JS = ")[0].split("TITLE_MAX_LINES = ")[0])
+
+    def _busy_render(self, path, *extra):
+        """(manifest page, layout-fails.md lines, console.log lines) for one render of path."""
+        code, page, lines, err = self._layout(path, *extra)
+        self.assertEqual(code, 0, err)
+        return page, lines, (self.out / "console.log").read_text().splitlines()
+
+    def test_busy_save_without_spinner_fails(self):
+        page, lines, log = self._busy_render("/busy-none")
+        miss = 'UB-47 busy: "Save and continue" on /busy-none'
+        self.assertEqual((page["status"], page["fails"], lines), ("ok", [miss], [f"/busy-none 430: {miss}"]))
+        self.assertIn('/busy-none 430 hold: 1 request held 800 ms after "Save and continue": no spinner, disabled '
+                      'or aria-busy', log)
+        self.assertEqual(self.srv.hits, [])  # the probe aborted the held save: it never reached the server
+        self.assertNotIn("/busy-none 430 error: saved", log)
+
+    def test_busy_shared_spinner_passes_late_spinner_fails(self):
+        page, lines, log = self._busy_render("/busy-spinner")
+        self.assertEqual((page["fails"], lines), ([], []))
+        self.assertIn('/busy-spinner 430 hold: 1 request held 800 ms after "Save and continue": busy shown', log)
+        page, lines, _ = self._busy_render("/busy-late")  # the spinner shows 400 ms after the click: past 150 ms
+        self.assertEqual(page["fails"], ['UB-47 busy: "Save and continue" on /busy-late'])
+        self.assertEqual(self.srv.hits, [])
+
+    def test_busy_click_step_checked_then_released(self):
+        page, lines, log = self._busy_render("/busy-click", "--click", "/busy-click=#go", "--click", "/busy-click=#off")
+        miss = 'UB-47 busy: "Save and continue" on /busy-click'
+        self.assertEqual((page["status"], page["fails"], lines), ("ok", [miss], [f"/busy-click 430: {miss}"]))
+        self.assertIn("/busy-click 430 error: held true", log)  # the save waited out the 800 ms hold, then went
+        self.assertIn("/busy-click 1920 error: held true", log)
+        self.assertIn('/busy-click 1920 hold: 1 request held 800 ms after "Next": busy shown', log)
+        self.assertEqual(self.srv.hits, ["/hit-save", "/hit-off"] * 2)
+
+    def test_busy_probe_skips_risky_and_requestless_buttons(self):
+        page, lines, log = self._busy_render("/busy-skip")
+        self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
+        self.assertEqual(self.srv.hits, [])  # Delete order and Pay now are never clicked, Saved is disabled
+        self.assertFalse([l for l in log if " hold: " in l], log)  # Show more starts no request: not checked
 
     def test_cookie_file_missing_is_noted(self):
         missing = Path(self.tmp.name) / "auth.json"
