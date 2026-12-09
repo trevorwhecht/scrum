@@ -393,7 +393,7 @@ class OffloadSetupTest(OffloadBase):
         self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
         held("unproven", "no route: a CLOUD_SETUP stop is open")
         self.envfile.write_text(ENV_TEXT)
-        self.api_credit(5)  # the api credit out, the cloud credit usable
+        self.api_credit(3)  # the api credit out, the cloud credit usable
         self.cloud_credit()
         with mock.patch.object(self.cr, "start_cloud", side_effect=RuntimeError("no real claude --cloud")):
             held("cloudonly", "no route: a CLOUD_SETUP stop is open")
@@ -403,7 +403,7 @@ class OffloadSetupTest(OffloadBase):
 
     def test_base_stubs_start_cloud(self):
         """Job 2217: with no test-local patch, the cloud-credit route reaches OffloadBase's stub, never `claude --cloud`."""
-        self.api_credit(5)  # the api credit out, the cloud credit usable
+        self.api_credit(3)  # the api credit out, the cloud credit usable
         self.cloud_credit()
         self.project()
         clouds, real_run = [], subprocess.run
@@ -427,7 +427,7 @@ class OffloadSetupTest(OffloadBase):
 class OffloadCloudRouteTest(OffloadBase):
     def setUp(self):
         super().setUp()
-        self.api_credit(5)
+        self.api_credit(3)
         self.runs = []
         real = self.real_start_cloud
 
@@ -497,7 +497,7 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual([l["reason"] for l in self.skipped()], ["nothing claimable"])
 
     def test_held_dollars_moving_is_the_same_reason(self):
-        self.api_credit(8.5)
+        self.api_credit(3)
         self.project()
         self.tick()
         self.project("other", items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": 5,
@@ -653,7 +653,7 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_owa_out_runs_on_main_with_mains_key(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(5, 200)
+        self.credits_file(3, 200)
         self.project()
         self.tick()
         job = self.assert_offloaded()
@@ -680,7 +680,7 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_held_dollars_count_per_account(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(30, 200)  # owa: $30 - $1 floor leaves $29, $22 held by a running owa job: $7 is under $8
+        self.credits_file(25, 200)  # owa: $25 - $1 floor leaves $24, $22 held by a running owa job: $2 is under $2.50
         self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
                                                "apiSession": "sesn_9", "apiCap": 22}])
         self.project()
@@ -688,7 +688,7 @@ class OffloadAccountSwapTest(OffloadBase):
         self.assertEqual(self.assert_offloaded()["apiAccount"], "main")
 
     def test_main_without_keys_asks_for_mains_setup(self):
-        self.credits_file(5, 200)  # only main's credit is left, and cloud-runner.env has no main key
+        self.credits_file(3, 200)  # only main's credit is left, and cloud-runner.env has no main key
         self.project()
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
             self.tick()  # a worker claim never asks
@@ -705,7 +705,7 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_settle_books_mains_session_to_main(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(5, 200)
+        self.credits_file(3, 200)
         self.project()
         self.tick()
         job = self.assert_offloaded()
@@ -713,7 +713,7 @@ class OffloadAccountSwapTest(OffloadBase):
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):
             self.tick(now=time.time())
         saved = json.loads((self.credits / "api-credit.json").read_text())
-        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (195, 2.5))
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (197, 2.5))
         self.assertEqual(self.jobs()[0]["apiCost"], 2.5)
         self.assertEqual([e["ANTHROPIC_API_KEY"] for e in self.client.envs], [MAIN_KEY, MAIN_KEY],
                          "the session is read with the key of the account that ran it")
@@ -730,7 +730,7 @@ class OffloadAutoSetupTest(OffloadBase):
         p.start()
         self.addCleanup(p.stop)
         (self.credits / "api-credit.json").write_text(json.dumps({  # only main's credit is left
-            "owa": {"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 195},
+            "owa": {"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 197},
             "main": {"grant_usd": 200, "expires_at": "2099-02-01T00:00:00Z", "spent_usd": 0}}))
         self.envfile.write_text(ENV_TEXT + f"ANTHROPIC_API_KEY_MAIN={MAIN_KEY}\n")  # main's key saved, no ids
         self.calls = []
@@ -906,7 +906,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual(self.client.starts[1]["budget_cents"], 800)
 
     def test_machine_room_never_uses_cloud_credit(self):
-        self.api_credit(8.5)  # under the $1 floor plus the $8 smallest cap
+        self.api_credit(3)  # under the $1 floor plus the $2.50 smallest cap
         self.cloud_credit()
         self.project()
         with mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no claude --cloud from room")):
@@ -918,7 +918,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
         pre = "no route: a worker claim needs an api credit with its keys: "
         first, second = [l["reason"] for l in self.logs()]
-        self.assertTrue(first.startswith(pre + "owa api credit under $9 after $0.00 held"), first)
+        self.assertTrue(first.startswith(pre + "owa api credit under $3.50 after $0.00 held"), first)
         self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
