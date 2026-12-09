@@ -104,6 +104,7 @@ BUSY_PAGES = {k: (LAYOUT_HEAD + "<style>button{min-width:44px;min-height:44px}</
                   "<button onclick=\"fetch('/hit-pay')\" aria-label=\"Pay now\">$5</button>"
                   "<button onclick=\"this.textContent = 'Shown'\">Show more</button>"
                   "<button disabled onclick=\"fetch('/hit-disabled')\">Saved</button></div>",
+    "/busy-nav": "<form><button type=button onclick=\"fetch('/hit-nav'); location.reload()\">Reload</button></form>",
 }.items()}
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
@@ -823,6 +824,12 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
         self.assertEqual(self.srv.hits, [])  # Delete order and Pay now are never clicked, Saved is disabled
         self.assertFalse([l for l in log if " hold: " in l], log)  # Show more starts no request: not checked
+        code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
+        page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
+        log = (self.out / "console.log").read_text().splitlines()
+        self.assertEqual((code, page["status"], page["fails"]), (0, "ok", []), err)  # held reload: no hang, no check
+        self.assertIn('/busy-nav 430 hold: 2 requests held 800 ms after "Reload": navigates, not checked', log)
+        self.assertEqual(self.srv.hits, [])
 
     def test_cookie_file_missing_is_noted(self):
         missing = Path(self.tmp.name) / "auth.json"

@@ -576,8 +576,8 @@ CLICK_JS = """(() => {{
   const t = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
   if ({probe} && (e.disabled || /\\b(delete|remove|send|pay|charge)/i.test(t + ' ' + e.getAttribute('aria-label'))))
     return false;
-  Object.assign(window, {{__scrumClicked: e, __scrumText: t.slice(0, 30), __scrumHref: location.href}});
-  e.click(); return true;
+  Object.assign(window, {{__scrumClicked: e, __scrumHref: location.href}});
+  e.click(); return t.slice(0, 30);
 }})()"""
 # The clicked button's busy state BUSY_WITHIN s after the click: a spinner inside it (role=status, aria-busy or the
 # shared spinner: billmeez LoadingSpinner's [data-loading-pack], .animate-spin), disabled, or aria-busy on it, a region
@@ -601,10 +601,11 @@ def _eval(cdp: CDP, js: str):
     return cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True}, timeout=10).get("result", {}).get("value")
 
 
-def _click(cdp: CDP, selector: str, probe: bool = False) -> bool:
-    """Click the first visible element matching selector; False when there is none or the selector is bad, or for a
-    probe when it is disabled or its text reads as delete, remove, send, pay or charge."""
-    return _eval(cdp, CLICK_JS.format(sel=json.dumps(selector), probe=json.dumps(probe))) is True
+def _click(cdp: CDP, selector: str, probe: bool = False) -> str | None:
+    """Click the first visible element matching selector and return its text; None when there is none or the selector
+    is bad, or for a probe when it is disabled or its text reads as delete, remove, send, pay or charge."""
+    text = _eval(cdp, CLICK_JS.format(sel=json.dumps(selector), probe=json.dumps(probe)))
+    return text if isinstance(text, str) else None
 
 
 def _hold(cdp: CDP, nav: bool):
@@ -633,19 +634,20 @@ def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: b
     starts no request or navigates is not checked; a checked one writes a `<path> <width> hold:` line to log. The
     held requests are answered HOLD s after the click: a probe aborts them, a --click step lets them go on."""
     t0 = time.monotonic()
-    if not _click(cdp, selector, probe):
+    if (text := _click(cdp, selector, probe)) is None:
         return False, None
     events = []
     while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
         if (ev := cdp.event(left)) is not None:
             events.append(ev)
-    busy, held = _eval(cdp, BUSY_CHECK_JS), list(cdp.held)
-    nav = busy is None or any(e.get("method") in NAV_EVENTS for e in events) or any(
+    held = list(cdp.held)
+    nav = any(e.get("method") in NAV_EVENTS for e in events) or any(
         p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
         or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
+    busy = None if nav or not held else _eval(cdp, BUSY_CHECK_JS)  # never evaluated mid-navigation: it would hang
+    nav = nav or busy is None
     fail = None
     if held:
-        text = _eval(cdp, "window.__scrumText") or ""
         verdict = "navigates, not checked" if nav else "busy shown" if busy else "no spinner, disabled or aria-busy"
         log.write(f"{path} {width} hold: {len(held)} request{'s' * (len(held) > 1)} held {round(HOLD * 1000)} ms "
                   f"after \"{text}\": {verdict}\n")
@@ -670,7 +672,10 @@ def _probe(cdp: CDP, path: str, width: int, deadline: float, log) -> list[str]:
         for i in range(min(n if isinstance(n, int) else 0, PROBE_MAX)):
             if time.monotonic() >= deadline:
                 break
-            fail = _checked_click(cdp, f'[data-scrum-probe="{i}"]', path, width, log, probe=True)[1]
+            try:
+                fail = _checked_click(cdp, f'[data-scrum-probe="{i}"]', path, width, log, probe=True)[1]
+            except (TimeoutError, RuntimeError):  # a page a probe left unreadable ends the probes, never the render
+                break
             if fail and fail not in fails:
                 fails.append(fail)
     finally:
