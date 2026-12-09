@@ -1208,6 +1208,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = False
+    readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
+    readings.__enter__()
     try:
         # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
         order = sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j)))
@@ -1252,6 +1254,7 @@ def play_queue_tick(project, root, jobs) -> bool:
             started = True
         return started or waits
     finally:
+        readings.__exit__(None, None, None)
         log_slowest("play_queue_tick", calls, t0)
 
 
