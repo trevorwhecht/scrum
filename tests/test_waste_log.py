@@ -170,6 +170,19 @@ class WasteDigestTest(unittest.TestCase):
             '- 2023-11-14T22:15+00:00 leftover project=lib jobs=["7-x"] pids=[21, 22, 23] cpu_min=10.25\n'
             "- 2023-11-14T22:16+00:00 cpu-hog project=null jobs=[] pids=[] cpu_min=12 pct=180\n"))
 
+    def test_mem_hog_of_a_non_scrum_app_is_left_out(self):
+        hog = {"project": None, "jobs": [], "pids": [5], "cpu_min": 0, "gb": 3.1, "caught": True}
+        self.write_log(
+            {"t": S, "kind": "mem-hog", "name": "Spotify Helper (Renderer)", "cmds": ["/Applications/Spotify.app/x"], **hog},
+            {"t": S + 1, "kind": "mem-hog", "name": "next-server", "cmds": ["next-server (v15)"], **hog},
+            {"t": S + 2, "kind": "mem-hog", "name": "Other", "cmds": ["/x/.claude/worktrees/scrum-1-a/node"], **hog},
+            {"t": S + 3, "kind": "leftover", "project": "app", "jobs": [], "pids": [], "cpu_min": 1})
+        text = self.waste("001")
+        self.assertIn("- mem-hog: 2\n- mem-hog left out: 1 (not a scrum process)\n", text)
+        self.assertNotIn("Spotify", text)
+        self.assertIn("name=next-server", text)
+        self.assertIn("name=Other", text)
+
     def test_catches_keep_file_order_on_ties(self):
         self.write_log({"t": S, "kind": "leftover", "project": "b", "jobs": [], "pids": [], "cpu_min": 1},
                        {"t": S, "kind": "leftover", "project": "a", "jobs": [], "pids": [], "cpu_min": 1})

@@ -2733,17 +2733,28 @@ def write_processes(root, digest_id):
     (Path(root) / "digests" / digest_id / "processes.md").write_text("\n".join(out) + "\n")
 
 
+MEM_HOG_SCRUM_NAMES = ("scrum sessions", "node", "next-server", "Docker VM")  # write_waste keeps a mem-hog catch with one of these names
+MEM_HOG_SCRUM_CMDS = ("/.claude/worktrees/scrum-", "--headless", "ms-playwright")  # ...or whose cmds hold one of these
+
+
 def write_waste(root, digest_id):
     """digests/<NNN>/waste.md: every project's waste.log catches since the last digest (_pulse_since_any, as write_pulse
     takes it: waste.log is machine-wide, so a catch another project's newer digest already reported is left out; none:
     every line). A catch counts when its t is numeric (not a bool) and at or after the cutoff and its kind is in WASTE_KINDS.
     `## Counts` gives each kind's catches in WASTE_KINDS order (zeros too; a catch naming two jobs counts once), then
     `## Catches` one line per catch, oldest first (file order on ties): `- <UTC time> <kind>` and every other key as
-    key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`."""
+    key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`.
+    A mem-hog catch is left out (and counted in one `- mem-hog left out: <n> (not a scrum process)` line under `## Counts`,
+    when n > 0) unless its `name` is in MEM_HOG_SCRUM_NAMES or one of its `cmds` holds a MEM_HOG_SCRUM_CMDS marker:
+    Trevor's own apps (Spotify) are not scrum waste."""
     since = _pulse_since_any(root, digest_id)
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     catches = [l for l in _json_lines(waste_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
                and isinstance(l.get("kind"), str) and l["kind"] in WASTE_KINDS]
+    scrum_mem = lambda l: l.get("name") in MEM_HOG_SCRUM_NAMES or any(
+        isinstance(c, str) and m in c for c in (l.get("cmds") if isinstance(l.get("cmds"), list) else []) for m in MEM_HOG_SCRUM_CMDS)
+    left_out = sum(1 for l in catches if l["kind"] == "mem-hog" and not scrum_mem(l))
+    catches = [l for l in catches if l["kind"] != "mem-hog" or scrum_mem(l)]
     catches = [l for _, l in sorted(enumerate(catches), key=lambda x: (x[1]["t"], x[0]))]  # time order, file order on ties
     path = Path(root) / "digests" / digest_id / "waste.md"
     if not catches:
@@ -2752,6 +2763,8 @@ def write_waste(root, digest_id):
     out = [f"# Waste: digest {digest_id}", "", f"Since: {_iso(since, 'minutes')}" if since is not None else "Since: the start",
            "", "## Counts"]
     out += [f"- {k}: {sum(1 for l in catches if l['kind'] == k)}" for k in WASTE_KINDS]
+    if left_out:
+        out.append(f"- mem-hog left out: {left_out} (not a scrum process)")
     out += ["", "## Catches"]
     for l in catches:
         rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "kind"))
