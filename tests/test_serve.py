@@ -18037,6 +18037,102 @@ class E2eFullTest(unittest.TestCase):
         self.assertIsNone(self.serve.E2E_FULL["running"])
 
 
+class E2ePerfTest(unittest.TestCase):
+    """serve.py e2e_full_durations / e2e_full_perf_log / e2e_full_slower / e2e_full_perf_backlog (job 2337)."""
+
+    setUp = E2eFullTest.setUp
+    tearDown = E2eFullTest.tearDown
+    git = E2eFullTest.git
+    run_suite = E2eFullTest.run_suite
+    open_items = E2eFullTest.open_items
+
+    def perf(self):
+        return self.root / "e2e-perf.jsonl"
+
+    def write_runs(self, runs):
+        self.perf().write_text("".join(json.dumps({"at": i, "head": "h", "specs": r}) + "\n" for i, r in enumerate(runs)))
+
+    def test_durations_parse_units_and_sum_per_spec(self):
+        out = ("\x1b[32m  ✓\x1b[0m  1 [chromium] › e2e/a.spec.ts:14:5 › one (416ms)\n"
+               "  ✓  2 [chromium] › e2e/a.spec.ts:20:5 › two (3.6s)\n"
+               "  ✓  3 [chromium] › e2e/b.spec.ts:5:5 › three (1.1m)\n"
+               "  ✘  4 [chromium] › e2e/b.spec.ts:9:5 › bad (9.0s)\n"
+               "  3 passed (2.0m)\n")
+        self.assertEqual(self.serve.e2e_full_durations(out, "e2e"), {"e2e/a.spec.ts": 4.016, "e2e/b.spec.ts": 66.0})
+
+    def test_log_written_only_for_pass_or_fail(self):
+        ok = "  ✓  1 [chromium] › e2e/a.spec.ts:1:1 › t (2.0s)\n"
+        self.run_suite(ok, 0)
+        self.assertEqual(len(self.perf().read_text().splitlines()), 1)
+        row = json.loads(self.perf().read_text())
+        self.assertEqual((row["at"], row["specs"]), (123.0, {"e2e/a.spec.ts": 2.0}))
+        self.assertIn("head", row)
+        self.run_suite(ok + "  1 failed\n    [chromium] › e2e/a.spec.ts:3:5 › bad\n", 1, last_green="lg")
+        self.assertEqual(len(self.perf().read_text().splitlines()), 2)
+        self.perf().unlink()
+        self.assertEqual(self.run_suite(ok, 124)["result"], "error")
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="350"):
+            self.assertEqual(self.run_suite(ok, 1)["result"], "loaded")
+        self.assertEqual(self.run_suite("webServer exited early\n", 1)["result"], "busy")
+        self.serve.E2E_FULL["hot_stop"] = "hot"
+        try:
+            self.run_suite(ok, 0)
+        finally:
+            self.serve.E2E_FULL.pop("hot_stop", None)
+        self.assertFalse(self.perf().exists())
+
+    def test_slower_needs_two_runs_in_a_row(self):
+        s = "e2e/a.spec.ts"
+        self.write_runs([{s: 10}, {s: 10}, {s: 10}, {s: 13}, {s: 13}])
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [{"spec": s, "base": 10.0, "last": [13.0, 13.0]}])
+        self.write_runs([{s: 10}, {s: 10}, {s: 10}, {s: 13}, {s: 10}])  # one slow run
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+        self.write_runs([{s: 10}, {s: 10}, {s: 10}, {s: 12}, {s: 13}])  # exactly 1.2x
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+
+    def test_slower_ignores_small_and_young(self):
+        s = "e2e/a.spec.ts"
+        self.write_runs([{s: 10}, {s: 13}, {s: 13}])  # fewer than 2 earlier runs
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+        self.write_runs([{}, {s: 10}, {s: 13}, {s: 13}])  # one earlier run holds the spec
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+        self.write_runs([{s: 0.5}, {s: 0.5}, {s: 0.5}, {s: 2}, {s: 2}])  # median under 1 s
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+
+    def test_backlog_item_once_per_spec(self):
+        s = "e2e/a.spec.ts"
+        slower = [{"spec": s, "base": 10.0, "last": [13.0, 14.0]}]
+        self.serve.e2e_full_perf_backlog(self.root, slower)
+        self.serve.e2e_full_perf_backlog(self.root, slower)
+        items = self.open_items()
+        self.assertEqual(len(items), 1)
+        for part in (s, "median 10.0s", "13.0s and 14.0s"):
+            self.assertIn(part, items[0])
+        other = [{"spec": "e2e/owned.spec.ts", "base": 5.0, "last": [8.0, 8.0]}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": 1, "stage": "build", "title": "fix e2e/owned.spec.ts"}]}))
+        self.serve.e2e_full_perf_backlog(self.root, other)
+        self.assertEqual(len(self.open_items()), 1)
+
+    def test_bad_log_never_breaks_run(self):
+        s = "e2e/a.spec.ts"
+        good = json.dumps({"at": 1, "head": "h", "specs": {s: 10}})
+        self.perf().write_text("\n".join([good] * 3 + ["{not json", "[1]", '{"specs": 3}']) + "\n")
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+        self.perf().unlink()
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+        ok = "  ✓  1 [chromium] › e2e/a.spec.ts:1:1 › t (2.0s)\n"
+        self.perf().write_text("{not json\n")
+        self.assertEqual(self.run_suite(ok, 0)["result"], "pass")
+        with mock.patch("builtins.open", side_effect=OSError("disk full")), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(self.serve.e2e_full_perf_log(self.root, "h", 1.0, {}), None)
+        with mock.patch.object(self.serve, "e2e_full_perf_log", side_effect=OSError("x")), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            rec = self.run_suite(ok, 0)
+        self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], rec["result"])
+        self.assertEqual(rec["result"], "pass")
+
+
 class HotStopTest(unittest.TestCase):
     """serve.py hot_stop_tick and stop_group (job 1312): a hot Mac stops a running UI sweep and a full E2E on main, and
     nothing else. SCRUM_CPU_LOAD_PCT=400 is the hot reading; the groups are real `sleep`/python processes."""
