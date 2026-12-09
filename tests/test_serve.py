@@ -14360,6 +14360,14 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         self.held()
         self.assertEqual(self.tick(ready=self.costs(0.1, None)), [])
 
+    def test_three_digests_on_one_repo_check_it_once(self):
+        """Job 2303: three held digests on one repo run digest_apply_ready's git calls once per tick, not per digest."""
+        for d in ("001", "002", "003"):
+            self.held(d)
+        ready = self.costs(0.1, "uncommitted changes")
+        self.tick(ready=ready)
+        self.assertEqual(ready.call_count, 1)
+
 
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)

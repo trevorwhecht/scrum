@@ -12872,7 +12872,9 @@ def _digest_retry(project, repo, root, timed):
                 pushed[(d.name, v["id"])] = e
     ready = {}
     for (digest_id, target_repo), props in held.items():
-        if ready.setdefault(target_repo, timed("digest_apply_ready", digest_apply_ready, target_repo)):
+        if target_repo not in ready:  # one check per repo a tick: its git calls run once, not per held digest
+            ready[target_repo] = timed("digest_apply_ready", digest_apply_ready, target_repo)
+        if ready[target_repo]:
             continue
         mine = [p["id"] for p in props if (digest_id, p["id"]) in pushed]
         last = all(pushed[(digest_id, i)].get("retries", 0) + 1 >= DIGEST_PUSH_RETRIES for i in mine)
