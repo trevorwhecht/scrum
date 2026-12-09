@@ -28,9 +28,10 @@ MAX_IN_FLIGHT = 4  # stage-cloud jobs with no shop key across every board: the c
 SETTLE_EVERY = 300  # seconds between offload_tick's session cost checks per project
 RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
 RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
-API_FLOOR_USD = 10  # the API route keeps this much of the credit unspent ...
+API_FLOOR_USD = 1  # the API route keeps this much of the credit unspent (list_cost can land a little past a cap) ...
 API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
 API_MIN_CAP_USD = 8  # ... and starts a session only when at least this is left for its cap
+API_MAX_HOURS = 2  # settle interrupts an API session not ended this long after it started (the longest of 100 ran 0.98 h)
 LANE_CAP_USD = {"fast": 8, "standard": 20, "lilguy": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
 MAX_THREADS = 25  # a Managed Agents session's child thread cap, idle threads included
@@ -477,12 +478,29 @@ class HttpClient:
         return {"id": sid, "url": self.CONSOLE + sid}
 
     def session(self, session_id):
-        """settled_session over _session: ended is True only once cost_usd stopped changing (or the bound ran out)."""
-        return settled_session(lambda: self._session(session_id), sleep=lambda gap: time.sleep(gap))
+        """settled_session over _session: ended is True only once cost_usd stopped changing (or the bound ran out).
+        An ended session also gets billing_error: True when one of its session.error events is a billing_error (out
+        of credits or spend limit; this key won't work again), False too when the events can't be read."""
+        info = settled_session(lambda: self._session(session_id), sleep=lambda gap: time.sleep(gap))
+        if isinstance(info, dict) and info.get("ended") is True:
+            try:
+                page = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events"
+                                         "?types%5B%5D=session.error&limit=100")
+            except RuntimeError:
+                page = {}
+            events = page.get("data") if isinstance(page, dict) and isinstance(page.get("data"), list) else []
+            info["billing_error"] = any(isinstance(e, dict) and isinstance(e.get("error"), dict)
+                                        and e["error"].get("type") == "billing_error" for e in events)
+        return info
+
+    def interrupt(self, session_id) -> None:
+        """POST a user.interrupt event: the running turn stops and the session goes idle, so settle costs it."""
+        self._call("POST", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
+                   {"events": [{"type": "user.interrupt"}]})
 
     def _session(self, session_id):
-        """{"ended", "model", "usage", "runtime_s", "cost_usd"}: cost_usd is the session's usage.list_cost (cents as
-        an integer string, USD) in dollars, else None."""
+        """{"ended", "model", "usage", "runtime_s", "cost_usd", "created_at"}: cost_usd is the session's
+        usage.list_cost (cents as an integer string, USD) in dollars, else None."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
         s = s if isinstance(s, dict) else {}
         stats = s.get("stats") if isinstance(s.get("stats"), dict) else {}
@@ -490,7 +508,7 @@ class HttpClient:
         cost = usage.get("list_cost") if isinstance(usage.get("list_cost"), dict) else {}
         amount = cost.get("amount")
         return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"), "usage": usage,
-                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0,
+                "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0, "created_at": s.get("created_at"),
                 "cost_usd": int(amount) / 100 if cost.get("currency") == "USD" and isinstance(amount, str)
                 and re.fullmatch(r"[0-9]+", amount) else None}
 
@@ -600,7 +618,7 @@ def session_cost(info: dict) -> float:
 
 
 def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
-    """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key]) through board._write_json,
+    """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key], obj) through board._write_json,
     other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
     file is written (an old flat file becomes {"owa": ...}). False (nothing written) for a missing, unreadable or
     malformed file or entry, or a write that failed (an OSError: the temp file is removed)."""
@@ -615,7 +633,7 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
             obj = top.get(account) if top else None
         if not isinstance(obj, dict) or not ok(obj.get(key)):
             return False
-        obj[key] = add(obj[key])
+        obj[key] = add(obj[key], obj)
         obj = top
         try:
             board._write_json(path, obj, indent=None)
@@ -627,12 +645,19 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
 def add_spend(path: Path, usd: float, lock, account="owa") -> bool:
     """Add usd to account's spent_usd (a finite number) in api-credit.json under lock; False and no write when the
     file has no such entry or number."""
-    return _bump(path, lock, "spent_usd", _num, lambda v: round(v + usd, 6), account)
+    return _bump(path, lock, "spent_usd", _num, lambda v, _: round(v + usd, 6), account)
+
+
+def spend_out(path: Path, lock, account) -> bool:
+    """Raise account's spent_usd to its grant_usd in api-credit.json under lock, so pick_route stops picking it: a
+    session that stopped on a billing_error proves the Console balance is gone, whatever the file says."""
+    return _bump(path, lock, "spent_usd", _num,
+                 lambda v, e: max(v, e["grant_usd"]) if _num(e.get("grant_usd")) else v, account)
 
 
 def add_dispatched(path: Path, lock) -> bool:
     """Add 1 to cloud-credit.json's dispatched (an int) under lock; False and no write when it is not."""
-    return _bump(path, lock, "dispatched", lambda v: type(v) is int, lambda v: v + 1)
+    return _bump(path, lock, "dispatched", lambda v: type(v) is int, lambda v, _: v + 1)
 
 
 def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]:
@@ -640,7 +665,9 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
     that account's client (None: skipped, its key is not set) and that client .session(id); once it ended, add its
     session_cost to that account's spent_usd in credit_path and set apiCost, both under the board lock (the job re-read
     there, so a second call never adds it again), and log a `spent` line. A credit file add_spend refuses writes
-    nothing, keeps the job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written."""
+    nothing, keeps the job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written.
+    A session not ended API_MAX_HOURS after its created_at gets client.interrupt (it goes idle, so a later call costs
+    it and cloud_tick requeues the job). An ended session with billing_error also gets spend_out on its account."""
     out = []
     for job in board.read_board(root)["jobs"]:
         if not job.get("apiSession") or "apiCost" in job:
@@ -651,6 +678,15 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
             continue
         info = client.session(job["apiSession"])
         if not (isinstance(info, dict) and info.get("ended") is True):
+            born = _when(info.get("created_at")) if isinstance(info, dict) else None
+            hours = born and (datetime.now(timezone.utc) - born).total_seconds() / 3600
+            if hours and hours > API_MAX_HOURS:
+                try:
+                    client.interrupt(job["apiSession"])
+                    board.log_process("Cloud jobs", "interrupted", job=job["id"], account=account,
+                                      hours=round(hours, 1))
+                except RuntimeError as e:
+                    print(f"offload: interrupt {job['id']}: {e}", file=sys.stderr, flush=True)
             continue
         cost = round(session_cost(info), 6)
         with board.locked_board(root) as b:
@@ -665,6 +701,8 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
                 continue
             live["apiCost"] = cost
         board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", account=account, cost=cost)
+        if info.get("billing_error") is True and spend_out(credit_path, lock, account):
+            board.log_process("Cloud jobs", "credit out", job=job["id"], credit="api", account=account)
         out.append((job["id"], cost))
     return out
 
