@@ -4991,6 +4991,15 @@ class BoardTest(unittest.TestCase):
         items = board.backlog_items(self.root)
         self.assertEqual((items[-1]["done"], items[-1]["text"]), (False, "Short title with the full details on line two"))
 
+    def test_abort_requeue_keeps_a_request_over_the_item_cap_and_its_points(self):
+        job_id = board.cmd_new(self.root, "Short title")
+        details = "word " * (board.ITEM_MAX // 4)
+        (self.root / "jobs" / job_id / "feature.md").write_text(f"Short title\nPoints: 2\n{details}\nthe last rule\n")
+        board.cmd_abort(self.root, job_id, requeue=True)
+        item = board.backlog_items(self.root)[-1]
+        self.assertTrue(item["text"].endswith("the last rule"), item["text"][-60:])
+        self.assertEqual(item["points"], 2)
+
     def test_requeue_reason_naming_unmerged_jobs_adds_after_markers(self):
         repo = self.root.parent.name
         ids = {n: board.cmd_new(self.root, f"dep {n}") for n in (1, 2, 3)}
