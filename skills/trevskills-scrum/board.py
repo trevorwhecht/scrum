@@ -93,7 +93,8 @@
                                    and questions.log lines since the last digest's questions.lines; due at 10+ jobs ("10
                                    done"), 15+ lines ("questions"), or 3+ jobs and a bad windows/ scorecard (wasted >20%,
                                    or first pass <0.5 over 3+ jobs) no digests/*/windows.txt lists, written after the
-                                   newest digest folder ("bad window <file>"); reason null when not due
+                                   newest digest folder ("bad window <file>"); reason null when not due, and never due
+                                   once 4 digests/<NNN> folders were made in the last 24 h (DIGEST_DAY_MAX)
   board.py digest-start            claim them all as digests/<NNN>/jobs.txt (+ questions.lines), and every windows/
                                    scorecard no live digest lists as windows.txt + windows.json, plus timing.md (per-job wall
                                    time, rounds, no-change rounds, E2E lock waits; jobs waiting on the E2E queue),
@@ -112,7 +113,8 @@
                                    {"id","chat","quotes","backlog","notes"}; a failed source is a one-line note
   board.py digest-questions <NNN>  write digests/<NNN>/questions.md: the ## Repeated questions lines and ## Stops table
                                    computed from questions.log's last 7 days, runs/ names and trevor.md's Since: line
-                                   (run after digest-trevor), print {"id","questions","stops"}
+                                   (run after digest-trevor; a Stops row needs a stop after Since), print
+                                   {"id","questions","stops"}
   board.py process-health <NNN>    write and print digests/<NNN>/health.json {"digest","previous","metrics"}: 10 fixed
                                    metrics for the listed jobs, each with the previous digest's value, its limit and a
                                    flag ("worse", "over twice" or null) (Digest step 1)
@@ -2056,6 +2058,7 @@ BAD_WASTED_PCT = 20  # a window scorecard is bad above this wasted_pct
 BAD_FIRST_PASS = 0.5  # ... or below this first_pass_rate, once it has BAD_MIN_JOBS done jobs
 BAD_MIN_JOBS = 3
 EARLY_DIGEST_MIN = 3  # a bad window brings the digest forward once this many done jobs are undigested
+DIGEST_DAY_MAX = 4  # digest-due is never due once this many digests/<NNN> folders were made in the last 24 h
 WINDOW_FILE_RE = re.compile(r"(five_hour|seven_day)-\d+(-[a-z0-9-]{1,20})?\.json")
 
 
@@ -2147,14 +2150,31 @@ def early_window(root) -> str | None:
     return None
 
 
+def digests_last_day(root, now=None) -> int:
+    """The digests/<NNN> folders created (st_birthtime, else st_mtime) in the 86400 s before `now`; a folder with
+    error.md counts, since it spent tokens. 0 when digests/ is missing."""
+    now = time.time() if now is None else now
+    d, count = Path(root) / "digests", 0
+    for p in d.iterdir() if d.is_dir() else []:
+        try:
+            if DIGEST_RE.fullmatch(p.name) and p.is_dir():
+                st = p.stat()
+                count += now - getattr(st, "st_birthtime", st.st_mtime) < 86400
+        except OSError:
+            pass
+    return count
+
+
 def cmd_digest_due(root):
     """{"due","undigested","questionsGrowth","reason"}. reason, in this order: "10 done", "questions" or
-    "bad window <file>" (early_window, at EARLY_DIGEST_MIN+ undigested jobs); null when not due."""
+    "bad window <file>" (early_window, at EARLY_DIGEST_MIN+ undigested jobs); null when not due, and for every reason
+    while DIGEST_DAY_MAX digests started in the last 24 h (digests_last_day)."""
     path = Path(root) / "board.json"
     n = len(undigested(root, json.loads(path.read_text()) if path.exists() else {"jobs": []}))
     growth = questions_growth(root)
-    reason = "10 done" if n >= 10 else "questions" if questions_due(root) else None
-    if reason is None and n >= EARLY_DIGEST_MIN and (name := early_window(root)):
+    capped = digests_last_day(root) >= DIGEST_DAY_MAX
+    reason = None if capped else "10 done" if n >= 10 else "questions" if questions_due(root) else None
+    if reason is None and not capped and n >= EARLY_DIGEST_MIN and (name := early_window(root)):
         reason = f"bad window {name}"
     return {"due": reason is not None, "undigested": n, "questionsGrowth": growth, "reason": reason}
 
@@ -3545,8 +3565,8 @@ def _pick_counts(labels):
 def cmd_digest_questions(root, digest_id) -> dict:
     """Write digests/<NNN>/questions.md, the `## Repeated questions` lines and `## Stops` table the digest reader copies
     as written, from this project's questions.log (only lines dated within QUESTIONS_WINDOW_DAYS of its newest date),
-    runs/ file names and trevor.md's `Since:` line (missing or unparseable: any date counts as after it). Same inputs,
-    same bytes. Returns {"id", "questions": entries listed, "stops": table rows}."""
+    runs/ file names and trevor.md's `Since:` line (missing or unparseable: any date counts as after it). A Stops row
+    needs at least one stop dated after Since. Same inputs, same bytes. Returns {"id", "questions": entries listed, "stops": table rows}."""
     root = Path(root)
     d = root / "digests" / str(digest_id)
     if not DIGEST_RE.fullmatch(str(digest_id)) or not d.is_dir():
@@ -3608,6 +3628,8 @@ def cmd_digest_questions(root, digest_id) -> dict:
         rows.setdefault(cause.casefold(), []).append(i)
     table = []
     for idx in rows.values():
+        if not after_since(idx):
+            continue  # every stop came before the previous digest, which already listed it
         cause, stopped = causes[idx[0]], [log[i][1] for i in idx]
         labels = [label(joined[i]) if i in joined else "resume" if resumed.get(jobs[i], log[i][0]) > log[i][0]
                   else "unanswered" for i in idx]

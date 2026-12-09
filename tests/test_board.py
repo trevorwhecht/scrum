@@ -5582,6 +5582,62 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 6, "questionsGrowth": 0, "reason": None})
         self.assertEqual(board.digested_ids(self.root), set(done[:4]))
 
+    def fresh_digests(self, n, error=False):
+        """n new digests/<NNN> folders (made now), numbered 101 up; error.md in each when `error`."""
+        for i in range(n):
+            d = self.root / "digests" / f"{101 + i:03d}"
+            d.mkdir(parents=True)
+            if error:
+                (d / "error.md").write_text("failed\n")
+
+    def test_cap_holds_ten_done(self):
+        self.assertEqual(board.DIGEST_DAY_MAX, 4)
+        self.done_jobs(10)
+        self.fresh_digests(4)
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 10, "questionsGrowth": 0, "reason": None})
+        (self.root / "digests" / "104").rmdir()
+        self.assertEqual(self.cli("digest-due"), {"due": True, "undigested": 10, "questionsGrowth": 0, "reason": "10 done"})
+
+    def test_cap_holds_questions_and_bad_window(self):
+        self.fresh_digests(4, error=True)
+        self.write_questions_log(15)
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 0, "questionsGrowth": 15, "reason": None})
+        shutil.rmtree(self.root / "digests" / "104")
+        self.assertEqual(self.cli("digest-due"), {"due": True, "undigested": 0, "questionsGrowth": 15, "reason": "questions"})
+        self.write_questions_log(0)
+        self.done_jobs(3)
+        self.scorecard("five_hour-1000.json", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds"))
+        (self.root / "digests" / "104").mkdir()  # back to 4
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 3, "questionsGrowth": 0, "reason": None})
+        shutil.rmtree(self.root / "digests" / "101")
+        self.assertEqual(self.cli("digest-due"),
+                         {"due": True, "undigested": 3, "questionsGrowth": 0, "reason": "bad window five_hour-1000.json"})
+
+    def test_digests_last_day_counts_and_window(self):
+        self.assertEqual(board.digests_last_day(self.root), 0)  # no digests/
+        self.done_jobs(10)
+        made = time.time()
+        self.fresh_digests(3)
+        (self.root / "digests" / "104").mkdir()
+        (self.root / "digests" / "104" / "error.md").write_text("failed\n")  # spent tokens: counts
+        (self.root / "digests" / "abc").mkdir()
+        (self.root / "digests" / "0001").mkdir()
+        (self.root / "digests" / "105").write_text("a plain file\n")
+        self.assertEqual(board.digests_last_day(self.root, made), 4)
+        self.assertEqual(board.digests_last_day(self.root), 4)
+        later = made + 86401
+        self.assertEqual(board.digests_last_day(self.root, later), 0)
+        self.assertEqual(board.cmd_digest_due(self.root)["due"], False)
+        with mock.patch.object(board.time, "time", return_value=later):
+            self.assertEqual(board.cmd_digest_due(self.root),
+                             {"due": True, "undigested": 10, "questionsGrowth": 0, "reason": "10 done"})
+
+    def test_cap_keeps_undigested_count(self):
+        self.done_jobs(10)
+        self.fresh_digests(4)
+        due = board.cmd_digest_due(self.root)
+        self.assertEqual((due["due"], due["undigested"]), (False, 10))  # serve.py digest_now's `undigested or due` still lets the button through
+
     def test_failed_digest_releases_its_jobs(self):
         a, b = self.done_jobs(2)
         d = self.root / "digests" / "001"
@@ -14919,9 +14975,16 @@ class DigestQuestionsTest(unittest.TestCase):
         self.runs(*(f"20261115-003000-resume-{n}.log" for n in ("701-a", "702-b", "703-c", "704-d", "705-e", "706-f")))
         _, text = self.run_q()
         self.assertEqual(self.section(text, "## Stops"), self.HEADER + [
-            "| stalled: at since | 2 | 703-c, 704-d | resume 2 | no |",
-            "| stalled: before since | 2 | 701-a, 702-b | resume 2 | no |",
             "| stalled: one after since | 2 | 705-e, 706-f | resume 2 | yes |"])
+
+    def test_stops_none_when_all_before_since(self):
+        self.since(self.at(10))
+        self.write(self.stop("721-a", "stall", "stalled: all before since", date=self.at(1)),
+                   self.stop("722-b", "stall", "stalled: all before since", date=self.at(10)),
+                   self.ask("723-c", "Old ask?", date=self.at(3)), self.pick("723-c", "Yes", date=self.at(4)))
+        got, text = self.run_q()
+        self.assertEqual(self.section(text, "## Stops"), ["None"])
+        self.assertEqual(got, {"id": "138", "questions": 0, "stops": 0})
 
     def test_digest_138_regression(self):
         """Digest 138: a stale "wrong project" question listed 9 times, `blocked` unblock lines in a Stops row, and the
@@ -14966,13 +15029,12 @@ class DigestQuestionsTest(unittest.TestCase):
                                "## Stops\n"
                                "| Cause | Count | Jobs | Picks | Automate |\n"
                                "|---|---|---|---|---|\n"
-                               "| wrong project: this job edits the | 9 | 1153-e, 1222-f, 1301-g | close it here 9 | no |\n"
                                "| Merge with the failing check? | 3 | 1780-a, 1781-b, 1782-c | merge anyway 3 | yes |\n"
                                "| waiting: swap used | 2 | 1770-a, 1771-b | resume 2 | yes |\n")
         self.assertNotIn("wrong project", "\n".join(self.section(text, "## Repeated questions")))
         self.assertNotIn("project .claude edits", text)
         self.assertFalse([l for l in self.section(text, "## Stops") if l.startswith("| blocked")])
-        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 3})
+        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 2})
 
 
 class PipelineFitTest(unittest.TestCase):
