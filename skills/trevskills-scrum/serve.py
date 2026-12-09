@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import urllib.error, urllib.request  # noqa: E401
+import email.utils, urllib.error, urllib.request  # noqa: E401
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -11274,6 +11274,38 @@ def edit_preview(root, job):
             for i, (path, kind, _, rev) in enumerate(preview_files(root, job))]
 
 
+def render_dir(root, job_id):
+    """(round number, render folder) of the highest round-N under jobs/<id> whose render/manifest.json is a file, else
+    None (job 2371). A higher round with no manifest is skipped."""
+    try:
+        rounds = [(int(p.name[6:]), p) for p in (root / "jobs" / str(job_id)).glob("round-*") if p.name[6:].isdigit()]
+    except OSError:
+        return None
+    for n, p in sorted(rounds, key=lambda r: r[0], reverse=True):
+        if (p / "render" / "manifest.json").is_file():
+            return n, p / "render"
+    return None
+
+
+def render_shots(root, job_id):
+    """{"round": N, "shots": [{"path", "width", "file"}]} from the newest round's render/manifest.json (`pages[].path`
+    and `pages[].shots`, bare file names), or {} with no manifest or an unreadable or malformed one (job 2371). width is
+    parsed from the name's `-<width>` suffix, with an optional `-webkit`: 430 stays 430, any other number is desktop."""
+    found = render_dir(root, job_id)
+    if not found:
+        return {}
+    try:
+        pages = json.loads((found[1] / "manifest.json").read_text(encoding="utf-8"))["pages"]
+        shots = []
+        for page in pages:
+            for name in page["shots"]:
+                if isinstance(page["path"], str) and isinstance(name, str) and (m := re.search(r"-(\d+)(?:-webkit)?\.png$", name)):
+                    shots.append({"path": page["path"], "width": int(m.group(1)), "file": name})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    return {"round": found[0], "shots": shots} if shots else {}
+
+
 VIEW_APPS = ("QuickTime Player", "Edits", "VectorCraft", "PhotoCraft", "Preview")  # the apps an edit job's View button may open
 VIEW_FOLDERS = ("~/Developer/vid-img-editing", "~/Desktop/Mockups")  # a View file must sit under one of these
 
@@ -13503,6 +13535,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, [{"project": k.rsplit("/", 1)[0], "id": k.rsplit("/", 1)[1], "action": r["action"],
                                              "started": r["started"], "log": r["log"], "alive": r["proc"].poll() is None,
                                              "exit": r["proc"].poll()} for k, r in RUNS.items()] + discusses)
+        if m := re.fullmatch(r"/api/p/(.+)/jobs/([^/]+)/render(?:/([^/]+))?", path):  # job 2371: fetched on dialog open only
+            return self.send_render(unquote(m.group(1)), unquote(m.group(2)), unquote(m.group(3)) if m.group(3) else None)
         if m := re.fullmatch(r"/api/p/(.+)/jobs/([^/]+)/preview/([^/]+)", path):
             return self.send_preview(unquote(m.group(1)), unquote(m.group(2)), m.group(3))
         if m := re.fullmatch(r"/api/p/(.+)/backlog", path):
@@ -13590,6 +13624,44 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = self.close_connection or left > 0  # the file shrank: never reuse a short body
             except (BrokenPipeError, ConnectionResetError):  # Safari drops a range request it no longer needs
                 self.close_connection = True
+
+    def send_render(self, project, job_id, name=None):
+        """GET .../jobs/<id>/render: render_shots as JSON. GET .../render/<file>: one PNG the newest manifest lists (job
+        2371), 200 with Last-Modified and a 5 min private cache, 304 on a matching If-Modified-Since. An unlisted name, a
+        non-.png name, a path that resolves outside the render folder, or an unknown project or job is a 404."""
+        root = scrum_dir(project)
+        try:
+            job = next((j for j in cached_board(root).get("jobs", []) if j.get("id") == job_id), None) if root else None
+        except (OSError, ValueError):
+            job = None
+        if not job:
+            return self.send_json(404, {"error": "not found"})
+        data = render_shots(root, job_id)
+        if name is None:
+            return self.send_json(200, data)
+        folder = render_dir(root, job_id)
+        if not folder or not name.endswith(".png") or name not in {s["file"] for s in data.get("shots", [])}:
+            return self.send_json(404, {"error": "not found"})
+        try:
+            real = (folder[1] / name).resolve(strict=True)
+            if not real.is_relative_to(folder[1].resolve()) or not real.is_file():
+                return self.send_json(404, {"error": "not found"})
+            body, mtime = real.read_bytes(), int(real.stat().st_mtime)
+        except OSError:
+            return self.send_json(404, {"error": "not found"})
+        try:
+            since = email.utils.parsedate_to_datetime(self.headers.get("If-Modified-Since") or "").timestamp()
+        except (TypeError, ValueError):
+            since = None
+        fresh = since is not None and mtime <= since
+        self.send_response(304 if fresh else 200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Last-Modified", email.utils.formatdate(mtime, usegmt=True))
+        self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("Content-Length", "0" if fresh else str(len(body)))
+        self.end_headers()
+        if not fresh:
+            self.wfile.write(body)
 
     def send_done(self, q):
         """GET /api/done: done_page from the query, a 400 for a limit that is not a whole number from 1 to

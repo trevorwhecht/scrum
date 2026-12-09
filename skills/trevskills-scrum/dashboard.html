@@ -133,6 +133,10 @@ body:has(dialog[open]){overflow:hidden}
 #diverged{padding:12px 20px;border-bottom:1px solid var(--line)}#diverged:empty{display:none}
 #diverged h3{font-size:13px;margin:0 0 4px}#diverged ul{margin:0;padding-left:18px;overflow-wrap:anywhere}
 #batchEdits{padding:12px 20px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}#batchEdits:empty{display:none}
+#screens{padding:12px 20px;border-bottom:1px solid var(--line)}#screens:empty{display:none}
+#screens h3{font-size:13px;margin:0 0 4px}#screens h4{font-size:12px;margin:8px 0 4px;overflow-wrap:anywhere}
+#screens .shots{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}#screens .shots a{display:block;min-width:0}
+#screens .phone{flex:0 1 430px}#screens .desk{flex:1 1 300px}#screens img{display:block;height:auto;max-width:100%;border:1px solid var(--line)}#screens .phone img{width:430px}#screens .desk img{width:100%}
 #batchEdits h3{font-size:13px;margin:0 0 4px}#batchEdits section+section{margin-top:12px}#batchEdits pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px}
 .tag{display:inline-block;font:600 10px system-ui,sans-serif;letter-spacing:.03em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff;background:var(--c,hsl(var(--h) 50% 42%));cursor:pointer}
 .tag[data-project]{position:relative}
@@ -313,7 +317,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
 <main id="board"><p class="empty">Loading…</p></main>
-<dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="actions"></div><article id="doc"></article></dialog>
+<dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="screens"></div><div id="actions"></div><article id="doc"></article></dialog>
 <dialog id="backlog" aria-label="Backlog">
   <div class="tabs"><b>Backlog</b><select id="blProject" aria-label="Backlog project"></select><button class="btn" id="blRunAll" type="button" data-agent-hint="Opens /trevskills-scrum run-all in a new Terminal window: a triage first merges near-duplicates, retires items already done and estimates unpointed ones, then open items are scheduled as parallel jobs where their files don't overlap. Disabled when this project has no open items. Stop it by closing that window. The first click shows the Askme picker and turns this button into Cancel.">Run all</button><label id="blRunAllMatchLabel" data-agent-hint="Optional words: Run all then claims only the open items whose text holds every word (case-insensitive) and skips the triage; the rest stay open. Letters, digits, spaces, - _ and #. Empty runs every open item.">Run all matching <input id="blRunAllMatch" type="text" maxlength="80" autocomplete="off" placeholder="e.g. lead"></label><div id="blRunAllAskme" role="group" aria-label="Askme for this run" hidden data-agent-hint="Askme level for this Run all batch; picking one starts it. Off runs every item headless. 1 asks only what blocks the build, 2 a moderate number, 3 is thorough: the Run all Terminal session asks Trevor about every item the triage left open before any job starts, and saves each item&#39;s answers to its feature.md under ## Q&amp;A."><button type="button" data-askme="">Off</button><button type="button" data-askme="1">1</button><button type="button" data-askme="2">2</button><button type="button" data-askme="3">3</button></div><button class="close" type="button" aria-label="Close">✕</button></div>
   <article>
@@ -1360,6 +1364,32 @@ async function show(job, file) {
   }
 }
 
+// The job viewer's Screens section (job 2371): GET .../jobs/<id>/render once per open, never on the poll. One row per
+// page path, phone shots (width 430) before desktop ones, each a lazy image linking to the full PNG. Empty when the job
+// has no render; screensGen drops a slow older answer and a viewer that moved to another job.
+// Pinned by tests/test_dashboard_render_shots.py.
+let screensGen = 0;
+function screensHtml(job, data) {
+  const shots = (data && data.shots) || [], paths = [...new Set(shots.map(s => s.path))];
+  if (!paths.length) return "";
+  const base = `api/p/${enc(job.project)}/jobs/${enc(job.id)}/render/`;
+  const one = (s, cls) => `<a class="${cls}" href="${base}${enc(s.file)}" target="_blank" rel="noopener"><img loading="lazy" alt="${esc(s.path)} at ${esc(s.width)} px" src="${base}${enc(s.file)}"></a>`;
+  return `<h3 data-agent-hint="The newest round's render shots (GET /api/p/&lt;project&gt;/jobs/&lt;id&gt;/render, fetched when this dialog opens): one row per page path, the 430 px phone shot before the desktop one; tap a shot for the full image.">Screens</h3>`
+    + paths.map(p => {
+      const mine = shots.filter(s => s.path === p);
+      return `<h4>${esc(p)}</h4><div class="shots">${mine.filter(s => s.width === 430).map(s => one(s, "phone")).join("")}${mine.filter(s => s.width !== 430).map(s => one(s, "desk")).join("")}</div>`;
+    }).join("");
+}
+async function renderScreens(job) {
+  const gen = ++screensGen, el = $("screens");
+  if (!el) return;
+  el.innerHTML = "";  // the previous job's shots must not show while this job's load
+  const data = await fetch(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/render`, {cache: "no-store"})
+    .then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  if (gen !== screensGen || $("viewer").dataset.key !== job.key) return;
+  el.innerHTML = screensHtml(job, data);
+}
+
 function open(job) {
   $("viewer").dataset.key = job.key;
   $("viewerTitle").innerHTML = jobTitle(job);
@@ -1373,6 +1403,7 @@ function open(job) {
   renderActions(job);
   renderDiverged(job);
   renderBatchEdits(job);
+  renderScreens(job);
   loadRework(job);
   loadFinalRoutes([job]);
   if (!$("viewer").open) $("viewer").showModal();

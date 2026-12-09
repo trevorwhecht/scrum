@@ -23862,3 +23862,93 @@ class AutoAnswerTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()):
             self.serve.auto_answer_tick("reg", self.root, stale, self.NOW)
         self.assertEqual(sorted(j["id"] for j in ans.call_args.args[3]), sorted([a, late["id"]]))
+
+
+class RenderShotsTest(_OwnServer, unittest.TestCase):
+    """Job 2371: serve.render_shots reads the newest round's render/manifest.json."""
+
+    def setUp(self):
+        self.start_server([{"id": "010-r", "title": "R", "stage": "build"}])
+        self.job = self.root / "jobs" / "010-r"
+
+    def manifest(self, n, pages):
+        d = self.job / f"round-{n}" / "render"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "manifest.json").write_text(json.dumps({"pages": pages}) if not isinstance(pages, str) else pages)
+        return d
+
+    def test_latest_round_and_widths(self):
+        self.manifest(1, [{"path": "/old", "shots": ["old-430.png", "old-1920.png"]}])
+        self.manifest(2, [{"path": "/", "shots": ["home-430.png", "home-1920.png", "home-430-webkit.png", "home-clicked-430.png"]}])
+        (self.job / "round-3").mkdir()  # a higher round with no manifest is skipped
+        self.assertEqual(self.serve.render_shots(self.root, "010-r"), {"round": 2, "shots": [
+            {"path": "/", "width": 430, "file": "home-430.png"}, {"path": "/", "width": 1920, "file": "home-1920.png"},
+            {"path": "/", "width": 430, "file": "home-430-webkit.png"}, {"path": "/", "width": 430, "file": "home-clicked-430.png"}]})
+
+    def test_empty_without_manifest(self):
+        self.assertEqual(self.serve.render_shots(self.root, "010-r"), {})
+        self.assertEqual(self.serve.render_shots(self.root, "099-none"), {})
+        for bad in ("not json", "[]", '{"pages": 5}', '{"pages": [{"path": "/"}]}', '{"pages": [{"path": "/", "shots": [7]}]}', '{"pages": []}'):
+            self.manifest(1, bad)
+            self.assertEqual(self.serve.render_shots(self.root, "010-r"), {}, bad)
+
+
+class RenderRouteTest(_OwnServer, unittest.TestCase):
+    """Job 2371: GET /api/p/<project>/jobs/<id>/render and .../render/<file>."""
+
+    PNG = b"\x89PNG\r\n\x1a\nDATA"
+
+    def setUp(self):
+        self.start_server([{"id": "010-r", "title": "R", "stage": "build"}, {"id": "011-p", "title": "P", "stage": "build"}])
+        job = self.root / "jobs" / "010-r"
+        old = job / "round-1" / "render"
+        self.dir = job / "round-2" / "render"
+        for d in (old, self.dir):
+            d.mkdir(parents=True)
+        (old / "old-430.png").write_bytes(self.PNG)
+        (old / "manifest.json").write_text(json.dumps({"pages": [{"path": "/o", "shots": ["old-430.png"]}]}))
+        outside = Path(self.tmp.name) / "secret.png"
+        outside.write_bytes(b"secret")
+        (self.dir / "home-430.png").write_bytes(self.PNG)
+        (self.dir / "link-430.png").symlink_to(outside)
+        (self.dir / "notes.txt").write_text("x")
+        (self.dir / "manifest.json").write_text(json.dumps({"pages": [{"path": "/", "shots": [
+            "home-430.png", "link-430.png", "notes.txt", "gone-430.png"]}]}))
+
+    def get(self, path, headers=None):
+        r = urllib.request.Request(self.base + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as res:
+                return res.status, dict(res.headers), res.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, dict(e.headers), e.read()
+
+    def test_listed_png_200_and_cached(self):
+        code, h, body = self.get("/api/p/repo/jobs/010-r/render/home-430.png")
+        self.assertEqual((code, body, h["Content-Type"], h["Cache-Control"]), (200, self.PNG, "image/png", "private, max-age=300"))
+        self.assertTrue(h["Last-Modified"].endswith("GMT"), h)
+        code, h2, body = self.get("/api/p/repo/jobs/010-r/render/home-430.png", {"If-Modified-Since": h["Last-Modified"]})
+        self.assertEqual((code, body), (304, b""))
+        self.assertEqual(h2["Last-Modified"], h["Last-Modified"])
+        code, _, body = self.get("/api/p/repo/jobs/010-r/render")
+        self.assertEqual((code, json.loads(body)["round"]), (200, 2))
+        self.assertEqual(self.get("/api/p/repo/jobs/011-p/render")[::2], (200, b"{}"))
+
+    def test_refusals(self):
+        base = "/api/p/repo/jobs/010-r/render/"
+        for url in (base + "other-430.png", base + "..", base + "%2e%2e", base + "..%2fmanifest.json", base + "%2e%2e%2fround-1%2frender%2fold-430.png",
+                    base + "link-430.png", base + "notes.txt", base + "gone-430.png", base + "old-430.png", base + "manifest.json",
+                    "/api/p/nope/jobs/010-r/render/home-430.png", "/api/p/repo/jobs/099-x/render/home-430.png",
+                    "/api/p/nope/jobs/010-r/render", "/api/p/repo/jobs/099-x/render"):
+            self.assertEqual(self.get(url)[0], 404, url)
+
+    def test_not_in_poll(self):
+        jobs = self.serve.board_with_activity(self.root, "repo")["jobs"]
+        self.assertTrue(jobs)
+        for j in jobs:
+            self.assertNotIn("render", j)
+        code, states = self.call_json("GET", "/api/p/repo/job-states")
+        self.assertEqual(code, 200)
+        for s in states:
+            self.assertNotIn("render", s)
