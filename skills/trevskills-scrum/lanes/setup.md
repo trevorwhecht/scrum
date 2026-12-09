@@ -29,6 +29,7 @@
 ```
 
    `- Base branch: <branch>` is an optional line Trevor adds by hand to make every job target `<branch>` instead of `origin/HEAD` (see **New job** step 2). First-run setup never writes it.
+   `- Render urls: <route>=<url>, ...` (optional, hand-added, e.g. `/order/[id]=/order/14, /quoteBuilder=/quoteBuilder?orderId=14 (note)`): the URL `B render-paths` renders for a route, so a dynamic `[param]` route gets a real dev id and a static route a query string; a trailing `(...)` note is ignored, and a dynamic route with no entry is skipped. It is not the prose `Render ids` line.
 
    `- Git: none` is written by step 4 only when the folder has no `.git` (**No git** above); a git repo never gets it.
 
