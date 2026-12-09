@@ -1069,7 +1069,7 @@ def release_launch(root, job_id):
         LAUNCHING.discard((str(root), job_id))
 
 
-def launch_queued(project, root, job, jobs) -> str:
+def launch_queued(project, root, job, jobs, timed=None) -> str:
     """Re-run a launch spawn's gate queued (queued_launch) through spawn as it was: "dropped" (unqueued: its job is
     running or left that stage; or launch_taken, job 1928: offload_take claimed it since the snapshot), "skip" (a `start` tagged Runs on shop, board.stored_runs_on, or one this project's
     running shop pass may be sending or a pass took this tick, shop_may_send: it stays queued for shop_tick; or, job 1994, a
@@ -1081,32 +1081,37 @@ def launch_queued(project, root, job, jobs) -> str:
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
     take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes
     (jobs 1942, 2197) runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, else ram_room when
-    board.ram_room(floor=0) at the job's share is below 1, else tick_budget (the tick's budget is spent)."""
+    board.ram_room(floor=0) at the job's share is below 1, else tick_budget (the tick's budget is spent).
+    timed is the caller's step_timer (play_queue_tick; default: untimed, as start_ready's): stored_runs_on, shop_may_send
+    and reserve_launch here, and each call in launch_reserved, are timed as launch_queued.<call> so a slow one names
+    itself in the caller's slow step (job 2318)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     launch, manual = job["queued_launch"], bool(job.get("play_queued_manual"))
     if running(project, job["id"]) or job["stage"] != launch["stage"]:
         unqueue(root, job)
         return "dropped"
-    if launch["action"] == "start" and board.stored_runs_on(root, job) == "shop":
+    if launch["action"] == "start" and timed("launch_queued.stored_runs_on", board.stored_runs_on, root, job) == "shop":
         board.note_queue_gate(root, job["id"], "runs_on_shop")  # job 2297: each skip names its own gate
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
-    if shop_may_send(project, job):
+    if timed("launch_queued.shop_may_send", shop_may_send, project, job):
         board.note_queue_gate(root, job["id"], "shop_may_send")
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
     if launch["action"] == "start" and not manual and not board.hand_queued(root, job) and board.cooling_down():
         board.note_queue_gate(root, job["id"], held_gate(board.COOLING), reason=board.COOLING)  # job 2297: cool_down
         return "skip"  # job 1994: a start Trevor did not queue (a failed shop claim's hold_start) is new work: it waits
-    if not reserve_launch(root, job["id"]):
+    if not timed("launch_queued.reserve_launch", reserve_launch, root, job["id"]):
         return "dropped"  # job 1928: offload_take sent it to the API runner after this tick's snapshot, or it was unqueued
     try:
-        return launch_reserved(project, root, job, jobs, launch, manual)
+        return launch_reserved(project, root, job, jobs, launch, manual, timed)
     finally:
         release_launch(root, job["id"])  # job 1932
 
 
-def launch_reserved(project, root, job, jobs, launch, manual) -> str:
-    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values."""
-    if not take_room(root, job["id"]):
-        mark_ram_hold(project, root, jobs, refused=True)
+def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
+    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    if not timed("launch_queued.take_room", take_room, root, job["id"]):
+        timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
             note_machine_hold(root, job["id"], MACHINE_WHY)
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
@@ -1118,16 +1123,16 @@ def launch_reserved(project, root, job, jobs, launch, manual) -> str:
         with board.locked_board(root) as b:
             board.find(b, job["id"]).pop("machine_hold", None)
     # job 1356: held past RAM_HOLD_SECS while machine_ok(claim=True) has room, it skips the RAM gate as idle_claim's does
-    idle = held_over(job.get("play_queued")) and not board.machine_ok(root, claim=True)
-    if spawn(project, root, job["id"], launch["action"], launch["prompt"], manual=manual, idle=idle) is None:
+    idle = held_over(job.get("play_queued")) and not timed("launch_queued.machine_ok", board.machine_ok, root, claim=True)
+    if timed("launch_queued.spawn", spawn, project, root, job["id"], launch["action"], launch["prompt"], manual=manual, idle=idle) is None:
         give_room()  # the gate held it: nothing started, so idle_claim may still use the session
-        mark_ram_hold(project, root, jobs, skip=job["id"])
+        timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, skip=job["id"])
         try:
-            if board.find(board.read_board(root), job["id"]).get("queued_launch"):  # still queued: name the hold
+            if board.find(timed("launch_queued.read_board", board.read_board, root), job["id"]).get("queued_launch"):  # still queued: name the hold
                 note_hold(root, f"queued_launch:{job['id']}")
         except (SystemExit, OSError, ValueError):
             pass  # gone from the board meanwhile: nothing holds it
-        if gate_heads(root, job) == {"heavy_cap"}:
+        if timed("launch_queued.gate_heads", gate_heads, root, job) == {"heavy_cap"}:
             return "capped"  # job 1668: held only on heavy_cap (never a light job): no other start is held, so it sets no pending
         return "waits"  # job 1428: a heavy_cap or RAM hold on this launch never stops a later one the gates let through
     return "started"
@@ -1203,7 +1208,7 @@ def play_queue_tick(project, root, jobs) -> bool:
     started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668; a wait past
     WAIT_CLAIM_SECS since play_queued is not one either: job 1938). While RESUME_ONLY names a queued solo holder, every other job is skipped and
     stays queued (solo_only, job 1375). When the pass runs past SLOW_STEP_S, early returns too, its slowest timed
-    call (launch_queued, resume_refusal, resume_job, mark_ram_hold, unqueue) is logged as a Watchdog `slow step` with
+    call (launch_queued.<call>, resume_refusal, resume_job, mark_ram_hold, unqueue) is logged as a Watchdog `slow step` with
     step=play_queue_tick (log_slowest, job 2292), as idle_claim does."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
@@ -1220,7 +1225,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
             manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
-                result = timed("launch_queued", launch_queued, project, root, job, jobs)
+                result = launch_queued(project, root, job, jobs, timed)
                 if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
                     continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
                 if result in ("stop", "waits", "started"):
@@ -1332,14 +1337,24 @@ def step_timer(calls, project):
 
 
 def log_slowest(step, calls, started):
-    """When time.monotonic() is past started + SLOW_STEP_S, log the slowest of calls ((project, call, seconds)) as a
-    Watchdog `slow step` with step, its call, project and seconds (job 2155), plus n and total: how many calls of that
-    name the pass made and their summed seconds (job 2289). Nothing when calls is empty."""
-    if calls and time.monotonic() - started > SLOW_STEP_S:
-        project, name, secs = max(calls, key=lambda c: c[2])
-        same = [c[2] for c in calls if c[1] == name]
+    """When time.monotonic() is past started + SLOW_STEP_S, log the call name with the largest summed seconds of
+    calls ((project, call, seconds)) as a Watchdog `slow step` with step, call, project, secs (the slowest single call
+    of that name), n (calls of that name) and total (their summed seconds); job 2316: a call made once per held job
+    (heavy_held, job 2300) outweighs one slow single call. `untimed` is the run's seconds outside every timed call,
+    added only when more than total. Nothing when calls is empty."""
+    elapsed = time.monotonic() - started
+    if calls and elapsed > SLOW_STEP_S:
+        sums: dict[str, float] = {}
+        for _, name, secs in calls:
+            sums[name] = sums.get(name, 0.0) + secs
+        name = max(sums, key=sums.get)
+        same = [c for c in calls if c[1] == name]
+        project, _, secs = max(same, key=lambda c: c[2])
+        extra = {}
+        if (untimed := elapsed - sum(sums.values())) > sums[name]:
+            extra["untimed"] = round(untimed)
         board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs),
-                          n=len(same), total=round(sum(same)))
+                          n=len(same), total=round(sums[name]), **extra)
 
 
 def idle_claim(project, root, jobs) -> bool:
