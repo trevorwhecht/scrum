@@ -5074,7 +5074,7 @@ class BoardTest(unittest.TestCase):
                 claimed = f"- [x] [5] Add rora basics {{#rora}} {marks} → JOB <!-- one page -->"
                 job_id, lines = self.requeued("Add rora basics\n", claimed=claimed)
                 self.assertEqual(lines, ["# Backlog", claimed.replace("JOB", job_id).replace(" {#rora}", ""),
-                                         f"- [ ] Add rora basics {{#rora}} {kept}"])
+                                         f"- [ ] [5] Add rora basics {{#rora}} {kept}"])
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
 
