@@ -18079,6 +18079,11 @@ class E2ePerfTest(unittest.TestCase):
     def write_runs(self, runs):
         self.perf().write_text("".join(json.dumps({"at": i, "head": "h", "specs": r}) + "\n" for i, r in enumerate(runs)))
 
+    def write_loads(self, loads):  # one run per entry; None leaves the "loads" key out
+        self.perf().write_text("".join(
+            json.dumps({"at": i, "head": "h", "specs": {}, **({"loads": r} if r is not None else {})}) + "\n"
+            for i, r in enumerate(loads)))
+
     def test_durations_parse_units_and_sum_per_spec(self):
         out = ("\x1b[32m  ✓\x1b[0m  1 [chromium] › e2e/a.spec.ts:14:5 › one (416ms)\n"
                "  ✓  2 [chromium] › e2e/a.spec.ts:20:5 › two (3.6s)\n"
@@ -18146,6 +18151,53 @@ class E2ePerfTest(unittest.TestCase):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": 1, "stage": "build", "title": "fix e2e/owned.spec.ts"}]}))
         self.serve.e2e_full_perf_backlog(self.root, other)
         self.assertEqual(len(self.open_items()), 1)
+
+    def test_loads_slower_needs_two_runs_in_a_row(self):
+        s = "e2e/a.spec.ts"
+        self.write_loads([{s: 1.0}, {s: 1.0}, {s: 1.0}, {s: 1.5}, {s: 1.6}])
+        self.assertEqual(self.serve.e2e_full_loads_slower(self.root), [{"spec": s, "base": 1.0, "last": [1.5, 1.6]}])
+
+    def test_loads_slower_needs_history(self):
+        s = "e2e/a.spec.ts"
+        for runs in ([{s: 1.0}, {s: 1.5}, {s: 1.5}],  # fewer than 4 runs
+                     [{}, {s: 1.0}, {s: 1.5}, {s: 1.5}],  # one earlier run holds the spec
+                     [{s: 1.0}, {s: 1.0}, {s: 1.0}, {s: 1.5}, {s: 1.0}],  # one slow run
+                     [{s: 1.0}, {s: 1.0}, {s: 1.0}, {s: 1.2}, {s: 1.5}],  # exactly 1.2x
+                     [{s: 0.4}, {s: 0.4}, {s: 0.4}, {s: 1.0}, {s: 1.0}]):  # median under 0.5 s
+            self.write_loads(runs)
+            self.assertEqual(self.serve.e2e_full_loads_slower(self.root), [], runs)
+        self.write_loads([{s: 1.0}, None, {s: 1.0}, None, {s: 1.0}, {s: 1.5}, {s: 1.6}])  # keyless runs are skipped
+        self.assertEqual(self.serve.e2e_full_loads_slower(self.root), [{"spec": s, "base": 1.0, "last": [1.5, 1.6]}])
+        self.write_loads([{s: 1.0}, {s: 1.0}, {s: 1.0}, {s: 1.5}, None])  # the last run has no loads
+        self.assertEqual(self.serve.e2e_full_loads_slower(self.root), [])
+
+    def test_slower_ignores_loads(self):
+        s = "e2e/a.spec.ts"
+        self.write_loads([{s: 1.0}, {s: 1.0}, {s: 1.0}, {s: 3.0}, {s: 3.0}])
+        self.assertEqual(self.serve.e2e_full_slower(self.root), [])
+
+    def test_tick_backlogs_slower_load(self):
+        s = "e2e/a.spec.ts"
+        rows = [{"at": i, "head": "h", "specs": {s: 2.0}, "loads": {s: 1.0}} for i in range(3)]
+        self.perf().write_text("".join(json.dumps(r) + "\n" for r in rows))
+        out = "  \u2713  1 [chromium] \u203a e2e/a.spec.ts:1:1 \u203a t (2.0s)\nE2E-PAGE-LOAD e2e/a.spec.ts 1500\n"
+        self.run_suite(out, 0)  # only one slow run so far
+        self.assertEqual(self.open_items(), [])
+        self.run_suite(out, 0)
+        items = self.open_items()
+        self.assertEqual(len(items), 1)
+        for part in (s, "page load got slower", "median 1.0s", "1.5s and 1.5s"):
+            self.assertIn(part, items[0])
+        self.run_suite(out, 0)  # no duplicate while open
+        self.assertEqual(len(self.open_items()), 1)
+        # a duration item for the same spec does not suppress the load item, nor the reverse
+        self.serve.e2e_full_perf_backlog(self.root, [{"spec": "e2e/b.spec.ts", "base": 5.0, "last": [8.0, 8.0]}])
+        self.serve.e2e_full_perf_backlog(self.root, [{"spec": "e2e/b.spec.ts", "base": 1.0, "last": [2.0, 2.0]}], loads=True)
+        self.assertEqual(len(self.open_items()), 3)
+        # a live job owning the spec blocks it
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": 1, "stage": "build", "title": "fix e2e/c.spec.ts"}]}))
+        self.serve.e2e_full_perf_backlog(self.root, [{"spec": "e2e/c.spec.ts", "base": 1.0, "last": [2.0, 2.0]}], loads=True)
+        self.assertEqual(len(self.open_items()), 3)
 
     def test_bad_log_never_breaks_run(self):
         s = "e2e/a.spec.ts"

@@ -2079,6 +2079,7 @@ E2E_FULL_UNIT_SECS = {"ms": 0.001, "s": 1.0, "m": 60.0}
 E2E_PERF_RUNS = 5  # e2e_full_slower's median covers up to this many runs before the last 2
 E2E_PERF_FACTOR = 1.2  # a spec is slower when each of the last 2 runs is over this times that median
 E2E_PERF_MIN_SECS = 1.0  # a median under this is noise: sub-second timings swing more than 20% run to run
+E2E_LOAD_MIN_SECS = 0.5  # the same floor for a first-page load median, which runs far below a spec's duration
 
 
 def e2e_full_durations(output, test_dir) -> dict[str, float]:
@@ -2133,40 +2134,56 @@ def e2e_full_perf_runs(root) -> list[dict]:
     return runs
 
 
-def e2e_full_slower(root) -> list[dict]:
-    """Specs whose time in each of the last 2 logged runs is over E2E_PERF_FACTOR x the median of up to
-    E2E_PERF_RUNS runs before those two (at least 2 of them holding the spec; a median under E2E_PERF_MIN_SECS is
-    skipped): [{"spec", "base", "last": [second last, last]}]."""
+def e2e_full_regressed(root, key, min_base) -> list[dict]:
+    """Specs whose value under run[key] (a dict of spec -> seconds) in each of the last 2 logged runs is over
+    E2E_PERF_FACTOR x the median of up to E2E_PERF_RUNS runs before those two (at least 2 of them holding the spec; a
+    median under min_base is skipped; a run without the key never counts as 0): [{"spec", "base", "last": [a, b]}]."""
     runs = e2e_full_perf_runs(root)
     if len(runs) < 4:
         return []
     earlier, last2 = runs[-2 - E2E_PERF_RUNS:-2], runs[-2:]
 
     def secs(run, spec):
-        v = run["specs"].get(spec)
+        table = run.get(key)
+        v = table.get(spec) if isinstance(table, dict) else None
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
+    newest = last2[1].get(key)
     out = []
-    for spec in last2[1]["specs"]:
+    for spec in (newest if isinstance(newest, dict) else {}):
         before = [v for r in earlier if (v := secs(r, spec)) is not None]
         last = [secs(r, spec) for r in last2]
         if len(before) < 2 or None in last:
             continue
         base = statistics.median(before)
-        if base >= E2E_PERF_MIN_SECS and all(v > E2E_PERF_FACTOR * base for v in last):
+        if base >= min_base and all(v > E2E_PERF_FACTOR * base for v in last):
             out.append({"spec": spec, "base": round(base, 1), "last": [round(v, 1) for v in last]})
     return out
 
 
-def e2e_full_perf_backlog(root, slower) -> None:
-    """One backlog item per slower spec (e2e_full_slower), skipping a spec a live job names (e2e_full_owned) or an
-    open backlog line already names."""
+def e2e_full_slower(root) -> list[dict]:
+    """Specs whose time in each of the last 2 logged runs is over E2E_PERF_FACTOR x the median of up to
+    E2E_PERF_RUNS runs before those two (e2e_full_regressed over "specs", median at least E2E_PERF_MIN_SECS)."""
+    return e2e_full_regressed(root, "specs", E2E_PERF_MIN_SECS)
+
+
+def e2e_full_loads_slower(root) -> list[dict]:
+    """The same rule over each run's first-page "loads", with a median of at least E2E_LOAD_MIN_SECS."""
+    return e2e_full_regressed(root, "loads", E2E_LOAD_MIN_SECS)
+
+
+def e2e_full_perf_backlog(root, slower, loads=False) -> None:
+    """One backlog item per slower spec (e2e_full_slower, or e2e_full_loads_slower when `loads`), skipping a spec a
+    live job names (e2e_full_owned) or an open backlog line of the same kind already names: a "page load" line
+    for `loads`, any other line for durations."""
     owned = e2e_full_owned(root, {s["spec"] for s in slower})
     for s in slower:
-        if s["spec"] in owned or any(s["spec"] in i["text"] for i in board.read_backlog(root)[1] if not i["done"]):
+        if s["spec"] in owned or any(s["spec"] in i["text"] and ("page load" in i["text"]) == loads
+                                     for i in board.read_backlog(root)[1] if not i["done"]):
             continue
+        what = "page load got slower" if loads else "got slower"
         board.cmd_backlog_add(root, [
-            f"E2E spec {s['spec']} got slower: median {s['base']}s over the earlier full runs, "
+            f"E2E spec {s['spec']} {what}: median {s['base']}s over the earlier full runs, "
             f"{s['last'][0]}s and {s['last'][1]}s in the last 2 (e2e-perf.jsonl); find the merge that slowed it"])
 
 
@@ -2966,6 +2983,7 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
                 e2e_full_perf_log(root, head, at, e2e_full_durations(output, test_dir),
                                   e2e_full_loads(output, test_dir))
                 e2e_full_perf_backlog(root, e2e_full_slower(root))
+                e2e_full_perf_backlog(root, e2e_full_loads_slower(root), loads=True)
             except Exception as e:  # the speed log never changes the run's recorded result
                 print(f"e2e_full perf: {e!r}", file=sys.stderr)
         named = lock or stopped
