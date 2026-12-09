@@ -136,7 +136,7 @@ body:has(dialog[open]){overflow:hidden}
 #screens{padding:12px 20px;border-bottom:1px solid var(--line)}#screens:empty{display:none}
 #screens h3{font-size:13px;margin:0 0 4px}#screens h4{font-size:12px;margin:8px 0 4px;overflow-wrap:anywhere}
 #screens .shots{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}#screens .shots a{display:block;min-width:0}
-#screens .phone{flex:0 1 430px}#screens .desk{flex:1 1 300px}#screens img{display:block;height:auto;max-width:100%;border:1px solid var(--line)}#screens .phone img{width:430px}#screens .desk img{width:100%}
+#screens .phone{flex:0 1 430px}#screens .desk{flex:1 1 300px}#screens img{display:block;height:auto;max-width:100%;border:1px solid var(--line)}#screens .phone img{width:auto}#screens .desk img{width:100%}
 #batchEdits h3{font-size:13px;margin:0 0 4px}#batchEdits section+section{margin-top:12px}#batchEdits pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px}
 .tag{display:inline-block;font:600 10px system-ui,sans-serif;letter-spacing:.03em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff;background:var(--c,hsl(var(--h) 50% 42%));cursor:pointer}
 .tag[data-project]{position:relative}
@@ -1365,7 +1365,7 @@ async function show(job, file) {
 }
 
 // The job viewer's Screens section (job 2371): GET .../jobs/<id>/render once per open, never on the poll. One row per
-// page path, phone shots (width 430) before desktop ones, each a lazy image linking to the full PNG. Empty when the job
+// page path, phone shots (width 430, else the narrowest one of 600 px or less, such as 390) before desktop ones, each a lazy image linking to the full PNG. Empty when the job
 // has no render; screensGen drops a slow older answer and a viewer that moved to another job.
 // Pinned by tests/test_dashboard_render_shots.py.
 let screensGen = 0;
@@ -1376,8 +1376,9 @@ function screensHtml(job, data) {
   const one = (s, cls) => `<a class="${cls}" href="${base}${enc(s.file)}" target="_blank" rel="noopener"><img loading="lazy" alt="${esc(s.path)} at ${esc(s.width)} px" src="${base}${enc(s.file)}"></a>`;
   return `<h3 data-agent-hint="The newest round's render shots (GET /api/p/&lt;project&gt;/jobs/&lt;id&gt;/render, fetched when this dialog opens): one row per page path, the 430 px phone shot before the desktop one; tap a shot for the full image.">Screens</h3>`
     + paths.map(p => {
-      const mine = shots.filter(s => s.path === p);
-      return `<h4>${esc(p)}</h4><div class="shots">${mine.filter(s => s.width === 430).map(s => one(s, "phone")).join("")}${mine.filter(s => s.width !== 430).map(s => one(s, "desk")).join("")}</div>`;
+      const mine = shots.filter(s => s.path === p), narrow = mine.filter(s => s.width <= 600);
+      const phone = narrow.filter(s => s.width === 430).length ? narrow.filter(s => s.width === 430) : narrow.slice().sort((a, b) => a.width - b.width).slice(0, 1);
+      return `<h4>${esc(p)}</h4><div class="shots">${phone.map(s => one(s, "phone")).join("")}${mine.filter(s => !phone.includes(s)).map(s => one(s, "desk")).join("")}</div>`;
     }).join("");
 }
 async function renderScreens(job) {
