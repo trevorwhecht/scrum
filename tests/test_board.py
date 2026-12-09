@@ -12110,9 +12110,9 @@ class RenderPathsTest(unittest.TestCase):
                                      "src/components/Price.tsx"),
                          {"paths": ["/pricing"], "skipped": ["/order/[id]: dynamic route"]})
         out = self.commit(*[f"src/app/p{i}/page.tsx" for i in range(1, 10)])
-        self.assertEqual(out["paths"], ["/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7", "/p8"])
-        self.assertEqual(out["skipped"], ["/order/[id]: dynamic route", "/p9: over the 8-page cap",
-                                          "/pricing: over the 8-page cap"])
+        self.assertEqual(out["paths"], ["/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7", "/pricing"])
+        self.assertEqual(out["skipped"], ["/order/[id]: dynamic route", "/p8: over the 8-page cap",
+                                          "/p9: over the 8-page cap"])
         with self.assertRaises(SystemExit):
             board.render_paths(self.repo, "-x", self.pfile)
 
@@ -12194,6 +12194,36 @@ class RenderPathsTest(unittest.TestCase):
         self.commit("src/components/Orphan.tsx")
         self.assertEqual(board.render_paths(self.repo, "main", self.pfile, self.spec("Render path: /q?id=7\n")),
                          {"paths": ["/q?id=7"], "skipped": []})
+
+    def pages(self, **imports):
+        """Commit pages {route: component} to base: each page imports its component, so a change to it reaches the page."""
+        for route, comp in imports.items():
+            f = self.repo / f"src/app/{route}/page.tsx"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f"import C from '@/components/{comp}'\nexport default () => <C />\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "pages")
+        self.git("branch", "-f", "main", "HEAD")
+
+    def test_render_paths_renders_mapped_dynamic_route_url(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /order/[id]=/order/14, /pricing=/pricing?x=1 (dev ids)\n")
+        out = self.commit("src/app/order/[id]/page.tsx", "src/components/Price.tsx")
+        self.assertEqual(out, {"paths": ["/order/14", "/pricing?x=1"], "skipped": []})
+
+    def test_render_paths_skips_unmapped_dynamic_route(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /other/[id]=/other/3\n")
+        out = self.commit("src/app/order/[id]/page.tsx", "src/components/Price.tsx")
+        self.assertEqual(out, {"paths": ["/pricing"], "skipped": ["/order/[id]: dynamic route"]})
+
+    def test_render_paths_unreached_render_url_adds_nothing(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /quoteBuilder=/quoteBuilder?orderId=14\n")
+        self.assertEqual(self.commit("src/components/Price.tsx"), {"paths": ["/pricing"], "skipped": []})
+
+    def test_render_paths_cap_is_fair_over_changed_files(self):
+        self.pages(**{f"a{i}": "A" for i in range(1, 7)}, **{f"b{i}": "B" for i in range(1, 7)})
+        out = self.commit("src/components/A.tsx", "src/components/B.tsx")
+        self.assertEqual(out["paths"], ["/a1", "/a2", "/a3", "/a4", "/b1", "/b2", "/b3", "/b4"])
+        self.assertEqual(out["skipped"], [f"/{r}: over the 8-page cap" for r in ("a5", "a6", "b5", "b6")])
 
     def test_render_paths_cli(self):
         self.assertIn("render-paths <id>", board.__doc__)

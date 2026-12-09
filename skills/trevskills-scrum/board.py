@@ -5614,12 +5614,25 @@ def spec_render_paths(spec_file) -> list:
     return urls
 
 
+def project_render_urls(text) -> dict:
+    """{route: URL} from project.md's `- Render urls: /order/[id]=/order/14, /quoteBuilder=/quoteBuilder?orderId=14 (note)`
+    line: entries split on commas or spaces, a trailing `(...)` note ignored; {} when there is no such line."""
+    for line in text.splitlines():
+        if m := re.match(r"^\s*-\s*Render urls:(.*)$", line, re.I):
+            body = re.sub(r"\([^)]*\)\s*$", "", m[1])
+            pairs = (e.strip("`").partition("=") for e in re.split(r"[,\s]+", body) if e.strip("`"))
+            return {r: u for r, eq, u in pairs if eq and r.startswith("/") and u.startswith("/")}
+    return {}
+
+
 def render_paths(wt, base: str, project_file, spec_file=None) -> dict:
-    """{"paths", "skipped"} for the diff base...HEAD in wt (lanes/review.md step 2 Shared render): the sorted routes the
-    changed UI runtime files render, minus dynamic ([param]) routes, then each spec_file `Render path:` URL not
-    already listed (a URL holding `<`, `>` or `[` goes to skipped as needing a real id); entries past RENDER_CAP go
-    to skipped. A UI runtime file that maps to no renderable route and no spec URL gives ["/"]; no UI runtime file
-    (or an unreadable diff) gives empty lists."""
+    """{"paths", "skipped"} for the diff base...HEAD in wt (lanes/review.md step 2 Shared render): the routes the
+    changed UI runtime files render, each shown as its project.md `Render urls:` URL when mapped (a dynamic ([param])
+    route with no mapping is skipped), then each spec_file `Render path:` URL not already listed (a URL holding `<`,
+    `>` or `[` goes to skipped as needing a real id). When more than RENDER_CAP remain they are taken round robin over
+    the changed files (each file's first route, then each file's second, ...) and shown sorted; the rest go to skipped.
+    A UI runtime file that maps to no renderable route and no spec URL gives ["/"]; no UI runtime file (or an
+    unreadable diff) gives empty lists."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     try:
@@ -5631,17 +5644,23 @@ def render_paths(wt, base: str, project_file, spec_file=None) -> dict:
     ui = sorted(f for f in files if f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs))
     if not ui:
         return {"paths": [], "skipped": []}
-    pages = _page_routes(wt)
-    routes = sorted({c for pairs in changed_routes(wt, ui).values() for r in pairs for c in concrete_routes(*r, pages)})
-    skipped = [f"{r}: dynamic route" for r in routes if "[" in r]
-    static = [r for r in routes if "[" not in r]
+    pages, urls = _page_routes(wt), project_render_urls(text)
+    per_file = [sorted({c for r in pairs for c in concrete_routes(*r, pages)}) for pairs in changed_routes(wt, ui).values()]
+    skipped = [f"{r}: dynamic route" for r in sorted({c for rs in per_file for c in rs}) if "[" in r and r not in urls]
+    pool = []  # round robin over the files: every file's first page before any file's second
+    for i in range(max((len(rs) for rs in per_file), default=0)):
+        for rs in per_file:
+            if i < len(rs) and (url := urls.get(rs[i], rs[i])) not in pool and "[" not in url:
+                pool.append(url)
+    kept, rest = sorted(pool[:RENDER_CAP]), sorted(pool[RENDER_CAP:])
     for url in spec_render_paths(spec_file):
         if any(c in url for c in "<>["):
             skipped.append(f"{url}: needs a real id")
-        elif url not in static:
-            static.append(url)
-    skipped += [f"{r}: over the {RENDER_CAP}-page cap" for r in static[RENDER_CAP:]]
-    return {"paths": static[:RENDER_CAP] or ["/"], "skipped": skipped}
+        elif url not in pool:
+            pool.append(url)
+            (kept if len(kept) < RENDER_CAP else rest).append(url)
+    skipped += [f"{r}: over the {RENDER_CAP}-page cap" for r in rest]
+    return {"paths": kept or ["/"], "skipped": skipped}
 
 
 def cmd_render_paths(root, job_id) -> dict:
