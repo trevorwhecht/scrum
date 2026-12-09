@@ -1634,6 +1634,55 @@ class ServeTest(unittest.TestCase):
             self.assertTrue(s.play_queue_tick("repo", self.root, jobs))
         self.assertEqual(started, [later])
 
+    def gates_of(self, job_id):
+        path = self.root / "jobs" / job_id / "queue-gates.txt"
+        return path.read_text().split() if path.exists() else []
+
+    def test_launch_queued_skips_note_their_own_gate(self):
+        """Job 2297: each skip return in launch_queued writes its own gate to queue-gates.txt."""
+        s = self.serve
+        cases = (("runs_on_shop", {"stored_runs_on": "shop"}, False, False),
+                 ("shop_may_send", {}, True, False),
+                 ("cool_down", {}, False, True))
+        for gate, board_patch, may_send, cooling in cases:
+            with self.subTest(gate=gate):
+                job_id = self.queued_launch_job("Skips " + gate, 1)
+                self.edit_job(job_id, queued_launch={"action": "start", "prompt": "p", "stage": "needs-human"})
+                job = self.stage_of(job_id)
+                with mock.patch.object(s, "running", return_value=False), \
+                        mock.patch.object(s.board, "stored_runs_on", return_value=board_patch.get("stored_runs_on")), \
+                        mock.patch.object(s, "shop_may_send", return_value=may_send), \
+                        mock.patch.object(s.board, "hand_queued", return_value=False), \
+                        mock.patch.object(s.board, "cooling_down", return_value=cooling):
+                    self.assertEqual(s.launch_queued("repo", self.root, job, [job]), "skip")
+                self.assertEqual(self.gates_of(job_id), [gate])
+
+    def test_play_queue_tick_stop_notes_gate_on_launches_left_behind(self):
+        """Job 2297: a "stop" return leaves later queued launches queued with the machine refusal's gate named."""
+        s = self.serve
+        first, later = self.queued_launch_job("Stops first", 3), self.queued_launch_job("Left behind", 2)
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] in (first, later)]
+        with mock.patch.object(s, "launch_queued", return_value="stop"), mock.patch.object(s, "MACHINE_WHY", "cooling down"), \
+                mock.patch.object(s, "solo_only", return_value=False), mock.patch.object(s.board, "hand_queued", return_value=False), \
+                mock.patch.object(s, "CLAIM_OFF_BY", []):
+            self.assertTrue(s.play_queue_tick("repo", self.root, jobs))
+        self.assertEqual(self.gates_of(later), ["cool_down"])
+        self.assertEqual(self.gates_of(first), [])  # launch_queued names its own (mocked here)
+
+    def test_play_queue_tick_machine_wait_break_notes_gate_on_launches_left_behind(self):
+        s = self.serve
+        resume, later = self.held_job("Machine wait", 3), self.queued_launch_job("Behind the wait", 2)
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] in (resume, later)]
+        refusal = s.board.MACHINE_WAIT + " free RAM 5%"
+        with mock.patch.object(s, "resume_refusal", return_value=refusal), mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resumable", return_value=True), mock.patch.object(s, "mark_ram_hold"), \
+                mock.patch.object(s, "cpu_held", side_effect=lambda r, j: j["id"] == resume), \
+                mock.patch.object(s, "launch_queued") as lq, mock.patch.object(s, "solo_only", return_value=False), \
+                mock.patch.object(s.board, "hand_queued", return_value=False):
+            s.play_queue_tick("repo", self.root, jobs)
+        lq.assert_not_called()
+        self.assertEqual(self.gates_of(later), [s.held_gate(refusal)])
+
     def test_launch_queued_heavy_cap_only_is_capped(self):
         """Job 1668: a launch spawn held with heavy_cap as its only current gate is "capped"; any other gate keeps "waits"."""
         s = self.serve
