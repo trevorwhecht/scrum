@@ -1066,7 +1066,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             spec = spec_path(root, item["text"])
             files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
-            named = ({p for p in prose_paths(item["text"]) if "/" in p} | bare_name_paths(item["text"], tracked)) if bare else set()
+            named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
+                     | bare_name_paths(item["text"], tracked)) if bare else set()
             if not (files or bare) or files & taken or shared_files(named, taken):
                 continue
             job_id = add_job(root, board, short_title(item["text"]), started_by="serve")
@@ -7705,10 +7706,18 @@ def text_files(root, text, spec=False):
     # no spec, or a spec with no Likely files section: the paths the text names; slash-less names must resolve in git
     root = Path(root)
     tracked = git_tracked(root)
-    # a path that exists on disk as written (even git-ignored, like scrum/backlog.md) is never remapped
     # a folder named in prose (`src/lib/`, a place to look) would hold every file under it, so only a Likely files heading may name one
-    return {p if p in tracked or (root / p).exists() or len(m := [t for t in tracked if t.endswith("/" + p)]) != 1 else m[0]
+    return {full_path(root, p, tracked)
             for p in prose_paths(text) if "/" in p and not p.endswith("/")} | bare_name_paths(text, tracked)
+
+
+def full_path(repo, path, tracked):
+    """`path`, or the one tracked path ending in `/<path>` when it was named without its leading folder. A path that
+    is tracked or exists on disk as written (even git-ignored, like scrum/backlog.md) is never remapped."""
+    if path in tracked or (repo / path).exists():
+        return path
+    matches = [t for t in tracked if t.endswith("/" + path)]
+    return matches[0] if len(matches) == 1 else path
 
 
 def holder_files(jobs_dir, job):
