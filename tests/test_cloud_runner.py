@@ -59,6 +59,9 @@ class FakeClient:
         infos = self.sessions[session_id]
         return infos.pop(0) if len(infos) > 1 else infos[0]
 
+    def interrupt(self, session_id):
+        self.interrupted = getattr(self, "interrupted", []) + [session_id]
+
 
 class HeldLock:
     """A lock that records whether it is held, so a test can check a write happened inside it."""
@@ -113,28 +116,28 @@ class PickRouteTest(unittest.TestCase):
         self.assertEqual(cloud_runner.pick_route({"api": apis(api(150)), "cloud": cloud(100)}, NOW, {}), ("api", "owa api credit $150.00 left, $0.00 held", "owa"))
         self.assertEqual(cloud_runner.pick_route({"api": apis(api(150)), "cloud": None}, NOW, {})[0], "api")
 
-    def test_api_floor_ten_dollars(self):
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(10)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(10.01)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(13)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(18)), "cloud": cloud(100)}, NOW, {})[0], "api")
+    def test_api_floor_one_dollar(self):
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(1)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(1.01)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(8.99)), "cloud": cloud(100)}, NOW, {})[0], "cloud")
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(9)), "cloud": cloud(100)}, NOW, {})[0], "api")
 
     def test_api_floor_counts_in_flight(self):
         # the hold is dollars: each uncosted API job's apiCap, per account
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": cloud(100)}, NOW, {"owa": 5})[0], "api")  # 25-5-10 = 10
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": cloud(100)}, NOW, {"owa": 8})[0], "cloud")  # 7 < 8
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": None}, NOW, {"owa": 8})[0], None)
-        self.assertEqual(cloud_runner.pick_route({"api": apis(api(25)), "cloud": None}, NOW, {"main": 8})[0], "api",
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(16)), "cloud": cloud(100)}, NOW, {"owa": 5})[0], "api")  # 16-5-1 = 10
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(16)), "cloud": cloud(100)}, NOW, {"owa": 8})[0], "cloud")  # 7 < 8
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(16)), "cloud": None}, NOW, {"owa": 8})[0], None)
+        self.assertEqual(cloud_runner.pick_route({"api": apis(api(16)), "cloud": None}, NOW, {"main": 8})[0], "api",
                          "main's holds never count against owa")
 
     def test_api_needs_min_cap_after_holds(self):
         pick = lambda left, held: cloud_runner.pick_route({"api": apis(api(left)), "cloud": None}, NOW, {"owa": held})[0]
-        self.assertEqual(pick(18, 0), "api")  # 18 - 0 - 10 = 8, the smallest cap a session gets
-        self.assertEqual(pick(17.99, 0), None)
-        self.assertEqual(pick(40, 22), "api")
-        self.assertEqual(pick(40, 22.01), None)
-        route, why, account = cloud_runner.pick_route({"api": apis(api(40)), "cloud": None}, NOW, {"owa": 28})
-        self.assertIn("$28.00 held", why)
+        self.assertEqual(pick(9, 0), "api")  # 9 - 0 - 1 = 8, the smallest cap a session gets
+        self.assertEqual(pick(8.99, 0), None)
+        self.assertEqual(pick(40, 31), "api")
+        self.assertEqual(pick(40, 31.01), None)
+        route, why, account = cloud_runner.pick_route({"api": apis(api(40)), "cloud": None}, NOW, {"owa": 32})
+        self.assertIn("$32.00 held", why)
         self.assertIsNone(account)
 
     def test_api_expired_falls_to_cloud(self):
@@ -180,10 +183,10 @@ class AccountSwapTest(unittest.TestCase):
     def test_then_the_other(self):
         pick = lambda owa, held=None, ready=None: cloud_runner.pick_route(
             {"api": apis(owa, api(200)), "cloud": cloud(100)}, NOW, held or {}, ready)
-        self.assertEqual(pick(api(12))[::2], ("api", "main"), "owa under its floor")
+        self.assertEqual(pick(api(8.5))[::2], ("api", "main"), "owa under its floor")
         self.assertEqual(pick(api(150, expired=True))[::2], ("api", "main"), "owa expired")
         self.assertEqual(pick(None)[::2], ("api", "main"), "owa unknown")
-        self.assertEqual(pick(api(150), {"owa": 140})[::2], ("api", "main"), "owa's credit held by its running jobs")
+        self.assertEqual(pick(api(150), {"owa": 142})[::2], ("api", "main"), "owa's credit held by its running jobs")
         route, why, account = pick(api(150))
         self.assertEqual((route, account), ("api", "owa"))
         self.assertEqual(why, "owa api credit $150.00 left, $0.00 held")
@@ -383,8 +386,8 @@ class ApiRouteTest(Base):
         self.assertEqual(cloud_runner.session_cap(fast, 100, 0), 8)  # the lane cap
         self.assertEqual(cloud_runner.session_cap(std, 100, 0, lilguy=True), 4)  # a lilguy sized item: the lilguy cap
         self.assertEqual(cloud_runner.session_cap(std, 25, 2.5, lilguy=True), 4)
-        self.assertEqual(cloud_runner.session_cap(std, 25, 2.5), 12.5)  # what is left: 25 - 2.5 - 10
-        self.assertEqual(cloud_runner.session_cap(std, 23.456, 0), 13.45)  # whole cents, rounded down
+        self.assertEqual(cloud_runner.session_cap(std, 16, 2.5), 12.5)  # what is left: 16 - 2.5 - 1
+        self.assertEqual(cloud_runner.session_cap(std, 14.456, 0), 13.45)  # whole cents, rounded down
         boards = [[{"id": "a", "apiSession": "s1", "apiCap": 8}, {"id": "b", "apiSession": "s2"},
                    {"id": "c", "apiSession": "s3", "apiCap": 20, "apiCost": 4.1}, {"id": "d", "stage": "cloud"}],
                   [{"id": "e", "apiSession": "s4", "apiCap": 12.5}, {"id": "f", "apiSession": "s5", "apiCap": "x"}]]
@@ -444,8 +447,20 @@ class SpendTest(Base):
             "usage": {"input_tokens": 5, "list_cost": {"amount": "1234", "currency": "USD"}}}
         with mock.patch.object(cloud_runner.time, "sleep"):
             got = client.session("sesn_1")
-        self.assertEqual((got["ended"], got["cost_usd"]), (True, 12.34))
+        self.assertEqual((got["ended"], got["cost_usd"], got["billing_error"]), (True, 12.34, False))
         self.assertEqual(cloud_runner.session_cost(got), 12.34)
+        idle = client._call("GET", "/v1/sessions/sesn_1")
+        for events, billing in (([{"type": "session.error", "error": {"type": "billing_error"}}], True),
+                                ([{"type": "session.error", "error": {"type": "overloaded_error"}}], False),
+                                ("bad", False)):
+            with self.subTest(events=events):
+                client._call = lambda method, path, body=None, ev=events: {"data": ev} if "/events" in path else idle
+                with mock.patch.object(cloud_runner.time, "sleep"):
+                    self.assertEqual(client.session("sesn_1")["billing_error"], billing)
+        calls = []
+        client._call = lambda method, path, body=None: calls.append((method, path, body))
+        client.interrupt("sesn_1")
+        self.assertEqual(calls, [("POST", "/v1/sessions/sesn_1/events", {"events": [{"type": "user.interrupt"}]})])
 
     def test_estimate_when_no_list_cost(self):
         info = {"ended": True, "model": "claude-sonnet-4-6", "runtime_s": 1800,
@@ -586,6 +601,37 @@ class AccountSpendTest(Base):
             {"id": "2-m", "stage": "cloud", "apiSession": "sesn_m", "apiCap": 8, "apiAccount": "main"}]}))
         self.assertEqual(cloud_runner.settle(lambda a: None, self.root, path, HeldLock()), [])
         self.assertNotIn("apiCost", self.job("2-m"))
+
+    def test_settle_billing_error_spends_the_account_out(self):
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"owa": {"grant_usd": 200, "spent_usd": 190.13, "expires_at": "2099-01-01T00:00:00Z"},
+                                    "main": {"grant_usd": 200, "spent_usd": 190, "expires_at": "2099-02-01T00:00:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1-o", "stage": "cloud", "apiSession": "sesn_o", "apiCap": 8}]}))
+        owa = FakeClient({"sesn_o": [{"ended": True, "cost_usd": 0.02, "billing_error": True}]})
+        self.assertEqual(cloud_runner.settle({"owa": owa}.get, self.root, path, HeldLock()), [("1-o", 0.02)])
+        saved = json.loads(path.read_text())
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (200, 190))
+        self.assertEqual([l["result"] for l in self.log_lines()], ["spent", "credit out"])
+        left = lambda a: api(saved[a]["grant_usd"] - saved[a]["spent_usd"])
+        self.assertEqual(cloud_runner.pick_route({"api": apis(left("owa"), left("main")), "cloud": None}, NOW, {})[::2],
+                         ("api", "main"), "the spent out account is never picked again")
+
+    def test_settle_interrupts_a_session_past_max_hours(self):
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2099-01-01T00:00:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1-old", "stage": "cloud", "apiSession": "sesn_old", "apiCap": 8},
+            {"id": "2-new", "stage": "cloud", "apiSession": "sesn_new", "apiCap": 8}]}))
+        ago = lambda h: (datetime.now(timezone.utc) - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        owa = FakeClient({"sesn_old": [{"ended": False, "created_at": ago(cloud_runner.API_MAX_HOURS + 0.1)}],
+                          "sesn_new": [{"ended": False, "created_at": ago(cloud_runner.API_MAX_HOURS - 0.1)}]})
+        self.assertEqual(cloud_runner.settle({"owa": owa}.get, self.root, path, HeldLock()), [])
+        self.assertEqual(owa.interrupted, ["sesn_old"])
+        self.assertEqual([(l["result"], l["job"]) for l in self.log_lines()], [("interrupted", "1-old")])
+        self.assertNotIn("apiCost", self.job("1-old"), "costed once it goes idle, then cloud_tick requeues it")
 
 
 class SettledSessionTest(Base):

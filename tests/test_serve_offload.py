@@ -497,7 +497,7 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual([l["reason"] for l in self.skipped()], ["nothing claimable"])
 
     def test_held_dollars_moving_is_the_same_reason(self):
-        self.api_credit(12)
+        self.api_credit(8.5)
         self.project()
         self.tick()
         self.project("other", items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": 5,
@@ -680,9 +680,9 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_held_dollars_count_per_account(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(30, 200)  # owa: $30 - $10 floor leaves $20, all held by a running owa job
+        self.credits_file(30, 200)  # owa: $30 - $1 floor leaves $29, $22 held by a running owa job: $7 is under $8
         self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
-                                               "apiSession": "sesn_9", "apiCap": 20}])
+                                               "apiSession": "sesn_9", "apiCap": 22}])
         self.project()
         self.tick()
         self.assertEqual(self.assert_offloaded()["apiAccount"], "main")
@@ -880,7 +880,7 @@ class OffloadWorkerTest(OffloadBase):
             return self.tick(name)
 
     def test_machine_room_offloads_on_api_route(self):
-        self.api_credit(30)
+        self.api_credit(21)
         self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
                                                "apiSession": "sesn_9", "apiCap": 4.25}])
         root = self.project()
@@ -889,7 +889,7 @@ class OffloadWorkerTest(OffloadBase):
         self.tick_room()
         job = self.assert_offloaded()
         start, = self.client.starts
-        self.assertEqual(start["budget_cents"], 1575)  # min($20 standard cap, $30 - $4.25 held - $10 floor)
+        self.assertEqual(start["budget_cents"], 1575)  # min($20 standard cap, $21 - $4.25 held - $1 floor)
         self.assertEqual(job["apiCap"], 15.75)
         self.assertEqual([(r["url"], r["authorization_token"], r["mount_path"]) for r in start["resources"]],
                          [("https://github.com/trevorwhecht/scrum", GH, "/workspace/scrum-tooling"),
@@ -902,11 +902,11 @@ class OffloadWorkerTest(OffloadBase):
         self.board.spec_path(self.projects["fast"] / "scrum", "Fix the gadget").write_text(
             "# Spec\nLane: fast\n\n## Likely files\n- `src/g.py`\n")
         self.tick_room("fast")
-        self.assertEqual(self.assert_offloaded("fast")["apiCap"], 8)  # the fast cap: $60 - $20 held - $10 leaves $30
+        self.assertEqual(self.assert_offloaded("fast")["apiCap"], 8)  # the fast cap: $60 - $20 held - $1 leaves $39
         self.assertEqual(self.client.starts[1]["budget_cents"], 800)
 
     def test_machine_room_never_uses_cloud_credit(self):
-        self.api_credit(12)  # under the $10 floor plus the $8 smallest cap
+        self.api_credit(8.5)  # under the $1 floor plus the $8 smallest cap
         self.cloud_credit()
         self.project()
         with mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no claude --cloud from room")):
@@ -918,7 +918,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
         pre = "no route: a worker claim needs an api credit with its keys: "
         first, second = [l["reason"] for l in self.logs()]
-        self.assertTrue(first.startswith(pre + "owa api credit under $18 after $0.00 held"), first)
+        self.assertTrue(first.startswith(pre + "owa api credit under $9 after $0.00 held"), first)
         self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
