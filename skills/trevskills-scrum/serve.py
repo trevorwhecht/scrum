@@ -1374,7 +1374,7 @@ def idle_claim(project, root, jobs) -> bool:
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
-    stored_runs_on, heavy_cap_reason, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
+    stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
     machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
