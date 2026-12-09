@@ -119,6 +119,10 @@
   board.py process-health <NNN>    write and print digests/<NNN>/health.json {"digest","previous","metrics"}: 10 fixed
                                    metrics for the listed jobs, each with the previous digest's value, its limit and a
                                    flag ("worse", "over twice" or null) (Digest step 1)
+  board.py e2e-weekly [--live]     print {"since","ready","before","after","line"}: Check gate E2E runs and the
+                                   scrum-review-e2e cost per job across every registered project, the 7 days before
+                                   FAST_E2E_SINCE vs the 7 days ending now (a wait line, no transcripts read, until a week
+                                   after it); --live exits 75 while not ready (Digest step 1)
   board.py window-report           remember each open usage window in windows/open.json; for each one that has closed,
                                    write windows/<window>-<resets_at>.json once (points, tokens, waste, lane fit, idle)
                                    and print the scorecards written as a JSON list
@@ -7319,6 +7323,68 @@ def transcript_tokens(start, end, projects_dir=None):
     return sorted(out, key=lambda r: r["ts"])
 
 
+FAST_E2E_SINCE = 1796800938  # job 2334 (#1578) merge: fast jobs replay scoped E2E
+E2E_WEEK_S = 7 * 86400
+E2E_LINE_RE = re.compile(r"(?m)(?:^|\s)E2E:[ \t]*(.*)$")
+E2E_NOT_RUN_RE = re.compile(r"(?i)skipped|not run")
+
+
+def e2e_ran(text: str) -> bool:
+    """True when a round check.md records an E2E run: an `E2E:` line (at a line start or after whitespace) whose text
+    does not start with `skipped` or `not run` (any case). A `Check: reused` check.md (cmd_check_reuse) is never one,
+    so a reused round is not counted twice."""
+    if re.search(r"(?m)^Check: reused", text):
+        return False
+    return any(not E2E_NOT_RUN_RE.match(m.group(1)) for m in E2E_LINE_RE.finditer(text))
+
+
+def _e2e_runs(start, end):
+    """Round check.md files under every registered project's scrum/jobs/ with an mtime in [start, end) that e2e_ran.
+    An unreadable folder or file is skipped."""
+    n = 0
+    for repo in projects().values():
+        try:
+            checks = list((Path(repo) / "scrum" / "jobs").glob("*/round-*/check.md"))
+        except OSError:
+            continue
+        for path in checks:
+            try:
+                if start <= path.stat().st_mtime < end and e2e_ran(path.read_text(encoding="utf-8", errors="replace")):
+                    n += 1
+            except OSError:
+                continue
+    return n
+
+
+def _e2e_week(start, end):
+    """(week dict, part of e2e-weekly's line) for [start, end)."""
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    rows = transcript_tokens(start, end)
+    review = [r for r in rows if r.get("agent") == "scrum-review-e2e" and r.get("project") and r.get("job")]
+    jobs = len({(r["project"], r["job"]) for r in review})
+    usd = round(sum(row_cost(r) for r in review) / jobs, 2) if jobs else None
+    runs = _e2e_runs(start, end)
+    cost = "cost unknown (no transcripts)" if not rows else "no review-e2e jobs" if usd is None \
+        else f"${usd:.2f} a review-e2e job over {jobs} jobs"
+    return ({"start": iso(start), "end": iso(end), "e2e_runs": runs, "review_e2e_jobs": jobs,
+             "review_e2e_usd_per_job": usd}, f"{runs} runs, {cost}")
+
+
+def cmd_e2e_weekly(now=None, since=FAST_E2E_SINCE) -> dict:
+    """{"since", "ready", "before", "after", "line"}: Check gate E2E runs (_e2e_runs) and the scrum-review-e2e cost per
+    job (transcript_tokens rows priced by row_cost) across every registered project, for [since - 7d, since) and
+    [now - 7d, now). Until since + 7d it reads no transcripts: ready False, before and after None, a wait line.
+    A week whose transcript_tokens returned no rows shows `cost unknown (no transcripts)`, never $0.00. Read-only."""
+    now = time.time() if now is None else now
+    head = "E2E before/after fast-lane E2E: "
+    if now < since + E2E_WEEK_S:
+        until = datetime.fromtimestamp(since + E2E_WEEK_S, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        return {"since": since, "ready": False, "before": None, "after": None, "line": f"{head}waits until {until}"}
+    before, b = _e2e_week(since - E2E_WEEK_S, since)
+    after, a = _e2e_week(now - E2E_WEEK_S, now)
+    return {"since": since, "ready": True, "before": before, "after": after, "line": f"{head}before {b}; after {a}"}
+
+
 AGENTS_DIR = Path(__file__).resolve().parents[2] / "agents"  # this repo's agents/, the folder beside skills/
 
 
@@ -12087,6 +12153,7 @@ def main(argv=None):
     sub.add_parser("digest-trevor").add_argument("digest")
     sub.add_parser("digest-questions").add_argument("digest")
     sub.add_parser("process-health").add_argument("digest")
+    sub.add_parser("e2e-weekly").add_argument("--live", action="store_true")
     sub.add_parser("window-report")
     sub.add_parser("move-ratio").add_argument("id")
     sub.add_parser("one-way-doors").add_argument("id")
@@ -12181,6 +12248,10 @@ def main(argv=None):
         out = db_up(a.env)
         print(json.dumps(out))
         return 1 if out["up"] is False else 0
+    if a.cmd == "e2e-weekly":  # reads every registered project, not --dir
+        out = cmd_e2e_weekly()
+        print(json.dumps(out))
+        return 75 if a.live and not out["ready"] else 0
     require_scrum_dir(a.dir)
     if a.cmd == "new":
         print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
