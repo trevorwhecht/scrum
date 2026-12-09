@@ -899,7 +899,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual(self.client.starts[1]["budget_cents"], 800)
 
     def test_machine_room_never_uses_cloud_credit(self):
-        self.api_credit(12)  # under the $10 floor plus the $3 smallest cap
+        self.api_credit(12)  # under the $10 floor plus the $8 smallest cap
         self.cloud_credit()
         self.project()
         with mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no claude --cloud from room")):
@@ -911,7 +911,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
         pre = "no route: a worker claim needs an api credit with its keys: "
         first, second = [l["reason"] for l in self.logs()]
-        self.assertTrue(first.startswith(pre + "owa api credit under $13 after $0.00 held"), first)
+        self.assertTrue(first.startswith(pre + "owa api credit under $18 after $0.00 held"), first)
         self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
