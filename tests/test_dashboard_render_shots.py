@@ -61,6 +61,15 @@ class RenderShots(unittest.TestCase):
         self.assertIn(f'href="{base}a%20b-430.png"', html)
         self.assertEqual(url, ["api/p/p%20q/jobs/300-a/render"])
 
+    def test_phone_slot_shows_390_when_no_430(self):
+        data = {"round": 1, "shots": [{"path": "/", "width": 1920, "file": "h-1920.png"}, {"path": "/", "width": 390, "file": "h-390.png"}]}
+        html, = run(SETUP + f"render['300-a'] = async () => ({json.dumps(data)}); open({json.dumps(JOB)});"
+                    "await new Promise(r => setTimeout(r, 20)); out(els.screens.innerHTML);")
+        base = "api/p/p%20q/jobs/300-a/render/"
+        self.assertIn(f'<a class="phone" href="{base}h-390.png"', html)
+        self.assertIn(f'<a class="desk" href="{base}h-1920.png"', html)
+        self.assertLess(html.index("h-390.png"), html.index("h-1920.png"))
+
     def test_absent_without_render_and_cleared_on_next_job(self):
         first, second, third = run(SETUP + f"render['300-a'] = async () => ({json.dumps(DATA)}); render['301-b'] = async () => ({{}});"
                                    f"open({json.dumps(JOB)}); await new Promise(r => setTimeout(r, 20)); out(els.screens.innerHTML);"
