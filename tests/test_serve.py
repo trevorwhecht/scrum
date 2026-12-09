@@ -18071,7 +18071,14 @@ class E2ePerfTest(unittest.TestCase):
         self.assertEqual(len(self.perf().read_text().splitlines()), 2)
         self.perf().unlink()
         self.assertEqual(self.run_suite(ok, 124)["result"], "error")
-        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="350"):
+        real_popen = self.serve.subprocess.Popen
+
+        def calm_child(*args, **kwargs):  # the buildlock.py child keeps a calm reading, as in the loaded test above
+            if kwargs.get("env"):
+                kwargs["env"] = {**kwargs["env"], "SCRUM_CPU_LOAD_PCT": "1"}
+            return real_popen(*args, **kwargs)
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="350"), \
+                mock.patch.object(self.serve.subprocess, "Popen", side_effect=calm_child):
             self.assertEqual(self.run_suite(ok, 1)["result"], "loaded")
         self.assertEqual(self.run_suite("webServer exited early\n", 1)["result"], "busy")
         self.serve.E2E_FULL["hot_stop"] = "hot"
