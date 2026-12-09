@@ -1289,7 +1289,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(text.count(phrase), 1, name)
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
             self.assertIn(phrase, para, name)
-            self.assertLessEqual(len(text), 22300 if name == "review-ui" else 22350, name)  # +layout fails review-ui, job 2339; +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056
+            self.assertLessEqual(len(text), 22500 if name == "review-ui" else 22550, name)  # +layout fails review-ui, job 2339; +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056; +WebKit phone shot, job 2373
 
     def test_ui_reviewer_reuses_harness_dir(self):
         """Job 1247: the UI reviewer keeps its harness in HARNESS_DIR and reuses it from round 2."""
@@ -2975,6 +2975,22 @@ class ContractTest(unittest.TestCase):
         self.assertIn("When step 2's **Shared render** exited 0, the `scrum-review-ui` and `scrum-review-ux` spawns, and "
                       "any step 4 re-spawn of them, also get `RENDER_DIR=$F/jobs/$ID/round-$N/render`; no other "
                       "reviewer gets it.", step3)
+
+    def test_review_runs_render_webkit_after_render(self):
+        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "review.md").read_text()
+        steps = self.section(text, "2. **Which reviewers run.**", "4. **WAIT FOR ALL.**")
+        render = next(l for l in steps.splitlines() if l.lstrip().startswith("- **Shared render"))
+        self.assertLess(render.index("render.py <url>"), render.index("render-webkit.mjs"))
+        for phrase in ("on any exit and never blocking `RENDER_DIR`, run `node ~/.claude/skills/trevskills-scrum/"
+                       "render-webkit.mjs --url <url> --out \"$F/jobs/$ID/round-$N/render\"", "with the same `--cookies` and paths "
+                       "and Bash timeout 600000"):
+            self.assertIn(phrase, render, phrase)
+        for name in ("ui", "ux"):
+            text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
+            para = next(l for l in text.splitlines() if l.startswith("**Shared render.**"))
+            self.assertIn("a `-430-webkit.png` exists in `RENDER_DIR`", para, name)
+            self.assertIn("it is the phone shot of record", para, name)
+            self.assertIn("a layout difference from the Chrome 430 shot is a finding", para, name)
 
     def test_review_ui_ux_read_shared_render(self):
         for name in ("ui", "ux"):
