@@ -350,7 +350,7 @@ class IdleClaimHeavySlowCallTest(unittest.TestCase):
     def test_slow_job_lane_is_named(self):
         log, lane, held, sms = self.run_claim(lane_secs=34.0)
         lane.assert_called_once_with("/tmp/scrum-2300", {"id": "1", "stage": "plan"})
-        held.assert_called_once_with("/tmp/scrum-2300", {"id": "2", "parent": "1"}, "cap", "bigboy")
+        held.assert_called_once_with("/tmp/scrum-2300", {"id": "2", "parent": "1"}, "cap", "bigboy", [])
         sms.assert_not_called()  # a heavy held job is dropped, as before
         log.assert_any_call("Watchdog", "slow step", step="idle_claim", call="job_lane", project="app",
                                     secs=34, n=1, total=34)
