@@ -6023,6 +6023,14 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
             _lilguy_trigger(*diff, feature) if diff else "diff unreadable"
+    # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
+    try:
+        not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),
+                                                          "Acceptance criteria").values())
+    except OSError:
+        not_run = False
+    if lane == "fast" and promote is None and not_run:
+        promote = "build.md NOT RUN"
     spec = d / "spec.md"
     hard = re.search(r"^\s*Hard stops:(.*)$", spec.read_text(encoding="utf-8", errors="replace"), re.M) \
         if spec.is_file() else None
@@ -6030,7 +6038,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         and not any(SCHEMA_RE.search(p) for p in names)
     blocked = any(re.search(r"^Rendered: blocked", f.read_text(encoding="utf-8", errors="replace"), re.M)
                   for f in last.glob("review-*.md")) if rounds else False
-    clean_round = green and lane == "standard" and last_n == 1 and bool(hard) and hard.group(1).strip() == "none" \
+    clean_round = green and not not_run and lane == "standard" and last_n == 1 and bool(hard) and hard.group(1).strip() == "none" \
         and not blocked and not any(ENV_RE.search(p) or SENSITIVE_RE.search(p) for p in names)
     return {"promote": promote, "clean_round": bool(clean_round), "approver_sonnet": bool(green)}
 
