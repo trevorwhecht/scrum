@@ -46,6 +46,19 @@ CLICK_PAGES = {
     "/click-throw": b"<!doctype html><title>c</title><button id=go onclick=\"setTimeout(() => {throw new Error('late')})\">"
                     b"Go</button>",
 }
+LAYOUT_HEAD = '<!doctype html><title>l</title><meta name="viewport" content="width=device-width">'
+LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
+    "/lay-small": '<button id=save style="box-sizing:border-box;width:30px;height:30px;padding:0">Save</button>',
+    "/lay-narrow": '<div role=dialog id=dlg style="width:300px;height:100px">Narrow</div>',
+    "/lay-wide": '<div role=dialog id=dlg style="width:358px;height:100px">Wide</div>',
+    "/lay-ok": '<button style="box-sizing:border-box;width:44px;height:44px;padding:0">Ok</button>'
+               '<p>Read <a href="/x">more</a> here.</p>'
+               '<button style="display:none;width:10px;height:10px">x</button><input type=hidden name=h value=1>',
+    "/lay-click": '<button id=open style="box-sizing:border-box;width:44px;height:44px;padding:0" onclick="'
+                  "document.body.insertAdjacentHTML('beforeend','<div role=dialog id=late style=&quot;width:300px&quot;>"
+                  "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
+                  "</div>')\">Go</button>",
+}.items()}
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -66,7 +79,7 @@ class Page(BaseHTTPRequestHandler):
             self.server.release.wait(90)  # held open until the test ends
             self.server.hangs_ended += 1
             return
-        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES}.get(self.path, PAGE)
+        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES}.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -449,6 +462,24 @@ class RenderUnitTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue((self.out / "notes.txt").exists())
 
+    def test_layout_fails_file_is_ours(self):
+        self.out.mkdir()
+        (self.out / "layout-fails.md").write_text("/ 390: button 30x30 (min 44x44)\n")
+        code, _, err = run_main(["http://127.0.0.1:1", str(self.out), "/"],
+                                {"SCRUM_CHROME": str(Path(self.tmp.name) / "no-chrome")})
+        self.assertEqual(code, 1, err)  # not 2: the out_dir is ours, so it was cleared and the render ran
+        self.assertNotIn("refusing", err)
+        self.assertFalse((self.out / "layout-fails.md").exists())
+
+    def test_measure_unreadable_is_empty(self):
+        """The empty case: a page whose measure cannot be read gives no fails, never an error."""
+        for result in ({}, {"result": {"value": None}}, RuntimeError("x"), TimeoutError("x")):
+            cdp = mock.Mock()
+            cdp.call.side_effect = [result] if isinstance(result, Exception) else None
+            if not isinstance(result, Exception):
+                cdp.call.return_value = result
+            self.assertEqual(render._measure(cdp), [], result)
+
 
 class RenderHoldTest(unittest.TestCase):
     """Job 1227: main() waits while buildlock.machine_hold gives a reason, HOLD_CAP s at most, before render() starts
@@ -598,6 +629,45 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(page["console_errors"], 2)
         lines = (self.out / "console.log").read_text().splitlines()
         self.assertTrue(any(l.startswith("/click-throw 390 error: Error: late") for l in lines), lines)
+
+    def _layout(self, path, *extra):
+        """Render path (with extra args before it); (exit code, manifest page, layout-fails.md lines)."""
+        code, _, err = run_chrome([self.url, str(self.out), *extra, path])
+        page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
+        md = self.out / "layout-fails.md"
+        return code, page, (md.read_text().splitlines() if md.exists() else []), err
+
+    def test_small_button_fails(self):
+        code, page, lines, err = self._layout("/lay-small")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], ['button#save "Save" 30x30 (min 44x44)'])
+        self.assertEqual(lines, ['/lay-small 390: button#save "Save" 30x30 (min 44x44)'])
+
+    def test_narrow_dialog_fails(self):
+        code, page, lines, err = self._layout("/lay-narrow")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], ["dialog#dlg 300 px wide (min 358 at viewport 390)"])
+        self.assertEqual(lines, ["/lay-narrow 390: dialog#dlg 300 px wide (min 358 at viewport 390)"])
+
+    def test_full_width_dialog_passes(self):
+        code, page, lines, err = self._layout("/lay-wide")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((page["fails"], lines), ([], []))
+
+    def test_compliant_page_has_no_fails(self):
+        code, page, lines, err = self._layout("/lay-ok")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], [])
+        self.assertEqual([l for l in lines if l.strip()], [])
+
+    def test_click_opened_dialog_measured(self):
+        code, page, lines, err = self._layout("/lay-click", "--click", "/lay-click=#open")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((page["status"], page["clicks"]), ("ok", ["#open"]))
+        self.assertEqual(page["fails"], ['button#tiny "X" 20x20 (min 44x44)',
+                                         "dialog#late 300 px wide (min 358 at viewport 390)"])
+        self.assertEqual(lines, ['/lay-click 390: button#tiny "X" 20x20 (min 44x44)',
+                                 "/lay-click 390: dialog#late 300 px wide (min 358 at viewport 390)"])
 
     def test_cookie_file_missing_is_noted(self):
         missing = Path(self.tmp.name) / "auth.json"

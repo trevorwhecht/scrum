@@ -7,7 +7,11 @@ scrum-review-ui and scrum-review-ux read instead of loading it themselves.
 
 For each path: <slug>-390.png and <slug>-1440.png (viewport-sized, 900 px tall), console errors and warnings appended
 to out_dir/console.log as `<path> <width> <level>: <text>`, and out_dir/manifest.json
-{"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors"}]}.
+{"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors", "fails"}]}.
+At 390 px, after the load settles and again after a --click sequence, every visible button, a[href], input (not
+hidden), select and [role=dialog] is measured: a control under 44 px wide or tall (an inline a excepted) or a dialog
+narrower than innerWidth - 32 is a FAIL string like `button "Save" 30x30 (min 44x44)`, kept once in the page's
+"fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
 --click <path>=<selector> (repeatable, CSS only, the path is one of the paths): after that page has loaded and settled
 at a width, click each selector given for it in order (the first visible match), let the page settle again and save
 <slug>-clicked-<width>.png as well; the manifest page gets "clicks": [<selector>...]. A selector that matches no visible
@@ -39,7 +43,7 @@ HOLD_CAP = 300  # seconds main() waits at most while buildlock.machine_hold give
 HOLD_POLL = 5  # seconds between machine_hold reads while holding
 QUIET = 0.5  # seconds with no request in flight, started or finished, before a loaded page is shot
 SETTLE_CAP = 10  # seconds after the load event at most, so a request that never ends cannot stall the run
-OUR_FILES = ("manifest.json", "console.log")
+OUR_FILES = ("manifest.json", "console.log", "layout-fails.md")
 CLOUDINARY = "https://res.cloudinary.com/"
 COOKIE_KEYS = ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
 
@@ -448,6 +452,35 @@ def _route(url: str) -> tuple[str, str]:
     return u.path.rstrip("/") or "/", u.query
 
 
+MEASURE_JS = r"""(() => {
+  const name = (e, tag) => tag + (e.id ? '#' + e.id : e.classList.length ? '.' + e.classList[0] : '');
+  const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const out = [], min = innerWidth - 32;
+  for (const e of document.querySelectorAll('button, a[href], input:not([type=hidden]), select')) {
+    if (!shown(e) || (e.tagName === 'A' && getComputedStyle(e).display === 'inline')) continue;
+    const r = e.getBoundingClientRect(), w = Math.round(r.width), h = Math.round(r.height);
+    if (w >= 44 && h >= 44) continue;
+    const text = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+    out.push(`${name(e, e.tagName.toLowerCase())}${text ? ' "' + text + '"' : ''} ${w}x${h} (min 44x44)`);
+  }
+  for (const e of document.querySelectorAll('[role=dialog]')) {
+    const w = Math.round(e.getBoundingClientRect().width);
+    if (shown(e) && w < min) out.push(`${name(e, 'dialog')} ${w} px wide (min ${min} at viewport ${innerWidth})`);
+  }
+  return out;
+})()"""
+
+
+def _measure(cdp: CDP) -> list[str]:
+    """The page's touch-target and dialog-width FAIL strings (MEASURE_JS); [] when they cannot be read."""
+    try:
+        r = cdp.call("Runtime.evaluate", {"expression": MEASURE_JS, "returnByValue": True}, timeout=10)
+    except (RuntimeError, TimeoutError):
+        return []
+    value = r.get("result", {}).get("value")
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
 RANK = {"ok": 0, "redirected": 1, "http_error": 2, "click_failed": 3, "timeout": 4}
 
 CLICK_JS = """(() => {{
@@ -512,10 +545,17 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
         if cookies is not None:
             manifest["cookies"] = _load_cookies(cdp, Path(cookies))
         deadline = start + BUDGET
-        with open(out_dir / "console.log", "a", encoding="utf-8") as log:
+        with open(out_dir / "console.log", "a", encoding="utf-8") as log, \
+                open(out_dir / "layout-fails.md", "a", encoding="utf-8") as fails_md:
             for path in paths:
                 page = {"path": path, "final_url": None, "http_status": None, "status": "ok", "shots": [],
-                        "console_errors": 0}
+                        "console_errors": 0, "fails": []}
+
+                def measure(width):
+                    for f in _measure(cdp):
+                        if f not in page["fails"]:
+                            page["fails"].append(f)
+                            fails_md.write(f"{path} {width}: {f}\n")
                 if clicks and clicks.get(path):
                     page["clicks"] = list(clicks[path])
                 for width, mobile in WIDTHS:
@@ -529,6 +569,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                             name = f"{slug(path)}-{width}.png"
                             (out_dir / name).write_bytes(base64.b64decode(shot))
                             page["shots"].append(name)
+                            if mobile:
+                                measure(width)
                             if clicks and clicks.get(path):
                                 for sel in clicks[path]:
                                     if not _click(cdp, sel):
@@ -536,6 +578,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                                         break
                                     res["errors"] += _settle(cdp, deadline, path, width, log)
                                 else:
+                                    if mobile:
+                                        measure(width)
                                     shot = cdp.call("Page.captureScreenshot", {"format": "png"})["data"]
                                     name = f"{slug(path)}-clicked-{width}.png"
                                     (out_dir / name).write_bytes(base64.b64decode(shot))
@@ -543,6 +587,7 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                     except (TimeoutError, RuntimeError, KeyError, ValueError):
                         res = {"status": "timeout", "errors": 0, "http_status": None, "final_url": None}
                     log.flush()
+                    fails_md.flush()
                     page["console_errors"] += res["errors"]
                     page["final_url"] = res["final_url"] or page["final_url"]
                     page["http_status"] = res["http_status"] or page["http_status"]
