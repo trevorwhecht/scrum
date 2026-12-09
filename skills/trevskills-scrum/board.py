@@ -6552,10 +6552,11 @@ def cmd_lilguy_fit(root, job_id: str) -> dict:
     return {**verdict, "hand off": hand_off} if hand_off else verdict
 
 
-def _job_points(root, job_id: str) -> int | None:
+def _job_points(root, job_id: str, items=None) -> int | None:
     """The job's points: its backlog item's, else feature.md's header `Points:` line (job 1586: a shop run's throwaway
-    board has no backlog item naming the job; the claim wrote the points there)."""
-    item = next((i for i in read_backlog(root)[1] if i["job"] == job_id), None)
+    board has no backlog item naming the job; the claim wrote the points there). `items` (read_backlog(root)[1], job
+    2323) is read in place of backlog.md, so a caller asking per job parses it once."""
+    item = next((i for i in (read_backlog(root)[1] if items is None else items) if i["job"] == job_id), None)
     if item and item["points"] is not None:
         return item["points"]
     got = header_value(Path(root) / "jobs" / job_id / "feature.md", "Points", tuple(map(str, FIB)))
@@ -8536,12 +8537,12 @@ HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; fur
 SHOP_HEAVY_PER_WORKER = 1  # heavy jobs one shop worker runs at once (serve.py shop_tick)
 
 
-def heavy_job(root, job: dict, parent_lane=None) -> bool:
+def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     """True when `job` is heavy (job 1314: it runs jest, tsc and lint). A board job (it has a `stage`): job_lane
     standard or debug, no readable lane (crash prevention; with points read by _job_points, light under BIG_POINTS), or a child of a BigBoy parent (`parent_lane` bigboy, else
     the parent's lane on root's board). A backlog item (no `stage`): points of BIG_POINTS or more; with no points, a
     `Lane:` of its pre-written spec or its text that is not fast or lilguy, and no `Lane:` at all; any other points
-    are light. Never in a no-git project (no_git): an edit job runs none of them, and has no lane until its Route."""
+    are light. `items` (read_backlog(root)[1], job 2323) goes to _job_points. Never in a no-git project (no_git): an edit job runs none of them, and has no lane until its Route."""
     if no_git(root):
         return False
     if "stage" in job:
@@ -8553,7 +8554,7 @@ def heavy_job(root, job: dict, parent_lane=None) -> bool:
         lane = job_lane(root, job)
         if parent_lane != "bigboy" and lane is None and job.get("id"):
             try:
-                pts = _job_points(root, job["id"])  # job 1631: no readable lane, so its points decide, as a backlog item's do
+                pts = _job_points(root, job["id"], items)  # job 1631: no readable lane, so its points decide, as a backlog item's do
             except (SystemExit, OSError):
                 pts = None
             if pts is not None:
