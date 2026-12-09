@@ -155,6 +155,8 @@
   board.py skip-markers <id>       print {"found": [{"file","line","marker"}]}: the job diff's added lines holding a test
                                    skip or lint/type silencer (SKIP_MARKERS) that feature.md and spec.md never name;
                                    {"found": [], "unreadable": true} when the diff can't be read (Check gate step 2)
+  board.py build-criteria <id>     print {"missing": [{"n","why"}]}: spec.md acceptance criteria with no build.md line, a
+                                   `partial` line or a `NOT RUN` line with no backticked command (Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
                                    round-(n-1)/head.txt, else null (Check gate step 1)
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
@@ -6868,6 +6870,47 @@ def cmd_skip_markers(root, job_id) -> dict:
             lineno += 1
     return {"found": found}
 
+# --- build-criteria: the Check gate's check that build.md answers every spec.md acceptance criterion (job 2369) ---
+CRITERION_RE = re.compile(r"^\s*(\d+)\.\s+(.*)$")
+
+
+def _numbered(text, heading):
+    """{n: line} for the numbered items of a `## <heading>` section (first line of each number wins)."""
+    out = {}
+    for line in (md_section(text or "", heading) or "").splitlines():
+        if (m := CRITERION_RE.match(line)) and int(m[1]) not in out:
+            out[int(m[1])] = line
+    return out
+
+
+def cmd_build_criteria(root, job_id) -> dict:
+    """{"missing": [{"n", "why"}]}: each numbered item of spec.md's `## Acceptance criteria` with no same-numbered line in
+    build.md's `## Acceptance criteria` (why "no build.md line"), whose line says `partial` ("partial"), or says `NOT RUN`
+    with no backticked command ("NOT RUN without a command"). SystemExit for a job not on the board."""
+    job = find(read_board(root), check_id(job_id))
+    folder = Path(root) / "jobs" / job["id"]
+
+    def read(name):
+        try:
+            return (folder / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    spec, build = _numbered(read("spec.md"), "Acceptance criteria"), _numbered(read("build.md"), "Acceptance criteria")
+    missing = []
+    for n in sorted(spec):
+        line = build.get(n)
+        if line is None:
+            why = "no build.md line"
+        elif re.search(r"\bpartial\b", line, re.I):
+            why = "partial"
+        elif re.search(r"NOT RUN", line) and not re.search(r"`[^`]+`", line):
+            why = "NOT RUN without a command"
+        else:
+            continue
+        missing.append({"n": n, "why": why})
+    return {"missing": missing}
+
+
 # --- artifacts: what a cloud job may push to scrum-artifacts/<id> (SKILL.md Cloud lane); files are left out whole ---
 ARTIFACT_MAX = 1024 * 1024
 SKIPPED = "skipped-secrets.txt"
@@ -12214,6 +12257,7 @@ def main(argv=None):
     sub.add_parser("move-ratio").add_argument("id")
     sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("skip-markers").add_argument("id")
+    sub.add_parser("build-criteria").add_argument("id")
     sub.add_parser("lilguy-fit").add_argument("id")
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
@@ -12465,6 +12509,8 @@ def main(argv=None):
         print(json.dumps(cmd_one_way_doors(a.dir, a.id)))
     elif a.cmd == "skip-markers":
         print(json.dumps(cmd_skip_markers(a.dir, a.id)))
+    elif a.cmd == "build-criteria":
+        print(json.dumps(cmd_build_criteria(a.dir, a.id)))
     elif a.cmd == "render-paths":
         print(json.dumps(cmd_render_paths(a.dir, a.id)))
     elif a.cmd == "ui-sweep-record":
