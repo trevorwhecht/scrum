@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Check gate Visual diff (lanes/review.md): captures BASE vs HEAD of each path at 390 and 1440 px in one Chromium run,
+// Check gate Visual diff (lanes/review.md): captures BASE vs HEAD of each path at 430 (phone, DPR 2) and 1920 (desktop, DPR 1) px in one Chromium run,
 // pixel-diffs each pair with odiff and writes side-by-side crops (sharp), <out>/results.json and <out>/../visual-diff.md.
 // playwright, odiff-bin and sharp load from --project-dir; when one is missing it writes a `skipped` result and exits 0.
 // Chromium: Playwright's own first; when that launch throws (shop Mac) and SCRUM_CHROME is non-blank, that binary.
@@ -7,7 +7,9 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 
-const WIDTHS = [390, 1440];
+// Trevor's real sizes, the same viewports as render.py: iPhone 15 Pro Max Safari and a 1920 px desktop.
+const VIEWPORTS = { 430: { height: 739, deviceScaleFactor: 2 }, 1920: { height: 960, deviceScaleFactor: 1 } };
+const WIDTHS = Object.keys(VIEWPORTS).map(Number);
 const MIN_DIFF_PIXELS = 10;
 const PAIR_CAP = 6;
 const THRESHOLD = 0.1;
@@ -154,11 +156,19 @@ async function run(opts, deps) {
   const pairs = [];
   let changed = 0;
   try {
-    const context = await browser.newContext(opts.storageState ? { storageState: opts.storageState } : {});
-    const page = await context.newPage();
+    const pages = {};  // one context per width: deviceScaleFactor is a context option
+    const pageFor = async (width) => {
+      if (!pages[width]) {
+        const { height, deviceScaleFactor } = VIEWPORTS[width];
+        const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor,
+          ...(opts.storageState ? { storageState: opts.storageState } : {}) });
+        pages[width] = await context.newPage();
+      }
+      return pages[width];
+    };
     for (const p of opts.paths) {
       for (const width of WIDTHS) {
-        await page.setViewportSize({ width, height: 900 });
+        const page = await pageFor(width);
         const want = new URL(p, opts.head).pathname;
         const pair = { path: p, width, status: "unscored", why: null, diff_pixels: null, crop: null };
         pairs.push(pair);

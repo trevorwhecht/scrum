@@ -633,7 +633,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, code, phrase)
         for name in ("scrum-review-ui", "scrum-review-ux"):
             text = (ROOT / "agents" / f"{name}.md").read_text()
-            for phrase in ("MOVE_ONLY=yes", "console error", "390", "1440", "smoke only (MOVE_ONLY)"):
+            for phrase in ("MOVE_ONLY=yes", "console error", "430", "1920", "smoke only (MOVE_ONLY)"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         self.assertNotIn("MOVE_ONLY", (ROOT / "agents" / "scrum-review-security.md").read_text())
 
@@ -1134,7 +1134,7 @@ class ContractTest(unittest.TestCase):
         for name in ("review-ui", "review-ux"):
             text = agents[name]
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
-            for phrase in ("scrum-base-", "base compared at 390 and 1440", "sideways", "MOVE_ONLY=yes",
+            for phrase in ("scrum-base-", "base compared at 430 and 1920", "sideways", "MOVE_ONLY=yes",
                            "Rendered: n/a", "worktree add --detach /tmp/scrum-base-", "worktree remove --force",
                            "[blocking]", "VERDICT: CHANGES"):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
@@ -2912,7 +2912,7 @@ class ContractTest(unittest.TestCase):
 
     def assert_reviewer_renders(self, name):
         text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
-        for phrase in ("**Render the real page.**", "serve.py --port <free port>", "headless", "390", "1440",
+        for phrase in ("**Render the real page.**", "serve.py --port <free port>", "headless", "430", "1920",
                        "Stop the server and Chrome you started", "Bash is read-only, with one exception",
                        "Rendered: yes", "Rendered: no", "VERDICT: CHANGES",
                        "Never PASS a UI diff you did not render", "You must see the new element on the rendered page"):
@@ -3107,7 +3107,7 @@ class ContractTest(unittest.TestCase):
                     "under 44 px, UB-15) is `[blocking]` with confidence ≥ 80, never `[minor]`.")
         self.assertIn(debt + "\n" + blocking + "\n", ux)
         harness = ("When the page needs a signed-in session or a database you cannot reach, render the new "
-                   "component in a throwaway harness in `/tmp` with mock data at 390 px and 1440 px, and say so "
+                   "component in a throwaway harness in `/tmp` with mock data at 430 px and 1920 px, and say so "
                    "in the `Rendered:` line. If you could not render or exercise the page, write "
                    "`Rendered: no — <reason>`;")
         self.assertIn(debt + "\n", ui)
@@ -3166,7 +3166,7 @@ class ContractTest(unittest.TestCase):
         para = next(l for l in text.splitlines() if l.startswith("**Database.**"))
         for phrase in ("DB port and start command that PROJECT's Notes name", "`docker start boisepartyco-pg`", "5433",
                        "do not probe 5432", "start it, then sign in with the `Test sign-in:` line",
-                       "unmigrated or unreachable", "`/tmp` harness with mock data at 390 and 1440 px",
+                       "unmigrated or unreachable", "`/tmp` harness with mock data at 430 and 1920 px",
                        "never write `Rendered: blocked` or `Rendered: no` for a database reason"):
             self.assertIn(phrase, para, phrase)
         self.assertNotIn("a required DB or session backend was unreachable", text)
@@ -3186,13 +3186,13 @@ class ContractTest(unittest.TestCase):
                            "a mock only when the DB is unreachable, and then with sparse rows (optional columns empty) "
                            "as well as full ones",
                            "loading, empty or error state is not `Rendered: yes`", "wait for the data and re-shoot",
-                           "data table at 1440px", "UB-3 (no big empty column beside cramped or wrapping ones)",
+                           "data table at 1920px", "UB-3 (no big empty column beside cramped or wrapping ones)",
                            "UB-4 (no wrapped headers)"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         sec = self.lane("review").split("\n## Visual diff (Check gate)\n")[1].split("\n## ")[0]
         for phrase in ("never counts as a table-layout pass",
                        "no BASE install or render happened",
-                       "`scrum-review-ui` and `scrum-review-ux` must render the real table at 1440px themselves"):
+                       "`scrum-review-ui` and `scrum-review-ux` must render the real table at 1920px themselves"):
             self.assertIn(phrase, sec, phrase)
 
     def test_review_ux_ui_find_cloud_chromium(self):
@@ -5677,12 +5677,12 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
 
 
     def test_lilguy_render_proof(self):
-        """Job 2335: a lilguy UI change is rendered at 390 and 1440 px and fails on a console error or an error page."""
+        """Job 2335: a lilguy UI change is rendered at 430 and 1920 px and fails on a console error or an error page."""
         text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
         step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
         self.assertEqual(step.count("**Render proof.**"), 1)
         for phrase in ("`B render-paths $ID`", "render.py <url>", '"$F/jobs/$ID/proof"', "`- Render auth:`",
-                       "**Render auth refresh**", "**Shared dev server**", "1440", "390",
+                       "**Render auth refresh**", "**Shared dev server**", "1920", "430",
                        "`console_errors`", "`http_error`", "a login redirect",
                        "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
             self.assertIn(phrase, step)

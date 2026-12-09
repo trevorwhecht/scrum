@@ -5,10 +5,10 @@ scrum-review-ui and scrum-review-ux read instead of loading it themselves.
   python3 render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...
   python3 render.py --reap
 
-For each path: <slug>-390.png and <slug>-1440.png (viewport-sized, 900 px tall), console errors and warnings appended
+For each path: <slug>-430.png (430x739 CSS px, device scale 2, so 860 px wide) and <slug>-1920.png (1920x960, scale 1): Trevor's iPhone 15 Pro Max and desktop, console errors and warnings appended
 to out_dir/console.log as `<path> <width> <level>: <text>`, and out_dir/manifest.json
 {"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors", "fails"}]}.
-At 390 px, after the load settles and again after a --click sequence, every visible button, a[href], input (not
+At 430 px, after the load settles and again after a --click sequence, every visible button, a[href], input (not
 hidden), select and [role=dialog] is measured: a control under 44 px wide or tall (an inline a excepted) or a dialog
 narrower than innerWidth - 32 is a FAIL string like `button "Save" 30x30 (min 44x44)`, kept once in the page's
 "fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
@@ -34,8 +34,9 @@ import buildlock  # a sibling: machine_hold and board_module for main()'s hold b
 
 USAGE = "usage: render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...\n       render.py --reap"
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-WIDTHS = ((390, True), (1440, False))
-HEIGHT = 900
+WIDTHS = ((430, True), (1920, False))
+HEIGHT = {430: 739, 1920: 960}  # CSS px viewport height per width
+SCALE = {430: 2, 1920: 1}  # deviceScaleFactor per width; a CSS px rect times this is the screenshot's pixels
 LOAD_CAP = 60  # seconds per page load
 BUDGET = 240  # seconds for the whole run, counted after main()'s hold (HOLD_CAP): both fit the 600 s Bash timeout
 #              of lanes/review.md's and lanes/uisweep.md's render steps
@@ -397,7 +398,8 @@ def _log_console(ev: dict, path: str, width: int, log) -> int:
 
 def _load(cdp: CDP, url: str, path: str, width: int, mobile: bool, deadline: float, log) -> dict:
     """Load url at width; {"status", "http_status", "final_url", "errors"}. Console lines go to log."""
-    cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": HEIGHT, "deviceScaleFactor": 1,
+    cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": HEIGHT[width],
+                                                   "deviceScaleFactor": SCALE[width],
                                                    "mobile": mobile})
     cdp.events.clear()
     nav = cdp.call("Page.navigate", {"url": url})
@@ -513,7 +515,7 @@ def _settle(cdp: CDP, deadline: float, path: str, width: int, log) -> int:
 
 def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = None,
            clicks: dict[str, list[str]] | None = None) -> dict:
-    """Render every path at 390 and 1440 px into out_dir (deleted and re-created first); return the manifest.
+    """Render every path at 430 and 1920 px into out_dir (deleted and re-created first); return the manifest.
     clicks maps a path to the selectors to click, in order, for the extra <slug>-clicked-<width>.png shot."""
     start, url, out_dir = time.monotonic(), url.rstrip("/"), Path(out_dir)
     shutil.rmtree(out_dir, ignore_errors=True)
