@@ -18720,7 +18720,7 @@ class UsageRefreshTickTest(unittest.TestCase):
         self.assertFalse(self.serve.USAGE_REFRESHING)
 
     def test_only_due_accounts_start(self):
-        (self.base / "main" / "usage.json").write_text(json.dumps({"written_at": time.time(), "rate_limits": {}}))
+        (self.base / "main" / "usage.json").write_text(json.dumps({"written_at": time.time(), "probed_at": time.time(), "rate_limits": {}}))
         # owa has no usage.json: due
         with mock.patch.object(self.serve.board, "refresh_usage") as refresh:
             self.assertEqual(self.serve.usage_refresh_tick(), ["owa"])

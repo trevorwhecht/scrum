@@ -830,6 +830,63 @@ class RefreshUsageNoRealClaudeTest(AccountEnv):
         popen.assert_not_called()
 
 
+class ProbeReplacesTest(AccountEnv):
+    """Job 2376: a live probe's lower % on the same resets_at lands (a free reset); the status line never lowers it."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.main / "usage.json"
+        self.win = int(time.time()) + 90000
+
+    def seven(self, pct):
+        return {"seven_day": {"used_percentage": pct, "resets_at": self.win}}
+
+    def stored(self, pct, **extra):
+        self.path.write_text(json.dumps({"rate_limits": self.seven(pct), "written_at": 1, **extra}))
+
+    def test_probe_write_replaces_a_lower_same_window_reading(self):
+        self.stored(99)
+        board.save_limits(self.path, self.seven(88), probe=True)
+        got = json.loads(self.path.read_text())
+        self.assertEqual(got["rate_limits"], self.seven(88))
+        self.assertAlmostEqual(got["probed_at"], time.time(), delta=60)
+
+    def test_probe_keeps_a_window_it_lacks(self):
+        five = {"five_hour": {"used_percentage": 40, "resets_at": self.win}}
+        self.path.write_text(json.dumps({"rate_limits": {**five, **self.seven(99)}, "written_at": 1}))
+        board.save_limits(self.path, self.seven(88), probe=True)
+        self.assertEqual(json.loads(self.path.read_text())["rate_limits"], {**five, **self.seven(88)})
+
+    def test_statusline_write_keeps_the_higher_and_probed_at(self):
+        self.stored(99, probed_at=12345)
+        with mock.patch.dict(os.environ, {"SCRUM_USAGE": str(self.path)}):
+            board.cmd_statusline(json.dumps({"rate_limits": self.seven(88)}))
+        got = json.loads(self.path.read_text())
+        self.assertEqual((got["rate_limits"], got["probed_at"]), (self.seven(99), 12345))
+
+    def test_refresh_due_when_probe_is_old(self):
+        acc = board.accounts()[0]
+        now = int(time.time())
+        self.path.write_text(json.dumps({"rate_limits": {}, "written_at": now, "probed_at": now - board.USAGE_PROBE_SECS - 1}))
+        self.assertTrue(board.usage_refresh_due(acc, now))
+        self.path.write_text(json.dumps({"rate_limits": {}, "written_at": now}))
+        self.assertTrue(board.usage_refresh_due(acc, now), "no probed_at")
+        self.path.write_text(json.dumps({"rate_limits": {}, "written_at": now, "probed_at": now - 60}))
+        self.assertFalse(board.usage_refresh_due(acc, now))
+
+    def test_probe_drop_clears_the_free_reset_entry(self):
+        now = int(time.time())
+        file = Path(self.tmp.name) / "free-resets.json"
+        exp = datetime.fromtimestamp(now + 200000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        file.write_text(json.dumps({"main": {"expires_at": exp}}))
+        with mock.patch.dict(os.environ, SCRUM_FREE_RESETS=str(file)):
+            self.stored(99)
+            self.assertIsNotNone(board.free_reset_at("main", now))
+            board.save_limits(self.path, self.seven(40), probe=True)
+            self.assertIsNone(board.free_reset_at("main", now))
+        self.assertEqual(json.loads(file.read_text()), {})
+
+
 class ReserveHitStaleTest(AccountEnv):
     def test_stale_holds_nothing_fresh_holds(self):
         os.environ["SCRUM_ACCOUNTS"] = json.dumps([["main", str(self.main), None], ["owa", str(self.owa), [80, 90]]])
