@@ -102,8 +102,9 @@
                                    bug job is a debug job or one whose feature.md or spec.md Lane: line says bug),
                                    print {"id","jobs","windows"}
                                    (id null = nothing new; starts with no jobs when the questions trigger fired); then a
-                                   pipeline health check parks one "Pipeline health: <tool>" job at needs-human per tool
-                                   (codex-review, review-e2e, check) that failed in half the claimed jobs (2+)
+                                   pipeline health check adds one "Pipeline health: <tool>" backlog item to the trevskills-scrum
+                                   board per tool (codex-review, review-e2e, check) that failed in half the claimed jobs
+                                   (2+), unless an open item of that title exists; it creates no job and asks nothing
   board.py digest-trim <NNN>       cut that digest's done job folders to feature.md, spec.md, decision.md
   board.py pipeline-fit <NNN>      print {"digest","jobs"}: each listed job's lane, agents, diff size, verdicts, fix rounds
                                    and whether a cheaper lane would have done (read-only; Digest step 1)
@@ -284,7 +285,7 @@ STOP_TITLES = {
                       "children are blocked",
     "DEPENDENCY": "a job this one waited on finished, was aborted or was removed",
     "MD_CONTRADICTION": "a knowledge-save job found a fact that contradicts the target .md or the code",
-    "DIGEST": "a weekly digest proposal, a digest edit that failed to apply, or a pipeline-health finding",
+    "DIGEST": "a weekly digest proposal, or a digest edit that failed to apply",
     "TWO_SESSIONS": "two sessions were working the same job at once and the watchdog could not tell which one owns it",
     "AGENT_MISSING": "a scrum agent could not be loaded (Agent type not found), so the job stopped instead of running a stand-in agent",
     "VIDEO_REVIEW": "a video job needs Trevor to approve its storyboard or a cut, or to send notes",
@@ -3923,9 +3924,10 @@ def cmd_process_health(root, digest_id: str) -> dict:
     return out
 
 
-# --- pipeline health: digest-start raises one needs-human job per tool that failed in half its claimed jobs. ---
+# --- pipeline health: digest-start files one backlog item per tool that failed in half its claimed jobs. ---
 HEALTH_TITLE = "Pipeline health: "
 CHECK_TIMEOUT_RE = re.compile(r"(?i)\btimed out\b")
+HEALTH_JOBS_MAX = 1200  # characters of failing job ids in the item, under ITEM_MAX
 
 
 def _codex_failures(folder):
@@ -3961,12 +3963,14 @@ def pipeline_health_counts(root, jobs: list[str]) -> dict:
 
 
 def pipeline_health(root, digest_id: str, jobs: list[str]) -> list[str]:
-    """For each tool that failed in at least half of jobs (and 2+), create one board job parked at needs-human with a
-    closed question, unless a live job of that title is already open. Returns the created ids. cmd_new and cmd_ask
-    errors (SystemExit, OSError) propagate."""
-    created = []
+    """For each tool that failed in at least half of jobs (and 2+), add one backlog item "Pipeline health: <tool> ..." to
+    the trevskills-scrum board (add_target: where every pipeline tool lives), unless an open item of that title is
+    already there. It creates no job and asks nothing. Returns the tools filed. A registry with no trevskills-scrum
+    project files nothing. cmd_backlog_add errors (SystemExit, OSError) propagate."""
+    filed = []
+    target = add_target(root, "trevskills-scrum")
     for tool, failed in pipeline_health_counts(root, jobs).items():
-        if len(failed) < 2 or len(failed) * 2 < len(jobs):
+        if target is None or len(failed) < 2 or len(failed) * 2 < len(jobs):
             continue
         title = HEALTH_TITLE + tool
         if tool == "codex-review":
@@ -3975,18 +3979,14 @@ def pipeline_health(root, digest_id: str, jobs: list[str]) -> list[str]:
             lost = f"{round(secs / 60)} min lost"
         else:
             lost = "time lost not logged"
-        # unique re-checks the live board under the lock: an open job of this title (needs-human, or one cmd_ask failed
-        # to park) means no second one
-        if (job_id := cmd_new(root, title, unique=True)) is None:
-            continue
-        (Path(root) / "jobs" / job_id / "feature.md").write_text(
-            f"{title} failed in {len(failed)} of {len(jobs)} jobs in digest {digest_id}, {lost}.\n\n"
-            f"Find and fix why {tool} fails across jobs. Failing jobs:\n\n" + "".join(f"- {j}\n" for j in failed))
-        cmd_ask(root, job_id, f"pipeline health: {tool} failed in {len(failed)} of {len(jobs)} jobs in digest "
-                              f"{digest_id}, {lost}",
-                [f"Got it=abort {job_id}", f"Add a fix to the backlog=abort {job_id} --requeue"], title="DIGEST")
-        created.append(job_id)
-    return created
+        listed = ", ".join(failed)
+        if len(listed) > HEALTH_JOBS_MAX:
+            listed = listed[:HEALTH_JOBS_MAX].rsplit(", ", 1)[0] + ", ..."
+        item = (f"{title} failed in {len(failed)} of {len(jobs)} jobs of {Path(root).resolve().parent.name} in digest "
+                f"{digest_id}, {lost}. Find and fix why {tool} fails across jobs. Failing jobs: {listed}")
+        if cmd_backlog_add(target, [item], unless_open=title):
+            filed.append(tool)
+    return filed
 
 
 # --- timing: digest-start writes digests/<NNN>/timing.md, the time each claimed job cost, for ## Time sinks ---
