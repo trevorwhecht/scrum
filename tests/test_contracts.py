@@ -5590,6 +5590,19 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         step5 = next(l for l in section.splitlines() if l.startswith("5. "))
         self.assertIn("~/.claude/skills/*/SKILL.md", step5)
 
+    def test_digester_shared_skills_contract(self):
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertLess(digester.index("**Stops.**"), digester.index("**Shared skills.**"))
+        self.assertLess(digester.index("**Shared skills.**"), digester.index("**Time sinks.**"))
+        sl = digester[digester.index("**Stops.**"):digester.index("**Time sinks.**")]
+        for phrase in ("gets no proposal, except a row whose cause names a shared skill",
+                       "`/trevskills-<name>`", "SKILL.md", "exactly one kind `edit` per skill",
+                       "starts `Shared skill:`", "at most 2 skills", "reserves 1 of the 8",
+                       "after `Trevor asked`", "`history.md`"):
+            self.assertIn(phrase, sl, phrase)
+        self.assertEqual(digester.count("gets no proposal, except"), 1)
+        self.assertNotIn("Automate `no` gets no proposal.", digester)
+
     def test_app_opens_dashboard_in_main_chrome_profile(self):
         script = (ROOT / "app" / "make-app.sh").read_text()
         applescript = script[script.index("<<'APPLESCRIPT'"):script.index("\nAPPLESCRIPT\n")]

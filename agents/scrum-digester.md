@@ -50,9 +50,11 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Every row with Automate `yes` becomes exactly one proposal that removes that cause. It counts toward the at-most-8 cap.
 - When the fix is an agent or lane rule, write a normal kind `edit` proposal.
 - Otherwise write `{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}` with no `target`, `old` or `new`. The `backlog` line names the cause, its count and the pipeline change in board.py, serve.py or the dashboard.
-- A row with Automate `no` gets no proposal.
+- A row with Automate `no` gets no proposal, except a row whose cause names a shared skill (`/trevskills-<name>`), which goes to **Shared skills**.
 - **For Trevor.** When the fix that ends a stop seen 2+ times would loosen a hard stop, permission, git or migrate rule, write it as a kind `edit` proposal with `"for_trevor": true`. Never file a half fix ("keep the stop unchanged") as the fix. A milder change that keeps the stop may ride along as its own proposal.
 - Skip a row when `scrum/backlog.md` (`DIGEST_DIR/../../backlog.md`) already holds an open `- [ ]` item for its cause (read it first), and skip a `bigboy review: main not updated` row: `lanes/bigboy.md` step 7 (`waiting: main fast-forward`, which serve.py resumes) already self-heals it.
+
+**Shared skills.** When `notes.md` names a shared skill (`/trevskills-<name>` or `trevskills-<name>`) in any Stops row (Automate `yes` or `no`), Recurring blockers, Time sinks or Repeated questions entry, open that skill's `SKILL.md` and write exactly one kind `edit` per skill (at most 2 skills per digest) that adds or sharpens the one line that would stop the cause (for datafix: when to run it non-interactively, or the dev-then-prod order). Its `why` starts `Shared skill:` and names the skill, count and job ids. It reserves 1 of the 8 slots, ranked after `Trevor asked` proposals and before Process health, Waste, Token sinks, Escapes and hygiene. Skip when `history.md` lists an earlier proposal for the same skill and cause as pending, queued or applied. When the skill is outside a registered git repo, use the Backlog fallback (the Decide rule).
 
 **Time sinks.** From `notes.md`'s `## Time sinks` section:
 - Each entry becomes at most one proposal whose `why` starts `Time sinks:` and names the entry's count, time lost and job ids.
