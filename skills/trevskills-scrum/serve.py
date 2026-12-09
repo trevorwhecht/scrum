@@ -8116,6 +8116,8 @@ def log_holder_commands(value: list[dict], now: float | None = None) -> None:
                 if cmd and not (last and last[0] == cmd and at - last[1] < HOLDER_LOG_REPEAT_S):
                     rows.append((pid, cmd))
                     HOLDER_LOGGED[pid] = (cmd, at)
+        for pid in [k for k, v in HOLDER_LOGGED.items() if at - v[1] >= HOLDER_LOG_REPEAT_S]:
+            del HOLDER_LOGGED[pid]  # a pid logged again after HOLDER_LOG_REPEAT_S anyway, so the dict stays small
         if not rows:
             return
         path = Path(env) if env else Path.home() / ".claude" / "trevskills-scrum" / "memory-holders.log"

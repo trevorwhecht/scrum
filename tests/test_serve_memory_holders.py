@@ -269,10 +269,6 @@ class StuckAlertMemoryTest(unittest.TestCase):
         self.assertTrue(self.alert(150).startswith(self.HEAD + self.MEM + ". Memory: other 15.6 GB (node 9.2 GB). Biggest by memory: "))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class HolderLogTest(unittest.TestCase):
     """Job 2362: refresh_memory_holders appends each holder's pids and commands to memory-holders.log."""
     def setUp(self):
@@ -311,6 +307,11 @@ class HolderLogTest(unittest.TestCase):
         self.refresh([{"name": "other", "pids": [11], "cmds": ["node /y.js"]}], now=1_000_060 + 3601)
         self.assertEqual(len(self.lines()), 3)
 
+    def test_refresh_prunes_stale_pids(self):
+        self.refresh(self.OTHER, now=1_000_000)
+        self.refresh([{"name": "other", "pids": [12], "cmds": ["node /z.js"]}], now=1_000_000 + 3601)
+        self.assertEqual(list(serve.HOLDER_LOGGED), [12])
+
     def test_refresh_survives_log_failure(self):
         blocker = Path(self.tmp.name) / "file"
         blocker.write_text("x")
@@ -326,3 +327,7 @@ class HolderLogTest(unittest.TestCase):
         self.assertEqual(len(self.lines()), 2000)
         self.assertEqual(self.lines()[-1], "1970-01-12T13:46:40Z 11 node /x/foo.js")
         self.assertEqual(self.lines()[0], "1970-01-01T00:00:00Z 1 old2001")
+
+
+if __name__ == "__main__":
+    unittest.main()
