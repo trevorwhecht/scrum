@@ -1021,6 +1021,8 @@ class ServeTest(unittest.TestCase):
         def fake_spawn(root, job_id, action, prompt=None, flags=(), account=None):
             with ps.open("a") as f:
                 f.write(f"   00:00 claude -p /trevskills-scrum {action} {job_id}\n")
+            if getattr(self.serve.board._READINGS, "cache", None) is not None:
+                self.serve.board._READINGS.cache.clear()  # what board.spawn does once it starts a session (job 2309)
             proc = mock.Mock()
             proc.poll.return_value = None
             return proc, f"runs/{job_id}-{action}.log"
