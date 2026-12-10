@@ -8713,8 +8713,9 @@ def _stage_spans(root, job_id, job):
 
 
 def stage_medians(root):
-    """{(lane, stage): median seconds} over each lane's STAGE_MEDIAN_JOBS newest done jobs (by updatedAt) on root's
-    board, from _stage_spans (job 1994: the history cooldown_eta reads). Shop and API runs (board `worker`, `shop` or
+    """{(lane, stage): sorted span seconds} over each lane's STAGE_MEDIAN_JOBS newest done jobs (by updatedAt) on root's
+    board, from _stage_spans (job 1994: the history cooldown_eta reads; job 2416: the spans themselves, so an overrun
+    step can use the past spans longer than its elapsed time). Shop and API runs (board `worker`, `shop` or
     `runner` api) are skipped: their files are stamped when they come home, as _timing_row says. No lane is standard;
     an unreadable board gives {}."""
     try:
@@ -8732,31 +8733,43 @@ def stage_medians(root):
         for j in done:
             for stage, secs in _stage_spans(root, j["id"], j):
                 spans.setdefault((lane, stage), []).append(secs)
-    return {k: statistics.median(v) for k, v in spans.items()}
+    return {k: sorted(v) for k, v in spans.items()}
 
 
 def cooldown_eta(jobs, medians, now):
-    """Epoch seconds when the last of `jobs` (the running steps) should end (job 1994): each step's start (updatedAt)
-    plus medians[(lane, stage)] (stage_medians; no lane: standard), or now + 60 for a step already past it. A stage-cloud
-    shop job, whose column is not known here, walks SHOP_ETA_WALK's medians from its "shop_at" (the dispatch epoch in
-    jobs/<id>/shop-at.txt) to the first end after now, else now + 60. None when nothing runs, or any step has no start
-    or lacks a median it needs."""
+    """Epoch seconds when the last of `jobs` (the running steps) should end (job 1994; job 2416): each step's start
+    (updatedAt) plus the median of the past spans in medians[(lane, stage)] (stage_medians' sorted lists; no lane:
+    standard) that are longer than the time the step has already run, so an on time step ends at about its usual
+    median and an overrun one at a later real end. A step that has run longer than every past span has no ETA: None,
+    never a made up minute. A stage-cloud shop job, whose column is not known here, walks SHOP_ETA_WALK from its
+    "shop_at" (the dispatch epoch in jobs/<id>/shop-at.txt): a column whose plain median ends by now is finished, the
+    first one that does not is the column now falls in and ends at its start plus the median of its spans longer than
+    the time run in it; None once every column is finished. None too when nothing runs, or any step has no start or
+    lacks the spans it needs."""
     ends = []
     for j in jobs:
         lane = j.get("lane") or "standard"
         if j.get("stage") == "cloud":
-            end, walk = (j["shop_at"] if is_num(j.get("shop_at")) else None), SHOP_ETA_WALK
+            start, walk = (j["shop_at"] if is_num(j.get("shop_at")) else None), SHOP_ETA_WALK
         else:
-            end, walk = _epoch(j.get("updatedAt")), (j.get("stage"),)
+            start, walk = _epoch(j.get("updatedAt")), (j.get("stage"),)
+        if start is None:
+            return None
+        end = None
+        for stage in walk:
+            spans = medians.get((lane, stage))
+            if not spans:
+                return None
+            if len(walk) == 1 or start + statistics.median(spans) > now:
+                longer = [x for x in spans if x > now - start]  # a start in the future: all
+                if not longer:
+                    return None
+                end = start + statistics.median(longer)
+                break
+            start += statistics.median(spans)
         if end is None:
             return None
-        for stage in walk:
-            if (m := medians.get((lane, stage))) is None:
-                return None
-            end += m
-            if end > now:
-                break
-        ends.append(end if end > now else now + 60)
+        ends.append(end)
     return max(ends, default=None)
 
 
