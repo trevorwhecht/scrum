@@ -3780,9 +3780,9 @@ class BoardTest(unittest.TestCase):
             ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
             ("past its median, no longer span", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, None),
             ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, None),
-            ("overrun with a longer past span", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], several, 10800),
+            ("overrun with longer past spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9500)}], several, 10300),
             ("overrun past every span", [{"stage": "build", "lane": "standard", "updatedAt": iso(8000)}], several, None),
-            ("on time with several spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9700)}], several, 10600),
+            ("on time with several spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9700)}], several, 10400),
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
@@ -3856,9 +3856,9 @@ class BoardTest(unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root),
-                         {("standard", "spec"): [300, 300, 900], ("standard", "build"): [400, 500, 800],
-                          ("standard", "check"): [350, 300, 400], ("standard", "review"): [100, 50, 300],
-                          ("standard", "approve"): [100, 150], ("standard", "merging"): [200, 100, 250],
+                         {("standard", "spec"): [200, 300, 900], ("standard", "build"): [400, 500, 800],
+                          ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
+                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200, 250],
                           ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140], ("fast", "merging"): [100, 100]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
             self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
