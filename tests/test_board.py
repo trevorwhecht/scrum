@@ -3763,28 +3763,35 @@ class BoardTest(unittest.TestCase):
             self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
 
     def test_cooldown_eta(self):
-        """Job 1994: the latest expected end among the running steps: a step's start (updatedAt) plus its (lane, stage)
-        median (no lane: standard); now + 60 for a step already past it; a stage-cloud shop job walks spec, build,
-        check, review from its shop_at; None when nothing runs or any running step has no median or no start."""
-        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
-               ("standard", "review"): 100, ("fast", "spec"): 120}
+        """Job 1994, 2416: the latest expected end among the running steps: a step's start (updatedAt) plus the median
+        of its (lane, stage)'s past spans longer than it has run (no lane: standard); None once it has run longer than
+        every span; a stage-cloud shop job walks spec, build, check, review from its shop_at by plain medians through
+        finished columns and by longer-than-elapsed in the column now falls in, None past them all; None when nothing
+        runs or any running step has no spans or no start."""
+        med = {("standard", "spec"): [200], ("standard", "build"): [600], ("standard", "check"): [300],
+               ("standard", "review"): [100], ("fast", "spec"): [120]}
         no_review = {k: v for k, v in med.items() if k != ("standard", "review")}
+        several = {**med, ("standard", "build"): [100, 500, 700, 900]}
         iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
         build = {"stage": "build", "lane": "standard", "updatedAt": iso(9700)}
         cases = (
             ("nothing running", [], med, None),
             ("one step", [build], med, 10300),
             ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
-            ("past its median", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, 10060),
-            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, 10060),
+            ("past its median, no longer span", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, None),
+            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, None),
+            ("overrun with longer past spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9500)}], several, 10300),
+            ("overrun past every span", [{"stage": "build", "lane": "standard", "updatedAt": iso(8000)}], several, None),
+            ("on time with several spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9700)}], several, 10400),
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
-            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, 10060),
-            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, 10300),
+            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, None),
+            ("shop overrun column with a longer span", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], several, 10400),
+            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, None),
             ("shop lane with no history", [{"stage": "cloud", "lane": "odd", "shop_at": 9500}], med, None),
             ("shop with no dispatch time", [{"stage": "cloud", "lane": "standard"}], med, None),
             ("walk ends before a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], no_review, 10300),
@@ -3795,7 +3802,7 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.cooldown_eta(jobs, medians, 10000.0), want)
 
     def test_stage_medians_from_done_jobs(self):
-        """Job 1994: per (lane, stage) the median seconds of the newest done local jobs' stage spans, read from their
+        """Job 1994, 2416: per (lane, stage) the sorted seconds of the newest done local jobs' stage spans, read from their
         file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
         the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
         check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
@@ -3849,11 +3856,12 @@ class BoardTest(unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root),
-                         {("standard", "spec"): 300, ("standard", "build"): 500, ("standard", "check"): 350,
-                          ("standard", "review"): 100, ("standard", "approve"): 125, ("standard", "merging"): 200,
-                          ("fast", "spec"): 80, ("fast", "check"): 140, ("fast", "merging"): 100})
+                         {("standard", "spec"): [200, 300, 900], ("standard", "build"): [400, 500, 800],
+                          ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
+                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200, 250],
+                          ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140], ("fast", "merging"): [100, 100]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
-            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], 550)
+            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
         (self.root / "board.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root), {}, "an unreadable board")

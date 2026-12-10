@@ -16998,8 +16998,8 @@ class RestartBlockersTest(unittest.TestCase):
         for job_id, at in (("633-shop", "9800"), ("634-mac2", "9800"), ("635-shop-parked", "9000")):
             (self.root / "jobs" / job_id).mkdir(parents=True)
             (self.root / "jobs" / job_id / "shop-at.txt").write_text(at + "\n")
-        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
-               ("standard", "review"): 100, ("fast", "check"): 100}
+        med = {("standard", "spec"): [200], ("standard", "build"): [600], ("standard", "check"): [300],
+               ("standard", "review"): [100], ("fast", "check"): [100]}
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
                 mock.patch.object(s.shop, "workers", return_value=[mock.Mock(alias="shopmac"), mock.Mock(alias="mac2")]), \
                 mock.patch.object(b, "stage_medians", return_value=med) as medians, \
@@ -17024,6 +17024,7 @@ class RestartBlockersTest(unittest.TestCase):
             flag.with_name("cooldown-shopmac").unlink()
             s.cooldown_eta_tick(10000.0)
             self.assertEqual(dict(s.COOLDOWN_ETA), {None: None}, "nothing running; shopmac's flag is gone")
+            jobs[0]["updatedAt"] = iso(time.time() - 10)  # started 10 s ago: not past its 600 s span
             (self.root / "board.json").write_text(json.dumps({"jobs": jobs[:1]}))
             flag.unlink()
             s.cooldown_eta_tick(10000.0)
@@ -17032,7 +17033,7 @@ class RestartBlockersTest(unittest.TestCase):
             deadline = time.monotonic() + 30
             while s.COOLDOWN_ETA.get(None) is None and time.monotonic() < deadline:
                 time.sleep(0.05)
-            self.assertGreater(s.COOLDOWN_ETA.get(None) or 0, time.time(), "the click's own tick: 630 is past, now + 60")
+            self.assertGreater(s.COOLDOWN_ETA.get(None) or 0, time.time(), "the click's own tick: 630 started 10 s ago and ends 590 s on")
 
 
 class E2eFullTest(unittest.TestCase):

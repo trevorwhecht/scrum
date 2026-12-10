@@ -9096,12 +9096,12 @@ def cooldown_boot_end() -> list[str]:
 
 COOLDOWN_ETA: dict = {}  # job 1994: None (this Mac) or a shop alias -> cooldown_eta_tick's eta_at, only while its flag exists
 COOLDOWN_ETA_LOCK = threading.Lock()
-ETA_MEDIANS: dict = {}  # scrum root -> (time.monotonic() of the read, board.stage_medians(root))
+ETA_MEDIANS: dict = {}  # scrum root -> (time.monotonic() of the read, board.stage_medians(root): sorted span lists)
 ETA_MEDIANS_EVERY = 600  # seconds one project's stage medians are reused: the read stats every done job's files
 
 
 def eta_medians(root):
-    """board.stage_medians(root), read again once ETA_MEDIANS_EVERY seconds old."""
+    """board.stage_medians(root) (each (lane, stage)'s sorted span list), read again once ETA_MEDIANS_EVERY seconds old."""
     hit = ETA_MEDIANS.get(root)
     if hit is None or time.monotonic() - hit[0] >= ETA_MEDIANS_EVERY:
         hit = ETA_MEDIANS[root] = (time.monotonic(), board.stage_medians(root))
@@ -9121,7 +9121,7 @@ def cooldown_eta_tick(now=None) -> None:
     never the /api/machine request): for this Mac while board.cooling_down(), board.cooldown_eta over each project's
     restart_blocking jobs; for each shop.workers() alias whose own flag exists, over its restart_blocking(worker) jobs
     with "shop_at" from shop-at.txt. Each project uses its own stage medians (eta_medians). A Mac's ETA is the latest
-    project's; None when any project's is None (a step with no median or start) or, here, a full E2E run is in
+    project's; None when any project's is None (a step with no past spans, no start or run longer than every past span) or, here, a full E2E run is in
     flight, and None with nothing running. A Mac whose flag is gone has no entry."""
     now = time.time() if now is None else now
     macs = ([None] if board.cooling_down() else []) + [w.alias for w in shop.workers() if board.cooling_down(w.alias)]
