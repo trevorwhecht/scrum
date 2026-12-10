@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE.parent.parent / "local"))  # HERE is resolved, so th
 import board  # noqa: E402
 import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
+import jev  # noqa: E402
 import render  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
@@ -9720,13 +9721,34 @@ def resume_closed_chat(session) -> tuple[int, dict]:
     return resume_chats([hit], lambda n, w: "Chat reopened in a new Ghostty window.")
 
 
-def resume_all_closed_chats() -> tuple[int, dict]:
-    """POST /api/closed-chats/resume-all: every listed chat, newest first, 4 to a 2x2 Ghostty window (resume_chats)."""
+CHAT_RANK_QUERY = "Which unfinished chat does Trevor most need to get back to now"
+CHAT_RANK_INSTRUCTION = ("Item {i} has something waiting on Trevor that matters: a customer, an order, money owed or due, a deadline, "
+                         "or a decision or question he asked that is still unanswered")
+
+
+def top_closed_chats(rows: list[dict], n: int = 4) -> tuple[list[dict], bool]:
+    """The n rows (read_closed_chats order, newest first) Jev scores highest for what Trevor most needs to get back to:
+    one jev.rank call over each chat's status, first ask and end, a stable sort so equal scores keep newest first.
+    (top, True); on jev.JevError (rows[:n], False), the newest n."""
+    try:
+        scores = jev.rank(CHAT_RANK_QUERY, [f"{r.get('status', '')}\n{r.get('first', '')}\n{r.get('end', '')}" for r in rows],
+                          CHAT_RANK_INSTRUCTION)
+    except jev.JevError:
+        return rows[:n], False
+    order = sorted(range(len(rows)), key=lambda i: -scores[i])
+    return [rows[i] for i in order[:n]], True
+
+
+def resume_top_closed_chats() -> tuple[int, dict]:
+    """POST /api/closed-chats/resume-top (the dashboard's Chats button): the 4 chats top_closed_chats picks, in one 2x2
+    Ghostty window (resume_chats); the rest stay listed. 404 when none are stored, before asking Jev."""
     rows = read_closed_chats()
     if not rows:
         return 404, {"error": "no closed chats"}
+    top, ranked = top_closed_chats(rows)
     plural = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
-    return resume_chats(rows, lambda n, w: f"{plural(n, 'chat')} reopened in {plural(w, 'Ghostty window')}.")
+    suffix = "" if ranked else " (Jev unavailable: newest 4)"
+    return resume_chats(top, lambda n, w: f"{plural(n, 'chat')} reopened in {plural(w, 'Ghostty window')}.{suffix}")
 
 
 def dismiss_closed_chat(session) -> tuple[int, dict]:
@@ -13837,8 +13859,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = add_closed_chat(body)
             elif path == "/api/closed-chats/resume":
                 code, obj = resume_closed_chat(body.get("session"))
-            elif path == "/api/closed-chats/resume-all":
-                code, obj = resume_all_closed_chats()
+            elif path == "/api/closed-chats/resume-top":
+                code, obj = resume_top_closed_chats()
             elif path == "/api/closed-chats/dismiss":
                 code, obj = dismiss_closed_chat(body.get("session"))
             elif path == "/api/volume":

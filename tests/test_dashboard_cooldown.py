@@ -309,7 +309,7 @@ class CooldownLayout(unittest.TestCase):
             self.assertNotIn(gone, hint, gone)
         header = text[text.index("<header>"):text.index("</header>")]
         menu_btn = re.search(r'<button class="btn" id="menuBtn"[^>]*>', header).group(0)
-        self.assertIn("(Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, GitHub)", menu_btn)
+        self.assertIn("(Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, Chats, GitHub)", menu_btn)
         self.assertNotIn("Cool down,", menu_btn)
         self.assertNotIn("Soft cool down", menu_btn)
         meter = re.search(r'<span id="machine"[^>]*>', header).group(0)
