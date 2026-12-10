@@ -14,7 +14,7 @@ import board, jev  # noqa: E402
 
 # step -> (question, cutoff, fallback)
 STEPS = {
-    "model": ("How hard is this feature to implement", 1.5, "opus"),  # score index 0-3 = difficulty 1-4
+    "model": ("How hard is this feature to implement", 2.25, "opus"),  # score index 0-3 = difficulty 1-4
     "spec-model": ("How much design work does this feature text leave open for the spec writer (which files, which approach, "
                    "which edge cases)", 2.75, "opus"),  # scores what feature.md leaves open, not how hard the build is
     "promote": (None, None, "opus"),

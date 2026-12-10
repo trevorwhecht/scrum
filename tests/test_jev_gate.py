@@ -153,7 +153,7 @@ class JevGateTest(unittest.TestCase):
 
     def test_model_cutoffs(self):
         (self.job / "feature.md").write_text("# Feature\nAdd a button")
-        for score, want in ((0, "sonnet"), (1, "sonnet"), (2, "opus"), (3, "opus")):
+        for score, want in ((0, "sonnet"), (1, "sonnet"), (2, "sonnet"), (2.18, "sonnet"), (2.3, "opus"), (3, "opus")):
             with self.subTest(score=score):
                 self.sent.clear()
                 out, f = self.gate("model", ask=lambda s, q, *a, v=score: {"q": {"type": "score", "score": v}})
@@ -248,25 +248,25 @@ class JevGateTest(unittest.TestCase):
 
     def test_model_lane_fast_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\nLane: fast\nComplex: yes\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_no_lane_line_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\nComplex: yes\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_complex_no_below_heading_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nComplex: no\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
@@ -280,21 +280,21 @@ class JevGateTest(unittest.TestCase):
     def test_model_feature_yes_beats_spec_no(self):
         (self.job / "feature.md").write_text("# Feature\nComplex: yes\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\nComplex: no\n\n## Problem\nx")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_spec_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\nComplex: yes\n\n## Problem\nx")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_spec_complex_no_below_heading_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\n\n## Problem\nComplex: no\n")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
