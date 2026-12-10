@@ -1,6 +1,6 @@
 """Job 1497: e2e_runaway_tick stops a job E2E lock holder's group on a runaway footprint or low disk, disk_alert_tick
 texts low disk, claude_missing_tick texts a missing claude CLI. Real `sleep`-like processes stand in for holders."""
-import json, os, signal, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -14,6 +14,7 @@ os.environ["SCRUM_PULSE"] = os.path.join(tempfile.mkdtemp(), "pulse.log")
 import serve  # noqa: E402
 
 REAL_LARGEST = serve.largest_process
+REAL_PROCESSES = serve.processes
 SLEEP = "import time; time.sleep(300)"
 
 
@@ -59,8 +60,33 @@ class Base(unittest.TestCase):
         self.log = q.start()
         self.addCleanup(q.stop)
         self.marker = self.repo / "scrum" / "jobs" / "1497-runaway-test" / "e2e-stopped.json"
+        q = mock.patch.object(serve, "processes", side_effect=self.own_processes)
+        q.start()
+        self.addCleanup(q.stop)
+        self.kids, self.mine = [], set()
+
+    def own_processes(self):
+        """The real snapshot cut to this test's own descendants (and any seen before, once reparented when their parent
+        is stopped), so a tick never measures or stops a real scrum session's dev server on this Mac."""
+        procs, kids = REAL_PROCESSES(), {}
+        for p, ppid, _ in procs:
+            kids.setdefault(ppid, []).append(p)
+        todo, keep = list(kids.get(os.getpid(), [])) + [p for p, _, _ in procs if p in self.mine], set()
+        while todo:
+            p = todo.pop()
+            if p not in keep:
+                keep.add(p)
+                todo.extend(kids.get(p, []))
+        self.mine |= keep
+        return [r for r in procs if r[0] in keep]
 
     def cleanup(self):
+        for pid in self.kids:
+            for kill in (lambda: os.killpg(os.getpgid(pid), signal.SIGKILL), lambda: os.kill(pid, signal.SIGKILL)):
+                try:
+                    kill()
+                except OSError:
+                    pass
         for p in self.procs:
             try:
                 os.killpg(os.getpgid(p.pid), signal.SIGKILL)
@@ -84,8 +110,25 @@ class Base(unittest.TestCase):
         p = self.start(["sh", "-c", cmd], stdout=subprocess.PIPE)
         child = int(p.stdout.readline())
         p.stdout.close()
+        self.lock(p.pid, cwd)
+        return p, child
+
+    def lock(self, pid, cwd=None):
         slot = Path.home() / ".claude" / "trevskills-scrum" / "e2e.lock"
-        serve.buildlock.holder_path(slot).write_text(f"{p.pid}\n{cwd or self.wt / 'sub'}\n{int(time.time())}")
+        serve.buildlock.holder_path(slot).write_text(f"{pid}\n{cwd or self.wt / 'sub'}\n{int(time.time())}")
+
+    def session(self, own_group=True):
+        """A scrum session stand-in, in a group of its own, whose command line holds `claude -p /trevskills-scrum start
+        3018-x`; it runs a next-server-named sleeper, in a new session unless own_group is False (then the server
+        shares the session's group). Returns (session, server pid)."""
+        script = ("import subprocess, sys, time; "
+                  f"c = subprocess.Popen([sys.executable, '-c', {SLEEP!r}, 'next-' + 'server'], start_new_session={own_group}, "
+                  "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(c.pid, flush=True); time.sleep(300)")
+        p = self.start([sys.executable, "-c", script, "claude", "-p", "/trevskills-scrum", "start", "3018-x"],
+                       stdout=subprocess.PIPE)
+        child = int(p.stdout.readline())
+        p.stdout.close()
+        self.kids.append(child)
         return p, child
 
     def server(self):
@@ -94,10 +137,11 @@ class Base(unittest.TestCase):
 
 class RunawayTest(Base):
     def test_no_holder_runs_nothing(self):
-        with mock.patch.object(serve, "processes") as ps, mock.patch.object(serve.subprocess, "run") as run:
+        outside = self.server()  # a next-server under no scrum session
+        with mock.patch.object(serve, "stop_group", side_effect=lambda *a: self.fail("stop_group")):
             self.assertEqual(serve.e2e_runaway_tick(footprint=lambda p: self.fail("footprint")), [])
-        ps.assert_not_called()
-        run.assert_not_called()
+        self.assertTrue(alive(outside.pid))
+        self.log.assert_not_called()
 
     def test_under_limits_stops_nothing(self):
         h, child = self.holder()
@@ -203,6 +247,74 @@ class RunawayTest(Base):
             self.assertIsNone(serve.footprint_gb(9))
         with mock.patch.object(serve.subprocess, "run", side_effect=FileNotFoundError):
             self.assertIsNone(serve.footprint_gb(9))
+
+
+class SessionRunawayTest(Base):
+    """Job 2388: e2e_runaway_tick also stops a runaway next-server under any scrum session, not only under a holder."""
+
+    def tick(self, footprint):
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            out = serve.e2e_runaway_tick(footprint=footprint)
+        return out, err.getvalue()
+
+    def test_session_server_over_limit_stops_its_group(self):
+        s, srv = self.session()
+        outside = self.server()
+        out, err = self.tick(lambda p: 13.04 if p == srv else 1.0)
+        self.assertEqual(out, [f"{srv}:memory"])
+        self.assertTrue(gone(srv))
+        self.assertTrue(alive(s.pid) and alive(outside.pid))
+        self.log.assert_called_once_with("E2E runaway stop", "stopped", reason="memory", pid=srv, gb=13.0, job="3018-x")
+        self.assertEqual([x for x in err.splitlines() if x.startswith("watchdog: e2e runaway stop:")].__len__(), 1)
+
+    def test_session_server_under_limit_or_unreadable_keeps_running(self):
+        s, srv = self.session()
+        for gb in (12.0, 3.0, None):
+            self.assertEqual(self.tick(lambda p: gb)[0], [])
+        self.assertTrue(alive(s.pid) and alive(srv))
+        self.log.assert_not_called()
+
+    def test_kept_port_or_claude_group_not_stopped(self):
+        s, srv = self.session()
+        with mock.patch.object(serve, "port_listeners", return_value={srv}):
+            self.assertEqual(self.tick(lambda p: 13.0)[0], [])
+        self.assertTrue(alive(s.pid) and alive(srv))
+        s2, shared = self.session(own_group=False)  # the server shares the session's group
+        self.assertEqual(os.getpgid(shared), os.getpgid(s2.pid))
+        out, err = self.tick(lambda p: 13.0 if p == shared else None)
+        self.assertEqual(out, [])
+        self.assertTrue(alive(s2.pid) and alive(shared))
+        self.log.assert_not_called()
+        self.assertIn("not stopped", err)
+
+    def test_server_outside_sessions_never_measured(self):
+        s, srv = self.session()
+        outside = self.server()
+        seen = []
+        self.tick(lambda p: seen.append(p) or 1.0)
+        self.assertEqual(seen, [srv])
+        self.assertNotIn(outside.pid, seen)
+
+    def test_holder_server_handled_once(self):
+        s, srv = self.session()
+        self.lock(s.pid)  # the session holds the E2E lock: its server is in both trees
+        seen = []
+        out, _ = self.tick(lambda p: seen.append(p) or 13.0)
+        self.assertEqual(out, [f"{s.pid}:memory"])
+        self.assertEqual(seen, [srv])
+        self.assertTrue(gone(srv))
+        self.assertEqual(json.loads(self.marker.read_text())["reason"], "memory")
+        self.log.assert_called_once_with("E2E runaway stop", "stopped", reason="memory", pid=s.pid, gb=13.0,
+                                         job="1497-runaway-test")
+
+    def test_tick_cost_with_session_live(self):
+        self.session()
+        start = time.time()
+        self.tick(lambda p: 1.0)
+        took = time.time() - start
+        print(f"e2e_runaway_tick with a live session: {took:.3f}s", file=sys.stderr)
+        self.assertLess(took, 1.0)
 
 
 class AlertBase(Base):
