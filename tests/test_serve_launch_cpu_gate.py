@@ -146,6 +146,36 @@ class LaunchCpuGate(ServeBase):
         with mock.patch.object(b, "projects", return_value={}):
             self.assertIsNone(self.serve.cpu_first())
 
+    def test_play_queue_tick_reads_cpu_first_once_for_held_launches(self):
+        """Job 2396: 3 held launches in 2 projects scan the boards for cpu_first once, and finish_first runs once."""
+        b, s, base = self.serve.board, self.serve, Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+
+        def project(name, launches):  # a Run-all child held on memory in each project asks finish_first
+            root = base / name / "scrum"
+            ids = [f"{i}-{name}" for i in launches]
+            for job_id in ids + [f"9-kid-{name}"]:
+                (root / "jobs" / job_id).mkdir(parents=True)
+            for job_id in ids:
+                (root / "jobs" / job_id / "queue-gates.txt").write_text("cpu_load(600%)\n")
+            (root / "jobs" / f"9-kid-{name}" / "queue-gates.txt").write_text("vm_pressure(70%)\n")
+            (root / "board.json").write_text(json.dumps({"jobs": [
+                {"id": f"8-run-{name}", "stage": "running", "lane": "runall", "children": [f"9-kid-{name}"]},
+                {"id": f"9-kid-{name}", "stage": "waiting", "lane": "fast", "parent": f"8-run-{name}"}] + [
+                {"id": j, "stage": "spec", "lane": "fast", "play_queued": f"{2026 if name == 'a' else 2020}-11-16T0{n}:00:00+00:00", "started_by": "wake",
+                 "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}} for n, j in enumerate(ids)]}))
+            return base / name, root
+
+        (repo_a, root_a), (repo_b, _) = project("a", [2, 3]), project("b", [1])
+        jobs = json.loads((root_a / "board.json").read_text())["jobs"]
+        with mock.patch.object(b, "projects", return_value={"a": repo_a, "b": repo_b}), mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "finish_first", return_value=None) as ff, mock.patch.object(s, "take_room", return_value=True), \
+                mock.patch.object(s, "cpu_first", wraps=s.cpu_first) as scans:
+            out, spawn = self.launch(400, "2-a", lambda: s.play_queue_tick("a", root_a, jobs))
+        spawn.assert_not_called()  # both wait behind b's leader
+        self.assertEqual(scans.call_count, 1)
+        self.assertEqual(ff.call_count, 1)
+
     def test_cpu_first_runs_alone_gate_counts_only_while_holder_holds(self):
         """Job 2207: a fresh runs_alone:<id> line keeps a CPU-held job from leading only while a solo run holds."""
         job = self.cpu_held_job("Solo gated", "standard", "2020-01-01T00:00:00+00:00", gate="cpu_load(600%) runs_alone:9-solo")
