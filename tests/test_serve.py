@@ -15199,7 +15199,8 @@ class HogAlertTest(unittest.TestCase):
         for patch in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.tmp / "projects.json"),
                                       SCRUM_PULSE=str(self.tmp / "pulse.log")),
                       mock.patch.object(serve, "HOGS", [{"name": "Spotify Helper", "pid": 93334, "pct": 110, "minutes": 20}]),
-                      mock.patch.object(serve, "HOG_CAUGHT", set())):
+                      mock.patch.object(serve, "HOG_CAUGHT", set()),
+                      mock.patch.object(serve.board, "cooling_down", return_value=False)):
             patch.start()
             self.addCleanup(patch.stop)
         serve.BOARD_CACHE.clear()
@@ -15212,6 +15213,13 @@ class HogAlertTest(unittest.TestCase):
             jobs.append({"id": job_id, "stage": "build", "play_queued": "2026-11-22T10:00:00+00:00",
                          "queued_launch": {"stage": "build"}, **({"play_queued_manual": True} if gate == "manual" else {})})
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+
+    def test_none_while_cooling_down(self):
+        self.put(("1-a", "cpu_load(95%)"))
+        with mock.patch.object(self.serve.board, "cooling_down", return_value=True):
+            self.assertIsNone(self.serve.hog_alert("2026-11-22"))
+        with mock.patch.object(self.serve.board, "cooling_down", return_value=False):
+            self.assertIn("1-a wait for the CPU", self.serve.hog_alert("2026-11-22"))
 
     def test_names_app_pct_and_held_jobs(self):
         self.put(("1-a", "cpu_load(95%)"), ("2-b", "cpu_busy(91%)"), ("3-c", "ram_room"))
@@ -15250,6 +15258,13 @@ class MemAlertTest(HogAlertTest):
         self.holders = list(self.HOLDERS)
         mock.patch.object(self.serve, "MEM_CAUGHT", set()).start()
         self.addCleanup(mock.patch.stopall)
+
+    def test_none_while_cooling_down(self):
+        self.put(("1-a", "swap(40%)"))
+        with mock.patch.object(self.serve.board, "cooling_down", return_value=True):
+            self.assertIsNone(self.serve.mem_alert("2026-11-22"))
+        with mock.patch.object(self.serve.board, "cooling_down", return_value=False):
+            self.assertIn("1-a wait for memory", self.serve.mem_alert("2026-11-22"))
 
     def test_held_names_holder_and_jobs(self):
         self.put(("1-a", "swap(40%)"), ("2-b", "vm_pressure"), ("3-c", "ram_room"), ("4-d", "cpu_load"))

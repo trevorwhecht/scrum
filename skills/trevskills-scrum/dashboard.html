@@ -1193,11 +1193,12 @@ function renderAutoOff(boards, names = []) {
   el.hidden = !recs.length;
 }
 
-// Each project's board.claimHold as "New work held: <why>"; the project name shows only when several have one.
+// Each project's board.claimHold as "New work held: <why>"; the project name shows only when several have one. A hold
+// whose reason is the cool down (board.COOLING) is dropped: the Cool down button already says so.
 function renderClaimHold(boards, names = []) {
   const el = $("claimHold");
   if (!el) return;
-  const recs = boards.map((b, i) => [names[i], b && b.claimHold]).filter(r => typeof r[1] === "string" && r[1]);
+  const recs = boards.map((b, i) => [names[i], b && b.claimHold]).filter(r => typeof r[1] === "string" && r[1] && r[1] !== "cooling down");
   const html = recs.map(([name, t]) => esc(`${recs.length > 1 ? name + ": " : ""}New work held: ${t}`)).join(" · ");
   if (el.innerHTML !== html) el.innerHTML = html;
   el.hidden = !recs.length;
