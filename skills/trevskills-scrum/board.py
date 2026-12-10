@@ -5927,6 +5927,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
         _drop_stale(rd, spawn)
         return {"spawn": spawn, "since": since}
     spawn = list(REVIEWERS)
+    out_hit = False
     files = None if base.startswith("-") else _names(wt, f"{base}...HEAD")
     if files is not None:
         skips = {}
@@ -5937,7 +5938,8 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
         elif globs and _no_markup_change(wt, base, ui_files):
             skips.update(ui=NOMARKUP_SKIP, ux=NOMARKUP_SKIP)
         out_globs = output_globs(root)
-        if out_globs and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs) for f in files if f):
+        out_hit = bool(out_globs) and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs) for f in files if f)
+        if out_hit:
             skips.pop("ux", None)  # print output code gets a UX look even outside UI globs
         if not any(rx.search(f) for f in files for rx in SECURITY_RES):
             skips["security"] = SECURITY_SKIP
@@ -5947,7 +5949,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
             (rd / f"review-{r}.md").write_text(text, encoding="utf-8")
         spawn = [r for r in REVIEWERS if r not in skips]
     if rd.is_dir():  # no round folder means no visual-diff.md
-        spawn = _apply_visual_skip(root, job_id, rd, spawn)
+        spawn = _apply_visual_skip(root, job_id, rd, spawn, keep={"ux"} if out_hit else ())
     _drop_stale(rd, spawn)
     return {"spawn": spawn, "since": None}
 

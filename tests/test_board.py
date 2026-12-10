@@ -11493,6 +11493,15 @@ class ReviewPlanTest(unittest.TestCase):
         if first_line is not None:
             (self.rdir(n) / "visual-diff.md").write_text(f"{first_line}\n- / 390: same\n")
 
+    def test_review_plan_visual_same_keeps_ux_for_output_glob_file(self):  # job 2404 round 1
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        self.visual("VISUAL: same")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": None})
+        self.assertFalse((self.rdir(1) / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
     def test_review_plan_visual_same_skips_ui_ux(self):
         self.commit("web/page.html", "<p>x</p>\n")
         self.visual("VISUAL: same")
