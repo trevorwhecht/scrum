@@ -11303,6 +11303,19 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertEqual(self.read(2, "ui"), self.UI_SKIP)
         self.assertEqual(self.read(2, "security"), self.SEC_SKIP)
 
+    def test_review_plan_incremental_when_round_only_merges_unrelated_main_file(self):
+        since = self.round_one(self.MIXED)
+        self.git(self.repo, "checkout", "-q", "-b", "side")
+        (self.repo / "other.py").write_text("o = 1\n")
+        self.git(self.repo, "add", "other.py")
+        self.git(self.repo, "commit", "-q", "-m", "main change")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", "side")
+        self.git(self.wt, "merge", "-q", "--no-edit", "main")  # round 2 only merges main
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["security", "code"], "since": since})
+        self.assertEqual(self.read(2, "ux"), self.CARRIED)
+
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
         self.commit("src/a.py", "a = 3\n")

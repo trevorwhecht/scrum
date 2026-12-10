@@ -5146,9 +5146,9 @@ def _incremental_since(prev, wt, base):
     verdicts = {r: first_word(prev / f"review-{r}.md", ("PASS", "CHANGES")) for r in REVIEWERS}
     if any(v not in ("PASS", "CHANGES") for v in verdicts.values()):
         return None  # a re-review would have no findings to check
-    fix, seen = _names(wt, since, "HEAD"), _names(wt, f"{base}...{since}")
-    if fix is None or seen is None or not fix <= seen:
-        return None  # the fix touched a file the earlier reviews never saw
+    fix, seen, own = _names(wt, since, "HEAD"), _names(wt, f"{base}...{since}"), _names(wt, f"{base}...HEAD")
+    if fix is None or seen is None or own is None or not fix & own <= seen:
+        return None  # the fix touched a file of the job's own diff that the earlier reviews never saw
     return since, verdicts
 
 
