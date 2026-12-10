@@ -7385,17 +7385,23 @@ def run_exits(project) -> dict:
 
 SLOW_STEP_S = 30  # timed_step logs a watchdog step that takes longer than this
 PULSE_BUSY: dict[str, bool] = {}  # the last watchdog_tick's busy map, read by pulse_loop
+TICK_STEPS: list[tuple[str, float]] = []  # (name, seconds) of each timed_step on the watchdog thread this tick (job 2393)
+WATCHDOG_THREAD = None  # threading.get_ident() of the running watchdog_loop; None records no step
 
 
 def timed_step(name, fn, *args, clock=None, **kw):
     """fn(*args, **kw), printing `watchdog: slow step <name> <seconds>s` to stderr when it took over SLOW_STEP_S
-    (nothing otherwise). clock is injectable (default time.monotonic). The result and any exception pass through."""
+    (nothing otherwise). clock is injectable (default time.monotonic). The result and any exception pass through.
+    On the watchdog thread (WATCHDOG_THREAD) it also appends (name, seconds) to TICK_STEPS, for the `slow tick`
+    line's top field; a step run on any other thread is left out."""
     clock = clock or time.monotonic
     start = clock()
     try:
         return fn(*args, **kw)
     finally:
         took = clock() - start
+        if WATCHDOG_THREAD is not None and threading.get_ident() == WATCHDOG_THREAD:
+            TICK_STEPS.append((name, took))
         if took > SLOW_STEP_S:
             print(f"watchdog: slow step {name} {took:.0f}s", file=sys.stderr, flush=True)
             board.log_process("Watchdog", "slow step", step=name, secs=round(took))
@@ -9886,19 +9892,32 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
 SLOW_TICK_S = 300  # watchdog_loop logs a tick that takes longer than this
 
 
+def slowest_steps(steps, n=3):
+    """`name <secs>s,...` for the n slowest (name, seconds) steps, slowest first; "" when there are none."""
+    return ",".join(f"{name} {secs:.0f}s" for name, secs in sorted(steps, key=lambda s: -s[1])[:n])
+
+
 def watchdog_loop(clock=None):
+    """Run watchdog_tick every 60 s. A tick over SLOW_TICK_S logs a `slow tick` process line whose top field names
+    the tick's 3 slowest timed_step steps (TICK_STEPS, cleared before each tick; job 2393)."""
+    global WATCHDOG_THREAD
     clock = clock or time.monotonic
-    while True:
-        start = clock()
-        try:
-            watchdog_tick()
-        except Exception as e:  # one bad tick never ends the watchdog thread
-            print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
-        took = clock() - start
-        if took > SLOW_TICK_S:
-            board.log_process("Watchdog", "slow tick", secs=round(took))
-        reload_if_changed()
-        time.sleep(60)
+    WATCHDOG_THREAD = threading.get_ident()
+    try:
+        while True:
+            TICK_STEPS.clear()
+            start = clock()
+            try:
+                watchdog_tick()
+            except Exception as e:  # one bad tick never ends the watchdog thread
+                print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+            took = clock() - start
+            if took > SLOW_TICK_S:
+                board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
+            reload_if_changed()
+            time.sleep(60)
+    finally:
+        WATCHDOG_THREAD = None
 
 
 def points_in(out):

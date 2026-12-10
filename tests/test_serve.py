@@ -21400,20 +21400,52 @@ class WatchdogSlowLogTest(unittest.TestCase):
             self.serve.timed_step("cloud_tick", lambda: None, clock=lambda: next(ticks))
         lp.assert_not_called()
 
-    def _loop(self, seconds):
+    def _loop(self, seconds, tick=None):
         ticks = iter([10.0, 10.0 + seconds])
 
         class Stop(Exception):
             pass
 
-        with mock.patch.object(self.serve, "watchdog_tick"), mock.patch.object(self.serve.board, "log_process") as lp, \
+        with mock.patch.object(self.serve, "watchdog_tick", side_effect=tick), \
+                mock.patch.object(self.serve.board, "log_process") as lp, mock.patch("sys.stderr", new=io.StringIO()), \
                 mock.patch.object(self.serve, "reload_if_changed", side_effect=Stop):
             with self.assertRaises(Stop):
                 self.serve.watchdog_loop(clock=lambda: next(ticks))
         return lp
 
+    def _step(self, name, secs):
+        """timed_step(name) on the calling thread, taking secs on its injected clock."""
+        ticks = iter([0.0, float(secs)])
+        self.serve.timed_step(name, lambda: None, clock=lambda: next(ticks))
+
     def test_slow_tick_logs_process(self):
-        self._loop(301).assert_called_once_with("Watchdog", "slow tick", secs=301)
+        self._loop(301).assert_called_once_with("Watchdog", "slow tick", secs=301, top="")
+
+    def test_slow_tick_names_its_three_slowest_steps(self):
+        """Job 2393: a 316 s tick names the steps that took the time, slowest first, with their seconds."""
+        def tick():
+            for name, secs in (("cloud_tick", 80), ("board_busy", 2), ("idle_claim", 120), ("shop_tick", 45), ("window_tick", 9)):
+                self._step(name, secs)
+
+        lp = self._loop(316, tick)
+        lp.assert_called_with("Watchdog", "slow tick", secs=316, top="idle_claim 120s,cloud_tick 80s,shop_tick 45s")
+
+    def test_slow_tick_leaves_out_a_background_thread_step(self):
+        """A timed_step run on another thread during the tick is not one of the tick's steps."""
+        def tick():
+            self._step("cloud_tick", 40)
+            t = threading.Thread(target=self._step, args=("idle_claim", 200))
+            t.start()
+            t.join()
+            self._step("board_busy", 5)
+
+        lp = self._loop(316, tick)
+        lp.assert_called_with("Watchdog", "slow tick", secs=316, top="cloud_tick 40s,board_busy 5s")
+
+    def test_tick_steps_clear_between_ticks(self):
+        """The next tick's list starts empty, so a step of the tick before never names a later slow tick."""
+        self._loop(10, lambda: self._step("idle_claim", 200))
+        self._loop(301).assert_called_once_with("Watchdog", "slow tick", secs=301, top="")
 
     def test_five_minute_tick_logs_nothing(self):
         self._loop(300).assert_not_called()
