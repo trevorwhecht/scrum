@@ -1236,6 +1236,7 @@ def play_queue_tick(project, root, jobs) -> bool:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = False
+    skip_starts = skip_heavy = False  # job 2405: a machine-wide hold or a heavy_cap hold ends the later `start` spawns
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
     readings.__enter__()
     PASS_CPU_FIRST[threading.get_ident()] = []
@@ -1249,7 +1250,15 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
             manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
+                is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
+                if is_start and (
+                        skip_starts or (skip_heavy and not board.light_job(root, job))):
+                    continue  # job 2405: it would be held for the same reason; it stays queued
                 result = launch_queued(project, root, job, jobs, timed)
+                if result in ("waits", "capped") and is_start:
+                    heads = gate_heads(root, job)
+                    skip_starts = skip_starts or bool(heads & {"hot_mac", "hard_stop"})
+                    skip_heavy = skip_heavy or "heavy_cap" in heads
                 if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
                     continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
                 if result in ("stop", "waits", "started"):
