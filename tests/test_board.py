@@ -11421,6 +11421,13 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertIn("ux", out["spawn"])
         self.assertEqual(self.read(2, "ui"), self.NOMARKUP_SKIP)
 
+    def test_review_plan_output_glob_api_route_keeps_ux(self):  # job 2406
+        self.project("*.tsx", output="src/app/api/print/")
+        self.commit("src/app/api/print/route.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
     def test_review_plan_output_glob_unmatched_or_test_file_still_skips_ux(self):
         self.project("*.tsx", output="src/lib/filmGang.ts")
         self.commit("src/lib/other.ts", "export const a = 1;\n")
@@ -13428,6 +13435,11 @@ class RouteCheckTest(unittest.TestCase):
         self.assertTrue(board.glob_match("app/apiary/page.tsx", ["app/"]))
         self.assertTrue(board.glob_match("app/x/api/page.tsx", ["app/"]))
         self.assertTrue(board.glob_match("src/router.ts", ["*.ts"]))
+
+    def test_glob_match_server_ok_lets_server_only_paths_match(self):  # job 2406
+        self.assertTrue(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"], server_ok=True))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"]))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/lib/"], server_ok=True))
 
     def test_ui_globs_and_glob_match(self):
         self.assertEqual(board.ui_globs(self.root), ["*.html", "components/", "app/page.tsx"])
