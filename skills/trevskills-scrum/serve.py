@@ -13147,7 +13147,8 @@ def digest_auto(root, digest_id):
         elif p["kind"] in BACKLOG_KINDS:
             home = research_home() if PIPELINE_LINE_RE.search(p["backlog"]) else None  # pipeline lines belong on the scrum board
             try:
-                board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=3)
+                trevor = p["why"].startswith("Trevor asked:")  # his own repeated ask is no agent item: it must not wait at p:3
+                board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=5 if trevor else 3, by="t" if trevor else None)
             except (SystemExit, OSError):
                 skip(p, "backlog add failed")
             else:
