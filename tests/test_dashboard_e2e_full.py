@@ -145,7 +145,7 @@ class ChecksMarkup(unittest.TestCase):
 
     def test_checks_tap_targets_and_mobile_dialog(self):
         text = DASHBOARD.read_text()
-        self.assertIn("#checks .close,#checksBtn{min-height:44px;min-width:44px}", text)
+        self.assertIn("#checks .close,#checksBtn,#chatsBtn{min-height:44px;min-width:44px}", text)
         mobile = text[text.index("@media (max-width:640px){#colour"):]
         self.assertIn("#checks,#github,#usage,#rank{width:100%", mobile[:mobile.index("}")])
 
