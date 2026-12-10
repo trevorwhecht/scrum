@@ -3240,14 +3240,15 @@ E2E_FULL_BLOCKER = "E2E full run"  # restart_blockers' entry for a project whose
 
 def restart_blocking(j, worker=None) -> bool:
     """True when job `j` keeps a restart of this Mac unsafe: in a WATCHED stage or plan, not paused, not stalled
-    (cool-down parks included) and not held for a usage-limit reset. With `worker` (job 1994), instead whether it keeps
+    (cool-down parks included), not held for a usage-limit reset and not a start only queued (`queued_launch`, no
+    session on this Mac; cool down holds it, so it would never clear: job 2418). With `worker` (job 1994), instead whether it keeps
     that shop Mac's restart unsafe: a stage-cloud shop job on it (no `worker` field: shop.ALIAS) not parked for cool
     down (shop_park_ended's board.COOLDOWN_PARK mark)."""
     if worker is not None:
         return j.get("stage") == "cloud" and bool(j.get("shop")) and (j.get("worker") or shop.ALIAS) == worker \
             and j.get("reason") != board.COOLDOWN_PARK
     return j.get("stage") in (*board.WATCHED, "plan") and not j.get("paused") and not board.stalled(j) \
-        and not j.get("limitResetAt")
+        and not j.get("limitResetAt") and not j.get("queued_launch")
 
 
 def restart_blockers(only=None, worker=None) -> list[str]:
