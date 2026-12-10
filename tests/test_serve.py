@@ -14185,6 +14185,29 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         spawn.assert_not_called()
         self.assertEqual(runs, [["/usr/bin/memory_pressure"]])
 
+    def sweep_orphans(self, spawn_ret):
+        """One claim=False pass over 3 parents with one orphan start each; spawn returns spawn_ret."""
+        self.orphan_parents()
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None) as refusal, \
+                mock.patch.object(self.serve, "spawn", return_value=spawn_ret) as spawn, \
+                mock.patch.dict(self.serve.ORPHAN_RESPAWN, clear=True):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: False), claim=False)
+            marked = dict(self.serve.ORPHAN_RESPAWN)
+        return [c.args[2] for c in refusal.call_args_list], [c.args[2] for c in spawn.call_args_list], marked
+
+    def test_held_spawn_skips_later_orphans_this_pass_job_2409(self):
+        """Job 2409: once one orphan's spawn is held (None), later orphans skip resume_refusal and spawn, unmarked."""
+        refused, spawned, marked = self.sweep_orphans(None)
+        self.assertEqual([k["id"] for k in refused], ["002-kid"])
+        self.assertEqual(spawned, ["002-kid"])
+        self.assertEqual(marked, {"p/002-kid": "build"})
+
+    def test_unheld_spawns_start_every_orphan_job_2409(self):
+        refused, spawned, marked = self.sweep_orphans("runs/x.log")
+        self.assertEqual([k["id"] for k in refused], ["002-kid", "102-kid", "202-kid"])
+        self.assertEqual(spawned, ["002-kid", "102-kid", "202-kid"])
+        self.assertEqual(marked, {"p/002-kid": "build", "p/102-kid": "build", "p/202-kid": "build"})
+
     def test_slow_resume_refusal_names_respawn_orphans_call_job_2321(self):
         self.orphan_parents(more=0)
         self.now = [1000.0]
