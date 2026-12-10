@@ -10331,6 +10331,19 @@ def log_note(root, job_id, action, text):
                              "action": action, "note": note})
 
 
+# job 2389: a PASS ui/ux review that left a screen unrendered (billmeez jobs 789, 824, 880); review.md step 4 re-spawns it
+UNRENDERED_RE = re.compile(r"\bnot\s+(?:\w+\s+)?(?:rendered|exercised)\b|^\s*[-*]\s+Manual smoke:", re.I | re.M)
+
+
+def _left_unrendered(path):
+    """Whether a PASS ui/ux review file says `not rendered`/`not exercised` (one word allowed between) or has a
+    `- Manual smoke:` bullet, with no `Rendered: blocked` or `Rendered: n/a` line."""
+    if first_word(path, ("PASS", "CHANGES")) != "PASS":
+        return False
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    return not re.search(r"^Rendered:\s*(?:blocked|n/a)\b", text, re.M | re.I) and bool(UNRENDERED_RE.search(text))
+
+
 def cmd_sync(root, job_id):
     d = Path(root) / "jobs" / check_id(job_id)
     if not d.is_dir():
@@ -10358,7 +10371,9 @@ def cmd_sync(root, job_id):
         "PASS" if all(v == "PASS" for v in counted.values()) else "CHANGES"
     missing = [f"review-{r}.md" for r, v in reviews.items() if v == "pending"]
     return {"round": last_n, "complete": complete, "verdict": verdict, "invalid": invalid, "missing": missing,
-            "check": last["check"] if last else None, "decision": decision, "reworks": reworks, "e2e": e2e}
+            "check": last["check"] if last else None, "decision": decision, "reworks": reworks, "e2e": e2e,
+            "unrendered": [r for r in REVIEWERS if r in ("ui", "ux") and round_dirs
+                           and _left_unrendered(round_dirs[-1] / f"review-{r}.md")]}
 
 
 # --- cloud-sync: lanes/cloud.md Sync's PR lookup and board updates, in plain Python (serve.py polls it) ---
