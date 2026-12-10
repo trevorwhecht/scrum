@@ -1,4 +1,5 @@
-import importlib.util, io, json, os, sys, tempfile, unittest
+import importlib.util, io, json, os, sys, tempfile, time, unittest
+from datetime import datetime
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -345,6 +346,33 @@ class JevGateTest(unittest.TestCase):
         # the top item wins even when it is not first
         out, _ = self.gate("dupe", "login", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.95}})
         self.assertEqual(out, "dupe Fix login bug")
+
+    def _board(self, jobs):
+        for jid, stage, age_days, text in jobs:
+            d = self.root / "jobs" / jid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "feature.md").write_text(text)
+        at = lambda days: datetime.fromtimestamp(time.time() - days * 86400).isoformat(timespec="seconds")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": jid, "stage": stage, "updatedAt": at(age)} for jid, stage, age, _ in jobs]}))
+
+    def test_same_job_picks_top_live_recent_job(self):
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a"), ("003-b", "done", 2, "other b"),
+                     ("004-old", "done", 4, "too old"), ("005-gone", "aborted", 0, "aborted")])
+        (self.job / "feature.md").write_text("mine")
+        out, f = self.gate("same-job", "", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.9}})
+        self.assertEqual(out, "dupe 003-b")
+        self.assertEqual(self.sent[0][0], {"query": "mine", "items": {"0": "other a", "1": "other b"}})
+
+    def test_same_job_below_cut_and_no_candidates(self):
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])
+        out, _ = self.gate("same-job", "", noul_ask(0.79))
+        self.assertEqual(out, "add")
+        self._board([("001-x", "build", 0, "mine"), ("004-old", "done", 4, "x"), ("005-gone", "aborted", 0, "x")])
+        self.sent.clear()
+        out, f = self.gate("same-job")
+        self.assertEqual((out, f[3]), ("add", "-"))
+        self.assertEqual(self.sent, [])
 
     def test_dupe_empty_backlog_no_call(self):
         out, f = self.gate("dupe", "anything")  # no backlog.md

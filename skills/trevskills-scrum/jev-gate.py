@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -19,6 +19,7 @@ STEPS = {
                    "which edge cases)", 2.75, "opus"),  # scores what feature.md leaves open, not how hard the build is
     "promote": (None, None, "opus"),
     "dupe": ("Item {i} is the same task as the query", 0.8, "add"),
+    "same-job": ("Item {i} is the same task as the query", 0.8, "add"),
     "approver": ("This diff changes payment, pricing, billing, authentication, session, role or permission logic",
                  0.3, "opus"),
     "reviewer-security": ("This diff needs a security review", 0.7, "skip"),
@@ -199,6 +200,23 @@ def decide(step, job, asked):
         return q, raw, "real" if v >= cut else "handled"
     if step == "promote":
         return "-", stdin or "-", "opus"
+    if step == "same-job":  # this job's feature.md against other live jobs' updated in the last 3 days
+        f = job / "feature.md"
+        text = f.read_text() if f.is_file() else ""
+        root, cutoff, ids, items = job.parent.parent, time.time() - 3 * 86400, [], []
+        for j in board.read_board(root)["jobs"]:
+            jf = root / "jobs" / str(j.get("id")) / "feature.md"
+            at = board._epoch(j.get("updatedAt"))
+            if j.get("id") == job.name or j.get("stage") == "aborted" or at is None or at < cutoff or not jf.is_file():
+                continue
+            if jf.read_text().strip():
+                ids.append(j["id"]), items.append(jf.read_text())
+        if not items or not text.strip():
+            return "-", "-", "add"
+        asked.append(q)
+        scores = jev.rank(text, items, q)
+        top = max(range(len(items)), key=scores.__getitem__)
+        return q, scores, f"dupe {ids[top]}" if scores[top] >= cut else "add"
     if step == "dupe":
         items = [i["text"] for i in board.read_backlog(job.parent.parent)[1] if not i["done"]]
         if not items or not stdin:
