@@ -5044,10 +5044,11 @@ def _project_list(text, label):
 SERVER_ONLY_RE = re.compile(r"(^|/)app/api/|(^|/)route\.(ts|js|tsx)$")
 
 
-def glob_match(path, globs):
+def glob_match(path, globs, server_ok=False):
     """First-run setup's matching: `*.ext` is a suffix, `dir/` a directory path component, anything else an exact path.
-    A server-only path (an `api/` directly under `app/`, or a `route.ts|js|tsx` basename) is never UI, whatever the globs."""
-    if SERVER_ONLY_RE.search(path):
+    A server-only path (an `api/` directly under `app/`, or a `route.ts|js|tsx` basename) is never UI, whatever the globs;
+    `server_ok=True` (Output globs only, job 2406) lets such a path match."""
+    if not server_ok and SERVER_ONLY_RE.search(path):
         return False
     for g in globs:
         if g.startswith("*."):
@@ -5938,7 +5939,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
         elif globs and _no_markup_change(wt, base, ui_files):
             skips.update(ui=NOMARKUP_SKIP, ux=NOMARKUP_SKIP)
         out_globs = output_globs(root)
-        out_hit = bool(out_globs) and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs) for f in files if f)
+        out_hit = bool(out_globs) and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs, server_ok=True) for f in files if f)
         if out_hit:
             skips.pop("ux", None)  # print output code gets a UX look even outside UI globs
         if not any(rx.search(f) for f in files for rx in SECURITY_RES):
