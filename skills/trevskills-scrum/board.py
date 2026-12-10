@@ -10351,11 +10351,17 @@ UNRENDERED_RE = re.compile(r"\bnot\s+(?:\w+\s+)?(?:rendered|exercised)\b|^\s*[-*
 
 def _left_unrendered(path):
     """Whether a PASS ui/ux review file says `not rendered`/`not exercised` (one word allowed between) or has a
-    `- Manual smoke:` bullet, with no `Rendered: blocked` or `Rendered: n/a` line."""
+    `- Manual smoke:` bullet, with no `Rendered: n/a` line and no `Rendered: blocked` line that names the `/tmp`
+    harness it tried (jobs 3026, 3033, 3034: `Rendered: blocked` with no harness tried passed). A `Rendered: blocked`
+    line without `/tmp` counts as unrendered."""
     if first_word(path, ("PASS", "CHANGES")) != "PASS":
         return False
     text = Path(path).read_text(encoding="utf-8", errors="replace")
-    return not re.search(r"^Rendered:\s*(?:blocked|n/a)\b", text, re.M | re.I) and bool(UNRENDERED_RE.search(text))
+    if re.search(r"^Rendered:\s*n/a\b", text, re.M | re.I):
+        return False
+    if blocked := re.search(r"^Rendered:\s*blocked\b.*$", text, re.M | re.I):
+        return "/tmp" not in blocked.group(0)
+    return bool(UNRENDERED_RE.search(text))
 
 
 def cmd_sync(root, job_id):
