@@ -4789,6 +4789,27 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((status["verdict"], status["invalid"]), ("INVALID", ["ux"]))
         self.assertEqual(status["missing"], [])
 
+    def test_sync_unrendered_lists_pass_ui_ux_left_unrendered(self):
+        # job 2389: billmeez jobs 789, 824, 880 passed ui/ux with changed screens unrendered
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: yes\n## Notes\n- Manual smoke: open the modal and save\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: blocked\n- Manual smoke: open it\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe empty state was Not Separately Rendered.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux", "ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: n/a\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: CHANGES\nRendered: yes\n- Manual smoke: open it\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe saved row is not two words rendered.\n")
+        self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
         for r in board.REVIEWERS:

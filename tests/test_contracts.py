@@ -1236,6 +1236,14 @@ class ContractTest(unittest.TestCase):
                       "prompt line `Also perform each render check JOB_DIR/decision.md marks fix-now render-only.`; "
                       "no other reviewer gets it", step3)
 
+    def test_review_step4_respawns_unrendered_once(self):
+        # job 2389: sync's `unrendered` re-spawns those ui/ux reviewers once, before step 5 routes
+        review = self.lane("review")
+        step4 = review.split("\n4. **WAIT FOR ALL.**", 1)[1].split("\n5. Route:", 1)[0]
+        self.assertIn("sync's `unrendered` is non-empty", step4)
+        self.assertIn("`Render each screen and state your earlier review left unrendered or as a manual smoke.`", step4)
+        self.assertIn("a second such PASS goes to step 5's **Approve** route as today", step4)
+
     def test_review_ui_ux_read_visual_diff(self):
         for name in ("review-ui", "review-ux"):
             text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
