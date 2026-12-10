@@ -1447,6 +1447,9 @@ def claim_picked(project, root, pick, timed=None) -> bool:
         board.note_queue_gate(root, pick["id"], cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
         return False
     if not timed("take_room", take_room, root, pick["id"]):
+        if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
+            board.note_queue_gate(root, pick["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, pick),
+                                  reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
