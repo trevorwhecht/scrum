@@ -19868,7 +19868,8 @@ class StuckAlertTest(unittest.TestCase):
         for p in (mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log"), HOME=str(self.base / "home"),
                                   SCRUM_REGISTRY=str(self.base / "projects.json")),
                   mock.patch.object(serve.subprocess, "run", run),
-                  mock.patch.object(serve.os, "getuid", return_value=self.UID)):
+                  mock.patch.object(serve.os, "getuid", return_value=self.UID),
+                  mock.patch.object(serve.board, "boot_time", return_value=self.NOW - 100_000)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -19884,6 +19885,26 @@ class StuckAlertTest(unittest.TestCase):
         self.assertIsNone(self.alert(300))
         self.assertEqual(len(self.sent), 1, "a third held pulse: no second text")
         self.assertEqual(len(self.ps_calls), 1, "ps runs only on the pulse that fires")
+
+    def test_pulses_within_boot_grace_never_count_as_held(self):
+        """2026-12-10: the boot CPU spike (967% with 0 sessions) texted a false stuck alert 5 minutes after a restart."""
+        with mock.patch.object(self.serve.board, "boot_time", return_value=self.NOW - 300):
+            self.assertIsNone(self.alert(0))
+            self.assertIsNone(self.alert(150))
+            self.assertIsNone(self.alert(300))
+        self.assertEqual((self.sent, self.ps_calls), ([], []))
+
+    def test_pulses_past_boot_grace_fire_as_before(self):
+        with mock.patch.object(self.serve.board, "boot_time", return_value=self.NOW - 1000):
+            self.assertIsNone(self.alert(0))
+            self.assertEqual(self.alert(150), self.LEFTOVER)
+
+    def test_no_boot_time_means_no_grace_and_a_quiet_pulse_reads_none(self):
+        with mock.patch.object(self.serve.board, "boot_time", return_value=None):
+            self.alert(0)
+            self.assertEqual(self.alert(150), self.LEFTOVER)
+        with mock.patch.object(self.serve.board, "boot_time", side_effect=AssertionError("sysctl on a quiet pulse")):
+            self.alert(900, why=None)
 
     def test_single_clear_pulse_keeps_the_episode(self):
         """2026-11-22: the hold dropped for one pulse at 05:30 and came back; that never texts twice."""
