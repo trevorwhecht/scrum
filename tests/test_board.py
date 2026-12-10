@@ -11254,8 +11254,10 @@ class ReviewPlanTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def project(self, globs, has_ui=None):
+    def project(self, globs, has_ui=None, output=None):
         line = "" if globs is None else f"- UI globs: {globs}\n"
+        if output is not None:
+            line += f"- Output globs: {output}\n"
         if has_ui is not None:
             line += f"- Has UI: {has_ui}\n"
         (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n{line}- Notes: x\n")
@@ -11399,6 +11401,34 @@ class ReviewPlanTest(unittest.TestCase):
                 self.assertIn("ui", out["spawn"])
                 self.assertIn("ux", out["spawn"])
 
+    # --- job 2404: print output code outside UI globs gets a ux look ---
+    def test_review_plan_output_glob_file_keeps_ux(self):
+        self.project("*.tsx", output="src/lib/filmSeparation.ts src/lib/filmGang.ts")
+        self.commit("src/lib/filmSeparation.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertNotIn("ui", out["spawn"])
+        self.assertFalse((self.root / "jobs" / self.job / "round-1" / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
+    def test_review_plan_output_glob_keeps_ux_past_nomarkup_skip(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 1;\n}\n")
+        board.cmd_set(self.root, self.job, ["round=2"])
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 2;\n}\n")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(2, "ui"), self.NOMARKUP_SKIP)
+
+    def test_review_plan_output_glob_unmatched_or_test_file_still_skips_ux(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/other.ts", "export const a = 1;\n")
+        self.commit("src/lib/filmGang.test.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertNotIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
+
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
         self.project("src/app/")
@@ -11462,6 +11492,15 @@ class ReviewPlanTest(unittest.TestCase):
         self.rdir(n).mkdir(parents=True, exist_ok=True)
         if first_line is not None:
             (self.rdir(n) / "visual-diff.md").write_text(f"{first_line}\n- / 390: same\n")
+
+    def test_review_plan_visual_same_keeps_ux_for_output_glob_file(self):  # job 2404 round 1
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        self.visual("VISUAL: same")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": None})
+        self.assertFalse((self.rdir(1) / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
 
     def test_review_plan_visual_same_skips_ui_ux(self):
         self.commit("web/page.html", "<p>x</p>\n")
