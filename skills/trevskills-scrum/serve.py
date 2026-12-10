@@ -5140,14 +5140,18 @@ ORPHAN_RESPAWN: dict[str, str] = {}  # "project/child id" -> stage it was last r
 # ponytail: in-memory once-guards (this and STALL_RESUMED); a serve.py restart allows one more attempt per child
 
 
-def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None):
+def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=None):
     """Start (or resume, once it has a spec and a worktree) each child of running parent p that sits in a WATCHED
     stage with no session for ORPHAN_MINUTES: a chaining session claimed it and ended before spawning it. Once per
     child per stage. A child whose own children (looked up in by_id, the board) hold its session is not orphaned
     (family_live), nor one this project's running shop pass may be sending or a pass took this tick (shop_may_send,
     job 1794). alive() (the ps scan) runs only for a child already past the cutoff. True when it spawned.
     timed is the caller's step_timer (default: untimed): family_live, resume_refusal, flag_stalled and spawn are timed
-    as respawn_orphans.<call>, so a slow one names itself in sweep_parents' slow step (job 2321)."""
+    as respawn_orphans.<call>, so a slow one names itself in sweep_parents' slow step (job 2321). held is a list
+    _sweep_parents shares across one pass's parents: once a spawn returns None (held or queued) it gets that child's id,
+    and every later orphan that pass skips resume_refusal and spawn and stays unmarked in ORPHAN_RESPAWN, so a later
+    tick retries it (job 2409, as play_queue_tick's skip_starts does)."""
+    held = [] if held is None else held
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     spawned, by_id = False, by_id or {k["id"]: k for k in kids}
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
@@ -5157,16 +5161,18 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None):
                 or kid.get("paused") or kid.get("stalled") or board.queue_waiting(kid) \
                 or not board.stalled_since(kid, cutoff) or ORPHAN_RESPAWN.get(key) == stage or shop_may_send(project, kid) \
                 or timed("respawn_orphans.family_live", family_live, project, root, kid, by_id, alive) \
-                or timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
-            continue  # a refused child keeps its stage, reason and once-per-stage attempt for a later tick
+                or held or timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
+            continue  # a refused (or, after a held spawn, skipped) child keeps its stage, reason and once-per-stage attempt for a later tick
         action = "resume" if (root / "jobs" / kid["id"] / "spec.md").is_file() and kid.get("worktree") else "start"
         if action == "resume":  # `resume` only accepts a stalled job
             if not timed("respawn_orphans.flag_stalled", flag_stalled, root, kid, ORPHANED):
                 continue
         ORPHAN_RESPAWN[key] = stage
-        if timed("respawn_orphans.spawn", spawn, project, root, kid["id"], action, f"/trevskills-scrum {action} {kid['id']}") \
-                and action == "resume":
+        launched = timed("respawn_orphans.spawn", spawn, project, root, kid["id"], action, f"/trevskills-scrum {action} {kid['id']}")
+        if launched and action == "resume":
             stall_mark(key, stage)  # the stage's one non-limit resume; a raised or queued launch spends none
+        elif not launched:
+            held.append(kid["id"])  # job 2409: later orphans this pass would be held for the same reason
         spawned = True
     return spawned
 
@@ -5279,6 +5285,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
 
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
+    orphan_held = []  # job 2409: the child whose orphan spawn this pass returned None; later orphans wait for a later tick
 
     def ready(p, why, fresh):
         """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs.
@@ -5321,7 +5328,8 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
             if machine_wait:
                 timed("note_held", note_held, root, held_gate(held), ready_waiting(root, p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
-        if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed):
+        if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
+                                                                        held=orphan_held):
             continue  # a child was just respawned (a resumed one now reads stalled, i.e. idle): not idle this tick
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
