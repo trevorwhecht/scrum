@@ -8693,6 +8693,19 @@ class DigestTest(unittest.TestCase):
         self.serve.digest_auto(self.scrum, "001")
         self.assertEqual(len(self.board.backlog_items(self.scrum)), 1)
 
+    def test_digest_auto_trevor_asked_backlog_proposal_lands_at_p5_by_t(self):
+        job_id = self.done_job()
+        self.digest([self.bl("b1", why="Trevor asked: print without a half empty screen", backlog="Fix the print screen"),
+                     self.bl("b2", backlog="Other finding")], jobs=[job_id])
+        self.serve.digest_auto(self.scrum, "001")
+        items = {i["text"]: (i["priority"], i.get("by")) for i in self.board.backlog_items(self.scrum)}
+        self.assertEqual(items, {"Fix the print screen": (5, "t"), "Other finding": (3, None)})
+        lines = (self.scrum / "backlog.md").read_text().splitlines()
+        self.assertTrue(all(m in [l for l in lines if "Fix the print screen" in l][0] for m in ("{p:5}", "{by:t}")))
+        other = [l for l in lines if "Other finding" in l][0]
+        self.assertIn("{p:3}", other)
+        self.assertNotIn("{by:", other)
+
     def test_digest_auto_routes_pipeline_backlog_proposal_to_scrum_board(self):
         home = self.scrum.parent / "home-scrum"
         home.mkdir()
