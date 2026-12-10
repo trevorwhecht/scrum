@@ -39,6 +39,7 @@ NODE_SHA256 = "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7"
 GH_VERSION = "2.103.3"
 GH_SHA256 = "a2f86418f4350ae6e9ec60d5000bdf7665728436946a97fc27fe50e6ae752682"
 INSTALL_TIMEOUT, STEP_TIMEOUT, ACCOUNT_TIMEOUT = 600, 60, 120
+ENDED_TIMEOUT = 20  # `ended` is one ps, one tail and one small python read; a timeout reads as still running
 IN_TMP = 'd=$(mktemp -d) || exit 1; (cd "$d" && {}); rc=$?; rm -rf "$d"; exit $rc'  # an install's work dir, always removed
 NODE_DIR = f"node-v{NODE_VERSION}-darwin-x64"
 NODE_INSTALL = IN_TMP.format(
@@ -705,7 +706,7 @@ def ended(project: str, job_id: str, pid: int, alias: str = ALIAS) -> str | None
     claude, the shop Mac is down, a name is off PROJECT_RE or JOB_RE, or the call fails. Prints nothing."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or not probe(alias)["up"]:
         return None
-    r = run(ENDED.format(pid=int(pid), p=project, d=SHOP_LOGS, j=job_id), STEP_TIMEOUT, alias=alias)
+    r = run(ENDED.format(pid=int(pid), p=project, d=SHOP_LOGS, j=job_id), ENDED_TIMEOUT, alias=alias)
     return r.stdout if r.returncode == 0 else None
 
 

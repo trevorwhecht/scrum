@@ -2591,7 +2591,8 @@ class DispatchTest(SetupCase):
         shop._cache.clear()
         self.shop(("ps -p 4242", 0, ""), ("ps -p", LOCAL, ""), *DONE)
         self.assertEqual((shop.ended("onewitharts", "964-shop-x", 4242), self.calls[1:]),
-                         (NOISE, [(ENDED, 60, None)]))
+                         (NOISE, [(ENDED, shop.ENDED_TIMEOUT, None)]))
+        self.assertEqual(shop.ENDED_TIMEOUT, 20)
         # `ps -o command=` of the first reads "/bin/sh -c sleep 30; : claude"; `; :` keeps sh from exec'ing sleep
         procs = {name: subprocess.Popen(argv, start_new_session=True)
                  for name, argv in (("claude", ["/bin/sh", "-c", "sleep 30; :", "claude"]), ("other", ["/bin/sleep", "30"]))}
