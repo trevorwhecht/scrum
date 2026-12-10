@@ -5015,6 +5015,15 @@ def ui_globs(root):
     return _project_list(text, "UI globs") or None
 
 
+def output_globs(root):
+    """project.md's optional `- Output globs:` entries (print output code outside UI globs); [] when missing or `none`."""
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _project_list(text, "Output globs") or []
+
+
 def project_value(text, label):
     """The stripped value of project.md's first `- <label>:` line; "" when there is no such line."""
     for line in text.splitlines():
@@ -5927,6 +5936,9 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
             skips.update(ui=UI_SKIP, ux=UI_SKIP)
         elif globs and _no_markup_change(wt, base, ui_files):
             skips.update(ui=NOMARKUP_SKIP, ux=NOMARKUP_SKIP)
+        out_globs = output_globs(root)
+        if out_globs and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs) for f in files if f):
+            skips.pop("ux", None)  # print output code gets a UX look even outside UI globs
         if not any(rx.search(f) for f in files for rx in SECURITY_RES):
             skips["security"] = SECURITY_SKIP
         if skips:
