@@ -4797,7 +4797,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
         self.write(f"{job_id}/round-1/review-ui.md",
                    "VERDICT: PASS\nRendered: yes\n## Notes\n- Manual smoke: open the modal and save\n")
-        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: blocked\n- Manual smoke: open it\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome crashed\n- Manual smoke: open it\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
         self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe empty state was Not Separately Rendered.\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux", "ui"])
@@ -4808,6 +4808,20 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux"])
         self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe saved row is not two words rendered.\n")
         self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
+    def test_sync_unrendered_lists_blocked_without_tmp_harness(self):
+        # job 2403: onewitharts jobs 3026, 3033, 3034 passed with `Rendered: blocked` and no harness tried
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: blocked — Docker is not running, the render was not attempted\n")
+        self.write(f"{job_id}/round-1/review-ux.md",
+                   "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome could not launch\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: CHANGES\nRendered: blocked — Docker is not running, the render was not attempted\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
     def test_sync_e2e_changes_overrides_pass(self):
