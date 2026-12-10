@@ -13936,6 +13936,22 @@ class IdleClaimTest(unittest.TestCase):
         self.assertIs(self.claim()[0], True)
         self.assertEqual(s.RESUME_ROOM, 0)
 
+    def test_claim_refused_by_spent_budget_writes_a_gate_head(self):
+        """A claimable job idle_claim leaves queued because the tick's resume budget is spent gets a gate head
+        (tick_budget) in its queue-gates.txt, so its Queue time is never unnamed."""
+        s = self.serve
+        self.write()
+        self.addCleanup(setattr, s, "RESUME_ROOM", s.RESUME_ROOM)
+        self.addCleanup(setattr, s, "MACHINE_WHY", s.MACHINE_WHY)
+        s.RESUME_ROOM, s.MACHINE_WHY = 0, None
+        with mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "ram_room", return_value=5), \
+                mock.patch.object(s, "cpu_hot", return_value=False):
+            got, spawn = self.claim(age=610)
+        gates = self.root / "jobs" / "003-small" / "queue-gates.txt"
+        self.assertEqual((got, spawn.call_args_list, self.stage("003-small")), (False, [], "waiting"))
+        self.assertTrue(gates.exists() and gates.read_text().startswith("tick_budget"))
+
     def test_idle_claim_held_beside_solo_holder(self):
         """Job 1375: while RESUME_ONLY names another project's queued solo holder, idle_claim starts nothing and spends
         no room; when it names this pick, the claim goes ahead."""
