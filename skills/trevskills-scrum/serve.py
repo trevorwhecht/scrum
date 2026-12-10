@@ -458,10 +458,10 @@ def cpu_first():
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
     (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
-    its project (job 1499): idle_claim starts none then. finish_first is read at most once per project, and only for
+    its project (job 1499): idle_claim starts none then. finish_first is read at most once per call (job 2396; it scans every board), and only for
     such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
     solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""
-    best, solo = None, []  # solo: [board.solo_hold(waiting=False)], read once on first need
+    best, solo, fin = None, [], []  # solo: [board.solo_hold(waiting=False)], fin: [board.finish_first(root)], each read once on first need
 
     def solo_held():
         solo or solo.append(board.solo_hold(waiting=False))
@@ -472,20 +472,34 @@ def cpu_first():
             jobs = cached_board(root).get("jobs", [])
         except (OSError, ValueError, AttributeError):
             continue
-        held, fin = {j["id"] for j in held_work(project, jobs)}, None  # fin: finish_first(root), read on first need
+        held = {j["id"] for j in held_work(project, jobs)}
         for job in jobs:
             if ((cpu_held(root, job) or job["id"] in held and mem_held(root, job)) and not running(project, job["id"])
                     and board.ram_room(floor=0, light=board.light_job(root, job)) >= 1
                     and not any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or solo_held())
                                 for g in gate_heads(root, job))):
                 if not job.get("queued_launch"):  # a waiting child: idle_claim starts none while finish_first holds
-                    fin = (board.finish_first(root) or "") if fin is None else fin
-                    if fin:
+                    fin.append(board.finish_first(root) or "") if not fin else None  # job 2396: one read per call, any project
+                    if fin[0]:
                         continue
                 key = held_order(root, job)
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
     return best and best[1:]
+
+
+PASS_CPU_FIRST: dict[int, list] = {}  # job 2396: thread id -> [cpu_first() result] for that thread's play_queue_tick pass
+
+
+def cpu_first_pass():
+    """cpu_first() for spawn: inside this thread's play_queue_tick pass the first result is reused by every later held
+    launch until a spawn starts a job (job 2396), so 3 held launches scan the boards once; outside a pass it is cpu_first()."""
+    memo = PASS_CPU_FIRST.get(threading.get_ident())
+    if memo is None:
+        return cpu_first()
+    if not memo:
+        memo.append(cpu_first())
+    return memo[0]
 
 
 LIVE_IDLE_STOP_S = 10  # stop_live_idle: a live-idle session still there this long after its SIGTERM gets SIGKILL
@@ -594,7 +608,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
                       and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
-            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first)
+            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             if ram_short or cpu_short or behind or net_short:
                 proc = None
@@ -613,6 +627,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     stop_live_idle(project, job)
                 try:
                     proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    if memo := PASS_CPU_FIRST.get(threading.get_ident()):
+                        memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
                 except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
                     claude_missing_note(time.time())
@@ -1222,6 +1238,7 @@ def play_queue_tick(project, root, jobs) -> bool:
     started = waits = False
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
     readings.__enter__()
+    PASS_CPU_FIRST[threading.get_ident()] = []
     try:
         # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
         order = sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j)))
@@ -1266,6 +1283,7 @@ def play_queue_tick(project, root, jobs) -> bool:
             started = True
         return started or waits
     finally:
+        PASS_CPU_FIRST.pop(threading.get_ident(), None)
         readings.__exit__(None, None, None)
         log_slowest("play_queue_tick", calls, t0)
 
