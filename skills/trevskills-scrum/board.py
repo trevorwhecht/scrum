@@ -178,7 +178,7 @@
                                    it also moves its dependents' `depends_on` to the batch
   board.py claude-migrate [--dry-run]  move every job parked on the old 3c question into the Terminal batch (abort an
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
-  board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"}: the
+  board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
                                    Fast or Lilguy Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
   board.py triage-start            claim triage/<NNN>/ for the scrum-triager, print {"id","open"} (id null = backlog empty)
@@ -6079,7 +6079,15 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
                   for f in last.glob("review-*.md")) if rounds else False
     clean_round = green and not not_run and lane == "standard" and last_n == 1 and bool(hard) and hard.group(1).strip() == "none" \
         and not blocked and not any(ENV_RE.search(p) or SENSITIVE_RE.search(p) for p in names)
-    return {"promote": promote, "clean_round": bool(clean_round), "approver_sonnet": bool(green)}
+    out = {"promote": promote, "clean_round": bool(clean_round), "approver_sonnet": bool(green)}
+    if lane == "fast" and check == "PASS" and promote:
+        # job 2408: a promoted fast job's `Test: related only` check must not stand for the standard lane's full Test
+        try:
+            if re.search(r"^Test: related only", (last / "check.md").read_text(encoding="utf-8", errors="replace"), re.M):
+                out["recheck"] = True
+        except OSError:
+            pass
+    return out
 
 
 LANE_DIR = Path(__file__).resolve().parent / "lanes"
