@@ -18690,6 +18690,12 @@ class HeavyCapReadyTest(HeavyCapBase):
         self.assertEqual(p["stage"], "running")
         self.assertNotEqual(p.get("stopTitle"), "BIGBOY_BLOCKED")
 
+    def test_ready_heavy_child_with_unmet_depends_on_is_not_heavy_listed(self):  # job 2401
+        self.runall({"id": "011-h", "depends_on": ["001-a"]})
+        out = board.cmd_ready(self.root, "010-p")
+        self.assertEqual(out["ready"], [])
+        self.assertNotIn("heavy", out)
+
     def test_ready_shop_tagged_child_is_left_not_heavy(self):
         self.runall({"id": "011-h", "runs_on": "shop"})
         out = board.cmd_ready(self.root, "010-p")
