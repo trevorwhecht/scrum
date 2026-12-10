@@ -2680,9 +2680,9 @@ def job_root_for_cwd(cwd):
 
 
 def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
-    """Stop a job's runaway E2E (job 1497). Returns at once, with no ps and no footprint call, when no e2e.lock slot has a
-    live holder (read_holder over buildlock.slot_paths; pid over 1, not serve's own, os.kill 0 succeeds). For each live
-    holder, one processes() snapshot gives its descendant tree; the measured process is the largest-footprint descendant
+    """Stop a job's runaway E2E (job 1497), and a runaway dev server under any scrum session (job 2388). One processes()
+    snapshot per tick. Live holders are the e2e.lock slots' (read_holder over buildlock.slot_paths; pid over 1, not
+    serve's own, os.kill 0 succeeds). For each live holder, the snapshot gives its descendant tree; the measured process is the largest-footprint descendant
     whose command line matches E2E_SERVER_RE (next-server, next dev), read with `footprint` (footprint_gb; tests
     replace it), never RSS. None (unreadable) stops nothing. The holder's group is stopped (stop_group, its tree goes
     with it) when that footprint is over E2E_MAX_FOOTPRINT_GB (reason memory), at once with no footprint read when the
@@ -2691,7 +2691,14 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
     never serve; a tree holding a pid that listens on board.KEEP_PORTS or 3000 is left alone. Before stopping, the job whose
     worktree holds the holder's cwd gets jobs/<id>/e2e-stopped.json {"reason", "count", "at"} (count + 1 on each stop);
     no job (a main-checkout run) writes no marker. One board.log_process("E2E runaway stop", "stopped") per stop.
-    Returns "<pid>:<reason>" per stop."""
+    Session pass (job 2388): every scrum session in the snapshot (board._is_claude and board.SESSION_RE) has each
+    descendant whose command matches E2E_SERVER_RE and is not claude measured with the same `footprint`, skipping any
+    pid in a live holder's tree (the holder path above handles it, marker and all) and measuring each server once. One
+    over E2E_MAX_FOOTPRINT_GB gets stop_group(<server pid>) (reason memory; no marker, no disk or recent-marker rule),
+    unless its group or descendant tree holds a port_listeners() pid, or its group holds a claude process, serve's own
+    pid or serve's group: then only a stderr line. The stop logs board.log_process("E2E runaway stop", "stopped",
+    reason="memory", pid, gb, job=<LEFTOVER_SESSION_RE id, left out when none>). No session with a matching server
+    means no footprint call. Returns "<pid>:<reason>" per stop."""
     now = time.time() if now is None else now
     if footprint is None and "unittest" in sys.modules and Path.home() == Path(pwd.getpwuid(os.getuid()).pw_dir):
         return []  # a test tick never reads or stops the real machine's E2E; tests set HOME or pass footprint
@@ -2708,22 +2715,26 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
         except OSError:
             pass  # alive, owned by another user
         holders.append(h)
-    if not holders:
-        return []
     procs = processes()
     kids, cmds = {}, {p: c for p, _, c in procs}
     for p, ppid, _ in procs:
         kids.setdefault(ppid, []).append(p)
-    repos = list(board.projects().values())
-    free = board.free_disk_gb(repos[0]) if repos else None
-    stopped = []
-    for pid, cwd, _ in holders:
-        tree, todo = set(), list(kids.get(pid, []))
+
+    def descendants(top):
+        tree, todo = set(), list(kids.get(top, []))
         while todo:
             p = todo.pop()
             if p not in tree and p != os.getpid():
                 tree.add(p)
                 todo.extend(kids.get(p, []))
+        return tree
+
+    repos = list(board.projects().values()) if holders else []
+    free = board.free_disk_gb(repos[0]) if repos else None
+    stopped, held = [], set()
+    for pid, cwd, _ in holders:
+        tree = descendants(pid)
+        held |= tree
         root, job = job_root_for_cwd(cwd)
         marker = root / "jobs" / str(job["id"]) / "e2e-stopped.json" if job else None
         try:
@@ -2754,6 +2765,41 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
                               gb=None if gb is None else round(gb, 1), **({"job": job["id"]} if job else {}))
             print(f"watchdog: e2e runaway stop: holder {pid} ({cwd}) {reason}", file=sys.stderr, flush=True)
             stopped.append(f"{pid}:{reason}")
+    done = set(held)
+    for sid, _, scmd in procs:
+        if sid == os.getpid() or not (board._is_claude(scmd) and board.SESSION_RE.search(scmd)):
+            continue
+        sjob = LEFTOVER_SESSION_RE.search(scmd)
+        for p in sorted(descendants(sid)):
+            c = cmds.get(p, "")
+            if p in done or not E2E_SERVER_RE.search(c) or board._is_claude(c):
+                continue
+            done.add(p)
+            gb = footprint(p)
+            if gb is None or gb <= E2E_MAX_FOOTPRINT_GB:
+                continue
+            try:
+                pgid = os.getpgid(p)
+            except (ProcessLookupError, PermissionError):
+                continue
+            group = set()
+            for q in cmds:
+                try:
+                    if os.getpgid(q) == pgid:
+                        group.add(q)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            done |= group
+            if ((group | descendants(p) | {p}) & port_listeners() or pgid == os.getpgrp() or os.getpid() in group
+                    or any(board._is_claude(cmds.get(q, "")) for q in group)):
+                print(f"watchdog: e2e runaway: session {sid} server {p} ({gb:.1f} GB) shares a claude, serve or kept-port "
+                      "group or tree, not stopped", file=sys.stderr, flush=True)
+                continue
+            if stop_group(p):
+                board.log_process("E2E runaway stop", "stopped", reason="memory", pid=p, gb=round(gb, 1),
+                                  **({"job": sjob[1]} if sjob else {}))
+                print(f"watchdog: e2e runaway stop: session {sid} server {p} memory", file=sys.stderr, flush=True)
+                stopped.append(f"{p}:memory")
     return stopped
 
 
