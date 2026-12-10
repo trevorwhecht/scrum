@@ -1785,6 +1785,17 @@ def commit_precedes(repo, older, newer):
     return True
 
 
+def _owa_now(repo, job):
+    """True when the source job's feature.md holds `OWA now` (a job folder named by number or full id)."""
+    for d in (Path(repo) / "scrum" / "jobs").glob(f"{job}-*"):
+        try:
+            if "OWA now" in (d / "feature.md").read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
     without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
@@ -1828,6 +1839,7 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
             if any((job and re.search(rf"\b{re.escape(job)}\b", t)) or re.search(rf"(?<![\w#])#{n}(?!\w)", t) for t in lines):
                 continue
             title = subject[:m.start()].strip().replace("'", "")
+            owa_now = bool(job) and _owa_now(repo, job)
             key = f"job {job}" if job else f"PR #{n}"
             what = f"({title}, PR #{n}): cherry-pick squash commit"
         else:  # a push straight to main: no PR number, so the short sha is its key
@@ -1837,16 +1849,16 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
             what = f"({subject.strip().replace(chr(39), '')}): cherry-pick commit"
         item = (f"Port {repo.name} {key} {what} {sha} from {repo.name} main onto "
                 f"main; a file this repo deleted stays deleted; where this repo moved or split a file, apply the change at its new place by hand, never drop it; the PR body names the commit and every file applied by hand.")
-        todo.append((sha, item))
+        todo.append((sha, item, owa_now))
     if todo:
-        greps = [f"--grep={sha[:9]}" for sha, _ in todo]
+        greps = [f"--grep={sha[:9]}" for sha, *_ in todo]
         try:
             named = _git(target, "log", "--format=%B", "-F", *greps, default_head(target)[0], "--").decode(errors="replace")
         except (ValueError, OSError, subprocess.SubprocessError):
             named = ""  # a target with no git (or no commits): its backlog lines alone decide
-        todo = [(sha, item) for sha, item in todo if sha[:9] not in named]
+        todo = [t for t in todo if t[0][:9] not in named]
     if dry_run:
-        return head, [item for _, item in todo]
+        return head, [t[1] for t in todo]
     base_needs = [PORT_NEEDS[target.name]] if target.name in PORT_NEEDS else []
     try:
         stage = {j.get("id"): j.get("stage") for j in read_board(target / "scrum").get("jobs") or []}
@@ -1858,12 +1870,14 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
             if m := re.search(r"\b[0-9a-f]{40}\b", i["text"]):
                 earlier.append((i["id"], commit_files(repo, m[0]), m[0]))
     filed = []
-    for sha, item in todo:
+    for sha, item, owa_now in todo:
         files = commit_files(repo, sha)
         shared = [n for n, f, old in earlier if f & files and n not in base_needs and commit_precedes(repo, old, sha)]
         needs = f" {{needs {' '.join('#' + n for n in [*base_needs, *shared])}}}" if base_needs or shared else ""
         # unless_open re-checks under the add's lock, so a concurrent sweep (Merge's CLI and the tick) files one copy
-        added = cmd_backlog_add(target / "scrum", [item + needs], unless_open=item)
+        # an `OWA now` job's item is p:5 from Trevor, so the target's next claims it before p:3 work (job 2394)
+        added = cmd_backlog_add(target / "scrum", [item + needs], unless_open=item,
+                                **({"priority": 5, "by": "t"} if owa_now else {}))
         if added:
             filed.append(item)
         # the item's id, whether this sweep filed it or a concurrent one won the add: a later overlapping item still needs it
