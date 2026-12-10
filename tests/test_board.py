@@ -13031,6 +13031,29 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promote_null_when_small_and_plain(self):
         self.assertIsNone(self.promote({"src/util.py": "x = 1\n"}))
 
+    def test_route_check_recheck_on_promoted_related_only(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        r = self.route()
+        self.assertEqual(r["promote"], "diff over 100 lines (101)")
+        self.assertIs(r["recheck"], True)
+
+    def test_route_check_no_recheck_cases(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: python3 tests/run_parallel.py\n")
+        self.assertNotIn("recheck", self.route())
+
+    def test_route_check_no_recheck_without_promote(self):
+        self.fast()
+        self.commit({"src/b.py": "x\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        self.assertNotIn("recheck", self.route())
+
     def test_route_check_promotes_on_binary(self):
         self.assertEqual(self.promote({"img/logo.bin": b"\x00\x01\x02\xff" * 10}), "binary file img/logo.bin")
 
