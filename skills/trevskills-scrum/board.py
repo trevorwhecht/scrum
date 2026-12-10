@@ -5898,6 +5898,13 @@ def _apply_visual_skip(root, job_id, rd, spawn, keep=()):
     return [r for r in spawn if r not in ("ui", "ux") or r in keep]
 
 
+def _output_hit(root, files) -> bool:
+    """True when some non-empty file in `files` is a runtime file (not RUNTIME_EXCLUDE_RE) matching project.md Output globs."""
+    out_globs = output_globs(root)
+    return bool(out_globs) and any(
+        not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs, server_ok=True) for f in files if f)
+
+
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
     """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
@@ -5919,12 +5926,16 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
         since, verdicts = inc
         rework = _rework_roles(rd.parent / f"round-{n - 1}")
         extra = rework | _unrendered_roles(root, rd.parent, n, wt, base)
+        new, mine = _names(wt, since, "HEAD"), _names(wt, f"{base}...HEAD")
+        out_inc = new is not None and mine is not None and _output_hit(root, new & mine)
+        if out_inc:
+            extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         spawn = [r for r in REVIEWERS if verdicts[r] == "CHANGES" or r in extra]
         rd.mkdir(parents=True, exist_ok=True)
         for r in REVIEWERS:
             if r not in spawn:
                 (rd / f"review-{r}.md").write_text(CARRIED.format(n - 1), encoding="utf-8")
-        spawn = _apply_visual_skip(root, job_id, rd, spawn, keep=rework | {r for r in REVIEWERS if verdicts[r] == "CHANGES"})
+        spawn = _apply_visual_skip(root, job_id, rd, spawn, keep=rework | {r for r in REVIEWERS if verdicts[r] == "CHANGES"} | ({"ux"} if out_inc else set()))
         _drop_stale(rd, spawn)
         return {"spawn": spawn, "since": since}
     spawn = list(REVIEWERS)
@@ -5938,8 +5949,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
             skips.update(ui=UI_SKIP, ux=UI_SKIP)
         elif globs and _no_markup_change(wt, base, ui_files):
             skips.update(ui=NOMARKUP_SKIP, ux=NOMARKUP_SKIP)
-        out_globs = output_globs(root)
-        out_hit = bool(out_globs) and any(not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs, server_ok=True) for f in files if f)
+        out_hit = _output_hit(root, files)
         if out_hit:
             skips.pop("ux", None)  # print output code gets a UX look even outside UI globs
         if not any(rx.search(f) for f in files for rx in SECURITY_RES):

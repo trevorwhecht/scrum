@@ -11436,6 +11436,33 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertNotIn("ux", out["spawn"])
         self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
 
+    def test_review_plan_incremental_output_glob_change_respawns_ux(self):  # job 2407
+        self.project("*.html", output="src/print/")
+        self.commit("src/print/out.ts", "export const o = 1;\n")
+        self.commit("src/print/out.test.ts", "export const t = 0;\n")
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"})
+        with self.subTest("non-output-file"):
+            self.commit("src/a.py", "a = 3\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["code"], "since": since})
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        with self.subTest("test-file-only"):
+            self.commit("src/print/out.test.ts", "export const t = 1;\n")  # a file round 1 saw
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["code"])
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        self.commit("src/print/out.ts", "export const o = 2;\n")
+        with self.subTest("output-file"):
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since})
+            self.assertNotIn("review-ux.md", self.files(2))
+        with self.subTest("visual-skip-keeps-ux"):
+            (self.root / "jobs" / self.job / "spec.md").write_text("UI surface: no\nComplex: no\n")
+            (self.rdir(2) / "visual-diff.md").write_text("VISUAL: same\n- / 390: same\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["ux", "code"])
+            self.assertNotIn("review-ux.md", self.files(2))
+
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
         self.project("src/app/")
