@@ -9537,16 +9537,16 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if tag == ("main" if shop else "shop"):
                 left.append(k["id"])
                 continue
+            undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
             heavy = not shop and not manual and heavy_job(root, k, parent_lane=parent.get("lane"))
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
                     heavy_n = heavy_count(root)
-                if heavy_n >= HEAVY_PER_MAC:
+                if heavy_n >= HEAVY_PER_MAC and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
                     heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
                     continue
             light = (k.get("lane") or header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
                      or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) in LIGHT_LANES
-            undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
             if len(ready) >= room:  # machine_ok passed for the first claim only: never burst past the free RAM
                 # standard room spent; a light kid may still fit the light share, as spawn sizes it, but only as the
                 # call's first claim: spawn counts each earlier claim as a young standard session
