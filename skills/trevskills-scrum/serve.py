@@ -11220,7 +11220,7 @@ def hog_alert(today: str | None = None) -> str | None:
     `<ids, at most 3>[ and N more] wait for the CPU. <top hog> uses <pct>% of one core, quit it to start them.`, else None. Each hog is
     logged once per pid per local date as a cpu-hog waste line (caught=True, the held ids); never signalled."""
     hogs = list(HOGS)  # report_hogs' watchdog thread replaces HOGS whole; one read serves the whole call
-    if not hogs:
+    if not hogs or board.cooling_down():  # cool down holds the jobs, so quitting the hog would start none
         return None
     held = []
     for repo in board.projects().values():
@@ -11254,7 +11254,9 @@ def mem_alert(today: str | None = None) -> str | None:
     group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
     claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006,
     and so does Chrome, so each one's --user-data-dir shows; job 2211); never
-    signalled. It reads the cached list only, so a poll never runs top."""
+    signalled. It reads the cached list only, so a poll never runs top. None while board.cooling_down(): cool down, not memory, holds the jobs."""
+    if board.cooling_down():
+        return None
     holders = []
     for h in memory_holders_cached():
         if h.get("name") == "scrum sessions":
