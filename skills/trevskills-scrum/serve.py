@@ -2767,11 +2767,7 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
         held |= tree
         root, job = job_root_for_cwd(cwd)
         marker = root / "jobs" / str(job["id"]) / "e2e-stopped.json" if job else None
-        try:
-            old = json.loads(marker.read_text(encoding="utf-8")) if marker else None
-        except (OSError, ValueError):
-            old = None
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(marker, dict) if marker else {}
         recent = (old.get("reason") == "memory" and board.is_num(old.get("at")) and 0 <= now - old["at"] < E2E_RERUN_STOP_SECS)
         sizes = [] if recent else [g for p in sorted(tree) if E2E_SERVER_RE.search(cmds.get(p, "")) and not board._is_claude(cmds.get(p, ""))
                  and (g := footprint(p)) is not None]
@@ -5885,10 +5881,7 @@ def auto_answer_tick(project, root, jobs, now=None):
     Logs one `Auto answer` processes line when anything was answered."""
     now = time.time() if now is None else now
     path = Path(root) / "auto-answer.json"
-    try:
-        last = json.loads(path.read_text()).get("lastSweep")
-    except (OSError, ValueError, AttributeError):
-        last = None
+    last = board._health_file(path, dict).get("lastSweep")
     if isinstance(last, (int, float)) and not isinstance(last, bool) and now - last < AUTO_ANSWER_EVERY:
         return
     cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
@@ -6108,11 +6101,7 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
             if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
                 board._manual_tick(root, lines, cur)
         path = root / "reply-hits.json"
-        try:
-            hits = json.loads(path.read_text())
-            hits = hits if isinstance(hits, list) else []
-        except (OSError, ValueError):
-            hits = []
+        hits = board._health_file(path, list)
         hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
                      "from": " ".join(heads.get("from", "").split())[:300], "at": at})
         board._write_json(path, hits, indent=1)
@@ -6123,12 +6112,7 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
 def reply_alerts(root) -> list[str]:
     """`<domain> replied: <subject> (<item>)` for each root/reply-hits.json entry whose item is still an open backlog
     line (claimed or done drops it); [] with no or a bad file (job 1922)."""
-    try:
-        hits = json.loads((Path(root) / "reply-hits.json").read_text())
-    except (OSError, ValueError):
-        return []
-    if not isinstance(hits, list):
-        return []
+    hits = board._health_file(Path(root) / "reply-hits.json", list)
     open_texts = {i["text"] for i in board.read_backlog(root)[1] if not i["done"]}
     return [f"{h.get('domain')} replied: {h.get('subject')} ({h.get('item')})" for h in hits
             if isinstance(h, dict) and h.get("item") in open_texts]
@@ -8512,11 +8496,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     global STUCK_SEND
     path = board.pulse_path().parent / "stuck-alert.json"
     with STUCK_LOCK:
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}  # unreadable: no state
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(path, dict)  # unreadable: no state
         num = lambda k: old[k] if board.is_num(old.get(k)) else None
         held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 else 0
         clear = 0 if held else min((num("clear") or 0) + 1, STUCK_ALERT_CLEAR)
@@ -8633,11 +8613,7 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
     path = board.pulse_path().parent / "stuck-alert.json"
     low = free is not None and free < E2E_MIN_FREE_DISK_GB
     with STUCK_LOCK:
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(path, dict)
         num = lambda k: old[k] if board.is_num(old.get(k)) else None
         if free is None:
             return None
