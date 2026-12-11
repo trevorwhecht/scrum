@@ -5911,10 +5911,12 @@ def prod_errors_fetch(repo, project) -> list[dict] | None:
     return rows
 
 
-AUTO_ANSWER_EVERY = 3600  # one auto-answer sweep an hour per project
-AUTO_ANSWER_MIN_AGE = 1800  # Trevor gets 30 minutes with a needs-human ask before the watchdog may answer it
-AUTO_ANSWER_TITLES = {"BUILDER_BLOCKED", "CHECKS_FAILING", "MERGE_BLOCKED", "REVIEW_ESCALATED", "DEPENDENCY"}  # closed set
-AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup")  # plus `abort --requeue`; never shell, datafix, apply, lilguy
+AUTO_ANSWER_EVERY = 300  # one auto-answer sweep per project every 5 minutes
+AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
+# An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
+AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
+                            "PROD_SETUP_NEEDED", "CLOUD_SETUP"}
+AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, lilguy
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
 
@@ -5929,18 +5931,18 @@ def auto_answer_option(job):
 
 def auto_answer_candidate(job, now, project=None):
     """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
-    updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle in AUTO_ANSWER_TITLES, a recommended command that is
-    rework, resume, approve, followup or `abort --requeue` (option_command), lane not edit, and (given project) no
-    running session. Any other title or command is refused: the allowed sets are closed."""
+    updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
+    command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
+    (given project) no running session. shell:, datafix and lilguy commands are refused."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
         return False
-    if job.get("stopTitle") not in AUTO_ANSWER_TITLES or not (opt := auto_answer_option(job)):
+    if job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES or not (opt := auto_answer_option(job)):
         return False
     at = board._epoch(job.get("updatedAt"))
     if at is None or now - at < AUTO_ANSWER_MIN_AGE:
         return False
     parsed = option_command(opt.get("command"))
-    if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS or parsed == ("abort", "requeue")):
+    if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS):
         return False
     return not (project is not None and running(project, job.get("id")))
 
@@ -5956,8 +5958,8 @@ def auto_answer_gate(root, text):
 
 
 def auto_answer_tick(project, root, jobs, now=None):
-    """Hourly per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
-    to Jev's safe-pick in one batch, then answer every job Jev named yes through answer_job(auto=True, by="auto-answer")
+    """Every AUTO_ANSWER_EVERY seconds per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
+    to Jev's safe-pick in one batch (the money, pricing or words question), then answer every job Jev named (a no) through answer_job(auto=True, by="auto-answer")
     with its recommend key, after re-reading the live job under the board lock (still needs-human, same updatedAt and
     recommend key). Makes no launch decision itself: answer_job keeps its own gates, and a refused pick stays open.
     Logs one `Auto answer` processes line when anything was answered."""
@@ -12733,7 +12735,7 @@ SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
 def valid_proposal(p):
-    """The proposal with its status, kind and any stored reason, companion test path or no_check string (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
+    """The proposal with its status, kind and any stored reason, companion test path, no_check string or pick and pickWhy (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
     a BACKLOG_KINDS one has no backlog line, or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
     if isinstance(p, dict) and p.get("kind") in BACKLOG_KINDS:  # one queued backlog line: no file, so no target, old or new
         if not isinstance(p.get("backlog"), str) or not p["backlog"].strip():
@@ -12753,7 +12755,8 @@ def valid_proposal(p):
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
             | ({"backlog": p["backlog"]} if kind in BACKLOG_KINDS else {}) | ({"reason": reason} if isinstance(reason, str) else {})
             | ({"companion": companion} if isinstance(companion, str) else {}) | ({"no_check": no_check} if isinstance(no_check, str) else {})
-            | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
+            | ({"for_trevor": True} if p.get("for_trevor") is True else {})
+            | {k: p[k] for k in ("pick", "pickWhy") if isinstance(p.get(k), str)})
 
 
 def read_proposals(path):
@@ -13185,7 +13188,8 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
             try:
                 if ask:
                     board.cmd_ask(scrum, job_id, f"digest apply: git {step} failed: {first(r)}",
-                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DIGEST")
+                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"],
+                                  recommend=("a", "the edit was undone; the next digest proposes it again"), title="DIGEST")
                 else:
                     board.cmd_abort(scrum, job_id, False, reason=f"digest retry: git {step} failed: {first(r)}")
             except SystemExit:
@@ -13586,6 +13590,14 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     return 200, {"id": job_id, "action": "answer", "command": "apply"}
 
 
+def digest_recommend(p, keys):
+    """(option key, why) for a proposal's digester pick, or None when the pick is missing or not one of keys."""
+    pick, why = p.get("pick"), p.get("pickWhy")
+    if pick in keys and isinstance(why, str) and why.strip():
+        return keys[pick], why.strip()
+    return None
+
+
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
     """Turn each pending proposal of weekly digest NNN (board.weekly_dir()) into one needs-human job; no target file is
     written. An edit to a registered repo's file goes on that repo's board with a pre-written spec and Build it / Skip it;
@@ -13647,14 +13659,14 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
                           "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"build": "a", "backlog": "b", "skip": "c"}), title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
             meta = {"digest": digest_id, "pid": p["id"], "target": p["target"], **({"root": str(root)} if root else {})}
             (d / "weekly.json").write_text(json.dumps(meta) + "\n")
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "
                           "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"apply": "a", "skip": "b"}), title="DIGEST")
         out["asked"].append({"id": p["id"], "project": project, "job": job_id})
         weekly_set_status(path, p["id"], "queued", f"asked: {project} {job_id}")
     return out

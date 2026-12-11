@@ -8280,6 +8280,7 @@ class DigestTest(unittest.TestCase):
         self.assertTrue(job["reason"].startswith("digest apply: git push failed: remote: origin says no"), job["reason"])
         self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
                          [("Abort", f"abort {job['id']}"), ("Remove this job", f"abort {job['id']} --cascade")])
+        self.assertEqual(job["recommend"], {"key": "a", "why": "the edit was undone; the next digest proposes it again"})
         self.assertEqual(self.statuses(), ["queued", "queued"])
         self.assertEqual(self.board.backlog_items(self.scrum), [])  # job 1574: digest_retry_tick re-applies the holds
 
@@ -16107,6 +16108,22 @@ class WeeklyTest(unittest.TestCase):
         self.assertEqual(self.entries(path), [("p1", "queued", "asked: reg 001-weekly-digest-001-p1-claude-md"),
                                               ("p2", "queued", "asked: other 001-weekly-digest-001-p2-docs-x-md")])
 
+    def test_ask_recommend_follows_the_digester_pick(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        for n, (pick, key) in enumerate([("build", "a"), ("backlog", "b"), ("skip", "c")]):
+            self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", pick=pick, pickWhy=f"why {pick}")], f"10{n}")
+            self.serve.weekly_ask(f"10{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 10{n} " in j["title"]]
+            self.assertEqual(job["recommend"], {"key": key, "why": f"why {pick}"})
+
+    def test_ask_without_a_known_pick_has_no_recommend(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        for n, extra in enumerate([{}, {"pick": "apply", "pickWhy": "x"}, {"pick": "build"}]):
+            self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", **extra)], f"20{n}")
+            self.serve.weekly_ask(f"20{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 20{n} " in j["title"]]
+            self.assertIsNone(job.get("recommend"))
+
     def test_ask_skips_global_denied_skill_and_stale(self):
         (self.reg / "CLAUDE.md").write_text("old line\nold line\n")
         (self.reg / ".claude" / "settings.json").write_text("old line\n")
@@ -16174,6 +16191,14 @@ class WeeklyTest(unittest.TestCase):
     def test_option_command_apply(self):
         self.assertEqual(self.serve.option_command("apply 012"), ("apply", None))
         self.assertIsNone(self.serve.option_command("apply 012 x"))
+
+    def test_ask_global_recommend_follows_the_pick(self):
+        rule = self.rule()
+        for n, (pick, key) in enumerate([("apply", "a"), ("skip", "b"), ("build", None)]):
+            self.weekly_digest([self.prop("p1", rule, pick=pick, pickWhy=f"why {pick}")], f"30{n}")
+            self.serve.weekly_ask(f"30{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 30{n} " in j["title"]]
+            self.assertEqual(job.get("recommend"), {"key": key, "why": f"why {pick}"} if key else None)
 
     def test_ask_global_without_research_home_is_skipped(self):
         path = self.weekly_digest([self.prop("p1", self.rule())])
@@ -23960,7 +23985,7 @@ class ShopTunnelTest(unittest.TestCase):
 
 
 class AutoAnswerTest(unittest.TestCase):
-    """Job 2328: auto_answer_tick answers clearly safe needs-human stops once an hour, after 30 minutes, on a Jev yes."""
+    """Job 2328: auto_answer_tick answers needs-human stops outside AUTO_ANSWER_HUMAN_TITLES every 5 minutes, at once, when Jev says no to the money/pricing/words question."""
 
     NOW = 1762740000.0
     OLD = 7200  # seconds a job has waited unless a test says otherwise
@@ -24013,20 +24038,31 @@ class AutoAnswerTest(unittest.TestCase):
 
     def test_each_allowed_title_is_answered(self):
         ids = {}
-        for title in ("BUILDER_BLOCKED", "CHECKS_FAILING", "MERGE_BLOCKED", "REVIEW_ESCALATED", "DEPENDENCY"):
-            for cmd in ("rework {id} \"fix it\"", "resume {id}", "approve {id}", "followup {id} \"fix it\"", "abort {id} --requeue"):
+        cmds = ("rework {id} \"fix it\"", "resume {id}", "approve {id}", "followup {id} \"fix it\"", "apply {id}",
+                "abort {id}", "abort {id} --requeue", "abort {id} --cascade")
+        titles = sorted(set(self.board.STOP_TITLES) - self.serve.AUTO_ANSWER_HUMAN_TITLES)
+        for title in titles:
+            for cmd in cmds:
                 ids[self.ask(title, cmd)] = (title, cmd)
-        self.assertEqual(len(ids), 25)
+        nt = self.ask("BUILDER_BLOCKED", "resume {id}")  # a missing stopTitle is a candidate too
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == nt).pop("stopTitle", None)
+        (self.root / "board.json").write_text(json.dumps(data))
+        ids[nt] = (None, "resume")
+        self.assertEqual(len(ids), len(titles) * len(cmds) + 1)
+        self.assertIn("BUILDER_BLOCKED", titles)
+        self.assertIn("DATA_RUN", titles)
         gate, ans = self.tick(yes=set(ids))
         gate.assert_called_once()
-        self.assertEqual([c.args[4] for c in ans.call_args_list], ["a"] * 25)
+        self.assertEqual([c.args[4] for c in ans.call_args_list], ["a"] * len(ids))
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, set(ids))
         for c in ans.call_args_list:
             self.assertEqual((c.kwargs["auto"], c.kwargs["by"]), (True, "auto-answer"))
 
     def test_refused_titles_never_answered(self):
-        for title in ("EDIT_APPROVE", "MD_CONTRADICTION", "DATABASE_CHANGE", "PROD_SETUP_NEEDED", "PROD_CHECK_FAILED",
-                      "DATA_RUN", "CLOUD_SETUP", "REGISTRATION_REJECTED", "DIGEST"):
+        self.assertEqual(self.serve.AUTO_ANSWER_HUMAN_TITLES, {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS",
+                                                                "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP"})
+        for title in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES):
             with self.subTest(title=title):
                 jid = self.ask(title, age=7200)
                 self.assertFalse(self.candidate(jid))
@@ -24035,9 +24071,7 @@ class AutoAnswerTest(unittest.TestCase):
         ans.assert_not_called()
 
     def test_age_gate(self):
-        young, old = self.ask(age=29 * 60), self.ask(age=31 * 60)
-        self.assertFalse(self.candidate(young))
-        self.assertTrue(self.candidate(old))
+        self.assertTrue(self.candidate(self.ask(age=0)))
 
     def test_missing_recommend(self):
         self.assertFalse(self.candidate(self.ask(recommend=None)))
@@ -24049,9 +24083,12 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertFalse(self.candidate(jid))
 
     def test_unsafe_commands(self):
-        for cmd in ("shell: rm -rf x", "datafix {id}", "apply {id}", "lilguy {id}", "abort {id}", "abort {id} --cascade"):
+        for cmd in ("shell: rm -rf x", "datafix {id}", "lilguy {id}"):
             with self.subTest(cmd=cmd):
                 self.assertFalse(self.candidate(self.ask(command=cmd)))
+        for cmd in ("abort {id}", "abort {id} --cascade", "apply {id}"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.candidate(self.ask(command=cmd)))
 
     def test_edit_lane_job(self):
         self.assertFalse(self.candidate(self.ask(lane="edit")))
@@ -24078,8 +24115,8 @@ class AutoAnswerTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()):
             self.serve.auto_answer_tick("reg", self.root, self.jobs(), self.NOW)
         ans.assert_not_called()
-        # the failed sweep wrote lastSweep, so the next try is after the hour
-        gate, _ = self.tick(yes=set(), now=self.NOW + 3600)
+        # the failed sweep wrote lastSweep, so the next try is after 5 minutes
+        gate, _ = self.tick(yes=set(), now=self.NOW + 300)
         gate.assert_called_once()
 
     def test_jev_mixed_batch(self):
@@ -24103,13 +24140,13 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual([(p["job"], p.get("auto"), p.get("by")) for p in picks], [(jid, True, "auto-answer"), (other, None, None)])
         self.assertNotIn("by", picks[1])
 
-    def test_hourly_gate(self):
+    def test_five_minute_gate(self):
         self.ask()
         gate, _ = self.tick(yes=set())
         self.assertEqual(json.loads((self.root / "auto-answer.json").read_text()), {"lastSweep": self.NOW})
-        gate2, _ = self.tick(yes=set(), now=self.NOW + 59 * 60)
+        gate2, _ = self.tick(yes=set(), now=self.NOW + 299)
         gate2.assert_not_called()
-        gate3, _ = self.tick(yes=set(), now=self.NOW + 3600)
+        gate3, _ = self.tick(yes=set(), now=self.NOW + 300)
         gate3.assert_called_once()
 
     def test_changed_job_skipped(self):

@@ -129,7 +129,9 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
        "target": "<absolute path of an existing file>",
        "why": "<one sentence naming the finding and citing its job ids>",
        "old": "<exact text now in the file>",
-       "new": "<the replacement text>"}
+       "new": "<the replacement text>",
+       "pick": "build",
+       "pickWhy": "<one plain line>"}
     ]}
 
 Rules for each proposal:
@@ -140,6 +142,7 @@ Rules for each proposal:
 - Before you target a file under the trevskills-scrum repo's `agents/` or `skills/trevskills-scrum/`, Grep `/Users/trevorhecht/Developer/repos/trevskills-scrum/tests/test_contracts.py` for the lines in and next to `old`: keep every pinned phrase, never put a new line between two lines one assert pins as adjacent, and in a file a test caps by length (SKILL.md, `lanes/newjob.md`, the approver, triager, spec-writer, review-ui and review-ux agents) make `new` no longer than `old`.
 - A proposal never removes or loosens a safety rule, hard stop, permission, git or migrate rule, except a `"for_trevor": true` proposal: the Digest step puts it to Trevor as Build it / Skip it and never applies it.
 - Follow the convention files: no helper-text paragraphs, plain words, one rule per line.
+- Every proposal has `"pick"` (`build`, `backlog` or `skip`; a global-file proposal: `apply` or `skip`) and `"pickWhy"` (one plain line). Pick skip when the edit would add stops, cost or a check that duplicates one already in place; backlog when it is right but should wait on other work; otherwise build or apply.
 - When there is nothing worth proposing, write `{"proposals": []}`.
 
 How they land, so you can judge the cost: an edit to a file inside a registered repo (the agents, SKILL.md, a project's CLAUDE.md or rules) is applied and committed by the Digest step, or queued as a backlog item when it can't be. An edit to a global file (`~/.claude/CLAUDE.md`, `/Users/trevorhecht/Developer/home/CLAUDE.md`, `~/.claude/rules/`, memory) is written in place after a backup, and so is an edit to a git-ignored `scrum/*.md` file such as `scrum/project.md`, which lets you propose the project.md Test line fix (`python3 tests/run_parallel.py`). A new skill is queued as a backlog item. A backlog or check proposal is queued with `board.py backlog-add --priority 3` and marked applied. An edit to a settings or hooks file is skipped, and so is one whose `old` text is stale (not found exactly once).
