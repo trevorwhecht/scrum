@@ -12735,7 +12735,7 @@ SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
 def valid_proposal(p):
-    """The proposal with its status, kind and any stored reason, companion test path or no_check string (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
+    """The proposal with its status, kind and any stored reason, companion test path, no_check string or pick and pickWhy (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
     a BACKLOG_KINDS one has no backlog line, or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
     if isinstance(p, dict) and p.get("kind") in BACKLOG_KINDS:  # one queued backlog line: no file, so no target, old or new
         if not isinstance(p.get("backlog"), str) or not p["backlog"].strip():
@@ -12755,7 +12755,8 @@ def valid_proposal(p):
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
             | ({"backlog": p["backlog"]} if kind in BACKLOG_KINDS else {}) | ({"reason": reason} if isinstance(reason, str) else {})
             | ({"companion": companion} if isinstance(companion, str) else {}) | ({"no_check": no_check} if isinstance(no_check, str) else {})
-            | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
+            | ({"for_trevor": True} if p.get("for_trevor") is True else {})
+            | {k: p[k] for k in ("pick", "pickWhy") if isinstance(p.get(k), str)})
 
 
 def read_proposals(path):
@@ -13187,7 +13188,8 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
             try:
                 if ask:
                     board.cmd_ask(scrum, job_id, f"digest apply: git {step} failed: {first(r)}",
-                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DIGEST")
+                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"],
+                                  recommend=("a", "the edit was undone; the next digest proposes it again"), title="DIGEST")
                 else:
                     board.cmd_abort(scrum, job_id, False, reason=f"digest retry: git {step} failed: {first(r)}")
             except SystemExit:
@@ -13588,6 +13590,14 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     return 200, {"id": job_id, "action": "answer", "command": "apply"}
 
 
+def digest_recommend(p, keys):
+    """(option key, why) for a proposal's digester pick, or None when the pick is missing or not one of keys."""
+    pick, why = p.get("pick"), p.get("pickWhy")
+    if pick in keys and isinstance(why, str) and why.strip():
+        return keys[pick], why.strip()
+    return None
+
+
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
     """Turn each pending proposal of weekly digest NNN (board.weekly_dir()) into one needs-human job; no target file is
     written. An edit to a registered repo's file goes on that repo's board with a pre-written spec and Build it / Skip it;
@@ -13649,14 +13659,14 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
                           "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"build": "a", "backlog": "b", "skip": "c"}), title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
             meta = {"digest": digest_id, "pid": p["id"], "target": p["target"], **({"root": str(root)} if root else {})}
             (d / "weekly.json").write_text(json.dumps(meta) + "\n")
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "
                           "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"apply": "a", "skip": "b"}), title="DIGEST")
         out["asked"].append({"id": p["id"], "project": project, "job": job_id})
         weekly_set_status(path, p["id"], "queued", f"asked: {project} {job_id}")
     return out
