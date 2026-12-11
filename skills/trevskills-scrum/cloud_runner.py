@@ -30,7 +30,9 @@ RETRY_EVERY = 600  # seconds a project offloads nothing after a failed start
 RUNTIME_USD_PER_HOUR = 0.08  # Managed Agents session runtime price (unverified until the Human setup proof)
 API_FLOOR_USD = 1  # the API route keeps this much of the credit unspent (list_cost can land a little past a cap) ...
 API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a job with none) ...
-API_MIN_CAP_USD = 8  # ... and starts a session only when at least this is left for its cap
+API_MIN_CAP_USD = 2.5  # ... and starts a session only when at least this is left for its cap (half of 102 past
+# sessions cost under $3.11, so the last dollars of an expiring grant still run a job; one that hits its cap goes back home)
+API_LAST_USD = 1  # an account with nothing held runs one last session while at least this is left, even under the minimum
 API_MAX_HOURS = 2  # settle interrupts an API session not ended this long after it started (the longest of 100 ran 0.98 h)
 LANE_CAP_USD = {"fast": 8, "standard": 20, "lilguy": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
@@ -251,6 +253,8 @@ def session_cap(spec_text: str, left_usd: float, held: float, lilguy: bool = Fal
     its hold leaves room for other offloads."""
     lane = min(lane_cap(spec_text), LANE_CAP_USD["lilguy"]) if lilguy else lane_cap(spec_text)
     cap = min(lane, left_usd - held - API_FLOOR_USD)
+    if not held and left_usd - API_FLOOR_USD < API_MIN_CAP_USD:
+        cap = min(lane, left_usd)  # the last session: no floor, it spends the remainder
     return math.floor(round(cap * 100, 6)) / 100
 
 
@@ -272,7 +276,7 @@ def behind_pace(entry, now) -> bool:
 def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[str | None, str, str | None]:
     """Which credit the next offload spends, from serve.credit_status()'s {"api": {account: A}, "cloud"} (pure):
     ("api", why, account) for the account whose api credit parses, has not expired and has left - held[account] -
-    API_FLOOR_USD >= API_MIN_CAP_USD (held: held_by_account's dollars), the one whose expires_at comes first (job
+    API_FLOOR_USD >= API_MIN_CAP_USD, or nothing held and left >= API_LAST_USD (the last session; held: held_by_account's dollars), the one whose expires_at comes first (job
     2132: main's and owa's swap as their plan accounts do), preferring an account in ready (the accounts cloud-runner.env
     can run; None is every account) so a setup stop is raised only when none of them is; else ("cloud", why, None)
     while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
@@ -290,11 +294,13 @@ def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[st
             why.append(f"{name} api credit unknown")
         elif a["expired"]:
             why.append(f"{name} api credit expired")
-        elif a["left"] - h - API_FLOOR_USD >= API_MIN_CAP_USD:
+        elif a["left"] - h - API_FLOOR_USD >= API_MIN_CAP_USD or (not h and a["left"] >= API_LAST_USD):
             usable.append((_when(a["expires_at"]), ready is not None and name not in ready, name,
                            f"{name} api credit ${a['left']:.2f} left, ${h:.2f} held"))
+        elif not h:  # nothing held and under API_LAST_USD: the credit is spent, not short of the minimum
+            why.append(f"{name} api credit spent")
         else:
-            why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD} after ${h:.2f} held")
+            why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD:.2f} after ${h:.2f} held")
     if usable:
         _, _, name, reason = min(usable, key=lambda u: (u[1], u[0], API_ACCOUNTS.index(u[2])))
         return "api", reason, name

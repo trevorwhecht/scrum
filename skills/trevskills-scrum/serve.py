@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE.parent.parent / "local"))  # HERE is resolved, so th
 import board  # noqa: E402
 import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
+import jev  # noqa: E402
 import render  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
@@ -458,10 +459,10 @@ def cpu_first():
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
     (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
-    its project (job 1499): idle_claim starts none then. finish_first is read at most once per project, and only for
+    its project (job 1499): idle_claim starts none then. finish_first is read at most once per call (job 2396; it scans every board), and only for
     such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
     solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""
-    best, solo = None, []  # solo: [board.solo_hold(waiting=False)], read once on first need
+    best, solo, fin = None, [], []  # solo: [board.solo_hold(waiting=False)], fin: [board.finish_first(root)], each read once on first need
 
     def solo_held():
         solo or solo.append(board.solo_hold(waiting=False))
@@ -472,20 +473,34 @@ def cpu_first():
             jobs = cached_board(root).get("jobs", [])
         except (OSError, ValueError, AttributeError):
             continue
-        held, fin = {j["id"] for j in held_work(project, jobs)}, None  # fin: finish_first(root), read on first need
+        held = {j["id"] for j in held_work(project, jobs)}
         for job in jobs:
             if ((cpu_held(root, job) or job["id"] in held and mem_held(root, job)) and not running(project, job["id"])
                     and board.ram_room(floor=0, light=board.light_job(root, job)) >= 1
                     and not any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or solo_held())
                                 for g in gate_heads(root, job))):
                 if not job.get("queued_launch"):  # a waiting child: idle_claim starts none while finish_first holds
-                    fin = (board.finish_first(root) or "") if fin is None else fin
-                    if fin:
+                    fin.append(board.finish_first(root) or "") if not fin else None  # job 2396: one read per call, any project
+                    if fin[0]:
                         continue
                 key = held_order(root, job)
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
     return best and best[1:]
+
+
+PASS_CPU_FIRST: dict[int, list] = {}  # job 2396: thread id -> [cpu_first() result] for that thread's play_queue_tick pass
+
+
+def cpu_first_pass():
+    """cpu_first() for spawn: inside this thread's play_queue_tick pass the first result is reused by every later held
+    launch until a spawn starts a job (job 2396), so 3 held launches scan the boards once; outside a pass it is cpu_first()."""
+    memo = PASS_CPU_FIRST.get(threading.get_ident())
+    if memo is None:
+        return cpu_first()
+    if not memo:
+        memo.append(cpu_first())
+    return memo[0]
 
 
 LIVE_IDLE_STOP_S = 10  # stop_live_idle: a live-idle session still there this long after its SIGTERM gets SIGKILL
@@ -594,7 +609,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
                       and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
-            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first)
+            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             if ram_short or cpu_short or behind or net_short:
                 proc = None
@@ -613,6 +628,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     stop_live_idle(project, job)
                 try:
                     proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    if memo := PASS_CPU_FIRST.get(threading.get_ident()):
+                        memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
                 except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
                     claude_missing_note(time.time())
@@ -1154,13 +1171,26 @@ def hand_queue_tick() -> set[str]:
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
     ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
     queued by a "stop", so watchdog_tick claims nothing new. A
-    "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
+    "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start. When the pass runs
+    past SLOW_STEP_S, its slowest timed call (read_board, machine_ok, note_machine_hold, note_queue_gate, launch_queued)
+    is logged as a Watchdog `slow step` with step=hand_queue_tick (log_slowest, job 2434), as play_queue_tick does."""
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
+    started, timers = time.monotonic(), {}
+    try:
+        return hand_queue_pass(calls, timers)
+    finally:
+        log_slowest("hand_queue_tick", calls, started)
+
+
+def hand_queue_pass(calls, timers) -> set[str]:
+    """hand_queue_tick's body; timers is {project: step_timer(calls, project)}, one per project (job 2434)."""
     global RESUME_ROOM, MACHINE_WHY
+    timer = lambda project: timers.setdefault(project, step_timer(calls, project))
     found = []
     for project, repo in board.projects().items():
         root = repo / "scrum"
         try:
-            jobs = board.read_board(root)["jobs"]
+            jobs = timer(project)("read_board", board.read_board, root)["jobs"]
         except (SystemExit, OSError, ValueError, KeyError):
             continue
         found += [(j.get("play_queued") or "", project, j["id"], root, j, jobs) for j in jobs if board.hand_queued(root, j)]
@@ -1168,18 +1198,19 @@ def hand_queue_tick() -> set[str]:
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         if solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
-        refused = board.machine_ok(root)
+        timed = timer(project)
+        refused = timed("machine_ok", board.machine_ok, root)
         if refused and refused.startswith("free disk"):
             continue  # only this project's volume is full: a later project's start may still go
         if refused:
             if RESUME_ROOM is not None:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
                 MACHINE_WHY = refused  # job 2206: later queued launches this tick note this refusal, not tick_budget
-            note_machine_hold(root, job_id, refused)
-            board.note_queue_gate(root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
-                                  reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
+            timed("note_machine_hold", note_machine_hold, root, job_id, refused)
+            timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
+                  reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             break
-        result = launch_queued(project, root, job, jobs)
+        result = timed("launch_queued", launch_queued, project, root, job, jobs)
         if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
             pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
         elif result in ("started", "waits", "stop"):
@@ -1188,6 +1219,63 @@ def hand_queue_tick() -> set[str]:
         if result == "stop":
             break
     return pending
+
+
+def parked_resume_tick() -> set[str]:
+    """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
+    play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
+    project's stalled board.COOLDOWN_PARK job, oldest updatedAt first across projects (ties: project, then id), so the
+    first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
+    gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held and
+    spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
+    (a free-disk refusal skips that job; any other sets RESUME_ROOM to 0 and MACHINE_WHY, notes the stall hold and ends
+    the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
+    job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
+    park branch does. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    global RESUME_ROOM, MACHINE_WHY
+    if board.cooling_down():
+        return set()
+    found, now = [], time.time()
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        try:
+            jobs = board.read_board(root)["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
+                  if str(j.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.stalled(j)
+                  and not j.get("paused") and not board.no_pr_job(j) and not board.lilguy_in_checkout(j)
+                  and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
+    started = set()
+    for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
+        key = f"{project}/{job_id}"
+        tries = AUTO_RESUME.get(key, [0, 0.0])[0]
+        if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
+                or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
+            continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
+        machine = board.resume_gate(root, job)
+        if machine and machine.startswith("free disk"):
+            continue  # only this project's volume is full: a later project's park may still resume
+        if machine:
+            if RESUME_ROOM is not None:
+                RESUME_ROOM, MACHINE_WHY = 0, machine  # inside watchdog_tick: nothing starts or resumes this tick
+            tok = held_gate(machine)
+            note_stall_hold(root, job_id, cpu_token() if tok == "cpu_load" else tok)
+            break
+        refusal = resume_refusal(project, root, job)
+        if refusal and getattr(refusal, "blocker", None):
+            note_stall_hold(root, job_id, "overlap:" + ",".join(refusal.blocker.ids))
+            continue
+        if refusal:
+            break  # a machine or usage wait holds every later park too
+        if not take_room(root, job_id):
+            note_stall_hold(root, job_id, "resume_room")
+            break
+        AUTO_RESUME[key] = [tries + 1, now]
+        resume_job(project, root, job, jobs)
+        started.add(project)
+        claim_cause(job_id)
+    return started
 
 
 def note_left_queued(root, left, refusal=None):
@@ -1220,8 +1308,10 @@ def play_queue_tick(project, root, jobs) -> bool:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = False
+    skip_starts = skip_heavy = False  # job 2405: a machine-wide hold or a heavy_cap hold ends the later `start` spawns
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
     readings.__enter__()
+    PASS_CPU_FIRST[threading.get_ident()] = []
     try:
         # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
         order = sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j)))
@@ -1232,7 +1322,15 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
             manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
+                is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
+                if is_start and (
+                        skip_starts or (skip_heavy and not board.light_job(root, job))):
+                    continue  # job 2405: it would be held for the same reason; it stays queued
                 result = launch_queued(project, root, job, jobs, timed)
+                if result in ("waits", "capped") and is_start:
+                    heads = gate_heads(root, job)
+                    skip_starts = skip_starts or bool(heads & {"hot_mac", "hard_stop"})
+                    skip_heavy = skip_heavy or "heavy_cap" in heads
                 if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
                     continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
                 if result in ("stop", "waits", "started"):
@@ -1266,6 +1364,7 @@ def play_queue_tick(project, root, jobs) -> bool:
             started = True
         return started or waits
     finally:
+        PASS_CPU_FIRST.pop(threading.get_ident(), None)
         readings.__exit__(None, None, None)
         log_slowest("play_queue_tick", calls, t0)
 
@@ -1431,7 +1530,7 @@ def idle_claim(project, root, jobs) -> bool:
         if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
-            return claim_picked(project, root, pick, timed)
+            return claim_picked(project, root, pick, timed, ok)
         finally:
             if pick.get("queued_launch"):
                 release_launch(root, pick["id"])  # job 1932
@@ -1439,14 +1538,21 @@ def idle_claim(project, root, jobs) -> bool:
         log_slowest("idle_claim", calls, started)
 
 
-def claim_picked(project, root, pick, timed=None) -> bool:
+def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932). timed is
-    idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155)."""
+    idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155). ok is
+    idle_claim's ready list: a cpu_hot or take_room refusal stamps the same gate on each ready job not picked too, so
+    no held job's queue time is unnamed (job 2454)."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
-        board.note_queue_gate(root, pick["id"], cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
+        for j in {pick["id"]: 0, **{o["id"]: 0 for o in ok}}:  # job 2454: every ready job, not just the pick
+            board.note_queue_gate(root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
         return False
     if not timed("take_room", take_room, root, pick["id"]):
+        if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
+            for j in {pick["id"]: pick, **{o["id"]: o for o in ok}}.values():  # job 2454: every ready job
+                board.note_queue_gate(root, j["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j),
+                                      reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
@@ -2146,7 +2252,7 @@ def e2e_full_regressed(root, key, min_base) -> list[dict]:
     def secs(run, spec):
         table = run.get(key)
         v = table.get(spec) if isinstance(table, dict) else None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        return float(v) if board.is_num(v) else None
 
     newest = last2[1].get(key)
     out = []
@@ -2680,9 +2786,9 @@ def job_root_for_cwd(cwd):
 
 
 def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
-    """Stop a job's runaway E2E (job 1497). Returns at once, with no ps and no footprint call, when no e2e.lock slot has a
-    live holder (read_holder over buildlock.slot_paths; pid over 1, not serve's own, os.kill 0 succeeds). For each live
-    holder, one processes() snapshot gives its descendant tree; the measured process is the largest-footprint descendant
+    """Stop a job's runaway E2E (job 1497), and a runaway dev server under any scrum session (job 2388). One processes()
+    snapshot per tick. Live holders are the e2e.lock slots' (read_holder over buildlock.slot_paths; pid over 1, not
+    serve's own, os.kill 0 succeeds). For each live holder, the snapshot gives its descendant tree; the measured process is the largest-footprint descendant
     whose command line matches E2E_SERVER_RE (next-server, next dev), read with `footprint` (footprint_gb; tests
     replace it), never RSS. None (unreadable) stops nothing. The holder's group is stopped (stop_group, its tree goes
     with it) when that footprint is over E2E_MAX_FOOTPRINT_GB (reason memory), at once with no footprint read when the
@@ -2691,7 +2797,14 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
     never serve; a tree holding a pid that listens on board.KEEP_PORTS or 3000 is left alone. Before stopping, the job whose
     worktree holds the holder's cwd gets jobs/<id>/e2e-stopped.json {"reason", "count", "at"} (count + 1 on each stop);
     no job (a main-checkout run) writes no marker. One board.log_process("E2E runaway stop", "stopped") per stop.
-    Returns "<pid>:<reason>" per stop."""
+    Session pass (job 2388): every scrum session in the snapshot (board._is_claude and board.SESSION_RE) has each
+    descendant whose command matches E2E_SERVER_RE and is not claude measured with the same `footprint`, skipping any
+    pid in a live holder's tree (the holder path above handles it, marker and all) and measuring each server once. One
+    over E2E_MAX_FOOTPRINT_GB gets stop_group(<server pid>) (reason memory; no marker, no disk or recent-marker rule),
+    unless its group or descendant tree holds a port_listeners() pid, or its group holds a claude process, serve's own
+    pid or serve's group: then only a stderr line. The stop logs board.log_process("E2E runaway stop", "stopped",
+    reason="memory", pid, gb, job=<LEFTOVER_SESSION_RE id, left out when none>). No session with a matching server
+    means no footprint call. Returns "<pid>:<reason>" per stop."""
     now = time.time() if now is None else now
     if footprint is None and "unittest" in sys.modules and Path.home() == Path(pwd.getpwuid(os.getuid()).pw_dir):
         return []  # a test tick never reads or stops the real machine's E2E; tests set HOME or pass footprint
@@ -2708,29 +2821,29 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
         except OSError:
             pass  # alive, owned by another user
         holders.append(h)
-    if not holders:
-        return []
     procs = processes()
     kids, cmds = {}, {p: c for p, _, c in procs}
     for p, ppid, _ in procs:
         kids.setdefault(ppid, []).append(p)
-    repos = list(board.projects().values())
-    free = board.free_disk_gb(repos[0]) if repos else None
-    stopped = []
-    for pid, cwd, _ in holders:
-        tree, todo = set(), list(kids.get(pid, []))
+
+    def descendants(top):
+        tree, todo = set(), list(kids.get(top, []))
         while todo:
             p = todo.pop()
             if p not in tree and p != os.getpid():
                 tree.add(p)
                 todo.extend(kids.get(p, []))
+        return tree
+
+    repos = list(board.projects().values()) if holders else []
+    free = board.free_disk_gb(repos[0]) if repos else None
+    stopped, held = [], set()
+    for pid, cwd, _ in holders:
+        tree = descendants(pid)
+        held |= tree
         root, job = job_root_for_cwd(cwd)
         marker = root / "jobs" / str(job["id"]) / "e2e-stopped.json" if job else None
-        try:
-            old = json.loads(marker.read_text(encoding="utf-8")) if marker else None
-        except (OSError, ValueError):
-            old = None
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(marker, dict) if marker else {}
         recent = (old.get("reason") == "memory" and board.is_num(old.get("at")) and 0 <= now - old["at"] < E2E_RERUN_STOP_SECS)
         sizes = [] if recent else [g for p in sorted(tree) if E2E_SERVER_RE.search(cmds.get(p, "")) and not board._is_claude(cmds.get(p, ""))
                  and (g := footprint(p)) is not None]
@@ -2754,6 +2867,41 @@ def e2e_runaway_tick(now=None, footprint=None) -> list[str]:
                               gb=None if gb is None else round(gb, 1), **({"job": job["id"]} if job else {}))
             print(f"watchdog: e2e runaway stop: holder {pid} ({cwd}) {reason}", file=sys.stderr, flush=True)
             stopped.append(f"{pid}:{reason}")
+    done = set(held)
+    for sid, _, scmd in procs:
+        if sid == os.getpid() or not (board._is_claude(scmd) and board.SESSION_RE.search(scmd)):
+            continue
+        sjob = LEFTOVER_SESSION_RE.search(scmd)
+        for p in sorted(descendants(sid)):
+            c = cmds.get(p, "")
+            if p in done or not E2E_SERVER_RE.search(c) or board._is_claude(c):
+                continue
+            done.add(p)
+            gb = footprint(p)
+            if gb is None or gb <= E2E_MAX_FOOTPRINT_GB:
+                continue
+            try:
+                pgid = os.getpgid(p)
+            except (ProcessLookupError, PermissionError):
+                continue
+            group = set()
+            for q in cmds:
+                try:
+                    if os.getpgid(q) == pgid:
+                        group.add(q)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            done |= group
+            if ((group | descendants(p) | {p}) & port_listeners() or pgid == os.getpgrp() or os.getpid() in group
+                    or any(board._is_claude(cmds.get(q, "")) for q in group)):
+                print(f"watchdog: e2e runaway: session {sid} server {p} ({gb:.1f} GB) shares a claude, serve or kept-port "
+                      "group or tree, not stopped", file=sys.stderr, flush=True)
+                continue
+            if stop_group(p):
+                board.log_process("E2E runaway stop", "stopped", reason="memory", pid=p, gb=round(gb, 1),
+                                  **({"job": sjob[1]} if sjob else {}))
+                print(f"watchdog: e2e runaway stop: session {sid} server {p} memory", file=sys.stderr, flush=True)
+                stopped.append(f"{p}:memory")
     return stopped
 
 
@@ -3167,14 +3315,15 @@ E2E_FULL_BLOCKER = "E2E full run"  # restart_blockers' entry for a project whose
 
 def restart_blocking(j, worker=None) -> bool:
     """True when job `j` keeps a restart of this Mac unsafe: in a WATCHED stage or plan, not paused, not stalled
-    (cool-down parks included) and not held for a usage-limit reset. With `worker` (job 1994), instead whether it keeps
+    (cool-down parks included), not held for a usage-limit reset and not a start only queued (`queued_launch`, no
+    session on this Mac; cool down holds it, so it would never clear: job 2418). With `worker` (job 1994), instead whether it keeps
     that shop Mac's restart unsafe: a stage-cloud shop job on it (no `worker` field: shop.ALIAS) not parked for cool
     down (shop_park_ended's board.COOLDOWN_PARK mark)."""
     if worker is not None:
         return j.get("stage") == "cloud" and bool(j.get("shop")) and (j.get("worker") or shop.ALIAS) == worker \
             and j.get("reason") != board.COOLDOWN_PARK
     return j.get("stage") in (*board.WATCHED, "plan") and not j.get("paused") and not board.stalled(j) \
-        and not j.get("limitResetAt")
+        and not j.get("limitResetAt") and not j.get("queued_launch")
 
 
 def restart_blockers(only=None, worker=None) -> list[str]:
@@ -3693,7 +3842,8 @@ def cloud_tick(project, root, jobs, now=None):
     spawn keeps the mark, so a later poll reports the id again. Held during cool-down (no sync, no spawn, CLOUD_LAST
     unstamped, so the first tick after it polls at once). Errors are printed, never raised.
     Between polls, a stage-cloud `shop` job is probed with shop.ended at most every SHOP_ENDED_EVERY seconds, and a
-    session that has ended runs the sync at once (so shop_tick can refill the slot in the same tick).
+    session that has ended runs the sync at once (it runs on cloud_tick_bg's thread, job 2307, so shop_tick refills the
+    slot on the first shop pass that starts after the sync's board write).
     Before the sync, each stage-cloud job with a `shop` pid asks shop.ended on its own worker (its `worker` alias, else
     shop.ALIAS: jobs dispatched before workers.txt ran on shopmac). The ids whose session ended (a str) go to the sync
     as ended (job 1414), which brings such a job's open unlabelled PR, or its pushed scrum/<id> branch with no PR, home
@@ -3808,12 +3958,15 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 OFFLOAD_SKIP_DAY = 86400  # the same for `project is not offloadable`, which no tick changes
 
 
+OFFLOAD_CREDIT_OUT_RE = re.compile(r"(?:no route: )?(?:\w+ api credit (?:spent|expired|unknown))(?:, \w+ api credit (?:spent|expired|unknown))*"
+                                   r"; cloud credit unknown")  # every api clause out and the cloud credit untyped: no tick changes it
 OFFLOAD_WORKER_PREFIX = "a worker claim needs an api credit with its keys: "  # left out of offload_skip_log's dedupe key
 
 
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
-    once a day for `project is not offloadable`. pick_route's dollar amounts and dispatched count move as jobs start
+    once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
+    credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
     and settle, so they do not make a new reason. The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
     day old or more dropped). A missing or bad file counts as empty; a failed write only prints. Under unittest the
@@ -3827,7 +3980,8 @@ def offload_skip_log(project, repo, reason, now):
         except (OSError, ValueError, TypeError):
             pass
     key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "")))
-    every = OFFLOAD_SKIP_DAY if "project is not offloadable" in reason else OFFLOAD_SKIP_EVERY
+    every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
+             or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
         return
     OFFLOAD_SKIP_LOGGED[key] = now
@@ -4177,6 +4331,32 @@ def offload_tick_bg(offloads) -> bool:
         finally:
             OFFLOAD_TICK_LOCK.release()
     return start_bg(OFFLOAD_TICK_LOCK, OFFLOAD_TICK_THREADS, "offload-tick", run)
+
+
+CLOUD_TICK_LOCK = threading.Lock()  # held while cloud_tick_bg's thread runs its passes; one at a time, every project
+CLOUD_TICK_THREADS: list[threading.Thread] = []  # cloud_tick_bg's threads still alive at the last start (tests join them)
+
+
+def cloud_tick_bg(clouds) -> bool:
+    """Run cloud_tick(project, root, jobs) for each tuple of `clouds`, in turn, on one daemon thread, so a slow
+    cmd_cloud_sync or shop.ended probe never holds the watchdog thread, as offload_tick_bg does (job 2307). One thread
+    at a time across every project (CLOUD_TICK_LOCK, non-blocking): while the last one runs this returns False and
+    starts nothing, so no job is synced, spawned or aborted by two passes at once. A pass that fails prints
+    `watchdog: <project>: cloud: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not clouds or not CLOUD_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = cloud_tick
+
+    def run():
+        try:
+            for project, root, jobs in clouds:
+                try:
+                    tick(project, root, jobs)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: cloud: {e}", file=sys.stderr, flush=True)
+        finally:
+            CLOUD_TICK_LOCK.release()
+    return start_bg(CLOUD_TICK_LOCK, CLOUD_TICK_THREADS, "cloud-tick", run)
 
 SHOP_RETRY_EVERY = 600  # seconds shop_tick calls a worker no shop function after a failed dispatch step there
 SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing (md_sync, setup, start failed)
@@ -5064,14 +5244,19 @@ ORPHAN_RESPAWN: dict[str, str] = {}  # "project/child id" -> stage it was last r
 # ponytail: in-memory once-guards (this and STALL_RESUMED); a serve.py restart allows one more attempt per child
 
 
-def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None):
+def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=None):
     """Start (or resume, once it has a spec and a worktree) each child of running parent p that sits in a WATCHED
     stage with no session for ORPHAN_MINUTES: a chaining session claimed it and ended before spawning it. Once per
     child per stage. A child whose own children (looked up in by_id, the board) hold its session is not orphaned
     (family_live), nor one this project's running shop pass may be sending or a pass took this tick (shop_may_send,
     job 1794). alive() (the ps scan) runs only for a child already past the cutoff. True when it spawned.
     timed is the caller's step_timer (default: untimed): family_live, resume_refusal, flag_stalled and spawn are timed
-    as respawn_orphans.<call>, so a slow one names itself in sweep_parents' slow step (job 2321)."""
+    as respawn_orphans.<call>, so a slow one names itself in sweep_parents' slow step (job 2321). held is a list
+    _sweep_parents shares across one pass's parents: once a spawn returns None (held or queued) it gets that child's id,
+    and every later orphan that pass skips resume_refusal and spawn and stays unmarked in ORPHAN_RESPAWN, so a later
+    tick retries it (job 2409, as play_queue_tick's skip_starts does). A resume_refusal starting board.MACHINE_WAIT
+    (a resume_gate or pick_account hold) does the same (job 2424); a Refusal from board.resume_blocker stays per child."""
+    held = [] if held is None else held
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     spawned, by_id = False, by_id or {k["id"]: k for k in kids}
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
@@ -5081,16 +5266,22 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None):
                 or kid.get("paused") or kid.get("stalled") or board.queue_waiting(kid) \
                 or not board.stalled_since(kid, cutoff) or ORPHAN_RESPAWN.get(key) == stage or shop_may_send(project, kid) \
                 or timed("respawn_orphans.family_live", family_live, project, root, kid, by_id, alive) \
-                or timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
-            continue  # a refused child keeps its stage, reason and once-per-stage attempt for a later tick
+                or held:
+            continue  # a refused (or, after a held spawn, skipped) child keeps its stage, reason and once-per-stage attempt for a later tick
+        if refusal := timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
+            if str(refusal).startswith(board.MACHINE_WAIT):
+                held.append(kid["id"])  # job 2424: a machine or usage hold refuses every later orphan too
+            continue
         action = "resume" if (root / "jobs" / kid["id"] / "spec.md").is_file() and kid.get("worktree") else "start"
         if action == "resume":  # `resume` only accepts a stalled job
             if not timed("respawn_orphans.flag_stalled", flag_stalled, root, kid, ORPHANED):
                 continue
         ORPHAN_RESPAWN[key] = stage
-        if timed("respawn_orphans.spawn", spawn, project, root, kid["id"], action, f"/trevskills-scrum {action} {kid['id']}") \
-                and action == "resume":
+        launched = timed("respawn_orphans.spawn", spawn, project, root, kid["id"], action, f"/trevskills-scrum {action} {kid['id']}")
+        if launched and action == "resume":
             stall_mark(key, stage)  # the stage's one non-limit resume; a raised or queued launch spends none
+        elif not launched:
+            held.append(kid["id"])  # job 2409: later orphans this pass would be held for the same reason
         spawned = True
     return spawned
 
@@ -5186,7 +5377,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     tick resumed or Played a job) skips both start_ready calls; everything else still runs. First, on every tick, a
     runall or bigboy parent whose reason starts with board.MACHINE_WAIT notes held_gate(reason less that prefix) on its ready waiting
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
-    A claim=False tick counts as claim=True for a runall parent once one of its ready waiting children has been held over
+    A claim=False tick counts as claim=True for a runall or bigboy parent (job 2449) once one of its ready waiting children has been held over
     WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638).
     That fresh gate is read once per pass for every machine-waiting parent (job 2274: 10 parents took 35 to 54 s a tick);
@@ -5203,6 +5394,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
 
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
+    orphan_held = []  # job 2409: the child whose orphan spawn this pass returned None; later orphans wait for a later tick
 
     def ready(p, why, fresh):
         """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs.
@@ -5234,7 +5426,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 or p.get("paused"):
             continue
         kids = [by_id[k] for k in p["children"] if k in by_id]
-        claim = claim_all or (p["lane"] == "runall" and timed("claim_off_overheld", claim_off_overheld, root, p["id"]))  # job 1961
+        claim = claim_all or timed("claim_off_overheld", claim_off_overheld, root, p["id"])  # job 1961; job 2449: a bigboy parent too
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
         fresh = None
@@ -5244,8 +5436,9 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             held = fresh or (why.removeprefix(board.MACHINE_WAIT) if usage else None)
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
             if machine_wait:
-                timed("note_held", note_held, root, held_gate(held), ready_waiting(root, p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
-        if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed):
+                timed("note_held", note_held, root, held_token(held), ready_waiting(root, p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
+        if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
+                                                                        held=orphan_held):
             continue  # a child was just respawned (a resumed one now reads stalled, i.e. idle): not idle this tick
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
@@ -5749,10 +5942,12 @@ def prod_errors_fetch(repo, project) -> list[dict] | None:
     return rows
 
 
-AUTO_ANSWER_EVERY = 3600  # one auto-answer sweep an hour per project
-AUTO_ANSWER_MIN_AGE = 1800  # Trevor gets 30 minutes with a needs-human ask before the watchdog may answer it
-AUTO_ANSWER_TITLES = {"BUILDER_BLOCKED", "CHECKS_FAILING", "MERGE_BLOCKED", "REVIEW_ESCALATED", "DEPENDENCY"}  # closed set
-AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup")  # plus `abort --requeue`; never shell, datafix, apply, lilguy
+AUTO_ANSWER_EVERY = 300  # one auto-answer sweep per project every 5 minutes
+AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
+# An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
+AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
+                            "PROD_SETUP_NEEDED", "CLOUD_SETUP"}
+AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, lilguy
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
 
@@ -5767,18 +5962,21 @@ def auto_answer_option(job):
 
 def auto_answer_candidate(job, now, project=None):
     """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
-    updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle in AUTO_ANSWER_TITLES, a recommended command that is
-    rework, resume, approve, followup or `abort --requeue` (option_command), lane not edit, and (given project) no
-    running session. Any other title or command is refused: the allowed sets are closed."""
+    updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
+    command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
+    (given project) no running session. shell:, datafix and lilguy commands are refused. A job with `play_queued` or
+    `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
         return False
-    if job.get("stopTitle") not in AUTO_ANSWER_TITLES or not (opt := auto_answer_option(job)):
+    if job.get("play_queued") or job.get("queued_launch"):
+        return False
+    if job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES or not (opt := auto_answer_option(job)):
         return False
     at = board._epoch(job.get("updatedAt"))
     if at is None or now - at < AUTO_ANSWER_MIN_AGE:
         return False
     parsed = option_command(opt.get("command"))
-    if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS or parsed == ("abort", "requeue")):
+    if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS):
         return False
     return not (project is not None and running(project, job.get("id")))
 
@@ -5794,18 +5992,15 @@ def auto_answer_gate(root, text):
 
 
 def auto_answer_tick(project, root, jobs, now=None):
-    """Hourly per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
-    to Jev's safe-pick in one batch, then answer every job Jev named yes through answer_job(auto=True, by="auto-answer")
+    """Every AUTO_ANSWER_EVERY seconds per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
+    to Jev's safe-pick in one batch (the money, pricing or words question), then answer every job Jev named (a no) through answer_job(auto=True, by="auto-answer")
     with its recommend key, after re-reading the live job under the board lock (still needs-human, same updatedAt and
     recommend key). Makes no launch decision itself: answer_job keeps its own gates, and a refused pick stays open.
     Logs one `Auto answer` processes line when anything was answered."""
     now = time.time() if now is None else now
     path = Path(root) / "auto-answer.json"
-    try:
-        last = json.loads(path.read_text()).get("lastSweep")
-    except (OSError, ValueError, AttributeError):
-        last = None
-    if isinstance(last, (int, float)) and not isinstance(last, bool) and now - last < AUTO_ANSWER_EVERY:
+    last = board._health_file(path, dict).get("lastSweep")
+    if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
     cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
     if not cands:
@@ -5883,7 +6078,7 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         state = state if isinstance(state, dict) and isinstance(state.get("seen"), dict) else {}
     except (OSError, ValueError):
         state = {}
-    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+    num = lambda v: v if board.is_num(v) else None  # noqa: E731
     if now - (num(state.get("lastSweep")) or 0) < PROD_ERRORS_EVERY or now - (num(state.get("errorAt")) or 0) < PROD_ERRORS_RETRY:
         return
     if board.machine_ok(root) is not None:
@@ -6024,11 +6219,7 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
             if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
                 board._manual_tick(root, lines, cur)
         path = root / "reply-hits.json"
-        try:
-            hits = json.loads(path.read_text())
-            hits = hits if isinstance(hits, list) else []
-        except (OSError, ValueError):
-            hits = []
+        hits = board._health_file(path, list)
         hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
                      "from": " ".join(heads.get("from", "").split())[:300], "at": at})
         board._write_json(path, hits, indent=1)
@@ -6039,12 +6230,7 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
 def reply_alerts(root) -> list[str]:
     """`<domain> replied: <subject> (<item>)` for each root/reply-hits.json entry whose item is still an open backlog
     line (claimed or done drops it); [] with no or a bad file (job 1922)."""
-    try:
-        hits = json.loads((Path(root) / "reply-hits.json").read_text())
-    except (OSError, ValueError):
-        return []
-    if not isinstance(hits, list):
-        return []
+    hits = board._health_file(Path(root) / "reply-hits.json", list)
     open_texts = {i["text"] for i in board.read_backlog(root)[1] if not i["done"]}
     return [f"{h.get('domain')} replied: {h.get('subject')} ({h.get('item')})" for h in hits
             if isinstance(h, dict) and h.get("item") in open_texts]
@@ -7069,7 +7255,7 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
 HOG_PCT = 100  # report_hogs: % of one core every interval must be strictly above; fixed, not a setting
 HOG_SPAN_S = 600  # report_hogs: seconds a process must stay over HOG_PCT before it is reported; fixed, not a setting
 # ponytail: in-memory, like LEFTOVER_LOGGED; a serve.py restart starts every reading over and may log a hog once more
-HOG_READINGS: dict[tuple[int, str], dict] = {}  # (pid, command) -> {"readings": [(t, cpu min)], "run": t or None, "logged"}
+HOG_READINGS: dict[tuple[int, str], dict] = {}  # (pid, command) -> {"readings": [(t, cpu min)], "run": t or None}
 HOGS: list[dict] = []  # report_hogs' last list, replaced whole (never edited in place) so machine_status can read it
 
 
@@ -7099,8 +7285,8 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
     above HOG_PCT starts or continues a run and any other rate ends it; a call whose now is not past a key's newest
     reading adds nothing for it. A process qualifies once its run is HOG_SPAN_S old, and becomes {"name": hog_name,
     "pid", "pct": its % of one core from the anchor (newest reading at or before now - HOG_SPAN_S) to now, "minutes":
-    whole minutes since its run started}, sorted by pct descending, then pid. A run's first report writes one
-    board.log_waste("cpu-hog") line. The list replaces HOGS and is returned. procs defaults to process_scan() and now
+    whole minutes since its run started}, sorted by pct descending, then pid. It writes no waste line: hog_alert's
+    caught line is the only cpu-hog writer. The list replaces HOGS and is returned. procs defaults to process_scan() and now
     to time.monotonic(). SCRUM_IDLE_CLEANUP=0 returns [] with no scan, as stop_same_tests."""
     global HOGS
     if os.environ.get("SCRUM_IDLE_CLEANUP") == "0":
@@ -7114,7 +7300,7 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
         del HOG_READINGS[key]
     due = []
     for pid, _, cpu, cmd in procs:
-        st = HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None, "logged": False})
+        st = HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None})
         rs = st["readings"]
         if not rs or now > rs[-1][0]:
             if rs:
@@ -7122,7 +7308,7 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
                 if (cpu - c0) * 60 / (now - t0) * 100 > HOG_PCT:
                     st["run"] = t0 if st["run"] is None else st["run"]
                 else:
-                    st.update(run=None, logged=False)
+                    st["run"] = None
             rs = rs + [(now, cpu)] if st["run"] is not None else [(now, cpu)]  # a reading before the run is never an anchor
             old = [r for r in rs if r[0] <= now - HOG_SPAN_S]
             st["readings"] = old[-1:] + [r for r in rs if r[0] > now - HOG_SPAN_S]
@@ -7151,10 +7337,6 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
         (t0, c0), (t1, c1) = st["readings"][0], st["readings"][-1]
         pct = round((c1 - c0) * 60 / (t1 - t0) * 100)
         hogs.append({"name": hog_name(cmd), "pid": pid, "pct": pct, "minutes": int((now - st["run"]) // 60)})
-        if not st["logged"]:
-            st["logged"] = True
-            board.log_waste("cpu-hog", project=None, jobs=[], pids=[], cpu_min=round(c1 - c0, 1), name=hogs[-1]["name"],
-                            pid=pid, pct=pct)
     HOGS = sorted(hogs, key=lambda h: (-h["pct"], h["pid"]))
     return HOGS
 
@@ -7336,17 +7518,23 @@ def run_exits(project) -> dict:
 
 SLOW_STEP_S = 30  # timed_step logs a watchdog step that takes longer than this
 PULSE_BUSY: dict[str, bool] = {}  # the last watchdog_tick's busy map, read by pulse_loop
+TICK_STEPS: list[tuple[str, float]] = []  # (name, seconds) of each timed_step on the watchdog thread this tick (job 2393)
+WATCHDOG_THREAD = None  # threading.get_ident() of the running watchdog_loop; None records no step
 
 
 def timed_step(name, fn, *args, clock=None, **kw):
     """fn(*args, **kw), printing `watchdog: slow step <name> <seconds>s` to stderr when it took over SLOW_STEP_S
-    (nothing otherwise). clock is injectable (default time.monotonic). The result and any exception pass through."""
+    (nothing otherwise). clock is injectable (default time.monotonic). The result and any exception pass through.
+    On the watchdog thread (WATCHDOG_THREAD) it also appends (name, seconds) to TICK_STEPS, for the `slow tick`
+    line's top field; a step run on any other thread is left out."""
     clock = clock or time.monotonic
     start = clock()
     try:
         return fn(*args, **kw)
     finally:
         took = clock() - start
+        if WATCHDOG_THREAD is not None and threading.get_ident() == WATCHDOG_THREAD:
+            TICK_STEPS.append((name, took))
         if took > SLOW_STEP_S:
             print(f"watchdog: slow step {name} {took:.0f}s", file=sys.stderr, flush=True)
             board.log_process("Watchdog", "slow step", step=name, secs=round(took))
@@ -7443,7 +7631,8 @@ def api_merge_tick(project, root):
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
-       project it names is busy and the tick pending). Then per project, move old .claude parks into the Terminal batch (claude_migrate), flag exited and stalled sessions (respawn_exited, cmd_watchdog), then start Trevor's queued
+       project it names is busy and the tick pending), then, once cool down is over, resume the cool-down parks oldest
+       first across projects (parked_resume_tick, job 2421; its projects are busy the same way). Then per project, move old .claude parks into the Terminal batch (claude_migrate), flag exited and stalled sessions (respawn_exited, cmd_watchdog), then start Trevor's queued
        Plays (play_queue_tick) and auto-resume stalled or limit-held jobs (auto_resume), sharing one session budget
        from resume_budget() (RESUME_ROOM: board.ram_room(), 0 while a solo run holds the Mac, job 1361); a board.machine_ok refusal ends the pass for every project (a free-disk
        refusal first runs reclaim_disk on that project and checks again). Then resume
@@ -7458,7 +7647,8 @@ def watchdog_tick():
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
-       (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
+       (cloud_tick on cloud_tick_bg's one thread after the loop, job 2307; offload_tick too, on offload_tick_bg's one
+       thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
        the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
@@ -7560,6 +7750,10 @@ def watchdog_tick():
             hand = hand_queue_tick()
         except (Exception, SystemExit) as e:
             print(f"watchdog: hand queue: {e}", file=sys.stderr, flush=True)
+        try:  # job 2421: then cool-down parks across projects, oldest first, before any project's own pass spends the room
+            hand |= parked_resume_tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: parked resume: {e}", file=sys.stderr, flush=True)
         for project in hand:
             busy[project] = pending = True
         for project, repo in board.projects().items():
@@ -7635,6 +7829,7 @@ def watchdog_tick():
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
+    clouds = []  # job 2307: (project, root, jobs) for cloud_tick_bg, after the loop
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
@@ -7657,7 +7852,7 @@ def watchdog_tick():
                 sweep_parents(project, root, jobs, alive, claim=claim, cause=cause)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
-            cloud_tick(project, root, jobs)
+            clouds.append((project, root, jobs))  # job 2307: cloud_tick runs on cloud_tick_bg's thread
             try:  # its own guard: a merge-spawn failure must not skip the offload or shop ticks
                 api_merge_tick(project, root)
             except (Exception, SystemExit) as e:
@@ -7687,6 +7882,10 @@ def watchdog_tick():
                 print(f"watchdog: {project}: actions alert: {e}", file=sys.stderr, flush=True)
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        cloud_tick_bg(clouds)  # job 2307: every project's cloud_tick, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: cloud: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         shop_tick_bg(shops)  # job 1794: every project's shop_tick, in turn, on one thread; none while the last still runs
     except (Exception, SystemExit) as e:
@@ -7782,21 +7981,29 @@ def window_tick():
     while one runs), so a busy or failed start is retried next tick. Cool-down skips it: the scorecard is still
     written, the skipped digest waits for cool-down to end (the dashboard Digest button is not held). Each tick first
     runs note_run_limits, and no digest starts while board.pick_account finds no account with room, so the next one
-    fails over to another account."""
-    for project, repo in board.projects().items():
-        try:
-            root = repo / "scrum"
-            scores = board.cmd_window_report(root)
-            if any(isinstance(c, dict) and c.get("window") == "seven_day" for c in scores or []):
-                weekly_reset_play(project, root, board.read_board(root)["jobs"])
-            note_run_limits(project, root)
-            now = time.time()
-            if not board.cooling_down() \
-                    and str(board.cmd_digest_due(root)["reason"]).startswith("bad window") \
-                    and board.pick_account(now)[0] is not None:
-                digest_now(project, root)
-        except (Exception, SystemExit) as e:
-            print(f"watchdog: {project}: window report: {e}", file=sys.stderr, flush=True)
+    fails over to another account. Each call is timed (cmd_window_report, weekly_reset_play, note_run_limits,
+    cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
+    its call and project, as sweep_parents does (job 2383)."""
+    calls: list[tuple[str, str, float]] = []
+    started = time.monotonic()
+    try:
+        for project, repo in board.projects().items():
+            timed = step_timer(calls, project)
+            try:
+                root = repo / "scrum"
+                scores = timed("cmd_window_report", board.cmd_window_report, root)
+                if any(isinstance(c, dict) and c.get("window") == "seven_day" for c in scores or []):
+                    timed("weekly_reset_play", weekly_reset_play, project, root, board.read_board(root)["jobs"])
+                timed("note_run_limits", note_run_limits, project, root)
+                now = time.time()
+                if not board.cooling_down() \
+                        and str(timed("cmd_digest_due", board.cmd_digest_due, root)["reason"]).startswith("bad window") \
+                        and board.pick_account(now)[0] is not None:
+                    timed("digest_now", digest_now, project, root)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: window report: {e}", file=sys.stderr, flush=True)
+    finally:
+        log_slowest("window_tick", calls, started)
 
 
 def note_run_limits(project, root):
@@ -7991,6 +8198,7 @@ STUCK_ALERT_CLEAR = 6  # stuck_alert: clear pulses in a row that end an episode 
 STUCK_ALERT_REPEAT_S = 3 * 3600  # stuck_alert: still held this long after the last text: text once more
 STUCK_IDLE_S = 15 * 60  # stuck_alert (job 1498): 0 sessions and nothing holding or running this long: text that nothing is running
 STUCK_IDLE_REPEAT_S = 24 * 3600  # stuck_alert: the idle text repeats at most once in this long
+STUCK_BOOT_GRACE_S = 900  # stuck_alert: a pulse this soon after the Mac booted never counts as held (the boot CPU spike, 2026-12-10)
 PULSE_SNAPSHOT: tuple | None = None  # (now, projects) of the pulse_tick that is calling stuck_alert
 DEV_SERVER_RE = re.compile(r"\bnext(-server\b| dev\b)|\bvite\b|\b(npm|pnpm|yarn|bun) (run )?dev\b|webpack-dev-server")
 SYSTEM_PATHS = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/")  # stuck_process: never kill
@@ -8385,6 +8593,12 @@ def stuck_idle_text(now: float) -> str:
     return f"Nothing is running though {claim} items could start: {', '.join(gates) or 'no gate shown'}"
 
 
+def stuck_boot_grace(now: float) -> bool:
+    """True when `now` is within STUCK_BOOT_GRACE_S of this Mac's last boot (board.boot_time); no boot time means no grace."""
+    boot = board.boot_time()
+    return boot is not None and now - boot < STUCK_BOOT_GRACE_S
+
+
 def stuck_alert(now: float, why: str | None, sessions: int, send=None, background=None) -> str | None:
     """Text Trevor when this Mac holds every start with nothing running (job 1413). why is the first project's
     board.machine_ok(claim=False) refusal (pulse_tick; never COOLING, never a usage hold). It fires when why is set
@@ -8406,7 +8620,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     board.log_process("Stuck alert", sent / unsent / failed, reason=why); an imsg-send.sh that exits nonzero also logs
     failed, with its last output line (stderr, else stdout, else `exit <code>`) as error and exit=<code>, prints one
     `watchdog: stuck alert:` line and returns None (job 1420). Under unittest nothing is sent or run without `send`.
-    Returns the text it sent inline, else None.
+    Returns the text it sent inline, else None. A pulse within STUCK_BOOT_GRACE_S of board.boot_time() never counts as held (the
+    boot CPU spike; boot_time is read only on a pulse that would count, None means no grace); the idle trigger below is unchanged.
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
     running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
@@ -8414,13 +8629,9 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     global STUCK_SEND
     path = board.pulse_path().parent / "stuck-alert.json"
     with STUCK_LOCK:
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}  # unreadable: no state
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(path, dict)  # unreadable: no state
         num = lambda k: old[k] if board.is_num(old.get(k)) else None
-        held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 else 0
+        held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 and not stuck_boot_grace(now) else 0
         clear = 0 if held else min((num("clear") or 0) + 1, STUCK_ALERT_CLEAR)
         sent = None if clear >= STUCK_ALERT_CLEAR else num("sent")  # the episode ended
         fire = held >= STUCK_ALERT_PULSES and (sent is None or now - sent >= STUCK_ALERT_REPEAT_S)
@@ -8535,11 +8746,7 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
     path = board.pulse_path().parent / "stuck-alert.json"
     low = free is not None and free < E2E_MIN_FREE_DISK_GB
     with STUCK_LOCK:
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}
-        old = old if isinstance(old, dict) else {}
+        old = board._health_file(path, dict)
         num = lambda k: old[k] if board.is_num(old.get(k)) else None
         if free is None:
             return None
@@ -9021,12 +9228,12 @@ def cooldown_boot_end() -> list[str]:
 
 COOLDOWN_ETA: dict = {}  # job 1994: None (this Mac) or a shop alias -> cooldown_eta_tick's eta_at, only while its flag exists
 COOLDOWN_ETA_LOCK = threading.Lock()
-ETA_MEDIANS: dict = {}  # scrum root -> (time.monotonic() of the read, board.stage_medians(root))
+ETA_MEDIANS: dict = {}  # scrum root -> (time.monotonic() of the read, board.stage_medians(root): sorted span lists)
 ETA_MEDIANS_EVERY = 600  # seconds one project's stage medians are reused: the read stats every done job's files
 
 
 def eta_medians(root):
-    """board.stage_medians(root), read again once ETA_MEDIANS_EVERY seconds old."""
+    """board.stage_medians(root) (each (lane, stage)'s sorted span list), read again once ETA_MEDIANS_EVERY seconds old."""
     hit = ETA_MEDIANS.get(root)
     if hit is None or time.monotonic() - hit[0] >= ETA_MEDIANS_EVERY:
         hit = ETA_MEDIANS[root] = (time.monotonic(), board.stage_medians(root))
@@ -9046,7 +9253,7 @@ def cooldown_eta_tick(now=None) -> None:
     never the /api/machine request): for this Mac while board.cooling_down(), board.cooldown_eta over each project's
     restart_blocking jobs; for each shop.workers() alias whose own flag exists, over its restart_blocking(worker) jobs
     with "shop_at" from shop-at.txt. Each project uses its own stage medians (eta_medians). A Mac's ETA is the latest
-    project's; None when any project's is None (a step with no median or start) or, here, a full E2E run is in
+    project's; None when any project's is None (a step with no past spans, no start or run longer than every past span) or, here, a full E2E run is in
     flight, and None with nothing running. A Mac whose flag is gone has no entry."""
     now = time.time() if now is None else now
     macs = ([None] if board.cooling_down() else []) + [w.alias for w in shop.workers() if board.cooling_down(w.alias)]
@@ -9137,33 +9344,50 @@ def restart_state_path() -> Path:
 
 def restart_state_save() -> None:
     """Write which Macs have Restart when safe armed (`on`) to restart_state_path(), so a serve.py restart keeps the option
-    (the countdown, outcome and blocked reason are not kept). Never raises; under unittest the real path is never written."""
+    (the countdown, outcome and blocked reason are not kept), with `armed_at` ("this_mac" or alias -> epoch it was armed)
+    so restart_state_load and restart_when_safe_tick can end it at that Mac's next boot. Keeps `this_mac` and `workers`
+    for older readers. Never raises; under unittest the real path is never written."""
     with RESTART_STATE_SAVE_LOCK:
         with RESTART_WHEN_SAFE_LOCK:
             armed = [k for k, st in RESTART_WHEN_SAFE.items() if st.get("on")]
+            armed_at = {("this_mac" if k is None else k): RESTART_WHEN_SAFE[k]["armed_at"] for k in armed
+                        if RESTART_WHEN_SAFE[k].get("armed_at") is not None}
         path = restart_state_path()
         if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            board._write_json(path, {"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}, indent=None)
+            board._write_json(path, {"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None),
+                                   "armed_at": armed_at}, indent=None)
         except OSError as e:
             print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
 
 
 def restart_state_load() -> None:
     """serve.py's startup: re-arm each Mac restart_state_save recorded (a shop Mac only while it is still in
-    shop.workers()). A missing or malformed file arms nothing."""
+    shop.workers()) with its saved armed_at (a file with no armed_at uses the file's mtime). A Mac whose last boot is
+    newer than its armed_at is not re-armed: an armed option ends at that Mac's next boot. A missing or malformed file
+    arms nothing."""
     try:
-        data = json.loads(restart_state_path().read_text())
+        path = restart_state_path()
+        data = json.loads(path.read_text())
+        mtime = path.stat().st_mtime
+        saved = data.get("armed_at")
+        saved = saved if isinstance(saved, dict) else {}
         keys = ([None] if data.get("this_mac") is True else []) + [w for w in data.get("workers") or [] if isinstance(w, str)]
         live = {w.alias for w in shop.workers()}
     except (OSError, ValueError, AttributeError):
         return
     with RESTART_WHEN_SAFE_LOCK:
         for key in keys:
-            if key is None or key in live:
-                _restart_state(key).update(on=True)
+            if key is not None and key not in live:
+                continue
+            at = saved.get("this_mac" if key is None else key)
+            at = at if board.is_num(at) else mtime
+            boot = board.boot_time() if key is None else None  # a shop Mac's boot is not read yet: the tick ends it
+            if boot is not None and boot > at:
+                continue
+            _restart_state(key).update(on=True, armed_at=at)
 
 
 def _restart_state(key) -> dict:
@@ -9186,7 +9410,8 @@ def restart_when_safe_overlay(value: dict) -> dict:
 
 def set_restart_when_safe(on, worker=None):
     """POST /api/restart-when-safe {"on": bool, "worker": alias|absent} (job 2018): arm or disarm one Mac's restart. Same
-    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason."""
+    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason
+    and records armed_at (now), so the option ends at that Mac's next boot (restart_when_safe_tick)."""
     if type(on) is not bool:
         return 400, {"error": "on must be true or false"}
     if worker is not None and worker not in [w.alias for w in shop.workers()]:
@@ -9196,6 +9421,9 @@ def set_restart_when_safe(on, worker=None):
         st.update(on=on, restart_at=None)
         if on:
             st["blocked"] = None
+            st["armed_at"] = time.time()
+        else:
+            st["armed_at"] = None
     restart_state_save()
     return 200, {"on": on} if worker is None else {"on": on, "worker": worker}
 
@@ -9234,7 +9462,8 @@ def restart_fire(key, now) -> None:
 
 def restart_when_safe_tick(now=None) -> list:
     """Watchdog pass (job 2018, after cooldown_boot_end and cooldown_eta_tick). For this Mac and each shop.workers()
-    alias: a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
+    alias: an option armed before that Mac's last boot (_restart_boot newer than armed_at) is turned off and saved first, so
+    it ends at the Mac's next boot however it restarted; a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
     time counts as restarting). With the option on, the Mac's cool down on and its restart_blockers empty, the first tick
     sets restart_at = now + RESTART_COUNTDOWN_S and notifies; a blocker or a cool down that goes drops the countdown and
     the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
@@ -9244,6 +9473,7 @@ def restart_when_safe_tick(now=None) -> list:
     the tick, so e2e_full_tick starts no run on a Mac that is about to reboot; job 2034) and rewrites the saved option (restart_state_save)."""
     now = time.time() if now is None else now
     called = []
+    ended = False
     for key in [None] + [w.alias for w in shop.workers()]:
         with RESTART_WHEN_SAFE_LOCK:
             st = RESTART_WHEN_SAFE.get(key)
@@ -9256,6 +9486,14 @@ def restart_when_safe_tick(now=None) -> list:
                 st["check"] = None
                 if boot is not None and boot == check[1]:
                     st["blocked"] = "Restart command ran but the Mac was still up 5 min after restart"
+        with RESTART_WHEN_SAFE_LOCK:
+            armed_at, boot = st.get("armed_at"), None
+        if st["on"] and armed_at is not None:
+            boot = _restart_boot(key)
+            with RESTART_WHEN_SAFE_LOCK:
+                if st["on"] and boot is not None and boot > armed_at:
+                    st.update(on=False, restart_at=None)
+                    ended = True
         if not st["on"]:
             continue
         safe = board.cooling_down(key) and not restart_blockers(worker=key)
@@ -9279,7 +9517,7 @@ def restart_when_safe_tick(now=None) -> list:
         else:
             called.append(key)
             restart_async(restart_fire, key, now)
-    if called:
+    if called or ended:
         restart_state_save()  # the option is cleared: a serve.py restart must not re-arm it
     return called
 
@@ -9589,7 +9827,7 @@ def add_closed_chat(body) -> tuple[int, dict]:
     idle = body.get("idleSince")
     entry = {"session": session, "configDir": config, "cwd": cwd,
              "status": str(body.get("status") or ""), "first": str(body.get("first") or ""), "end": str(body.get("end") or ""),
-             "idleSince": idle if isinstance(idle, (int, float)) and not isinstance(idle, bool) else time.time()}
+             "idleSince": idle if board.is_num(idle) else time.time()}
     with CLOSED_CHATS_LOCK:
         write_closed_chats([r for r in read_closed_chats() if r["session"] != session] + [entry])
     board.play(board.sound("needs-human"))
@@ -9637,22 +9875,68 @@ def resume_chats(rows, message):
     return 500, {"error": f"{len(rows) - opened} of {len(rows)} chats didn't open; they stay listed."}
 
 
+def open_chat_sessions() -> set[str]:
+    """Session ids open right now: each live interactive session file of either account whose pid is still a claude
+    process (a file can outlive its pid, and pids get reused; same rule as close-idle-chats.py)."""
+    open_ids = set()
+    for config in (".claude", ".claude-owa"):
+        for f in (Path.home() / config / "sessions").glob("*.json"):
+            try:
+                s = json.loads(f.read_text())
+                pid, session = int(s["pid"]), s["sessionId"]
+                os.kill(pid, 0)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            argv = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+            if s.get("kind") == "interactive" and argv and os.path.basename(argv[0]) == "claude":
+                open_ids.add(session)
+    return open_ids
+
+
 def resume_closed_chat(session) -> tuple[int, dict]:
     """POST /api/closed-chats/resume: reopen the chat (claude --resume) in the top-left pane of a new 2x2 Ghostty
     window, then drop the entry (resume_chats)."""
     hit = next((r for r in read_closed_chats() if r["session"] == session), None) if isinstance(session, str) else None
     if not hit:
         return 404, {"error": "no such closed chat"}
+    if session in open_chat_sessions():
+        return 409, {"error": "That chat is already open in another window."}
     return resume_chats([hit], lambda n, w: "Chat reopened in a new Ghostty window.")
 
 
-def resume_all_closed_chats() -> tuple[int, dict]:
-    """POST /api/closed-chats/resume-all: every listed chat, newest first, 4 to a 2x2 Ghostty window (resume_chats)."""
+CHAT_RANK_QUERY = "Which unfinished chat does Trevor most need to get back to now"
+CHAT_RANK_INSTRUCTION = ("Item {i} has something waiting on Trevor that matters: a customer, an order, money owed or due, a deadline, "
+                         "or a decision or question he asked that is still unanswered")
+
+
+def top_closed_chats(rows: list[dict], n: int = 4) -> tuple[list[dict], bool]:
+    """The n rows (read_closed_chats order, newest first) Jev scores highest for what Trevor most needs to get back to:
+    one jev.rank call over each chat's status, first ask and end, a stable sort so equal scores keep newest first.
+    (top, True); on jev.JevError (rows[:n], False), the newest n."""
+    try:
+        scores = jev.rank(CHAT_RANK_QUERY, [f"{r.get('status', '')}\n{r.get('first', '')}\n{r.get('end', '')}" for r in rows],
+                          CHAT_RANK_INSTRUCTION)
+    except jev.JevError:
+        return rows[:n], False
+    order = sorted(range(len(rows)), key=lambda i: -scores[i])
+    return [rows[i] for i in order[:n]], True
+
+
+def resume_top_closed_chats() -> tuple[int, dict]:
+    """POST /api/closed-chats/resume-top (the dashboard's Chats button): the 4 chats top_closed_chats picks, in one 2x2
+    Ghostty window (resume_chats); the rest stay listed. 404 when none are stored,
+    409 when every one is open in another window (open_chat_sessions; open ones are never ranked or opened), before asking Jev."""
     rows = read_closed_chats()
     if not rows:
         return 404, {"error": "no closed chats"}
+    open_now = open_chat_sessions()
+    rows = [r for r in rows if r["session"] not in open_now]
+    if not rows:
+        return 409, {"error": "Every listed chat is already open."}
+    top, ranked = top_closed_chats(rows)
     plural = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
-    return resume_chats(rows, lambda n, w: f"{plural(n, 'chat')} reopened in {plural(w, 'Ghostty window')}.")
+    suffix = "" if ranked else " (Jev unavailable: newest 4)"
+    return resume_chats(top, lambda n, w: f"{plural(n, 'chat')} reopened in {plural(w, 'Ghostty window')}.{suffix}")
 
 
 def dismiss_closed_chat(session) -> tuple[int, dict]:
@@ -9829,19 +10113,32 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
 SLOW_TICK_S = 300  # watchdog_loop logs a tick that takes longer than this
 
 
+def slowest_steps(steps, n=3):
+    """`name <secs>s,...` for the n slowest (name, seconds) steps, slowest first; "" when there are none."""
+    return ",".join(f"{name} {secs:.0f}s" for name, secs in sorted(steps, key=lambda s: -s[1])[:n])
+
+
 def watchdog_loop(clock=None):
+    """Run watchdog_tick every 60 s. A tick over SLOW_TICK_S logs a `slow tick` process line whose top field names
+    the tick's 3 slowest timed_step steps (TICK_STEPS, cleared before each tick; job 2393)."""
+    global WATCHDOG_THREAD
     clock = clock or time.monotonic
-    while True:
-        start = clock()
-        try:
-            watchdog_tick()
-        except Exception as e:  # one bad tick never ends the watchdog thread
-            print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
-        took = clock() - start
-        if took > SLOW_TICK_S:
-            board.log_process("Watchdog", "slow tick", secs=round(took))
-        reload_if_changed()
-        time.sleep(60)
+    WATCHDOG_THREAD = threading.get_ident()
+    try:
+        while True:
+            TICK_STEPS.clear()
+            start = clock()
+            try:
+                watchdog_tick()
+            except Exception as e:  # one bad tick never ends the watchdog thread
+                print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+            took = clock() - start
+            if took > SLOW_TICK_S:
+                board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
+            reload_if_changed()
+            time.sleep(60)
+    finally:
+        WATCHDOG_THREAD = None
 
 
 def points_in(out):
@@ -11111,7 +11408,7 @@ def hog_alert(today: str | None = None) -> str | None:
     `<ids, at most 3>[ and N more] wait for the CPU. <top hog> uses <pct>% of one core, quit it to start them.`, else None. Each hog is
     logged once per pid per local date as a cpu-hog waste line (caught=True, the held ids); never signalled."""
     hogs = list(HOGS)  # report_hogs' watchdog thread replaces HOGS whole; one read serves the whole call
-    if not hogs:
+    if not hogs or board.cooling_down():  # cool down holds the jobs, so quitting the hog would start none
         return None
     held = []
     for repo in board.projects().values():
@@ -11145,7 +11442,9 @@ def mem_alert(today: str | None = None) -> str | None:
     group's top program its pids and their full commands as "cmds", so a digest tells a job's worktree process from Trevor's own; job 1987;
     claude chats logs its pids and cmds the same way, so a dashboard-opened job window shows apart from Trevor's chat; job 2006,
     and so does Chrome, so each one's --user-data-dir shows; job 2211); never
-    signalled. It reads the cached list only, so a poll never runs top."""
+    signalled. It reads the cached list only, so a poll never runs top. None while board.cooling_down(): cool down, not memory, holds the jobs."""
+    if board.cooling_down():
+        return None
     holders = []
     for h in memory_holders_cached():
         if h.get("name") == "scrum sessions":
@@ -12202,7 +12501,7 @@ def transcript_counts():
         if str(att.get("type", "")).startswith("hook_") and isinstance(att.get("command"), str):
             bump("hook", att["command"])
             ms = att.get("durationMs")
-            if isinstance(ms, (int, float)) and not isinstance(ms, bool):
+            if board.is_num(ms):
                 slow[att["command"]] = max(slow.get(att["command"], 0), ms)
     return c, slow
 
@@ -12476,7 +12775,7 @@ SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
 def valid_proposal(p):
-    """The proposal with its status, kind and any stored reason, companion test path or no_check string (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
+    """The proposal with its status, kind and any stored reason, companion test path, no_check string or pick and pickWhy (other keys are ignored), or None when a key is missing, a value isn't a string, it changes nothing,
     a BACKLOG_KINDS one has no backlog line, or a "skill" (a new SKILL.md) isn't an empty old plus frontmatter of at most SKILL_MAX_LINES lines."""
     if isinstance(p, dict) and p.get("kind") in BACKLOG_KINDS:  # one queued backlog line: no file, so no target, old or new
         if not isinstance(p.get("backlog"), str) or not p["backlog"].strip():
@@ -12496,7 +12795,8 @@ def valid_proposal(p):
     return ({k: p[k] for k in PROPOSAL_KEYS} | {"status": p.get("status", "pending"), "kind": kind}
             | ({"backlog": p["backlog"]} if kind in BACKLOG_KINDS else {}) | ({"reason": reason} if isinstance(reason, str) else {})
             | ({"companion": companion} if isinstance(companion, str) else {}) | ({"no_check": no_check} if isinstance(no_check, str) else {})
-            | ({"for_trevor": True} if p.get("for_trevor") is True else {}))
+            | ({"for_trevor": True} if p.get("for_trevor") is True else {})
+            | {k: p[k] for k in ("pick", "pickWhy") if isinstance(p.get(k), str)})
 
 
 def read_proposals(path):
@@ -12928,7 +13228,8 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
             try:
                 if ask:
                     board.cmd_ask(scrum, job_id, f"digest apply: git {step} failed: {first(r)}",
-                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DIGEST")
+                                  [f"Abort=abort {job_id}", f"Remove this job=abort {job_id} --cascade"],
+                                  recommend=("a", "the edit was undone; the next digest proposes it again"), title="DIGEST")
                 else:
                     board.cmd_abort(scrum, job_id, False, reason=f"digest retry: git {step} failed: {first(r)}")
             except SystemExit:
@@ -13053,7 +13354,8 @@ def digest_auto(root, digest_id):
         elif p["kind"] in BACKLOG_KINDS:
             home = research_home() if PIPELINE_LINE_RE.search(p["backlog"]) else None  # pipeline lines belong on the scrum board
             try:
-                board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=3)
+                trevor = p["why"].startswith("Trevor asked:")  # his own repeated ask is no agent item: it must not wait at p:3
+                board.cmd_backlog_add(home[1] if home else root, [p["backlog"]], priority=5 if trevor else 3, by="t" if trevor else None)
             except (SystemExit, OSError):
                 skip(p, "backlog add failed")
             else:
@@ -13328,6 +13630,14 @@ def weekly_apply(project: str, root: Path, job_id: str, key: str) -> tuple[int, 
     return 200, {"id": job_id, "action": "answer", "command": "apply"}
 
 
+def digest_recommend(p, keys):
+    """(option key, why) for a proposal's digester pick, or None when the pick is missing or not one of keys."""
+    pick, why = p.get("pick"), p.get("pickWhy")
+    if pick in keys and isinstance(why, str) and why.strip():
+        return keys[pick], why.strip()
+    return None
+
+
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
     """Turn each pending proposal of weekly digest NNN (board.weekly_dir()) into one needs-human job; no target file is
     written. An edit to a registered repo's file goes on that repo's board with a pre-written spec and Build it / Skip it;
@@ -13389,14 +13699,14 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
                           "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"build": "a", "backlog": "b", "skip": "c"}), title="DIGEST")
         else:
             board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
             meta = {"digest": digest_id, "pid": p["id"], "target": p["target"], **({"root": str(root)} if root else {})}
             (d / "weekly.json").write_text(json.dumps(meta) + "\n")
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "
                           "The reason and the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.", [f"Apply it=apply {job_id}", f"Skip it=abort {job_id}"],
-                          title="DIGEST")
+                          recommend=digest_recommend(p, {"apply": "a", "skip": "b"}), title="DIGEST")
         out["asked"].append({"id": p["id"], "project": project, "job": job_id})
         weekly_set_status(path, p["id"], "queued", f"asked: {project} {job_id}")
     return out
@@ -13749,8 +14059,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = add_closed_chat(body)
             elif path == "/api/closed-chats/resume":
                 code, obj = resume_closed_chat(body.get("session"))
-            elif path == "/api/closed-chats/resume-all":
-                code, obj = resume_all_closed_chats()
+            elif path == "/api/closed-chats/resume-top":
+                code, obj = resume_top_closed_chats()
             elif path == "/api/closed-chats/dismiss":
                 code, obj = dismiss_closed_chat(body.get("session"))
             elif path == "/api/volume":

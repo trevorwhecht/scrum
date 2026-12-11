@@ -57,7 +57,7 @@ class TimeStepsTest(unittest.TestCase):
         """Job 1466: the hand pass (job 1454) is a timed watchdog step, so a slow one is named on stderr."""
         self.assertIn("hand_queue_tick", serve.TIMED_STEPS)
         self.assertTrue(serve.hand_queue_tick.timed)
-        ticks = iter([0.0, 31.0])
+        ticks = iter([0.0, 0.0, 0.0, 31.0])  # timed_step start, hand_queue_tick start, log_slowest, timed_step end (job 2434)
         with mock.patch.object(serve, "launch_queued", return_value=None), \
                 mock.patch.object(serve.board, "projects", return_value={}), \
                 mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)), \
@@ -439,6 +439,38 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
     def test_a_start_between_two_launches_reads_again(self):
         reads, _ = self.run_pass(["waits", "started", "waits"])
         self.assertEqual(len(reads), 3)  # job 0, job 2 after the start, and the call after the pass
+
+
+class PlayQueueTickSkipAfterHoldTest(unittest.TestCase):
+    """Job 2405: a machine-wide hold ends the later `start` spawns of the pass; a heavy_cap hold ends the heavy ones."""
+    def run_pass(self, heads, light):
+        jobs = [{"id": str(i), "stage": "plan", "play_queued": "2026-01-01T00:00:0%dZ" % i,
+                 "queued_launch": {"stage": "plan", "action": "start", "prompt": "p"}} for i in range(5)]
+        launched = []
+
+        def launch(project, root, job, all_jobs, timed=None):
+            launched.append(job["id"])
+            return "waits"
+        with mock.patch.object(serve, "launch_queued", launch), \
+                mock.patch.object(serve, "gate_heads", return_value=heads), \
+                mock.patch.object(serve.board, "light_job", return_value=light), \
+                mock.patch.object(serve, "cpu_held", return_value=False), \
+                mock.patch.object(serve, "held_order", side_effect=lambda r, j: (j["id"],)), \
+                mock.patch.object(serve, "solo_only", return_value=False), \
+                mock.patch.object(serve.board, "hand_queued", return_value=False), \
+                mock.patch.object(serve, "claim_cause"), mock.patch.object(serve, "held_over", return_value=False):
+            serve.play_queue_tick("app", "/tmp/scrum-2405", jobs)
+        return launched
+
+    def test_hot_mac_hold_spawns_once(self):
+        self.assertEqual(self.run_pass({"hot_mac"}, True), ["0"])
+
+    def test_hard_stop_hold_spawns_once(self):
+        self.assertEqual(self.run_pass({"hard_stop"}, True), ["0"])
+
+    def test_heavy_cap_hold_skips_only_heavy_starts(self):
+        self.assertEqual(self.run_pass({"heavy_cap"}, False), ["0"])
+        self.assertEqual(len(self.run_pass({"heavy_cap"}, True)), 5)
 
 
 class PlayQueueTickLaunchCallsTest(unittest.TestCase):

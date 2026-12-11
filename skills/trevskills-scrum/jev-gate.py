@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -14,11 +14,12 @@ import board, jev  # noqa: E402
 
 # step -> (question, cutoff, fallback)
 STEPS = {
-    "model": ("How hard is this feature to implement", 1.5, "opus"),  # score index 0-3 = difficulty 1-4
+    "model": ("How hard is this feature to implement", 2.25, "opus"),  # score index 0-3 = difficulty 1-4
     "spec-model": ("How much design work does this feature text leave open for the spec writer (which files, which approach, "
                    "which edge cases)", 2.75, "opus"),  # scores what feature.md leaves open, not how hard the build is
     "promote": (None, None, "opus"),
     "dupe": ("Item {i} is the same task as the query", 0.8, "add"),
+    "same-job": ("Item {i} is the same task as the query", 0.8, "add"),
     "approver": ("This diff changes payment, pricing, billing, authentication, session, role or permission logic",
                  0.3, "opus"),
     "reviewer-security": ("This diff needs a security review", 0.7, "skip"),
@@ -28,9 +29,9 @@ STEPS = {
                  "normal"),  # prints critical or normal
     "prod-error": ("Does this output show the run failed, crashed, or lost or corrupted data, rather than a problem the "
                    "script reported and worked around (skipped, kept, retried)?", 0.3, "real"),  # prints real or handled
-    "safe-pick": ("Is the recommended option safe to take without Trevor: it touches no production data, money, auth, "
-                  "migration, business or pricing rule or words under his name, and it removes no work?", 1, ""),
-    # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the yes ids
+    "safe-pick": ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
+                  "Trevor's name?", 0.5, ""),
+    # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
     "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
     "kind": ("Does this job only run an existing data script against production, with no code change", 0.7,
@@ -126,7 +127,7 @@ def kind_of(text, asked):
 
 def safe_pick(text, asked):
     """(question, raw answers, decision) for safe-pick stdin: blocks split by a `---` line, each starting with a job id
-    line. One jev.ask_many call, a noul question per id; the decision is the space-separated ids at or over the cutoff
+    line. One jev.ask_many call, a noul question per id; the decision is the space-separated ids answered below the cutoff (a no: safe to take)
     ('' when none, or no block). Any Jev error reaches run(), which prints the empty fallback."""
     q, cut, _ = STEPS["safe-pick"]
     blocks = {}
@@ -138,7 +139,7 @@ def safe_pick(text, asked):
         return "-", "-", ""
     asked.append(q)
     a = jev.ask_many(blocks, {i: {"type": "noul", "instructions": f"Job {i}: {q}"} for i in blocks})
-    return q, {i: raw for i, (_, raw) in a.items()}, " ".join(i for i, (v, _) in a.items() if v >= cut)
+    return q, {i: raw for i, (_, raw) in a.items()}, " ".join(i for i, (v, _) in a.items() if v < cut)
 
 
 def bigboy_child(job):
@@ -199,6 +200,23 @@ def decide(step, job, asked):
         return q, raw, "real" if v >= cut else "handled"
     if step == "promote":
         return "-", stdin or "-", "opus"
+    if step == "same-job":  # this job's feature.md against other live jobs' updated in the last 3 days
+        f = job / "feature.md"
+        text = f.read_text() if f.is_file() else ""
+        root, cutoff, ids, items = job.parent.parent, time.time() - 3 * 86400, [], []
+        for j in board.read_board(root)["jobs"]:
+            jf = root / "jobs" / str(j.get("id")) / "feature.md"
+            at = board._epoch(j.get("updatedAt"))
+            if j.get("id") == job.name or j.get("stage") == "aborted" or at is None or at < cutoff or not jf.is_file():
+                continue
+            if jf.read_text().strip():
+                ids.append(j["id"]), items.append(jf.read_text())
+        if not items or not text.strip():
+            return "-", "-", "add"
+        asked.append(q)
+        scores = jev.rank(text, items, q)
+        top = max(range(len(items)), key=scores.__getitem__)
+        return q, scores, f"dupe {ids[top]}" if scores[top] >= cut else "add"
     if step == "dupe":
         items = [i["text"] for i in board.read_backlog(job.parent.parent)[1] if not i["done"]]
         if not items or not stdin:

@@ -27,6 +27,11 @@ class ClaimHold(unittest.TestCase):
         el = render([{"claimHold": "a<b"}, {"claimHold": "cool-down"}], names=["<i>", "b"])
         self.assertEqual(el["innerHTML"], "&lt;i&gt;: New work held: a&lt;b · b: New work held: cool-down")
 
+    def test_cooling_hold_dropped(self):
+        self.assertEqual(render([{"claimHold": "cooling down"}, {"claimHold": WHY}]),
+                         {"innerHTML": "New work held: " + WHY, "hidden": False})
+        self.assertEqual(render([{"claimHold": "cooling down"}, {"claimHold": "cooling down"}]), {"innerHTML": "", "hidden": True})
+
     def test_none_hidden(self):
         self.assertEqual(render([{"claimHold": None}, {}]), {"innerHTML": "", "hidden": True})
 

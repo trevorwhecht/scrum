@@ -3093,6 +3093,26 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((p["stage"], p["reason"]), ("running", None))
         play.assert_not_called()
 
+    def waiting_last_child(self, wake_at):
+        parent, (c1, c2, c3) = self.three()
+        board.cmd_set(self.root, c1, ["stage=done"])
+        board.cmd_set(self.root, c2, ["stage=done"])
+        with board.locked_board(self.root) as bd:
+            board.find(bd, c3).update(stage="waiting", depends_on=[], wake=f"approve {c3}", wake_at=wake_at)
+        with mock.patch.object(board, "play"):
+            board.cmd_ready(self.root, parent)
+        return c3, self.child(parent)
+
+    def test_ready_parent_keeps_running_while_child_waits_on_future_wake_at(self):
+        at = time.time() + 12 * 86400
+        c3, p = self.waiting_last_child(at)
+        self.assertEqual((p["stage"], p["reason"]), ("running", f"{board.WAITING_ON}{c3} until {board._iso(at)[:10]}"))
+
+    def test_ready_parent_blocks_when_waiting_child_wake_at_has_passed(self):
+        c3, p = self.waiting_last_child(time.time() - 60)
+        self.assertEqual(p["stage"], "needs-human")
+        self.assertTrue(p["reason"].startswith(f"{board.BLOCKED}: {c3}."))
+
     def test_ready_never_writes_empty_waiting_list(self):
         parent, (c1, c2, c3) = self.three()
         board.cmd_set(self.root, c1, ["stage=done"])
@@ -3763,28 +3783,35 @@ class BoardTest(unittest.TestCase):
             self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
 
     def test_cooldown_eta(self):
-        """Job 1994: the latest expected end among the running steps: a step's start (updatedAt) plus its (lane, stage)
-        median (no lane: standard); now + 60 for a step already past it; a stage-cloud shop job walks spec, build,
-        check, review from its shop_at; None when nothing runs or any running step has no median or no start."""
-        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
-               ("standard", "review"): 100, ("fast", "spec"): 120}
+        """Job 1994, 2416: the latest expected end among the running steps: a step's start (updatedAt) plus the median
+        of its (lane, stage)'s past spans longer than it has run (no lane: standard); None once it has run longer than
+        every span; a stage-cloud shop job walks spec, build, check, review from its shop_at by plain medians through
+        finished columns and by longer-than-elapsed in the column now falls in, None past them all; None when nothing
+        runs or any running step has no spans or no start."""
+        med = {("standard", "spec"): [200], ("standard", "build"): [600], ("standard", "check"): [300],
+               ("standard", "review"): [100], ("fast", "spec"): [120]}
         no_review = {k: v for k, v in med.items() if k != ("standard", "review")}
+        several = {**med, ("standard", "build"): [100, 500, 700, 900]}
         iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
         build = {"stage": "build", "lane": "standard", "updatedAt": iso(9700)}
         cases = (
             ("nothing running", [], med, None),
             ("one step", [build], med, 10300),
             ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
-            ("past its median", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, 10060),
-            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, 10060),
+            ("past its median, no longer span", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, None),
+            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, None),
+            ("overrun with longer past spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9500)}], several, 10300),
+            ("overrun past every span", [{"stage": "build", "lane": "standard", "updatedAt": iso(8000)}], several, None),
+            ("on time with several spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9700)}], several, 10400),
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
-            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, 10060),
-            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, 10300),
+            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, None),
+            ("shop overrun column with a longer span", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], several, 10400),
+            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, None),
             ("shop lane with no history", [{"stage": "cloud", "lane": "odd", "shop_at": 9500}], med, None),
             ("shop with no dispatch time", [{"stage": "cloud", "lane": "standard"}], med, None),
             ("walk ends before a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], no_review, 10300),
@@ -3795,7 +3822,7 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.cooldown_eta(jobs, medians, 10000.0), want)
 
     def test_stage_medians_from_done_jobs(self):
-        """Job 1994: per (lane, stage) the median seconds of the newest done local jobs' stage spans, read from their
+        """Job 1994, 2416: per (lane, stage) the sorted seconds of the newest done local jobs' stage spans, read from their
         file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
         the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
         check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
@@ -3849,11 +3876,12 @@ class BoardTest(unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root),
-                         {("standard", "spec"): 300, ("standard", "build"): 500, ("standard", "check"): 350,
-                          ("standard", "review"): 100, ("standard", "approve"): 125, ("standard", "merging"): 200,
-                          ("fast", "spec"): 80, ("fast", "check"): 140, ("fast", "merging"): 100})
+                         {("standard", "spec"): [200, 300, 900], ("standard", "build"): [400, 500, 800],
+                          ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
+                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200, 250],
+                          ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140], ("fast", "merging"): [100, 100]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
-            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], 550)
+            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
         (self.root / "board.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root), {}, "an unreadable board")
@@ -4788,6 +4816,41 @@ class BoardTest(unittest.TestCase):
         self.assertTrue(status["complete"])
         self.assertEqual((status["verdict"], status["invalid"]), ("INVALID", ["ux"]))
         self.assertEqual(status["missing"], [])
+
+    def test_sync_unrendered_lists_pass_ui_ux_left_unrendered(self):
+        # job 2389: billmeez jobs 789, 824, 880 passed ui/ux with changed screens unrendered
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: yes\n## Notes\n- Manual smoke: open the modal and save\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome crashed\n- Manual smoke: open it\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe empty state was Not Separately Rendered.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux", "ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: n/a\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: CHANGES\nRendered: yes\n- Manual smoke: open it\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe saved row is not two words rendered.\n")
+        self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
+    def test_sync_unrendered_lists_blocked_without_tmp_harness(self):
+        # job 2403: onewitharts jobs 3026, 3033, 3034 passed with `Rendered: blocked` and no harness tried
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: blocked — Docker is not running, the render was not attempted\n")
+        self.write(f"{job_id}/round-1/review-ux.md",
+                   "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome could not launch\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: CHANGES\nRendered: blocked — Docker is not running, the render was not attempted\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
@@ -11219,8 +11282,10 @@ class ReviewPlanTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def project(self, globs, has_ui=None):
+    def project(self, globs, has_ui=None, output=None):
         line = "" if globs is None else f"- UI globs: {globs}\n"
+        if output is not None:
+            line += f"- Output globs: {output}\n"
         if has_ui is not None:
             line += f"- Has UI: {has_ui}\n"
         (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n{line}- Notes: x\n")
@@ -11281,6 +11346,19 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertEqual(out["spawn"], ["code"])  # a.py and b.py: no UI file, nothing sensitive
         self.assertEqual(self.read(2, "ui"), self.UI_SKIP)
         self.assertEqual(self.read(2, "security"), self.SEC_SKIP)
+
+    def test_review_plan_incremental_when_round_only_merges_unrelated_main_file(self):
+        since = self.round_one(self.MIXED)
+        self.git(self.repo, "checkout", "-q", "-b", "side")
+        (self.repo / "other.py").write_text("o = 1\n")
+        self.git(self.repo, "add", "other.py")
+        self.git(self.repo, "commit", "-q", "-m", "main change")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", "side")
+        self.git(self.wt, "merge", "-q", "--no-edit", "main")  # round 2 only merges main
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["security", "code"], "since": since})
+        self.assertEqual(self.read(2, "ux"), self.CARRIED)
 
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
@@ -11351,6 +11429,68 @@ class ReviewPlanTest(unittest.TestCase):
                 self.assertIn("ui", out["spawn"])
                 self.assertIn("ux", out["spawn"])
 
+    # --- job 2404: print output code outside UI globs gets a ux look ---
+    def test_review_plan_output_glob_file_keeps_ux(self):
+        self.project("*.tsx", output="src/lib/filmSeparation.ts src/lib/filmGang.ts")
+        self.commit("src/lib/filmSeparation.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertNotIn("ui", out["spawn"])
+        self.assertFalse((self.root / "jobs" / self.job / "round-1" / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
+    def test_review_plan_output_glob_keeps_ux_past_nomarkup_skip(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 1;\n}\n")
+        board.cmd_set(self.root, self.job, ["round=2"])
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 2;\n}\n")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(2, "ui"), self.NOMARKUP_SKIP)
+
+    def test_review_plan_output_glob_api_route_keeps_ux(self):  # job 2406
+        self.project("*.tsx", output="src/app/api/print/")
+        self.commit("src/app/api/print/route.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
+    def test_review_plan_output_glob_unmatched_or_test_file_still_skips_ux(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/other.ts", "export const a = 1;\n")
+        self.commit("src/lib/filmGang.test.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertNotIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
+
+    def test_review_plan_incremental_output_glob_change_respawns_ux(self):  # job 2407
+        self.project("*.html", output="src/print/")
+        self.commit("src/print/out.ts", "export const o = 1;\n")
+        self.commit("src/print/out.test.ts", "export const t = 0;\n")
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"})
+        with self.subTest("non-output-file"):
+            self.commit("src/a.py", "a = 3\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["code"], "since": since})
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        with self.subTest("test-file-only"):
+            self.commit("src/print/out.test.ts", "export const t = 1;\n")  # a file round 1 saw
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["code"])
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        self.commit("src/print/out.ts", "export const o = 2;\n")
+        with self.subTest("output-file"):
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since})
+            self.assertNotIn("review-ux.md", self.files(2))
+        with self.subTest("visual-skip-keeps-ux"):
+            (self.root / "jobs" / self.job / "spec.md").write_text("UI surface: no\nComplex: no\n")
+            (self.rdir(2) / "visual-diff.md").write_text("VISUAL: same\n- / 390: same\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["ux", "code"])
+            self.assertNotIn("review-ux.md", self.files(2))
+
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
         self.project("src/app/")
@@ -11414,6 +11554,15 @@ class ReviewPlanTest(unittest.TestCase):
         self.rdir(n).mkdir(parents=True, exist_ok=True)
         if first_line is not None:
             (self.rdir(n) / "visual-diff.md").write_text(f"{first_line}\n- / 390: same\n")
+
+    def test_review_plan_visual_same_keeps_ux_for_output_glob_file(self):  # job 2404 round 1
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        self.visual("VISUAL: same")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": None})
+        self.assertFalse((self.rdir(1) / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
 
     def test_review_plan_visual_same_skips_ui_ux(self):
         self.commit("web/page.html", "<p>x</p>\n")
@@ -12910,6 +13059,76 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promote_null_when_small_and_plain(self):
         self.assertIsNone(self.promote({"src/util.py": "x = 1\n"}))
 
+    def test_route_check_recheck_on_promoted_related_only(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        r = self.route()
+        self.assertEqual(r["promote"], "diff over 100 lines (101)")
+        self.assertIs(r["recheck"], True)
+
+    def test_route_check_no_recheck_cases(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: python3 tests/run_parallel.py\n")
+        self.assertNotIn("recheck", self.route())
+
+    def test_route_check_no_recheck_without_promote(self):
+        self.fast()
+        self.commit({"src/b.py": "x\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        self.assertNotIn("recheck", self.route())
+
+    def test_route_check_raises_cited_red_test_item_to_p5(self):
+        """Job 2428: a `Test: pre-existing, <file> on backlog (#id)` line raises that item; with no id, the first open item naming the file."""
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] [1] Fix packageScripts.test.ts {#0r0a} {p:3}\n- [ ] Other thing {#zzzz} {p:3}\n"
+            "- [ ] [2] Fix b.test.ts {#bbbb} {p:2}\n- [ ] Also b.test.ts {#cccc} {p:2}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, packageScripts.test.ts on backlog (#0r0a)\nTest: pre-existing, b.test.ts on backlog\n")
+        self.route()
+        prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
+        self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
+
+    def red_item(self, tail=""):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] Fix x.test.ts {{#abcd}} {{p:3}}{tail}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: pre-existing, tests/x.test.ts on backlog (#abcd)\n")
+
+    def test_route_check_claims_red_test_item_queued(self):
+        """Job 2432: the raised item is claimed and left queued as a start launch, so hand_queue_tick launches it."""
+        self.red_item()
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertTrue(item["done"])
+        kid = next(j for j in board.read_board(self.root)["jobs"] if j["id"] != self.job)
+        self.assertEqual((kid["stage"], kid["queued_launch"]["action"], kid["started_by"]), ("spec", "start", "hand"))
+        self.assertTrue(kid.get("play_queued"))
+
+    def test_route_check_cooling_down_leaves_red_item_open_at_p5(self):
+        self.red_item()
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+        self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], [self.job])
+
+    def test_route_check_needs_marker_leaves_red_item_open(self):
+        self.red_item(" {needs #zzzz}")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+
     def test_route_check_promotes_on_binary(self):
         self.assertEqual(self.promote({"img/logo.bin": b"\x00\x01\x02\xff" * 10}), "binary file img/logo.bin")
 
@@ -13341,6 +13560,11 @@ class RouteCheckTest(unittest.TestCase):
         self.assertTrue(board.glob_match("app/apiary/page.tsx", ["app/"]))
         self.assertTrue(board.glob_match("app/x/api/page.tsx", ["app/"]))
         self.assertTrue(board.glob_match("src/router.ts", ["*.ts"]))
+
+    def test_glob_match_server_ok_lets_server_only_paths_match(self):  # job 2406
+        self.assertTrue(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"], server_ok=True))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"]))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/lib/"], server_ok=True))
 
     def test_ui_globs_and_glob_match(self):
         self.assertEqual(board.ui_globs(self.root), ["*.html", "components/", "app/page.tsx"])
@@ -18157,6 +18381,59 @@ class NewSameTitleTest(unittest.TestCase):
         self.assertEqual(self.titles()[:2], ["Weekly ask", "Weekly ask"])
 
 
+class FastSizedStandardRefusalTest(unittest.TestCase):
+    """Digests 060, 061 (job 949): lane=standard is refused on an unlaned job whose spec.md is fast-sized."""
+    MSG = "set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.id = board.cmd_new(self.root, "x")
+        self.dir = self.root / "jobs" / self.id
+
+    def spec(self, size="Size: about 10 files, 40 lines", hard="Hard stops: none", lane="Lane: standard"):
+        lines = [lane, "## Assumptions", size, hard]
+        (self.dir / "spec.md").write_text("\n".join(l for l in lines if l) + "\n")
+
+    def lane(self):
+        return next(j for j in board.read_board(self.root)["jobs"] if j["id"] == self.id).get("lane")
+
+    def test_job_949_spec_is_refused(self):
+        self.spec()
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(str(e.exception), self.MSG)
+        self.assertIsNone(self.lane())
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertEqual(self.lane(), "fast")
+
+    def test_other_cases_still_set_standard(self):
+        cases = {"size over": dict(size="Size: about 3 files, 101 lines"),
+                 "files over": dict(size="Size: about 11 files, 40 lines"),
+                 "hard stop": dict(hard="Hard stops: touches auth"),
+                 "no size": dict(size=""),
+                 "no hard stops": dict(hard="")}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.spec(**kw)
+                board.cmd_set(self.root, self.id, ["lane=standard"])
+                self.assertEqual(self.lane(), "standard")
+                board.cmd_set(self.root, self.id, ["lane="])
+
+    def test_feature_lane_standard_sets_standard(self):
+        self.spec()
+        (self.dir / "feature.md").write_text("Lane: standard\n\n## Request\nx\n")
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+    def test_fast_job_promotion_to_standard_sets_standard(self):
+        self.spec()
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -18241,6 +18518,14 @@ class ObsoleteFeaturesToTest(unittest.TestCase):
         self.assertFalse((self.root / "backlog.md").exists())
         with board.locked_board(self.root) as b:
             self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
+    def test_e2e_slow_item_files_nothing_but_another_feature_does(self):
+        slow = "# Speed up\nLane: fast\n\n" + board.E2E_SLOW_ITEM + ": a.spec.ts 90s (job 1 E2E ran past the budget)\n"
+        board.cmd_abort(self.root, self.job("Speed up", slow), False, "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog(), "")
+        board.cmd_abort(self.root, self.job("Other", "# T\nSpeed up the slowest job in the list\n"), False,
+                        "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog().count("- [ ] "), 1)
 
     def test_missing_feature_never_blocks_the_abort(self):
         job_id = self.job("Add a thing", "# T\nDo it\n")
@@ -18655,6 +18940,12 @@ class HeavyCapReadyTest(HeavyCapBase):
         p = board.find(board.read_board(self.root), "010-p")
         self.assertEqual(p["stage"], "running")
         self.assertNotEqual(p.get("stopTitle"), "BIGBOY_BLOCKED")
+
+    def test_ready_heavy_child_with_unmet_depends_on_is_not_heavy_listed(self):  # job 2401
+        self.runall({"id": "011-h", "depends_on": ["001-a"]})
+        out = board.cmd_ready(self.root, "010-p")
+        self.assertEqual(out["ready"], [])
+        self.assertNotIn("heavy", out)
 
     def test_ready_shop_tagged_child_is_left_not_heavy(self):
         self.runall({"id": "011-h", "runs_on": "shop"})

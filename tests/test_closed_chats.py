@@ -1,6 +1,6 @@
 """Closed chats (job 1832): serve.py stores unresolved idle chats the closer reports, lists them, resumes or dismisses
-them; dashboard.html shows them in a header block."""
-import json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+them; dashboard.html's Chats button opens the 4 Jev ranks highest (job 2412)."""
+import json, os, shlex, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -66,7 +66,7 @@ class Dismiss(Base):
         self.assertEqual(serve.dismiss_closed_chat(S1)[0], 404)
 
 
-class Resume(Base):
+class GridBase(Base):
     """Resume opens a 2x2 Ghostty grid (ghostty-grid.applescript); an entry leaves the list only once its pane printed ok."""
     ALL_OK = "ok 1\nok 2\nok 3\nok 4"
 
@@ -110,6 +110,21 @@ class Resume(Base):
             self.assertEqual(shlex.split(groups[2 * i + 1]), self.chat_line(cwd, session, config))
         self.assertEqual(groups[2 * len(chats):], self.shells(pad))
 
+    def five(self, n=5):
+        """n chats, each in its own folder, the newest (pane 1) first. Returns [(cwd, session, config)] in pane order."""
+        out = []
+        for i in range(n):
+            cwd = self.home / f"p{i}"
+            cwd.mkdir()
+            session = f"{i:08d}-2222-3333-4444-555555555555"
+            config = str(self.home / ".claude-owa") if i % 2 else None
+            serve.add_closed_chat(self.body(session=session, cwd=str(cwd), idleSince=1000 - i, first=f"ask {i}", end=f"end {i}",
+                                            configDir=config or str(self.home / ".claude")))
+            out.append((cwd, session, config))
+        return out
+
+
+class Resume(GridBase):
     def test_resume_grid_one_chat(self):
         serve.add_closed_chat(self.body())
         patch, calls = self.grid([self.ALL_OK])
@@ -164,101 +179,162 @@ class Resume(Base):
             self.assertEqual(serve.resume_closed_chat(S1)[0], 500)
         self.assertEqual([r["session"] for r in serve.read_closed_chats()], [S1])
 
-    def five(self, n=5):
-        """n chats, each in its own folder, the newest (pane 1) first. Returns [(cwd, session, config)] in pane order."""
-        out = []
-        for i in range(n):
-            cwd = self.home / f"p{i}"
-            cwd.mkdir()
-            session = f"{i:08d}-2222-3333-4444-555555555555"
-            config = str(self.home / ".claude-owa") if i % 2 else None
-            serve.add_closed_chat(self.body(session=session, cwd=str(cwd), idleSince=1000 - i,
-                                            configDir=config or str(self.home / ".claude")))
-            out.append((cwd, session, config))
-        return out
 
-    def test_resume_all_five_chats_two_windows(self):
-        chats = self.five()
-        patch, calls = self.grid([self.ALL_OK, self.ALL_OK])
+QUERY = "Which unfinished chat does Trevor most need to get back to now"
+INSTRUCTION = ("Item {i} has something waiting on Trevor that matters: a customer, an order, money owed or due, a deadline, "
+               "or a decision or question he asked that is still unanswered")
+
+
+def post_route(server, route):
+    r = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{route}", method="POST",
+                               data=b"{}", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=60) as res:
+            return res.status, json.loads(res.read())
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, json.loads(e.read())
+
+
+class ResumeTop(GridBase):
+    """The dashboard's Chats button (job 2412): Jev ranks the stored chats and the top 4 open in one 2x2 window."""
+
+    def rank(self, **kw):
+        patch = mock.patch.object(serve.jev, "rank", **kw)
+        rank = patch.start()
+        self.addCleanup(patch.stop)
+        return rank
+
+    def test_top_four_by_jev_score(self):
+        chats = self.five(6)
+        rank = self.rank(return_value=[0.1, 0.9, 0.5, 0.9, 0.2, 0.7])  # chats 1 and 3 tie: 1 is newer
+        patch, calls = self.grid([self.ALL_OK])
         with patch:
-            self.assertEqual(serve.resume_all_closed_chats(), (200, {"message": "5 chats reopened in 2 Ghostty windows."}))
-        self.assertEqual(len(calls), 2)
+            self.assertEqual(serve.resume_top_closed_chats(), (200, {"message": "4 chats reopened in 1 Ghostty window."}))
+        self.assertEqual(len(calls), 1)
+        self.assert_grid(calls[0], [chats[i] for i in (1, 3, 5, 2)], 0)
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [chats[0][1], chats[4][1]])
+        self.assertEqual(rank.call_count, 1)
+        self.assertEqual(rank.call_args, mock.call(QUERY, [f"question\nask {i}\nend {i}" for i in range(6)], INSTRUCTION))
+
+    def test_jev_error_falls_back_to_newest(self):
+        chats = self.five(6)
+        self.rank(side_effect=serve.jev.JevError("timed out after 90s"))
+        patch, calls = self.grid([self.ALL_OK])
+        with patch:
+            self.assertEqual(serve.resume_top_closed_chats(),
+                             (200, {"message": "4 chats reopened in 1 Ghostty window. (Jev unavailable: newest 4)"}))
+        self.assertEqual(len(calls), 1)
         self.assert_grid(calls[0], chats[:4], 0)
-        self.assert_grid(calls[1], chats[4:], 3)
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [chats[4][1], chats[5][1]])
+
+    def test_fewer_than_four_one_window(self):
+        chats = self.five(2)
+        self.rank(return_value=[0.2, 0.8])
+        patch, calls = self.grid(["ok 1\nok 2"])
+        with patch:
+            self.assertEqual(serve.resume_top_closed_chats(), (200, {"message": "2 chats reopened in 1 Ghostty window."}))
+        self.assertEqual(len(calls), 1)
+        self.assert_grid(calls[0], [chats[1], chats[0]], 2)
         self.assertEqual(serve.read_closed_chats(), [])
 
-    def test_resume_all_partial_failure(self):
+    def test_partial_failure_keeps_chat(self):
         chats = self.five(6)
-        patch, calls = self.grid(["ok 1\nok 3\nok 4", (500, {"error": "couldn't open the terminal"})])
+        self.rank(return_value=[0.6, 0.5, 0.4, 0.3, 0.2, 0.1])
+        patch, calls = self.grid(["ok 1\nok 3\nok 4"])
         with patch:
-            self.assertEqual(serve.resume_all_closed_chats(), (500, {"error": "3 of 6 chats didn't open; they stay listed."}))
-        self.assertEqual(len(calls), 2)
+            self.assertEqual(serve.resume_top_closed_chats(), (500, {"error": "1 of 4 chats didn't open; they stay listed."}))
+        self.assertEqual(len(calls), 1)
         self.assertEqual([r["session"] for r in serve.read_closed_chats()], [chats[1][1], chats[4][1], chats[5][1]])
 
-    def test_resume_all_empty(self):
-        with mock.patch.object(serve, "run_terminal") as rt:
-            self.assertEqual(serve.resume_all_closed_chats(), (404, {"error": "no closed chats"}))
-        rt.assert_not_called()
-
-    def test_resume_all_route(self):
+    def test_route_empty_and_one(self):
         server = serve.make_server(0)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
-
-        def post():
-            r = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/api/closed-chats/resume-all", method="POST",
-                                       data=b"{}", headers={"Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(r, timeout=60) as res:
-                    return res.status, json.loads(res.read())
-            except urllib.error.HTTPError as e:
-                with e:
-                    return e.code, json.loads(e.read())
-        self.assertEqual(post(), (404, {"error": "no closed chats"}))
+        rank = self.rank(return_value=[0.5])
+        with mock.patch.object(serve, "run_terminal") as rt:
+            self.assertEqual(post_route(server, "/api/closed-chats/resume-top"), (404, {"error": "no closed chats"}))
+        rt.assert_not_called()
+        rank.assert_not_called()
         serve.add_closed_chat(self.body())
         patch, calls = self.grid(["ok 1"])
         with patch:
-            self.assertEqual(post(), (200, {"message": "1 chat reopened in 1 Ghostty window."}))
+            self.assertEqual(post_route(server, "/api/closed-chats/resume-top"),
+                             (200, {"message": "1 chat reopened in 1 Ghostty window."}))
         self.assertEqual(len(calls), 1)
         self.assertEqual(serve.read_closed_chats(), [])
 
+    def test_resume_all_removed(self):
+        self.assertFalse(hasattr(serve, "resume_all_closed_chats"))
+        server = serve.make_server(0)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        serve.add_closed_chat(self.body())
+        with mock.patch.object(serve, "run_terminal") as rt:
+            self.assertEqual(post_route(server, "/api/closed-chats/resume-all")[0], 404)
+        rt.assert_not_called()
+        self.assertEqual(len(serve.read_closed_chats()), 1)
 
-class Dashboard(unittest.TestCase):
-    def test_render(self):
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not on PATH")
-        text = (SKILL / "dashboard.html").read_text()
-        src = text[text.index("function closedChatsHtml("):text.index("function renderClosedChats(")]
-        script = ("const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));"
-                  "let closedErr = ''; const closedBusy = new Set();" + src +
-                  "console.log(JSON.stringify([closedChatsHtml([]), closedChatsHtml([{session:'s1',status:'question',first:'<b>ask</b>',end:'which?',idleSince:100}])]));")
-        none, one = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(none, "")
-        self.assertIn("&lt;b&gt;ask&lt;/b&gt;", one)
-        for want in ('data-act="resume">Resume<', 'data-act="dismiss">Dismiss<', "which?", "question", "idle since"):
-            self.assertIn(want, one)
 
-    def test_failed_click_reenables_button(self):
-        """A failed Resume or Dismiss whose error leaves the markup unchanged re-enables its button (job 1833)."""
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not on PATH")
-        text = (SKILL / "dashboard.html").read_text()
-        start = text.index('$("closedChats")?.addEventListener("click"')
-        src = text[start:text.index("async function loadRouting(", start)]
-        script = ("let handler; const $ = () => ({addEventListener: (t, f) => { handler = f; }});"
-                  "let closedErr = '', renders = 0; const closedBusy = new Set();"
-                  "const post = async () => { const e = new Error('boom'); e.status = 500; throw e; };"
-                  "const getJson = async () => [{session: 's1'}];"
-                  "const renderClosedChats = () => { renders++; };" + src +
-                  "const card = {dataset: {session: 's1'}};"
-                  "const b = {dataset: {act: 'resume'}, disabled: false, closest: () => card};"
-                  "(async () => { await handler({target: {closest: () => b}});"
-                  "console.log(JSON.stringify({disabled: b.disabled, err: closedErr, renders})); })();")
-        out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(out, {"disabled": False, "err": "boom", "renders": 1})
+class OpenChats(GridBase):
+    """A stored chat already open in another pane is never opened a second time (job 2442)."""
+
+    def setUp(self):
+        super().setUp()
+        self.commands = {}  # pid -> what ps says it runs
+        ps = mock.patch.object(serve.subprocess, "run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0, stdout=self.commands.get(int(argv[-1]), "") + "\n"))
+        ps.start()
+        self.addCleanup(ps.stop)
+
+    def open_session(self, session, config=".claude", kind="interactive", command="/opt/homebrew/bin/claude", pid=None):
+        """A session file under the mocked home; pid defaults to this test process, which is alive."""
+        pid = pid or os.getpid()
+        d = self.home / config / "sessions"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{session}.json").write_text(json.dumps({"pid": pid, "sessionId": session, "kind": kind}))
+        self.commands[pid] = command
+
+    def test_helper_counts_only_live_interactive_claude(self):
+        self.open_session(S1, ".claude")
+        self.open_session(S2, ".claude-owa")
+        self.assertEqual(serve.open_chat_sessions(), {S1, S2})
+        self.open_session(S1, kind="sdk-cli")
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+        self.open_session(S1, pid=os.getppid(), command="/bin/zsh")  # pid reused by another program
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+        self.open_session(S1, pid=2 ** 22 + 12345)  # no such pid
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+
+    def test_resume_of_an_open_chat_is_409_and_opens_nothing(self):
+        serve.add_closed_chat(self.body())
+        self.open_session(S1)
+        patch, calls = self.grid([self.ALL_OK])
+        with patch:
+            self.assertEqual(serve.resume_closed_chat(S1), (409, {"error": "That chat is already open in another window."}))
+        self.assertEqual(calls, [])
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [S1])
+
+    def test_resume_top_skips_open_chats_and_keeps_them_listed(self):
+        chats = self.five(3)
+        self.open_session(chats[0][1])
+        patch, calls = self.grid(["ok 1\nok 2"])
+        with patch, mock.patch.object(serve.jev, "rank", return_value=[0.5, 0.9]) as rank:
+            self.assertEqual(serve.resume_top_closed_chats(), (200, {"message": "2 chats reopened in 1 Ghostty window."}))
+        self.assert_grid(calls[0], [chats[2], chats[1]], 2)
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [chats[0][1]])
+        self.assertEqual(len(rank.call_args[0][1]), 2)
+
+    def test_resume_top_with_every_chat_open_is_409_before_jev(self):
+        for _, session, _ in self.five(2):
+            self.open_session(session)
+        with mock.patch.object(serve.jev, "rank") as rank, mock.patch.object(serve, "run_terminal") as rt:
+            self.assertEqual(serve.resume_top_closed_chats(), (409, {"error": "Every listed chat is already open."}))
+        rank.assert_not_called()
+        rt.assert_not_called()
+        self.assertEqual(len(serve.read_closed_chats()), 2)
 
 
 if __name__ == "__main__":
