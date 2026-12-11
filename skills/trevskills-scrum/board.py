@@ -9877,6 +9877,23 @@ def nothing_to_merge_refusal(root, job) -> str | None:
     return None
 
 
+SPEC_SIZE_RE = re.compile(r"^\W*Size:\s*about\s+(\d+)\s+files?,\s*(\d+)\s+lines?", re.M | re.I)
+
+
+def fast_sized_spec(d) -> bool:
+    """True when job folder d's spec.md has `Size: about <n> files, <m> lines` within FAST_MAX_FILES and FAST_MAX_LINES
+    and a `Hard stops:` line of `none`, and its feature.md header names no lane (digests 060, 061: job 949 was set
+    standard by hand at that size). A missing file, Size line or Hard stops line is False."""
+    try:
+        spec = (d / "spec.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    size, hard = SPEC_SIZE_RE.search(spec), re.search(r"^\s*Hard stops:(.*)$", spec, re.M)
+    return bool(size and hard and int(size[1]) <= FAST_MAX_FILES and int(size[2]) <= FAST_MAX_LINES
+                and hard[1].strip().rstrip(".").lower() == "none"
+                and not header_value(d / "feature.md", "Lane", LANES))
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
@@ -9930,6 +9947,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
+        if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
+            raise SystemExit("set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)")
         parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None else False
         for pair in pairs:
             key, sep, value = pair.partition("=")
