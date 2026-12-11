@@ -28,7 +28,7 @@ h1{font-size:16px;margin:0}
 #meters .ring{position:relative;display:inline-grid;place-items:center;width:32px;height:32px;vertical-align:middle;font-size:9px;letter-spacing:-.5px;font-weight:600;color:var(--ink)}#meters .ring::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(var(--ring) calc(var(--pct) * 1%),var(--pending) 0);mask:radial-gradient(circle,transparent 12px,black 12.5px)}
 #meters .acct.ok,#meters .ring.ok{--ring:var(--pass)}#meters .acct.low,#meters .ring.low{--ring:var(--p5)}#meters .acct.danger,#meters .ring.danger{--ring:var(--human)}#meters .ring.none{--ring:var(--pending)}
 #meters .grp{display:inline-block;vertical-align:middle;margin-right:14px}#meters .grp>span:not(.ring,.lbl){display:inline-block}  /* This Mac, each shop Mac, Claude, Codex: each wraps as a whole, and a reading inside one never breaks mid-text */
-#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cst>span{display:inline-block;max-width:100%}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}#meters .rws{display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer}#meters .rws input{width:20px;height:20px;margin:0}#meters .rws-note{overflow-wrap:anywhere}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
+#meters .grp>span.cool{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;margin:2px 0;vertical-align:middle}#machine .grp>span.ttl:has(+.cool){display:block}#meters .cool>.cst{flex:1 1 0;min-width:16ch;max-width:34ch;overflow-wrap:anywhere}#meters .cool .btn[aria-busy="true"]{font-size:13px}#meters .cool .btn[aria-busy="true"]::after{margin-left:6px}#machine .grp{vertical-align:top}#meters .rws{display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer}#meters .rws input{width:20px;height:20px;margin:0}#meters .rws-note{overflow-wrap:anywhere}  /* job 1994: each Mac's title on its own line, then its cool line (its Cool down / Resume work button, a failed click's sentence, its state text) right under it, the rings beside the button while they fit; the busy button keeps its label beside the spinner */
 #meters{display:flex;flex-direction:column;align-items:flex-start}#meters .ttl{text-transform:uppercase;color:var(--muted);font-weight:600;letter-spacing:.03em}  /* row 1 (#machine) over row 2 (#aiUsage); each group starts with its plain title */
 #meters .lbl{display:inline-grid;vertical-align:middle;margin:0 4px;line-height:14px}  /* a ring's label over its sparkline */
 #meters .bar{position:relative;display:inline-block;width:40px;height:6px;border-radius:3px;vertical-align:middle;background:linear-gradient(90deg,var(--ring) calc(var(--pct) * 1%),var(--pending) 0)}#meters .bar::after{content:"";position:absolute;top:-2px;bottom:-2px;left:calc(var(--cap) * 1%);width:1px;background:var(--ink)}  /* the tick: the account's reserve */
@@ -42,7 +42,7 @@ h1{font-size:16px;margin:0}
 #usage{width:min(640px,94vw);overscroll-behavior:contain}#usage .close{min-height:44px;min-width:44px}
 #credits,#freeResets{margin-top:16px}#credits h3,#freeResets h3{font-size:13px;margin:0 0 8px}form.credit{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}form.credit label{flex:0 0 18ch}form.credit input{width:12ch;font-size:16px;min-height:44px}form.credit .btn{min-height:44px;min-width:44px}form.freereset input{width:24ch;max-width:100%;color-scheme:light dark}form.credit .error{flex-basis:100%}  /* the Usage dialog's Credit section (job 1888): 16 px text so a phone never zooms, 44 px targets */
 #rank{width:min(480px,94vw);overscroll-behavior:contain}#rank .close,#rankBtn,#rankList .btn{min-height:44px;min-width:44px}
-#checks{width:min(560px,94vw);overscroll-behavior:contain}#checks .close,#checksBtn{min-height:44px;min-width:44px}
+#checks{width:min(560px,94vw);overscroll-behavior:contain}#checks .close,#checksBtn,#chatsBtn{min-height:44px;min-width:44px}
 #github{width:min(1280px,94vw);overscroll-behavior:contain}#github .close,#githubBtn{min-height:44px;min-width:44px}
 .ghwrap{display:flex;gap:20px;align-items:flex-start}.ghheat{flex:0 1 auto;min-width:0}.ghmap{overflow-x:auto;padding-bottom:4px}.ghgraph{flex:1 1 220px;min-width:200px;margin:0}
 .ghgrid{display:grid;grid-template-columns:28px repeat(53,11px);grid-auto-columns:11px;grid-template-rows:16px repeat(7,11px);gap:3px;width:max-content;padding-right:24px}
@@ -69,11 +69,6 @@ main{display:grid;gap:12px;padding:0 16px 16px;overflow-x:auto}
 .col.human h2{color:var(--human)}
 .card{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
-#closedChats{flex:1 1 100%;min-width:0;padding:0}#closedChats[hidden]{display:none}#closedChats h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--human);margin:0}
-#closedChats .head{display:flex;align-items:center;gap:8px;margin:0 0 8px}
-#closedChats .card{cursor:default}#closedChats .btn{min-height:32px}  /* the small .btn, not header .btn's 44px; phones get 44px below */
-#closedChats .chat{display:flex;align-items:center;gap:8px;padding:2px 2px 2px 12px}  /* one row per chat: a 32px .btn plus 2px padding and the 2px border is about 40px */
-#closedChats .chat .what{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#closedChats .acts{flex:none;display:flex;gap:6px}
 .card:hover,.card:focus-visible{border-color:var(--accent);outline:none}
 .card.human{border:2px solid var(--human);box-shadow:0 0 0 3px color-mix(in srgb,var(--human) 15%,transparent)}
 .card.human.approve{--muted:color-mix(in srgb,var(--ink) 75%,var(--card));--line:color-mix(in srgb,var(--pass) 40%,var(--card));border-color:var(--pass);background:color-mix(in srgb,var(--pass) 18%,var(--card));box-shadow:0 0 0 4px color-mix(in srgb,var(--pass) 35%,transparent)}
@@ -133,6 +128,10 @@ body:has(dialog[open]){overflow:hidden}
 #diverged{padding:12px 20px;border-bottom:1px solid var(--line)}#diverged:empty{display:none}
 #diverged h3{font-size:13px;margin:0 0 4px}#diverged ul{margin:0;padding-left:18px;overflow-wrap:anywhere}
 #batchEdits{padding:12px 20px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}#batchEdits:empty{display:none}
+#screens{padding:12px 20px;border-bottom:1px solid var(--line)}#screens:empty{display:none}
+#screens h3{font-size:13px;margin:0 0 4px}#screens h4{font-size:12px;margin:8px 0 4px;overflow-wrap:anywhere}
+#screens .shots{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}#screens .shots a{display:block;min-width:0}
+#screens .phone{flex:0 1 430px}#screens .desk{flex:1 1 300px}#screens img{display:block;height:auto;max-width:100%;border:1px solid var(--line)}#screens .phone img{width:auto}#screens .desk img{width:100%}
 #batchEdits h3{font-size:13px;margin:0 0 4px}#batchEdits section+section{margin-top:12px}#batchEdits pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px}
 .tag{display:inline-block;font:600 10px system-ui,sans-serif;letter-spacing:.03em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff;background:var(--c,hsl(var(--h) 50% 42%));cursor:pointer}
 .tag[data-project]{position:relative}
@@ -142,7 +141,7 @@ body:has(dialog[open]){overflow:hidden}
 header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every header control the same height */
 #controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;flex:1 1 auto}  /* the buttons, flush right; when they do not fit beside the meters the header breaks before the whole row, never between buttons */
 #menu{display:contents}#menuBtn{display:none;min-width:44px;min-height:44px;padding:0 10px;place-items:center}  /* the hamburger and its panel are phone-only: at 640 px or less #menu is a one-button-per-row panel (44 px rows), each meter group has its title on its own line, and an account or Codex window is a grid of bar, reading, reset so all share the same column edges; above that #menu adds no box */
-@media (min-width:641px){#autoOff{order:3}#claimHold{order:3}#checksBtn{order:4}#filter{order:5}#rankBtn{order:6}#laneFilter{order:7}.volwrap{order:8}#backlogBtn{order:9}#digestBtn{order:10}#agentsBtn{order:11}#aiBtn{order:12}#githubBtn{order:13}}  /* #menu holds the buttons but not the selects: the order keeps the one row the header always had */
+@media (min-width:641px){#autoOff{order:3}#claimHold{order:3}#checksBtn{order:4}#chatsBtn{order:4}#filter{order:5}#rankBtn{order:6}#laneFilter{order:7}.volwrap{order:8}#backlogBtn{order:9}#digestBtn{order:10}#agentsBtn{order:11}#aiBtn{order:12}#githubBtn{order:13}}  /* #menu holds the buttons but not the selects: the order keeps the one row the header always had */
 @media (min-width:1400px){header{gap:8px;align-items:center}h1,#controls>*{flex-shrink:0}#menu>*{flex-shrink:0}#status:empty{flex-basis:0}#meters,#aiUsage{flex-shrink:1;white-space:normal}#autoOff{flex-shrink:1;min-width:16ch}#autoOff:empty{min-width:0}#meters{flex:1 1 auto}#filter,#laneFilter{field-sizing:content}#status:empty,#autoOff:empty{position:absolute}}  /* desktop: one row where everything fits, else the meters on one line and the buttons as one row under them; the readouts wrap in their own box, never cut off; the buttons keep their size. The meter is measured at its one-line width and takes the free width, so the buttons sit right; a select is as wide as its chosen option; an empty state text takes no gap */
 .running{display:block;font-size:12px;color:var(--accent);margin-top:6px}
 .note{font-size:12px;color:var(--muted);margin:0}
@@ -239,7 +238,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 .md{border-top:1px solid var(--line)}
 #aiScope{flex:1 1 160px;min-width:0;max-width:420px;min-height:44px;text-overflow:ellipsis}
 #aiSettings>.error{padding:10px 20px 0}
-#checkoutAlert{padding:0 16px 12px;overflow-wrap:anywhere}
+#checkoutAlert,#chatsError,#chatsNote{padding:0 16px 12px;overflow-wrap:anywhere}#chatsNote{margin:0;font-size:12px;color:var(--muted)}
 #aiBody{display:grid;grid-template-columns:220px minmax(0,1fr);align-items:start}
 #aiCats{display:grid;gap:4px;padding:14px 10px}
 #aiCats button{display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left}
@@ -288,32 +287,33 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 @media (max-width:640px){main{grid-template-columns:minmax(0,1fr)!important}#blList li{flex-wrap:wrap}#blList li textarea{flex-basis:100%;order:-1}#blList .grip{display:none}#blAdd textarea,#blList li textarea,#actions textarea{font-size:16px}#blList li .needs{flex-basis:100%;max-width:none;order:-1}#backlog .tabs select,#blAdd .pts,#blAdd .urg,#filter,#laneFilter{font-size:16px}
   #blProject{min-width:0;flex:1 1 0}#backlog .tabs .close{min-height:44px;min-width:44px}#blRunAllAskme{order:1;flex-basis:100%}
   #blRunAllMatchLabel{order:1;flex-basis:100%}#blRunAllMatch{font-size:16px}
-  #blAdd button[type=submit]{min-height:44px;min-width:44px}.pts{min-height:44px;font-size:16px}
-  #closedChats .acts .btn,#closedChats .head .btn{min-height:44px;min-width:44px}
-  #closedChats .chat{flex-wrap:wrap}#closedChats .chat .what{flex-basis:100%;white-space:normal;overflow-wrap:anywhere}#closedChats .acts{margin-left:auto}}
+  #blAdd button[type=submit]{min-height:44px;min-width:44px}.pts{min-height:44px;font-size:16px}}
 </style>
 </head>
 <body>
 <header><h1>Trevskills Scrum</h1><span id="status" aria-live="polite" title="loading…" data-agent-hint="Can't reach the server: open the Trevskills Scrum app, or run python3 ~/.claude/skills/trevskills-scrum/serve.py. No projects yet: run /trevskills-scrum in a repo and it shows up here.">loading…</span>
-  <div id="meters"><span id="machine" hidden data-agent-hint="This Mac's RAM, swap in use as a share of physical RAM, CPU load and free disk, from GET /api/machine on every 2 s poll. RAM is the first ring: its filled arc is RAM in use and the free % sits inside it; swap has no text: it turns the ring red when the swap verdict blocks starts and yellow when swap is past its limit but blocks nothing and shows in the ring's tooltip. New claims, resumes and auto-continue starts wait (board.machine_ok) below 20% free RAM, above 25% swap or below 10 GB free disk; the ring is green when RAM is fine, yellow within 10 points of its limit and red past it; swap adds yellow (past its limit) or red (its verdict), and the ring shows the worse (grey with no RAM reading); disk turns orange within 10 points (10 GB) of their limit and red past it, and while it is red the disk segment adds the wait, as in disk 8 GB, launches wait for 10 GB free; the watchdog then removes done and aborted jobs' worktrees (serve.py reclaim_disk) and checks again. CPU is a second ring right after RAM: the 5-minute load average as a percent of all cores (a full arc is 100%, every core with one runnable thread), with the % inside, which can pass 100; new claims, resumes and auto-continue starts also wait above 300%, the ring is yellow within 10 points of that and red past it, grey with — when there is no reading, its tooltip gives the reading, the core count, busy % (CPU time busy, which also blocks above 90%) and the 300% limit, and Trevor's own Play, Resume and Run skip it. Every job launch (auto-resume, queued Plays, approve, rework) also waits above 500% CPU load; Trevor's Play and Resume skip that too. Shop Mac is the shop Mac's own RAM and CPU rings (one group per workers.txt worker, titled Shop Mac for the alias shopmac and Shop Mac then its alias for any other), read over ssh in the background at most every 30 s and never on this poll, coloured against this Mac's limits; each shop group also shows that Mac's free disk after its CPU ring, as in disk 42 GB, coloured like this Mac's disk: below 10 GB free the shop Mac takes no new work (serve.py shop_worker) and its disk part adds launches wait for 10 GB free, and the watchdog then removes finished jobs' worktrees there (serve.py shop_reclaim, also hourly); its tooltips say how long ago the reading is; a grey — ring after a Shop Mac title means that shop Mac did not answer (it is re-tried every 5 min). Each Mac's own Cool down button, the sentence a failed click leaves and its state text sit right under each Mac's title (one cool line each, drawn by coolLine): This Mac's button says what its cool down does; a shop Mac's POSTs /api/cooldown with its worker alias, which creates cooldown-&lt;alias&gt; beside the cool-down flag (board.cooldown_path), and while it is on serve.py shop_worker sends that Mac no new work, shop_cool_sync copies the flag to that Mac so each of its running jobs parks at its next column, its state text reads as This Mac's without the restart code, and the button reads Resume work, which removes the flag so shop_resume_parked restarts the parked jobs there. Each RAM and CPU ring, this Mac's and the shop's, has a sparkline of its last 30 minutes under its label (serve.py keeps one reading a minute in memory and sends it as history in /api/machine; RAM plots RAM in use, CPU is scaled to its peak once that passes 100%); it needs 2 readings, so a server started under a minute ago shows none, and it is hidden at 640 px wide or less. TTD is the last group of row 1, right after the Shop Mac groups: time til done, the estimated time until scrum runs out of work it can do without Trevor, as in 23 h · Thu 3 PM (2.1 d · Sat 9 AM from 48 h; — with no rate yet, 0 with nothing left): the open backlog items with no setup step plus the claimed items whose job is still running (unpointed ones count as the recent average), divided by the points an hour of the last 7 days (board.ttd_rate, refreshed by every digest into ttd.json; serve.py ttd_status, sent as ttd in /api/machine); its tooltip spells out the items and points left, the rate and when the digest updated it. This is row 1 of the meters: the This Mac group (its cool line, then RAM, CPU, disk) then the Shop Mac groups, side by side, each group titled (This Mac, then Shop Mac, with the worker's alias after it for any worker but shopmac) and every ring labelled RAM or CPU; row 2, Claude main, Claude owa and Codex usage, sits under it. Where the meters and the buttons do not fit on one line the buttons move under them as one row of their own, and a group only wraps as a whole. Under the groups, one line per process outside the scrum (not serve.py, a claude or codex session or anything under one, nor a process in a registered repo or a .claude/worktrees/ path) that has held over one core for 10+ minutes, as in python3 180% CPU: its name ends in … past 24 characters, with the full name in its tooltip, and the % is its 10-minute average (serve.py report_hogs, sent as hogs in /api/machine and logged once a run to waste.log as cpu-hog); reported only, never stopped. Between those and the shop notes, while RAM or swap is past its limit or the verdict is a memory one, one line names the 3 biggest memory holders by app, as in Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB (serve.py memory_holders: one top read grouped as Chrome, claude chats, scrum sessions, Docker VM and other, sent as memory_holders in /api/machine and read in the background at most every 30 s); the stuck text names them too. Before those, one line per shop Mac with a note, as in Shop Mac: onewitharts: 1882-x: clone failed on shopmac: error: …, shows each shop Mac's last failed dispatch step (red, with git's error for a clone) or the files it set aside with git stash (serve.py SHOP_NOTES, kept in memory until a later dispatch there works or serve.py restarts), cut with … and given in full in its tooltip or by tapping it."></span>
+  <div id="meters"><span id="machine" hidden data-agent-hint="This Mac's RAM, swap in use as a share of physical RAM, CPU load and free disk, from GET /api/machine on every 2 s poll. RAM is the first ring: its filled arc is RAM in use and the free % sits inside it; swap has no text: it turns the ring red when the swap verdict blocks starts and yellow when swap is past its limit but blocks nothing and shows in the ring's tooltip. New claims, resumes and auto-continue starts wait (board.machine_ok) below 20% free RAM, above 25% swap or below 10 GB free disk; the ring is green when RAM is fine, yellow within 10 points of its limit and red past it; swap adds yellow (past its limit) or red (its verdict), and the ring shows the worse (grey with no RAM reading); disk turns orange within 10 points (10 GB) of their limit and red past it, and while it is red the disk segment adds the wait, as in disk 8 GB, launches wait for 10 GB free; the watchdog then removes done and aborted jobs' worktrees (serve.py reclaim_disk) and checks again. CPU is a second ring right after RAM: the 5-minute load average as a percent of all cores (a full arc is 100%, every core with one runnable thread), with the % inside, which can pass 100; new claims, resumes and auto-continue starts also wait above 300%, the ring is yellow within 10 points of that and red past it, grey with — when there is no reading, its tooltip gives the reading, the core count, busy % (CPU time busy, which also blocks above 90%) and the 300% limit, and Trevor's own Play, Resume and Run skip it. Every job launch (auto-resume, queued Plays, approve, rework) also waits above 500% CPU load; Trevor's Play and Resume skip that too. Shop Mac is the shop Mac's own RAM and CPU rings (one group per workers.txt worker, titled Shop Mac for the alias shopmac and Shop Mac then its alias for any other), read over ssh in the background at most every 30 s and never on this poll, coloured against this Mac's limits; each shop group also shows that Mac's free disk after its CPU ring, as in disk 42 GB, coloured like this Mac's disk: below 10 GB free the shop Mac takes no new work (serve.py shop_worker) and its disk part adds launches wait for 10 GB free, and the watchdog then removes finished jobs' worktrees there (serve.py shop_reclaim, also hourly); its tooltips say how long ago the reading is; a grey — ring after a Shop Mac title means that shop Mac did not answer (it is re-tried every 5 min). Each Mac's own Cool down button, the sentence a failed click leaves and its state text sit right under each Mac's title (one cool line each, drawn by coolLine): This Mac's button says what its cool down does; a shop Mac's POSTs /api/cooldown with its worker alias, which creates cooldown-&lt;alias&gt; beside the cool-down flag (board.cooldown_path), and while it is on serve.py shop_worker sends that Mac no new work, shop_cool_sync copies the flag to that Mac so each of its running jobs parks at its next column, its state text reads as This Mac's (TTR), and the button reads Resume work, which removes the flag so shop_resume_parked restarts the parked jobs there. Each RAM and CPU ring, this Mac's and the shop's, has a sparkline of its last 30 minutes under its label (serve.py keeps one reading a minute in memory and sends it as history in /api/machine; RAM plots RAM in use, CPU is scaled to its peak once that passes 100%); it needs 2 readings, so a server started under a minute ago shows none, and it is hidden at 640 px wide or less. TTD is the last group of row 1, right after the Shop Mac groups: time til done, the estimated time until scrum runs out of work it can do without Trevor, as in 23 h · Thu 3 PM (2.1 d · Sat 9 AM from 48 h; — with no rate yet, 0 with nothing left): the open backlog items with no setup step plus the claimed items whose job is still running (unpointed ones count as the recent average), divided by the points an hour of the last 7 days (board.ttd_rate, refreshed by every digest into ttd.json; serve.py ttd_status, sent as ttd in /api/machine); its tooltip spells out the items and points left, the rate and when the digest updated it. This is row 1 of the meters: the This Mac group (its cool line, then RAM, CPU, disk) then the Shop Mac groups, side by side, each group titled (This Mac, then Shop Mac, with the worker's alias after it for any worker but shopmac) and every ring labelled RAM or CPU; row 2, Claude main, Claude owa and Codex usage, sits under it. Where the meters and the buttons do not fit on one line the buttons move under them as one row of their own, and a group only wraps as a whole. Under the groups, one line per process outside the scrum (not serve.py, a claude or codex session or anything under one, nor a process in a registered repo or a .claude/worktrees/ path) that has held over one core for 10+ minutes, as in python3 180% CPU: its name ends in … past 24 characters, with the full name in its tooltip, and the % is its 10-minute average (serve.py report_hogs, sent as hogs in /api/machine and logged once a run to waste.log as cpu-hog); reported only, never stopped. Between those and the shop notes, while RAM or swap is past its limit or the verdict is a memory one, one line names the 3 biggest memory holders by app, as in Memory: Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB (serve.py memory_holders: one top read grouped as Chrome, claude chats, scrum sessions, Docker VM and other, sent as memory_holders in /api/machine and read in the background at most every 30 s); the stuck text names them too. Before those, one line per shop Mac with a note, as in Shop Mac: onewitharts: 1882-x: clone failed on shopmac: error: …, shows each shop Mac's last failed dispatch step (red, with git's error for a clone) or the files it set aside with git stash (serve.py SHOP_NOTES, kept in memory until a later dispatch there works or serve.py restarts), cut with … and given in full in its tooltip or by tapping it."></span>
   <button class="btn" id="aiUsage" type="button" hidden aria-haspopup="dialog" data-agent-hint="Row 2 of the meters: AI usage, the Claude main and Claude owa tiles then a Codex group. Claude main holds the main account (with its API credit), any account named neither main nor owa, and the claims allowance, hold and Fable text; Claude owa holds the owa account with its API credit; a tile with nothing to show is left out. In each tile, Claude is each account's weekly used %: a bar filled to its weekly used %, with a tick at its reserve, then the account and the %, then its reset day and time, as in main 49% resets Sat 5 PM, each account's bar starting its reading with no · between (so none dangles at a wrap), from its usage.json (~/.claude/usage.json for main), a reading older than 5 min shown as stale with its age (as in owa 4% stale 3h) and its bar never orange or red, orange within 10 points of its cap and red at it (its 7d reserve: 90% for the backup, 97% for owa as primary, else the 90% hold), with its reset time also in its tooltip, which also says updated and its age, as in updated 2m ago (how long ago its usage.json was written, fresh or stale); then the claims cap board.pick_account gives automated claims across accounts, none while the primary has room (red at 0, orange above it, absent when there is no taper); a window at 90% used or more holds every automated claim until it resets, so the Claude main tile adds held until HH:MM (the later reset when both windows are held, with a weekday such as Thu 14:05 when it is over 24 h away); the allowance, the hold and the Fable text need this session's file under 5 min old; usage: unknown means no account's file has a weekly reading. The allowance tapers only automated claims: Trevor's Play and Resume are never tapered. Fable near limit (account) names the account whose file the Fable text reads (this session's); it means 5h use reached 65% or 7d 75%, so new planner and spec-writer spawns use Opus and only the weekly digest still runs on Fable (Fable goes only to complex jobs); Fable paused (account), using Opus means 5h reached 80% or 7d 85%, so new spawns use Opus until the window resets. Codex is the 5h and week bars in the same style: Codex 5h and weekly used % and reset time, from the newest Codex rollout file that has rate_limits, refreshed every 60 s (GET /api/routing-status), each bar ticked at routing.json's limit (codex_5h, codex_weekly), the points where route.py skips the Codex review step: red at it, orange within 10 points of it; — when a window has no reading. Before the first status arrives there is no Codex group; a failed status shows a red —. Under each Claude account's plan bar (main and owa) is that account's Console API credit bar in the same style, with no tick and never orange or red: the % of its grant used, as in API 0% · $200.00 left · expires Dec 13 (API expired once past it); with no reading the line asks for the balance (API: type the balance), typed in the Usage dialog's Credit section. Opens the Usage dialog once a status or the credits have loaded."></button></div>
   <div id="controls"><span id="claimHold" hidden aria-live="polite" data-agent-hint="Why this project starts no new work now, from board.claimHold (serve.py claim_hold_text: the full board.finish_first text, such as finishing work in flight first: onewitharts/1998 waits on the Check queue, or the machine_ok refusal the last watchdog tick noted). Gone when nothing holds."></span><span id="autoOff" hidden data-agent-hint="A project with claimable backlog work idle because Auto continue is off, from board.autoOff (serve.py auto_off): scrum/project.md has no - Auto continue: line, pulse.log once showed it on, and claimable_count is over 0. The date is the UTC day of the first pulse line after it was last on."></span>
-  <button class="btn" id="menuBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu" aria-label="Menu" data-agent-hint="Phone only (640 px or less): opens the panel of header buttons (Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, GitHub), one per row. Escape, a second click or a click on any button in it closes it. Above 640 px the buttons sit in the header and this button is hidden."><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <button class="btn" id="menuBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="menu" aria-label="Menu" data-agent-hint="Phone only (640 px or less): opens the panel of header buttons (Rank, volume, Backlog, Digest, Pipelines, AI-Settings, Checks, Chats, GitHub), one per row. Escape, a second click or a click on any button in it closes it. Above 640 px the buttons sit in the header and this button is hidden."><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
   <select id="filter" aria-label="Show project"><option value="">All projects</option></select>
   <select id="laneFilter" aria-label="Show pipeline"><option value="">All pipelines</option><option>roadmap</option><option>fast</option><option>standard</option><option>debug</option><option>bigboy</option><option>runall</option><option>lilguy</option></select>
   <div id="menu">  <button class="btn" id="checksBtn" type="button" hidden data-agent-hint="The last full E2E run on main per project, from board.e2eFull (serve.py e2e_full_record: scrum/e2e-full.json), and the last UI sweep on main per project, from board.uiSweep (serve.py ui_sweep_record: scrum/ui-sweep.json; lanes/uisweep.md). Checks · N counts the projects with either record; it opens the Checks dialog, one row per project: result, first 7 chars of the head and age, plus the sweep&#39;s findings count. A row is red when a result is fail, failed or error, or a running record is older than E2E_FULL_STALE (shown as stale), and then the button is red too. A fail sweep whose backlog items were all retired (uiSweep.open, the open backlog lines starting UI sweep, is 0) is not red and reads UI sweep handled · N findings filed; a red sweep with open items adds · M open in backlog. A Check card that has waited over 2 h on the E2E lock reads Waiting for the E2E queue, with the job holding the lock and for how long (serve.py e2e_wait_info, from buildlock.py&#39;s e2e.lock.holder file); the watchdog (e2e_lock_reap) frees the lock when that holder&#39;s pid is dead or its job has left check.">Checks</button>
+  <button class="btn" id="chatsBtn" type="button" hidden data-agent-hint="Closed chats: idle chats close-idle-chats.py shut after 12 h while unresolved, from GET /api/closed-chats on every poll; Chats · N counts them, hidden at 0. A click posts /api/closed-chats/resume-top: serve.py asks Jev (jev.rank) which chats Trevor most needs to get back to, opens the top 4 (claude --resume) in one 2x2 Ghostty window and removes each that opened; when Jev is unavailable it opens the newest 4.">Chats</button>
   <button class="btn" id="rankBtn" type="button" data-agent-hint="Opens the Rank dialog. Rank is the order of ~/.claude/trevskills-scrum/projects.json: auto continue starts opted-in projects in this order, and the project lists follow it. POST /api/projects/rank moves one project.">Rank</button>
   <span class="volwrap"><button class="btn" id="volume" type="button" aria-pressed="false" aria-label="Mute sounds" data-agent-hint="Scrum sounds (done, needs-human, question). Click mutes or unmutes; hover or focus shows the 0-100 slider. Saved per browser in localStorage (scrum.volume, scrum.muted) and POSTed to /api/volume, which writes ~/.claude/trevskills-scrum/volume (SCRUM_VOLUME); board.play reads that file on every sound and runs afplay -v level/100, or nothing when muted or at 0."><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path class="waves" d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/><path class="cross" d="M16 9l6 6M22 9l-6 6"/></svg></button><span class="volpop"><input type="range" id="volumeLevel" min="0" max="100" step="1" aria-label="Sound volume"></span></span>
   <button class="btn" id="backlogBtn" type="button">Backlog</button>
   <button class="btn" id="digestBtn" type="button">Digest</button>
   <button class="btn" id="agentsBtn" type="button">Pipelines</button>
   <button class="btn" id="aiBtn" type="button">AI-Settings</button>
-  <button class="btn" id="githubBtn" type="button" aria-haspopup="dialog" data-agent-hint="Contributions to GitHub by the account gh is logged in as, from GET /api/github (serve.py github_contributions: one gh api graphql read of viewer.contributionsCollection.contributionCalendar, cached for 1 h in serve.py memory), fetched when the page loads and each time the GitHub dialog opens, never on the 2 s poll. GitHub N is the sum of the last 7 days&#39; counts (today included); the arrow compares it with the weekly average of the 28 days before them (their sum divided by 4): ▲ above, ▼ below, none when equal or when that average is 0. Plain GitHub while loading or when gh fails. Opens the GitHub dialog: the year&#39;s heatmap and a weekly-totals graph.">GitHub</button></div></div><section id="closedChats" aria-labelledby="closedChatsTitle" hidden data-agent-hint="Closed chats: idle chats the closer (close-idle-chats.py) shut after 12 h while unresolved, from GET /api/closed-chats on every poll; spans every project, shown only while the list is not empty. One row per chat: status, idle since and the first ask (the full ask and the chat&#39;s end in the row&#39;s tooltip). Resume opens the chat again (claude --resume, in its own folder and account) in the top-left pane of a new Ghostty window split 2x2, the other panes plain shells in ~/Developer/home, and removes it; Resume all opens every chat, 4 to a window, and removes each that opened; Dismiss removes it and lists it in continue-done.txt so /trevskills-unfinished skips it."></section>
+  <button class="btn" id="githubBtn" type="button" aria-haspopup="dialog" data-agent-hint="Contributions to GitHub by the account gh is logged in as, from GET /api/github (serve.py github_contributions: one gh api graphql read of viewer.contributionsCollection.contributionCalendar, cached for 1 h in serve.py memory), fetched when the page loads and each time the GitHub dialog opens, never on the 2 s poll. GitHub N is the sum of the last 7 days&#39; counts (today included); the arrow compares it with the weekly average of the 28 days before them (their sum divided by 4): ▲ above, ▼ below, none when equal or when that average is 0. Plain GitHub while loading or when gh fails. Opens the GitHub dialog: the year&#39;s heatmap and a weekly-totals graph.">GitHub</button></div></div>
 </header>
 <p class="error" id="checkoutAlert" role="alert" hidden></p>
+<p class="error" id="chatsError" role="alert" hidden></p>
+<p id="chatsNote" role="status" hidden></p>
 <select id="colPick" aria-label="Show stage"></select>
 <main id="board"><p class="empty">Loading…</p></main>
-<dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="actions"></div><article id="doc"></article></dialog>
+<dialog id="viewer" aria-labelledby="viewerTitle"><div class="vhead"><h2 id="viewerTitle"></h2><p class="note" id="viewerStatus"></p><div class="tabs" id="tabs"></div></div><div id="diverged"></div><div id="batchEdits"></div><div id="actions"></div><div id="screens"></div><article id="doc"></article></dialog>
 <dialog id="backlog" aria-label="Backlog">
   <div class="tabs"><b>Backlog</b><select id="blProject" aria-label="Backlog project"></select><button class="btn" id="blRunAll" type="button" data-agent-hint="Opens /trevskills-scrum run-all in a new Terminal window: a triage first merges near-duplicates, retires items already done and estimates unpointed ones, then open items are scheduled as parallel jobs where their files don't overlap. Disabled when this project has no open items. Stop it by closing that window. The first click shows the Askme picker and turns this button into Cancel.">Run all</button><label id="blRunAllMatchLabel" data-agent-hint="Optional words: Run all then claims only the open items whose text holds every word (case-insensitive) and skips the triage; the rest stay open. Letters, digits, spaces, - _ and #. Empty runs every open item.">Run all matching <input id="blRunAllMatch" type="text" maxlength="80" autocomplete="off" placeholder="e.g. lead"></label><div id="blRunAllAskme" role="group" aria-label="Askme for this run" hidden data-agent-hint="Askme level for this Run all batch; picking one starts it. Off runs every item headless. 1 asks only what blocks the build, 2 a moderate number, 3 is thorough: the Run all Terminal session asks Trevor about every item the triage left open before any job starts, and saves each item&#39;s answers to its feature.md under ## Q&amp;A."><button type="button" data-askme="">Off</button><button type="button" data-askme="1">1</button><button type="button" data-askme="2">2</button><button type="button" data-askme="3">3</button></div><button class="close" type="button" aria-label="Close">✕</button></div>
   <article>
@@ -964,28 +964,30 @@ function aiUsageHtml(claude, status, credits) {
 // after the failure). machineLast is the last api/machine reading, which a click redraws at once.
 const coolPending = new Map(), coolError = new Map();
 let machineLast = null;
-const COOL_HINT = "Cool down: POST /api/cooldown creates ~/.claude/trevskills-scrum/cooldown (SCRUM_COOLDOWN). While it exists every automatic start of new work waits: backlog claims (next, Run all), Run-all and BigBoy parents' child claims (FIX tickets too), wake-waiting jobs and --then retries, auto continue, the next roadmap step and the bad-window digest (board.machine_ok with claim=True), and a queued start Trevor did not queue, such as a shop claim whose start failed (serve.py launch_queued); chat hand-offs go to the top of the backlog. Running jobs finish their current agent step and park at their next column: when a job's own headless session moves it to its next column (board.py set), the job is marked stalled, parked for cool down (board.COOLDOWN_PARK), and that session stops. Once the file is gone auto_resume restarts each parked job at that column, and serve.py cooldown_boot_end removes a file older than this Mac's last boot, so a restart ends the cool down by itself. Trevor's own Play, Resume, Setup done, closed-question answers, Run now and Digest still start work. A chat's curl that starts work (backlog/run, Run now, resume, rework, answer, B spawn) is refused with a plain cool down message unless its body carries {\"cooldown_bypass\": true}; send it only when Trevor asked for that start.The cloud runner is never held, and this button cools only this Mac: each shop Mac has its own under its title. While it is on, build and E2E lock waiters go nearest-the-finish-line first (board.lock_rank), and once no job blocks a restart one full E2E run starts on each project's new main HEAD. The state text under the button names the jobs a restart waits on (serve.py restart_blockers: active, not paused, stalled or limit-held) with the time they should be done, as in Safe to restart in ~12 min, about 2:05 PM — waiting on onewitharts/1998 (the latest running step's start plus its lane and stage's median, board.cooldown_eta), ETA unknown when a step has no median, and Safe to restart: yes with the restart command once none is left. A click shows the new label at once with a spinner; when the POST fails or does not answer, the label goes back and Cool down didn't save. Try again. shows beside it. Resume work removes the file.";
-// A cooling Mac's state text: "" while it is off; Cooling down from a serve.py too old to send restart_waiting; Safe to
-// restart: yes once nothing blocks a restart (code: this Mac's, with the restart command); else the jobs it waits on, with
-// "Safe to restart in ~12 min, about 2:05 PM" from eta_at (epoch s; minutes rounded up, never under 1, a passed ETA reads
-// as now; the clock is the ETA rounded up to the minute, local 12-hour time) or "ETA unknown" with none. Each name, its
-// comma with it, is its own span, so it wraps whole (CSS #meters .cst>span) and never splits at its hyphen.
-function coolState(on, waiting, eta, code) {
+const COOL_HINT = "Cool down: POST /api/cooldown creates ~/.claude/trevskills-scrum/cooldown (SCRUM_COOLDOWN). While it exists every automatic start of new work waits: backlog claims (next, Run all), Run-all and BigBoy parents' child claims (FIX tickets too), wake-waiting jobs and --then retries, auto continue, the next roadmap step and the bad-window digest (board.machine_ok with claim=True), and a queued start Trevor did not queue, such as a shop claim whose start failed (serve.py launch_queued); chat hand-offs go to the top of the backlog. Running jobs finish their current agent step and park at their next column: when a job's own headless session moves it to its next column (board.py set), the job is marked stalled, parked for cool down (board.COOLDOWN_PARK), and that session stops. Once the file is gone auto_resume restarts each parked job at that column, and serve.py cooldown_boot_end removes a file older than this Mac's last boot, so a restart ends the cool down by itself. Trevor's own Play, Resume, Setup done, closed-question answers, Run now and Digest still start work. A chat's curl that starts work (backlog/run, Run now, resume, rework, answer, B spawn) is refused with a plain cool down message unless its body carries {\"cooldown_bypass\": true}; send it only when Trevor asked for that start.The cloud runner is never held, and this button cools only this Mac: each shop Mac has its own under its title. While it is on, build and E2E lock waiters go nearest-the-finish-line first (board.lock_rank), and once no job blocks a restart one full E2E run starts on each project's new main HEAD. The state text under the button is only TTR, time till restart, as in TTR ~12 min · 2:05 PM (the latest running step starts plus its lane and stage median, board.cooldown_eta), TTR ? when a step has no median and TTR now once no job blocks a restart; the jobs a restart waits on (serve.py restart_blockers: active, not paused, stalled, limit-held or only queued to start) are only that text tooltip, as in Waiting on onewitharts/1998. A click shows the new label at once with a spinner; when the POST fails or does not answer, the label goes back and Cool down didn't save. Try again. shows beside it. Resume work removes the file.";
+// A cooling Mac's state text (Trevor 2026-12-10: only TTR, time till restart, styled like the TTD group): "" while it is
+// off; Cooling down from a serve.py too old to send restart_waiting; TTR now once nothing blocks a restart; else "TTR ~12
+// min · 2:05 PM" from eta_at (epoch s; minutes rounded up, never under 1, a passed ETA reads as now; the clock is the ETA
+// rounded up to the minute, local 12-hour time) or "TTR ?" with none. The jobs it waits on are only that text's tooltip
+// and aria-label ("Waiting on p/1, q/2"), never in the line.
+function coolState(on, waiting, eta) {
   if (!on) return "";
   if (!Array.isArray(waiting)) return "Cooling down";
-  if (!waiting.length) return "Safe to restart: yes" + (code ? " <code>sudo shutdown -r now</code>" : "");
-  const names = waiting.map((n, i) => `<span>${esc(n)}${i < waiting.length - 1 ? "," : ""}</span>`).join(" ");
-  if (typeof eta !== "number" || !Number.isFinite(eta)) return `ETA unknown — waiting on ${names}`;
-  const now = Date.now(), at = new Date(Math.ceil(Math.max(eta * 1000, now) / 60000) * 60000);
-  const mins = Math.max(1, Math.ceil((eta * 1000 - now) / 60000));
-  const clock = `${at.getHours() % 12 || 12}:${String(at.getMinutes()).padStart(2, "0")} ${at.getHours() < 12 ? "AM" : "PM"}`;
-  return `Safe to restart in ~${mins} min, about ${clock} — waiting on ${names}`;
+  if (!waiting.length) return "TTR now";
+  let text = "TTR ?";
+  if (typeof eta === "number" && Number.isFinite(eta)) {
+    const now = Date.now(), at = new Date(Math.ceil(Math.max(eta * 1000, now) / 60000) * 60000);
+    const mins = Math.max(1, Math.ceil((eta * 1000 - now) / 60000));
+    text = `TTR ~${mins} min · ${at.getHours() % 12 || 12}:${String(at.getMinutes()).padStart(2, "0")} ${at.getHours() < 12 ? "AM" : "PM"}`;
+  }
+  const tip = esc("Waiting on " + waiting.join(", "));
+  return `<span class="ttd" role="img" aria-label="${tip}" title="${tip}">${text}</span>`;
 }
 // One Mac's cool line: key "" is this Mac (its button keeps id="cooldown" and the hint), else the shop alias
 // (data-worker); name is the escaped label its aria-label names; m is that Mac's reading (cooldown, restart_waiting, eta_at).
 function coolLine(key, name, m) {
   const pending = coolPending.has(key), on = pending ? coolPending.get(key) : !!m.cooldown, fail = coolError.get(key);
-  const state = coolState(on, m.restart_waiting, m.eta_at, !key);
+  const state = coolState(on, m.restart_waiting, m.eta_at);
   return `<span class="cool"><button class="btn" type="button"${key ? ` data-worker="${esc(key)}"` : ` id="cooldown" data-agent-hint="${esc(COOL_HINT)}"`}`
     + `${on ? ' data-on="1"' : ""}${pending ? ' disabled aria-busy="true"' : ""} aria-label="${on ? "Resume work on" : "Cool down"} ${name}">${on ? "Resume work" : "Cool down"}</button>`
     + (fail ? ` <span class="error"${fail.fresh ? ' role="alert"' : ""}>Cool down didn't save. Try again.</span>` : "")
@@ -1134,8 +1136,9 @@ $("meters").addEventListener("keydown", shopNoteToggle);
 function renderCheckoutAlert(boards) {
   const el = $("checkoutAlert");
   if (!el) return;
-  const alerts = boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, b.hogAlert, b.memAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : []), ...(Array.isArray(b.replyAlerts) ? b.replyAlerts : [])] : []).filter(Boolean);
-  const html = [...new Set(alerts)].map(esc).join("<br>");  // hogAlert and memAlert are machine-wide: every board repeats it
+  const machineWide = key => (boards.find(b => b && b[key]) || {})[key];  // hogAlert and memAlert are machine-wide, each board computes its own text at its own poll: the first board's shows
+  const alerts = [machineWide("hogAlert"), machineWide("memAlert"), ...boards.flatMap(b => b ? [b.checkoutAlert, b.actionsAlert, ...(Array.isArray(b.digestAlerts) ? b.digestAlerts : []), ...(Array.isArray(b.replyAlerts) ? b.replyAlerts : [])] : [])].filter(Boolean);
+  const html = [...new Set(alerts)].map(esc).join("<br>");
   if (el.innerHTML !== html) el.innerHTML = html;  // unchanged text is not rewritten, so role=alert does not re-announce it
   el.hidden = !alerts.length;
 }
@@ -1190,11 +1193,12 @@ function renderAutoOff(boards, names = []) {
   el.hidden = !recs.length;
 }
 
-// Each project's board.claimHold as "New work held: <why>"; the project name shows only when several have one.
+// Each project's board.claimHold as "New work held: <why>"; the project name shows only when several have one. A hold
+// whose reason is the cool down (board.COOLING) is dropped: the Cool down button already says so.
 function renderClaimHold(boards, names = []) {
   const el = $("claimHold");
   if (!el) return;
-  const recs = boards.map((b, i) => [names[i], b && b.claimHold]).filter(r => typeof r[1] === "string" && r[1]);
+  const recs = boards.map((b, i) => [names[i], b && b.claimHold]).filter(r => typeof r[1] === "string" && r[1] && r[1] !== "cooling down");
   const html = recs.map(([name, t]) => esc(`${recs.length > 1 ? name + ": " : ""}New work held: ${t}`)).join(" · ");
   if (el.innerHTML !== html) el.innerHTML = html;
   el.hidden = !recs.length;
@@ -1359,6 +1363,33 @@ async function show(job, file) {
   }
 }
 
+// The job viewer's Screens section (job 2371): GET .../jobs/<id>/render once per open, never on the poll. One row per
+// page path, phone shots (width 430, else the narrowest one of 600 px or less, such as 390) before desktop ones, each a lazy image linking to the full PNG. Empty when the job
+// has no render; screensGen drops a slow older answer and a viewer that moved to another job.
+// Pinned by tests/test_dashboard_render_shots.py.
+let screensGen = 0;
+function screensHtml(job, data) {
+  const shots = (data && data.shots) || [], paths = [...new Set(shots.map(s => s.path))];
+  if (!paths.length) return "";
+  const base = `api/p/${enc(job.project)}/jobs/${enc(job.id)}/render/`;
+  const one = (s, cls) => `<a class="${cls}" href="${base}${enc(s.file)}" target="_blank" rel="noopener"><img loading="lazy" alt="${esc(s.path)} at ${esc(s.width)} px" src="${base}${enc(s.file)}"></a>`;
+  return `<h3 data-agent-hint="The newest round's render shots (GET /api/p/&lt;project&gt;/jobs/&lt;id&gt;/render, fetched when this dialog opens): one row per page path, the 430 px phone shot before the desktop one; tap a shot for the full image.">Screens</h3>`
+    + paths.map(p => {
+      const mine = shots.filter(s => s.path === p), narrow = mine.filter(s => s.width <= 600);
+      const phone = narrow.filter(s => s.width === 430).length ? narrow.filter(s => s.width === 430) : narrow.slice().sort((a, b) => a.width - b.width).slice(0, 1);
+      return `<h4>${esc(p)}</h4><div class="shots">${phone.map(s => one(s, "phone")).join("")}${mine.filter(s => !phone.includes(s)).map(s => one(s, "desk")).join("")}</div>`;
+    }).join("");
+}
+async function renderScreens(job) {
+  const gen = ++screensGen, el = $("screens");
+  if (!el) return;
+  el.innerHTML = "";  // the previous job's shots must not show while this job's load
+  const data = await fetch(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/render`, {cache: "no-store"})
+    .then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  if (gen !== screensGen || $("viewer").dataset.key !== job.key) return;
+  el.innerHTML = screensHtml(job, data);
+}
+
 function open(job) {
   $("viewer").dataset.key = job.key;
   $("viewerTitle").innerHTML = jobTitle(job);
@@ -1372,6 +1403,7 @@ function open(job) {
   renderActions(job);
   renderDiverged(job);
   renderBatchEdits(job);
+  renderScreens(job);
   loadRework(job);
   loadFinalRoutes([job]);
   if (!$("viewer").open) $("viewer").showModal();
@@ -1996,13 +2028,13 @@ const diffHtml = (old, now) => `<div class="diff"><div><span class="note">Old</s
 // A proposal target for display: the repos folder dropped, any other home folder as ~/ (the full path stays in title).
 const shortPath = t => String(t ?? "").replace(/^\/Users\/[^/]+\/Developer\/repos\//, "").replace(/^\/(Users|home)\/[^/]+\//, "~/");
 // One proposal as a log row. pending and rejected only appear in digests from before digest_auto.
-const propRow = (digestId, p, readOnly = false) => `<div class="prop" data-digest="${esc(digestId)}" data-pid="${esc(p.id)}">
-    <span class="id">${esc(p.id)} <span class="chip ${esc(p.status)}">${esc(p.status)}</span></span>
-    ${p.kind === "backlog" ? "" : `<span class="path" title="${esc(p.target)}">${esc(shortPath(p.target))}</span>`}<span>${esc(p.why)}</span>
-    ${p.kind === "backlog" ? `<span>${esc(p.backlog)}</span>` : ""}
+const propRow = (digestId, p, readOnly = false, queued = p.kind === "backlog" || p.kind === "check") => `<div class="prop" data-digest="${esc(digestId)}" data-pid="${esc(p.id)}">
+    <span class="id">${esc(p.id)} <span class="chip ${esc(p.status)}">${esc(p.status)}</span>${p.kind === "check" ? ' <span class="chip">check</span>' : ""}</span>
+    ${queued ? "" : `<span class="path" title="${esc(p.target)}">${esc(shortPath(p.target))}</span>`}<span>${esc(p.why)}</span>
+    ${queued ? `<span>${esc(p.backlog)}</span>` : ""}
     ${["skipped", "queued"].includes(p.status) && p.reason ? `<span class="note">${esc(p.reason)}</span>` : ""}
-    ${p.kind === "backlog" ? "" : diffHtml(p.old ?? "", p.new ?? "")}
-    ${!readOnly && p.status === "applied" && p.kind !== "backlog" ? `<div class="acts"><button class="btn" type="button" data-revert data-agent-hint="Puts the old text back through the path that applied it: a repo file gets its own commit after the contract tests, any other file is restored after a backup. It stays applied when the file has changed since.">Revert</button></div>` : ""}
+    ${queued ? "" : diffHtml(p.old ?? "", p.new ?? "")}
+    ${!readOnly && p.status === "applied" && !queued ? `<div class="acts"><button class="btn" type="button" data-revert data-agent-hint="Puts the old text back through the path that applied it: a repo file gets its own commit after the contract tests, any other file is restored after a backup. It stays applied when the file has changed since.">Revert</button></div>` : ""}
     <p class="error" role="alert"></p></div>`;
 
 function renderDigests() {
@@ -2653,41 +2685,30 @@ function renderAiUsage(m) {
   el.hidden = !html;
   if (html !== aiHtml) { aiHtml = html; el.innerHTML = html; }
 }
-// Closed chats (serve.py /api/closed-chats): the header block spans every project. Re-rendered only when its markup
-// changed, so a focused button keeps focus; the buttons act through one delegated click, and a failed click shows its error.
-// closedBusy holds the clicks in flight ("resume-all", "<session>:<act>"), so a poll's re-render keeps their button disabled.
-let closedHtml = "", closedErr = "";
-const closedBusy = new Set();
-function closedChatsHtml(list) {
-  if (!list.length) return "";
-  const off = key => closedBusy.has(key) ? " disabled" : "";
-  const btn = (c, act, label, cls) => `<button class="${cls}" type="button" data-act="${act}"${off(`${c.session}:${act}`)}>${label}</button>`;
-  const cards = list.map(c => `<div class="card human chat" data-session="${esc(c.session)}" title="${esc(`${c.first}\n\n${c.end}`)}"><span class="what"><strong>${esc(c.status)}</strong> · idle since ${esc(new Date(c.idleSince * 1000).toLocaleString())}${c.first ? ` · ${esc(c.first)}` : ""}</span><div class="acts">${btn(c, "resume", "Resume", "btn primary")}${btn(c, "dismiss", "Dismiss", "btn")}</div></div>`).join("");
-  return `<div class="head"><h2 id="closedChatsTitle">Closed chats · ${list.length}</h2><button class="btn" id="closedResumeAll" type="button" data-act="resume-all"${off("resume-all")}>Resume all</button></div>${closedErr ? `<p class="error" role="alert">${esc(closedErr)}</p>` : ""}${cards}`;
-}
+// Closed chats (serve.py /api/closed-chats): the header's Chats · N button counts them on every poll, hidden at 0. A click
+// posts resume-top, which opens the 4 chats Jev ranks highest in one 2x2 Ghostty window; chatsBusy keeps a second click
+// from posting while one runs. A failure shows in #chatsError, a success's message in #chatsNote.
+let chatsBusy = false;
 function renderClosedChats(list) {
-  const el = $("closedChats");
-  if (!el) return;
-  const html = closedChatsHtml(Array.isArray(list) ? list : []);
-  el.hidden = !html;
-  if (html === closedHtml) return;
-  const a = document.activeElement, key = a?.closest?.("[data-session]")?.dataset.session, act = a?.dataset?.act;
-  closedHtml = html;
-  el.innerHTML = html;
-  if (key && act) [...el.querySelectorAll("[data-session]")].find(c => c.dataset.session === key)?.querySelector(`[data-act="${act}"]`)?.focus({preventScroll: true});
+  const b = $("chatsBtn");
+  if (!b) return;
+  const n = Array.isArray(list) ? list.length : 0, label = `Chats · ${n}`;
+  if (b.textContent !== label) b.textContent = label;
+  b.hidden = n === 0;
 }
-$("closedChats")?.addEventListener("click", async e => {
-  const b = e.target.closest?.("[data-act]"), card = b?.closest("[data-session]"), all = b?.dataset.act === "resume-all";
-  if (!b || (!card && !all) || b.disabled) return;
-  const key = all ? "resume-all" : `${card.dataset.session}:${b.dataset.act}`;
-  if (closedBusy.has(key)) return;
-  closedBusy.add(key);
+$("chatsBtn")?.addEventListener("click", async () => {
+  const b = $("chatsBtn"), err = $("chatsError"), note = $("chatsNote");
+  if (!b || chatsBusy) return;
+  chatsBusy = true;
   b.disabled = true;
   try {
-    await post(`api/closed-chats/${b.dataset.act}`, all ? {} : {session: card.dataset.session});
-    closedErr = "";
-  } catch (err) { closedErr = err.status === 404 ? (all ? "No closed chats to resume." : "That chat is already gone.") : err.message; }
-  finally { closedBusy.delete(key); b.disabled = false; }
+    const r = await post("api/closed-chats/resume-top", {});
+    if (err) err.hidden = true;
+    if (note) { note.textContent = r?.message || ""; note.hidden = !note.textContent; }
+  } catch (e) {
+    if (note) note.hidden = true;
+    if (err) { err.textContent = e.status === 404 ? "No closed chats to resume." : e.message; err.hidden = false; }
+  } finally { chatsBusy = false; b.disabled = false; }
   renderClosedChats(await getJson("api/closed-chats", []));
 });
 async function loadRouting() {

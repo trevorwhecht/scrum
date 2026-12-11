@@ -67,25 +67,25 @@ class VisualDiffTest(unittest.TestCase):
         res = json.loads((out / "results.json").read_text())
         self.assertEqual(res["status"], "ok")
         got = {(p["path"], p["width"]): p for p in res["pairs"]}
-        self.assertEqual(sorted(got), [("/a", 390), ("/a", 1440), ("/b", 390), ("/b", 1440), ("/c", 390), ("/c", 1440)])
-        for w in (390, 1440):
+        self.assertEqual(sorted(got), [("/a", 430), ("/a", 1920), ("/b", 430), ("/b", 1920), ("/c", 430), ("/c", 1920)])
+        for w in (430, 1920):
             a, b = got[("/a", w)], got[("/b", w)]
             self.assertEqual(a["status"], "changed", a)
             self.assertEqual(a["crop"], str(out / f"a-{w}.png"))
             self.assertTrue(Path(a["crop"]).is_file())
             self.assertEqual(b["status"], "same", b)
             self.assertIsNone(b["crop"])
-        for w in (390, 1440):  # changes 2400 px apart: the 1600 px crop cannot hold both, so reviewers must render it
+        for w in (430, 1920):  # changes 2400 px apart: the 1600 px crop cannot hold both, so reviewers must render it
             c = got[("/c", w)]
             self.assertEqual((c["status"], c["why"]), ("changed", "crop truncated"), c)
             self.assertTrue(Path(c["crop"]).is_file())
             self.assertEqual(self.png_height(c["crop"]), 1600)
-        self.assertIsNone(got[("/a", 390)]["why"])
+        self.assertIsNone(got[("/a", 430)]["why"])
         md = (self.tmp / "round-1" / "visual-diff.md").read_text().splitlines()
         self.assertEqual(md[0], "VISUAL: changed")
-        self.assertIn(f"- /a 390: changed — crop {out / 'a-390.png'}", md)
-        self.assertIn("- /b 1440: same", md)
-        self.assertIn(f"- /c 390: changed — crop truncated — crop {out / 'c-390.png'}", md)
+        self.assertIn(f"- /a 430: changed — crop {out / 'a-430.png'}", md)
+        self.assertIn("- /b 1920: same", md)
+        self.assertIn(f"- /c 430: changed — crop truncated — crop {out / 'c-430.png'}", md)
 
     def stub_project(self, fail_plain=True, fail_chrome=False):
         """A project dir whose stub playwright logs each launch's args to launches.json and fails newContext."""
@@ -136,7 +136,7 @@ class VisualDiffTest(unittest.TestCase):
                            capture_output=True, text=True, timeout=60, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = {(p["path"], p["width"]): p for p in json.loads((out / "results.json").read_text())["pairs"]}
-        for w in (390, 1440):
+        for w in (430, 1920):
             bad = got[("/bad", w)]
             self.assertEqual(bad["status"], "unscored")
             self.assertEqual(bad["why"], "base error: page.screenshot: Timeout 30000ms exceeded.; "

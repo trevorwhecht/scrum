@@ -206,8 +206,8 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         verdict = mock.patch.object(serve.board, "machine_ok", return_value=None)
         verdict.start()
         self.addCleanup(verdict.stop)
-        # ... and none of this Mac's real closed chats: the #closedChats section would add its own cards (Resume, Dismiss) and
-        # about 390 px of height to the measured header and the card buttons (it reads Path.home(), not CLAUDE_HOME).
+        # ... and none of this Mac's real closed chats, so the Chats button stays hidden: shown, it would add a row to the
+        # measured header (closed_chats_path reads Path.home(), not CLAUDE_HOME).
         closed = mock.patch.object(serve, "closed_chats_path", return_value=home / "no-closed-chats.json")
         closed.start()
         self.addCleanup(closed.stop)

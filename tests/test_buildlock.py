@@ -680,6 +680,64 @@ class SecondCheckTest(unittest.TestCase):
                 f.close()
 
 
+class SwapSecondCheckTest(unittest.TestCase):
+    """A second Check also holds while swap is pressing at half board.MAX_SWAP_PCT."""
+    setUp, tearDown, run_wrap = BuildLockTest.setUp, BuildLockTest.tearDown, BuildLockTest.run_wrap
+    WHY = "swap used 12.5% of RAM (> 12.5%) for a second check"
+
+    def take(self, held, free, swap):
+        bl = load()
+        lock = self.dir / "sub" / "check.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        hold = [bl.take([p]) for p in bl.slot_paths(lock)[:held]]
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("SCRUM_CHECK_LOCK_SLOTS", None)
+            try:
+                got = bl.take_slot(lock, lambda: free, swap)
+            finally:
+                for f in hold:
+                    f.close()
+        if got[0]:
+            got[0].close()
+        return got
+
+    def test_second_check_waits_while_swap_pressing(self):
+        self.assertEqual(self.take(1, 60.0, lambda: "swap used 12.5% of RAM (> 12.5%)"), (None, self.WHY))
+
+    def test_second_check_starts_when_swap_not_pressing(self):
+        self.assertIsNotNone(self.take(1, 60.0, lambda: None)[0])
+        self.assertIsNotNone(self.take(1, 60.0, None)[0])
+
+    def test_first_check_ignores_swap_pressing(self):
+        got = self.take(0, 60.0, lambda: "swap used 30.0% of RAM (> 12.5%)")
+        self.assertIsNotNone(got[0])
+        self.assertIsNone(got[1])
+
+    def test_free_ram_hold_wins(self):
+        self.assertEqual(self.take(1, 45.0, lambda: "swap used 30.0% of RAM (> 12.5%)"),
+                         (None, "free RAM 45% (< 50%) for a second check"))
+
+    def test_reader_text_and_half_limit(self):
+        bl = load()
+        board = SimpleNamespace(MAX_SWAP_PCT=25, swap_used_pct=lambda: 13.04, free_ram_pct=lambda: 20.0,
+                                swap_pressing=lambda ram, swap, limit: (ram, swap, limit) == (20.0, 13.04, 12.5))
+        with mock.patch.object(bl, "board_module", return_value=board):
+            self.assertEqual(bl.swap_pressing_reader()(), "swap used 13.0% of RAM (> 12.5%)")
+
+    def test_swap_reader_failure_does_not_hold(self):
+        bl = load()
+
+        def boom():
+            raise RuntimeError("no vm_stat")
+        for board in (None,
+                      SimpleNamespace(MAX_SWAP_PCT=25, swap_used_pct=lambda: None, free_ram_pct=lambda: 60.0,
+                                      swap_pressing=lambda *a: True),
+                      SimpleNamespace(MAX_SWAP_PCT=25, swap_used_pct=boom, free_ram_pct=lambda: 60.0,
+                                      swap_pressing=lambda *a: True)):
+            with mock.patch.object(bl, "board_module", return_value=board):
+                self.assertIsNone(bl.swap_pressing_reader()())
+
+
 class HeavyStepsLogTest(unittest.TestCase):
     """Job 1244: buildlock.py appends one line per run to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it) and
     never changes the exit code over it."""

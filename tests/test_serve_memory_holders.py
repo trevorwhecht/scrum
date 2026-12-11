@@ -1,7 +1,8 @@
 """Job 1791: serve.py memory_holders groups this Mac's memory by app (Chrome, claude chats, scrum sessions, Docker VM,
 other) from one `top -l 1 -stats pid,mem,command` read, /api/machine sends the top 3 as "memory_holders" (cached, read
 in the background at most every 30 s), and stuck_alert names them when it holds for RAM, swap or memory pressure."""
-import os, subprocess, unittest
+import os, subprocess, tempfile, unittest
+from pathlib import Path
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_IDLE_CLEANUP=0, SCRUM_PS, ...) apply first
@@ -266,6 +267,66 @@ class StuckAlertMemoryTest(unittest.TestCase):
         serve.MEMORY_HOLDERS.update(at=serve.time.monotonic(), value=[{"name": "other", "gb": 15.6, "top": "node 9.2 GB"}])
         self.alert(0)
         self.assertTrue(self.alert(150).startswith(self.HEAD + self.MEM + ". Memory: other 15.6 GB (node 9.2 GB). Biggest by memory: "))
+
+
+class HolderLogTest(unittest.TestCase):
+    """Job 2362: refresh_memory_holders appends each holder's pids and commands to memory-holders.log."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = Path(self.tmp.name) / "memory-holders.log"
+        for p in (mock.patch.dict(os.environ, {"SCRUM_MEMORY_HOLDERS_LOG": str(self.log)}),
+                  mock.patch.dict(serve.MEMORY_HOLDERS, {"at": None, "busy": False, "value": []}),
+                  mock.patch.dict(serve.HOLDER_LOGGED, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def refresh(self, value, now=None):
+        with mock.patch.object(serve, "memory_holders", return_value=value):
+            if now is None:
+                serve.refresh_memory_holders()
+            else:
+                with mock.patch.object(serve.time, "time", return_value=now):
+                    serve.refresh_memory_holders()
+
+    def lines(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    OTHER = [{"name": "other", "gb": 3.0, "pids": [11], "cmds": ["node /x/foo.js"]}]
+
+    def test_refresh_logs_holder_commands(self):
+        self.refresh(self.OTHER, now=1_000_000)
+        self.assertEqual(self.lines(), ["1970-01-12T13:46:40Z 11 node /x/foo.js"])
+
+    def test_refresh_does_not_repeat_same_command(self):
+        self.refresh(self.OTHER, now=1_000_000)
+        self.refresh(self.OTHER, now=1_000_030)
+        self.assertEqual(len(self.lines()), 1)
+        self.refresh([{"name": "other", "pids": [11], "cmds": ["node /y.js"]}], now=1_000_060)
+        self.assertEqual(self.lines()[-1], "1970-01-12T13:47:40Z 11 node /y.js")
+        self.refresh([{"name": "other", "pids": [11], "cmds": ["node /y.js"]}], now=1_000_060 + 3601)
+        self.assertEqual(len(self.lines()), 3)
+
+    def test_refresh_prunes_stale_pids(self):
+        self.refresh(self.OTHER, now=1_000_000)
+        self.refresh([{"name": "other", "pids": [12], "cmds": ["node /z.js"]}], now=1_000_000 + 3601)
+        self.assertEqual(list(serve.HOLDER_LOGGED), [12])
+
+    def test_refresh_survives_log_failure(self):
+        blocker = Path(self.tmp.name) / "file"
+        blocker.write_text("x")
+        with mock.patch.dict(os.environ, {"SCRUM_MEMORY_HOLDERS_LOG": str(blocker / "sub" / "m.log")}):
+            self.refresh(self.OTHER)
+        self.assertEqual(serve.MEMORY_HOLDERS["value"], self.OTHER)
+        self.refresh([])
+        self.assertEqual(serve.MEMORY_HOLDERS["value"], [])
+
+    def test_log_trimmed(self):
+        self.log.write_text("".join(f"1970-01-01T00:00:00Z 1 old{i}\n" for i in range(4000)))
+        self.refresh(self.OTHER, now=1_000_000)  # 4001 lines
+        self.assertEqual(len(self.lines()), 2000)
+        self.assertEqual(self.lines()[-1], "1970-01-12T13:46:40Z 11 node /x/foo.js")
+        self.assertEqual(self.lines()[0], "1970-01-01T00:00:00Z 1 old2001")
 
 
 if __name__ == "__main__":

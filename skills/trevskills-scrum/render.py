@@ -5,9 +5,17 @@ scrum-review-ui and scrum-review-ux read instead of loading it themselves.
   python3 render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...
   python3 render.py --reap
 
-For each path: <slug>-390.png and <slug>-1440.png (viewport-sized, 900 px tall), console errors and warnings appended
+For each path: <slug>-430.png (430x739 CSS px, device scale 2, so 860 px wide) and <slug>-1920.png (1920x960, scale 1): Trevor's iPhone 15 Pro Max and desktop, console errors and warnings appended
 to out_dir/console.log as `<path> <width> <level>: <text>`, and out_dir/manifest.json
-{"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors"}]}.
+{"url", "cookies", "pages": [{"path", "final_url", "http_status", "status", "shots", "console_errors", "fails"}]}.
+At 430 px, after the load settles and again after a --click sequence, every visible button, a[href], input (not
+hidden), select and [role=dialog] is measured: a control under 44 px wide or tall (an inline a excepted) or a dialog
+narrower than innerWidth - 32 is a FAIL string like `button "Save" 30x30 (min 44x44)`. Two more measurements (job 2374): a
+page h1 or dialog title that wraps past TITLE_MAX_LINES, takes over TITLE_MAX_VH of the viewport height or is clipped
+sideways (`h1 "Order" 4 lines (max 2)`), and the fixed/sticky bar(s) at the bottom of the viewport taking over
+BOTTOM_MAX_VH of its height or covering the main button or the last row of content (`fixed bar 31% of viewport height
+(max 20%)`). Each FAIL string is kept once in the page's
+"fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
 --click <path>=<selector> (repeatable, CSS only, the path is one of the paths): after that page has loaded and settled
 at a width, click each selector given for it in order (the first visible match), let the page settle again and save
 <slug>-clicked-<width>.png as well; the manifest page gets "clicks": [<selector>...]. A selector that matches no visible
@@ -30,8 +38,9 @@ import buildlock  # a sibling: machine_hold and board_module for main()'s hold b
 
 USAGE = "usage: render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...\n       render.py --reap"
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-WIDTHS = ((390, True), (1440, False))
-HEIGHT = 900
+WIDTHS = ((430, True), (1920, False))
+HEIGHT = {430: 739, 1920: 960}  # CSS px viewport height per width
+SCALE = {430: 2, 1920: 1}  # deviceScaleFactor per width; a CSS px rect times this is the screenshot's pixels
 LOAD_CAP = 60  # seconds per page load
 BUDGET = 240  # seconds for the whole run, counted after main()'s hold (HOLD_CAP): both fit the 600 s Bash timeout
 #              of lanes/review.md's and lanes/uisweep.md's render steps
@@ -39,7 +48,7 @@ HOLD_CAP = 300  # seconds main() waits at most while buildlock.machine_hold give
 HOLD_POLL = 5  # seconds between machine_hold reads while holding
 QUIET = 0.5  # seconds with no request in flight, started or finished, before a loaded page is shot
 SETTLE_CAP = 10  # seconds after the load event at most, so a request that never ends cannot stall the run
-OUR_FILES = ("manifest.json", "console.log")
+OUR_FILES = ("manifest.json", "console.log", "layout-fails.md")
 CLOUDINARY = "https://res.cloudinary.com/"
 COOKIE_KEYS = ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
 
@@ -393,7 +402,8 @@ def _log_console(ev: dict, path: str, width: int, log) -> int:
 
 def _load(cdp: CDP, url: str, path: str, width: int, mobile: bool, deadline: float, log) -> dict:
     """Load url at width; {"status", "http_status", "final_url", "errors"}. Console lines go to log."""
-    cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": HEIGHT, "deviceScaleFactor": 1,
+    cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": HEIGHT[width],
+                                                   "deviceScaleFactor": SCALE[width],
                                                    "mobile": mobile})
     cdp.events.clear()
     nav = cdp.call("Page.navigate", {"url": url})
@@ -448,6 +458,98 @@ def _route(url: str) -> tuple[str, str]:
     return u.path.rstrip("/") or "/", u.query
 
 
+# Phone layout limits (job 2374). MEASURE_JS reads them as line counts / fractions of the 739 px viewport height.
+# Calibration: onewitharts 2694 (Set Up Costs and Order Totals makeover, 7dc8d3b21) and 1815 (footer spacing,
+# eff0107c8) change neither an h1/dialog title nor a fixed/sticky element (git show <commit> | grep), so neither
+# measurement can catch them; the limits come from the fixture cases in tests/test_render.py CALIBRATION instead.
+TITLE_MAX_LINES = 2  # 1 and 2 line titles (2 x 32 px = 9% of 739) pass; a 3 line title (96 px = 13%) fails on lines
+TITLE_MAX_VH = 0.15  # 3 lines at 48 px line-height = 144 px = 19% fails; 2 lines at 48 px = 96 px = 13% passes
+BOTTOM_MAX_VH = 0.20  # a 64 px bar (9%) and a 96 px bar of two stacked buttons (13%) pass; a 180 px bar (24%) fails
+
+MEASURE_JS = r"""(() => {
+  const name = (e, tag) => tag + (e.id ? '#' + e.id : e.classList.length ? '.' + e.classList[0] : '');
+  const shown = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const out = [], min = innerWidth - 32;
+  for (const e of document.querySelectorAll('button, a[href], input:not([type=hidden]), select')) {
+    if (!shown(e) || (e.tagName === 'A' && getComputedStyle(e).display === 'inline')) continue;
+    const r = e.getBoundingClientRect(), w = Math.round(r.width), h = Math.round(r.height);
+    if (w >= 44 && h >= 44) continue;
+    const text = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+    out.push(`${name(e, e.tagName.toLowerCase())}${text ? ' "' + text + '"' : ''} ${w}x${h} (min 44x44)`);
+  }
+  for (const e of document.querySelectorAll('[role=dialog]')) {
+    const w = Math.round(e.getBoundingClientRect().width);
+    if (shown(e) && w < min) out.push(`${name(e, 'dialog')} ${w} px wide (min ${min} at viewport ${innerWidth})`);
+  }
+  const vh = innerHeight, pct = x => Math.round(x * 100);
+  const label = e => (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+  const titles = new Set([...document.querySelectorAll('h1')].filter(h => !h.closest('[role=dialog]')));
+  for (const d of document.querySelectorAll('[role=dialog]')) {
+    const h = d.querySelector('h1, h2, h3, h4, h5, h6, [role=heading]');
+    if (h && shown(d)) titles.add(h);
+  }
+  for (const h of titles) {
+    if (!shown(h)) continue;
+    const r = h.getBoundingClientRect(), cs = getComputedStyle(h), t = h.closest('[role=dialog]') ? 'dialog title' : 'h1';
+    const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2, lines = Math.max(1, Math.round(r.height / lh));
+    const tag = `${t} "${label(h)}"`;
+    if (lines > __TITLE_MAX_LINES__) out.push(`${tag} ${lines} lines (max __TITLE_MAX_LINES__)`);
+    if (r.height > __TITLE_MAX_VH__ * vh) out.push(`${tag} ${pct(r.height / vh)}% of viewport height (max ${pct(__TITLE_MAX_VH__)}%)`);
+    const clip = /hidden|clip/.test(cs.overflowX) && h.scrollWidth > h.clientWidth;
+    if (clip) out.push(`${tag} clipped sideways (scrollWidth ${h.scrollWidth} > clientWidth ${h.clientWidth})`);
+    else if (r.left < 0 || r.right > innerWidth) out.push(`${tag} outside the viewport (left ${Math.round(r.left)}, right ${Math.round(r.right)} of ${innerWidth})`);
+  }
+  const pinned = e => { for (let a = e; a && a !== document.documentElement; a = a.parentElement) if (getComputedStyle(a).position === 'fixed') return true; return false; };
+  const bars = () => {
+    const found = [];
+    for (const e of document.querySelectorAll('body *')) {
+      const p = getComputedStyle(e).position;
+      if ((p !== 'fixed' && p !== 'sticky') || !shown(e)) continue;
+      const r = e.getBoundingClientRect();
+      if (r.height <= 0 || r.top <= 0 || r.top >= vh || r.bottom < vh - 4) continue;
+      if (found.some(f => f.contains(e))) continue;
+      found.push(e);
+    }
+    return found;
+  };
+  const atBottom = bars();
+  if (atBottom.length) {
+    const sum = atBottom.reduce((n, e) => n + e.getBoundingClientRect().height, 0);
+    if (sum > __BOTTOM_MAX_VH__ * vh) out.push(`fixed bar ${pct(sum / vh)}% of viewport height (max ${pct(__BOTTOM_MAX_VH__)}%)`);
+    const btn = [...document.querySelectorAll('button[type=submit]')].find(b => shown(b) && !pinned(b))
+      || [...document.querySelectorAll('main button')].find(b => shown(b) && !pinned(b));
+    if (btn) {
+      const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (atBottom.some(e => { const b = e.getBoundingClientRect(); return cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom; }))
+        out.push(`fixed bar covers the main button "${label(btn)}"`);
+    }
+    const y = scrollY;
+    scrollTo(0, document.documentElement.scrollHeight);
+    const end = bars(), host = document.querySelector('main') || document.body;
+    const row = [...host.children].filter(c => shown(c) && !/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(c.tagName)
+      && !end.some(b => c === b || c.contains(b)) && !['fixed', 'sticky'].includes(getComputedStyle(c).position)).pop();
+    if (row) {
+      const r = row.getBoundingClientRect();
+      if (end.some(e => { const b = e.getBoundingClientRect(); return r.bottom > b.top + 1 && r.top < b.bottom && r.right > b.left && r.left < b.right; }))
+        out.push(`fixed bar covers the last row of content "${label(row)}" at scroll end`);
+    }
+    scrollTo(0, y);
+  }
+  return out;
+})()""".replace("__TITLE_MAX_LINES__", str(TITLE_MAX_LINES)).replace("__TITLE_MAX_VH__", str(TITLE_MAX_VH)).replace(
+    "__BOTTOM_MAX_VH__", str(BOTTOM_MAX_VH))
+
+
+def _measure(cdp: CDP) -> list[str]:
+    """The page's touch-target, dialog-width, title and bottom-bar FAIL strings (MEASURE_JS); [] when they cannot be read."""
+    try:
+        r = cdp.call("Runtime.evaluate", {"expression": MEASURE_JS, "returnByValue": True}, timeout=10)
+    except (RuntimeError, TimeoutError):
+        return []
+    value = r.get("result", {}).get("value")
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
 RANK = {"ok": 0, "redirected": 1, "http_error": 2, "click_failed": 3, "timeout": 4}
 
 CLICK_JS = """(() => {{
@@ -480,7 +582,7 @@ def _settle(cdp: CDP, deadline: float, path: str, width: int, log) -> int:
 
 def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = None,
            clicks: dict[str, list[str]] | None = None) -> dict:
-    """Render every path at 390 and 1440 px into out_dir (deleted and re-created first); return the manifest.
+    """Render every path at 430 and 1920 px into out_dir (deleted and re-created first); return the manifest.
     clicks maps a path to the selectors to click, in order, for the extra <slug>-clicked-<width>.png shot."""
     start, url, out_dir = time.monotonic(), url.rstrip("/"), Path(out_dir)
     shutil.rmtree(out_dir, ignore_errors=True)
@@ -512,10 +614,17 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
         if cookies is not None:
             manifest["cookies"] = _load_cookies(cdp, Path(cookies))
         deadline = start + BUDGET
-        with open(out_dir / "console.log", "a", encoding="utf-8") as log:
+        with open(out_dir / "console.log", "a", encoding="utf-8") as log, \
+                open(out_dir / "layout-fails.md", "a", encoding="utf-8") as fails_md:
             for path in paths:
                 page = {"path": path, "final_url": None, "http_status": None, "status": "ok", "shots": [],
-                        "console_errors": 0}
+                        "console_errors": 0, "fails": []}
+
+                def measure(width):
+                    for f in _measure(cdp):
+                        if f not in page["fails"]:
+                            page["fails"].append(f)
+                            fails_md.write(f"{path} {width}: {f}\n")
                 if clicks and clicks.get(path):
                     page["clicks"] = list(clicks[path])
                 for width, mobile in WIDTHS:
@@ -529,6 +638,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                             name = f"{slug(path)}-{width}.png"
                             (out_dir / name).write_bytes(base64.b64decode(shot))
                             page["shots"].append(name)
+                            if mobile:
+                                measure(width)
                             if clicks and clicks.get(path):
                                 for sel in clicks[path]:
                                     if not _click(cdp, sel):
@@ -536,6 +647,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                                         break
                                     res["errors"] += _settle(cdp, deadline, path, width, log)
                                 else:
+                                    if mobile:
+                                        measure(width)
                                     shot = cdp.call("Page.captureScreenshot", {"format": "png"})["data"]
                                     name = f"{slug(path)}-clicked-{width}.png"
                                     (out_dir / name).write_bytes(base64.b64decode(shot))
@@ -543,6 +656,7 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                     except (TimeoutError, RuntimeError, KeyError, ValueError):
                         res = {"status": "timeout", "errors": 0, "http_status": None, "final_url": None}
                     log.flush()
+                    fails_md.flush()
                     page["console_errors"] += res["errors"]
                     page["final_url"] = res["final_url"] or page["final_url"]
                     page["http_status"] = res["http_status"] or page["http_status"]

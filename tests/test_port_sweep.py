@@ -97,6 +97,20 @@ class PortSweepTest(unittest.TestCase):
         self.assertEqual(by_sha[a]["needs"], ["s37g"])
         self.assertEqual(by_sha[b]["needs"], ["s37g", by_sha[a]["id"]])
 
+    def test_owa_now_job_item_is_p5_and_keeps_needs_others_stay_at_most_p3(self):
+        """Job 2394: a source job whose feature.md holds `OWA now` files at p:5 (by Trevor), keeping its {needs}."""
+        job = self.src / "scrum" / "jobs" / "2603-uncovered"
+        job.mkdir(parents=True)
+        (job / "feature.md").write_text("Fix the thing\n\nOWA now: the shop needs it before the move.\n")
+        a = self.commit_file("Other job (#14)", "other.ts")
+        board.cmd_port_sweep()
+        items = {s: i for s in (self.shas[2], a) for i in self.open_items() if s in i["text"]}
+        self.assertEqual(items[self.shas[2]]["priority"], 5)
+        self.assertEqual(items[self.shas[2]]["needs"], ["s37g"])
+        self.assertEqual(items[self.shas[2]]["by"], "t")
+        self.assertLessEqual(items[a]["priority"] or 0, 3)
+        self.assertNotEqual(items[a]["by"], "t")
+
     def test_commits_with_no_shared_file_get_no_extra_needs(self):
         a = self.commit_file("Touch one (#21)", "one.ts")
         b = self.commit_file("Touch two (#22)", "two.ts")

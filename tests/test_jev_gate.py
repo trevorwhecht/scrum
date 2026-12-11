@@ -1,4 +1,5 @@
-import importlib.util, io, json, os, sys, tempfile, unittest
+import importlib.util, io, json, os, sys, tempfile, time, unittest
+from datetime import datetime
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -153,7 +154,7 @@ class JevGateTest(unittest.TestCase):
 
     def test_model_cutoffs(self):
         (self.job / "feature.md").write_text("# Feature\nAdd a button")
-        for score, want in ((0, "sonnet"), (1, "sonnet"), (2, "opus"), (3, "opus")):
+        for score, want in ((0, "sonnet"), (1, "sonnet"), (2, "sonnet"), (2.18, "sonnet"), (2.3, "opus"), (3, "opus")):
             with self.subTest(score=score):
                 self.sent.clear()
                 out, f = self.gate("model", ask=lambda s, q, *a, v=score: {"q": {"type": "score", "score": v}})
@@ -248,25 +249,25 @@ class JevGateTest(unittest.TestCase):
 
     def test_model_lane_fast_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\nLane: fast\nComplex: yes\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_no_lane_line_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\nComplex: yes\n\n## Body\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_complex_no_below_heading_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nComplex: no\nAdd a button")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
@@ -280,21 +281,21 @@ class JevGateTest(unittest.TestCase):
     def test_model_feature_yes_beats_spec_no(self):
         (self.job / "feature.md").write_text("# Feature\nComplex: yes\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\nComplex: no\n\n## Problem\nx")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_spec_complex_yes_still_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\nComplex: yes\n\n## Problem\nx")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
     def test_model_spec_complex_no_below_heading_asks(self):
         (self.job / "feature.md").write_text("# Feature\n\n## Body\nAdd a button")
         (self.job / "spec.md").write_text("# Spec\n\n## Problem\nComplex: no\n")
-        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 2}})
+        out, f = self.gate("model", ask=lambda s, q, *a: {"q": {"type": "score", "score": 3}})
         self.assertEqual((out, f[4]), ("opus", "opus"))
         self.assertEqual(len(self.sent), 1)
 
@@ -345,6 +346,33 @@ class JevGateTest(unittest.TestCase):
         # the top item wins even when it is not first
         out, _ = self.gate("dupe", "login", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.95}})
         self.assertEqual(out, "dupe Fix login bug")
+
+    def _board(self, jobs):
+        for jid, stage, age_days, text in jobs:
+            d = self.root / "jobs" / jid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "feature.md").write_text(text)
+        at = lambda days: datetime.fromtimestamp(time.time() - days * 86400).isoformat(timespec="seconds")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": jid, "stage": stage, "updatedAt": at(age)} for jid, stage, age, _ in jobs]}))
+
+    def test_same_job_picks_top_live_recent_job(self):
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a"), ("003-b", "done", 2, "other b"),
+                     ("004-old", "done", 4, "too old"), ("005-gone", "aborted", 0, "aborted")])
+        (self.job / "feature.md").write_text("mine")
+        out, f = self.gate("same-job", "", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.9}})
+        self.assertEqual(out, "dupe 003-b")
+        self.assertEqual(self.sent[0][0], {"query": "mine", "items": {"0": "other a", "1": "other b"}})
+
+    def test_same_job_below_cut_and_no_candidates(self):
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])
+        out, _ = self.gate("same-job", "", noul_ask(0.79))
+        self.assertEqual(out, "add")
+        self._board([("001-x", "build", 0, "mine"), ("004-old", "done", 4, "x"), ("005-gone", "aborted", 0, "x")])
+        self.sent.clear()
+        out, f = self.gate("same-job")
+        self.assertEqual((out, f[3]), ("add", "-"))
+        self.assertEqual(self.sent, [])
 
     def test_dupe_empty_backlog_no_call(self):
         out, f = self.gate("dupe", "anything")  # no backlog.md
@@ -476,6 +504,36 @@ class JevGateTest(unittest.TestCase):
         self.assertIn("rank", err.split("<")[1])
         self.assertIn("critical", err.split("<")[1].split(">")[0].split("|"))
         self.assertIn("prod-error", err.split("<")[1].split(">")[0].split("|"))
+
+    # --- safe-pick ---
+    SAFE_Q = ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
+              "Trevor's name?")
+    SAFE_IN = "001-a\nQ one\nResume | resume 001-a\nwhy one\n---\n002-b\nQ two\nApprove | approve 002-b\nwhy two\n"
+
+    def test_safe_pick_all_no(self):
+        out, f = self.gate("safe-pick", self.SAFE_IN, noul_ask(0))
+        self.assertEqual(out, "001-a 002-b")
+        self.assertEqual(f[1:3], ["safe-pick", self.SAFE_Q])
+        self.assertEqual(len(self.sent), 1)
+        state, questions = self.sent[0]
+        self.assertEqual(set(state), {"001-a", "002-b"})
+        self.assertIn("approve 002-b", state["002-b"])
+        self.assertEqual(set(questions), {"001-a", "002-b"})
+
+    def test_safe_pick_yes_leaves_it_out(self):
+        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, noul_ask(1))[0], "")
+        ask = lambda state, questions, timeout=jev.TIMEOUT, key=None: {
+            q: {"type": "noul", "noul": 0.9 if q == "001-a" else 0.4} for q in questions}
+        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, ask)[0], "002-b")
+
+    def test_safe_pick_error_prints_empty_line(self):
+        out, f = self.gate("safe-pick", self.SAFE_IN, RuntimeError("boom"))
+        self.assertEqual((out, f[4]), ("", ""))
+        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, lambda *a: {"001-a": {"noul": 0}})[0], "")  # an answer missing
+
+    def test_safe_pick_no_blocks_asks_nothing(self):
+        self.assertEqual(self.gate("safe-pick", "  \n")[0], "")
+        self.assertEqual(self.sent, [])
 
     # --- critical ---
     def test_critical_step(self):

@@ -5,7 +5,8 @@ usage: jetsam.py --check   (exit 1 and print each scrum-node report since this f
                             under CHECK_DAYS days have passed or the start or reports folder cannot be read; else 0)
 
 SCRUM_JETSAM_DIR overrides the reports folder (/Library/Logs/DiagnosticReports); SCRUM_HEAVY_STEPS_LOG the
-heavy-steps.log buildlock.py writes. Stdlib only; reads, never writes.
+heavy-steps.log buildlock.py writes;
+SCRUM_MEMORY_HOLDERS_LOG the memory-holders.log serve.py writes (job 2362). Stdlib only; reads, never writes.
 """
 import json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ REPORTS_DIR = Path("/Library/Logs/DiagnosticReports")
 AGE_TICKS_PER_S = 24e6  # a process's `age` counts 24 MHz ticks (one process aged 72875 s between reports 72876 s apart)
 START_SLACK_S = 5  # cause(): a heavy step that began up to this many seconds after the process did still started it
 CHECK_DAYS = 6  # --check passes once this many days since jetsam.py was added hold no scrum-node report
+CMD_MAX = 200  # line(): a logged command is cut to this many characters
 TEMPFAIL = 75  # --check: not decided yet (sysexits EX_TEMPFAIL)
 # a buildlock.py log_step line: `<iso UTC end> <lock stem> <cwd basename> wait=<s>s run=<s>s ...`
 STEP_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (\S+) (\S+) wait=\S+ run=(\d+(?:\.\d+)?)s(?: |$)")
@@ -58,7 +60,7 @@ def read_event(path: Path) -> dict | None:
         return None
     largest = max(procs, key=lambda p: number(p.get("rpages")))
     coalition = largest.get("coalition")
-    return {"at": at, "name": str(largest.get("name") or "?"), "gb": number(largest.get("rpages")) * page / 1e9,
+    return {"at": at, "pid": largest.get("pid"), "name": str(largest.get("name") or "?"), "gb": number(largest.get("rpages")) * page / 1e9,
             "started": at - number(largest.get("age")) / AGE_TICKS_PER_S,
             "node_gb": sum(number(p.get("rpages")) for p in procs if p.get("name") == "node") * page / 1e9,
             "scrum_node": largest.get("name") == "node" and coalition is not None and any(
@@ -84,6 +86,34 @@ def events(since: float | None = None) -> list[dict]:
 def heavy_steps_log() -> Path:
     return Path(os.environ.get("SCRUM_HEAVY_STEPS_LOG")
                 or Path.home() / ".claude" / "trevskills-scrum" / "heavy-steps.log")
+
+
+def holder_log() -> Path:
+    return Path(os.environ.get("SCRUM_MEMORY_HOLDERS_LOG")
+                or Path.home() / ".claude" / "trevskills-scrum" / "memory-holders.log")
+
+
+def holder_command(pid, at: float) -> str | None:
+    """The command of the newest memory-holders.log line (`<iso UTC> <pid> <command>`) for `pid` dated at or before
+    `at` (epoch s); None when the log is missing, `pid` is not an int or no well-formed line fits. Skips malformed lines."""
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return None
+    try:
+        lines = holder_log().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    best = None
+    for text in lines:
+        parts = text.split(" ", 2)
+        if len(parts) != 3 or parts[1] != str(pid) or not parts[2].strip():
+            continue
+        try:
+            when = datetime.strptime(parts[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if when <= at and (best is None or when >= best[0]):
+            best = (when, parts[2].strip())
+    return best[1] if best else None
 
 
 def steps_at(at: float) -> list[dict]:
@@ -128,7 +158,13 @@ def line(event: dict, steps: list[dict], jobs: list[str] | None = None) -> str:
              "steps: " + (", ".join(s["stem"] + " " + s["folder"] for s in steps) or "none")]
     if jobs is not None:
         parts.append("jobs: " + (", ".join(jobs) or "none"))
-    return " · ".join([*parts, "cause: " + cause(event, steps)])
+    why = cause(event, steps)
+    parts.append("cause: " + why)
+    if why == "scrum node outside any heavy step" or why.endswith("(not a scrum process)"):
+        cmd = holder_command(event.get("pid"), event["at"])
+        if cmd:
+            parts.append("cmd: " + cmd[:CMD_MAX])
+    return " · ".join(parts)
 
 
 def added_at() -> float | None:

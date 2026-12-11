@@ -633,7 +633,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, code, phrase)
         for name in ("scrum-review-ui", "scrum-review-ux"):
             text = (ROOT / "agents" / f"{name}.md").read_text()
-            for phrase in ("MOVE_ONLY=yes", "console error", "390", "1440", "smoke only (MOVE_ONLY)"):
+            for phrase in ("MOVE_ONLY=yes", "console error", "430", "1920", "smoke only (MOVE_ONLY)"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         self.assertNotIn("MOVE_ONLY", (ROOT / "agents" / "scrum-review-security.md").read_text())
 
@@ -1134,7 +1134,7 @@ class ContractTest(unittest.TestCase):
         for name in ("review-ui", "review-ux"):
             text = agents[name]
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
-            for phrase in ("scrum-base-", "base compared at 390 and 1440", "sideways", "MOVE_ONLY=yes",
+            for phrase in ("scrum-base-", "base compared at 430 and 1920", "sideways", "MOVE_ONLY=yes",
                            "Rendered: n/a", "worktree add --detach /tmp/scrum-base-", "worktree remove --force",
                            "[blocking]", "VERDICT: CHANGES"):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
@@ -1142,7 +1142,43 @@ class ContractTest(unittest.TestCase):
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
             self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 30750, "newjob.md")  # +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 32320, "newjob.md")  # +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+
+    def test_one_way_door_check_gate(self):  # job 2332
+        newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        step = next(l for l in newjob.splitlines() if l.startswith("2. **Runtime files**"))
+        start = step.index("**One way doors:**")
+        para = step[start:]
+        for phrase in ("`B one-way-doors $ID`", "each `unnamed` hit",
+                       "makes `CHECK: FAIL` with the check.md line `One way door: <path>: <added line>`", "step 4 resumes the builder", "never `B ask`",
+                       "never needs-human", "archives the row (soft delete) unless feature.md says delete"):
+            self.assertIn(phrase, para, phrase)
+
+    def test_check_gate_runs_skip_markers(self):  # job 2333
+        newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        step = next(l for l in newjob.splitlines() if l.startswith("2. **Runtime files**"))
+        para = step[step.index("**Skip markers:**"):]
+        for phrase in ("`B skip-markers $ID`", "a non-empty `found` makes `CHECK: FAIL`", "one check.md line",
+                       "`Skip markers: <file>:<line> <marker>`", "`unreadable` is recorded and fails nothing"):
+            self.assertIn(phrase, para, phrase)
+
+    def test_digester_proposes_check_kind_first(self):  # job 2333
+        text = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertEqual(text.count('"kind": "check"'), 1)
+        self.assertEqual(text.count("no_check"), 1)
+        fallback = next(l for l in text.splitlines() if '"kind": "check"' in l)
+        for phrase in ("seen 2 or more times", "test, lint rule, Check gate grep or hook with its test",
+                       "a kind `edit` for it carries"):
+            self.assertIn(phrase, fallback, phrase)
+        self.assertEqual(text.count('{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}'), 2)
+
+    def test_approver_one_way_door_bullet(self):  # job 2332
+        text = (ROOT / "agents" / "scrum-approver.md").read_text()
+        para = next(l for l in text.splitlines() if l.startswith("**Risk areas are not hard stops.**"))
+        for phrase in ("board.py\" --dir JOB_DIR/../.. one-way-doors", "a `named` hit", "`- One way door: <what>`",
+                       "first bullet under `## Merge summary`, above any `- Risk:`",
+                       "a one way door is not a hard stop and never a reason to ESCALATE"):
+            self.assertIn(phrase, para, phrase)
 
     def test_check_gate_dev_migrate(self):
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -1200,6 +1236,14 @@ class ContractTest(unittest.TestCase):
                       "prompt line `Also perform each render check JOB_DIR/decision.md marks fix-now render-only.`; "
                       "no other reviewer gets it", step3)
 
+    def test_review_step4_respawns_unrendered_once(self):
+        # job 2389: sync's `unrendered` re-spawns those ui/ux reviewers once, before step 5 routes
+        review = self.lane("review")
+        step4 = review.split("\n4. **WAIT FOR ALL.**", 1)[1].split("\n5. Route:", 1)[0]
+        self.assertIn("sync's `unrendered` is non-empty", step4)
+        self.assertIn("`Render each screen and state your earlier review left unrendered or as a manual smoke.`", step4)
+        self.assertIn("a second such PASS goes to step 5's **Approve** route as today", step4)
+
     def test_review_ui_ux_read_visual_diff(self):
         for name in ("review-ui", "review-ux"):
             text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
@@ -1253,7 +1297,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(text.count(phrase), 1, name)
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
             self.assertIn(phrase, para, name)
-            self.assertLessEqual(len(text), 22200 if name == "review-ui" else 22350, name)  # +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056
+            self.assertLessEqual(len(text), 22500 if name == "review-ui" else 22550, name)  # +layout fails review-ui, job 2339; +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056; +WebKit phone shot, job 2373
 
     def test_ui_reviewer_reuses_harness_dir(self):
         """Job 1247: the UI reviewer keeps its harness in HARNESS_DIR and reuses it from round 2."""
@@ -2180,6 +2224,16 @@ class ContractTest(unittest.TestCase):
         for phrase in ("## Trevor asked", "`fixed by: none`", "Trevor asked:", "lowest ids", "**Backlog fallback**"):
             self.assertIn(phrase, rule, phrase)
 
+    def test_digest_runs_e2e_weekly(self):
+        """Job 2346: digest step 1 runs `B e2e-weekly` after process-health, inside the never-stops sentence, and
+        quotes its line in the report."""
+        step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
+        health, weekly = step1.index("B process-health <id>"), step1.index("`B e2e-weekly > $D/e2e.json`")
+        never = step1.index("a non-zero exit of any of them is named in the report only and never stops the digest")
+        self.assertLess(health, weekly)
+        self.assertLess(weekly, never)
+        self.assertIn("quote its `line` in the digest report", step1[weekly:never])
+
     def test_digest_reads_questions(self):
         """Job 1279: `B digest-questions` computes ## Repeated questions and ## Stops; the reader copies both."""
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
@@ -2866,7 +2920,7 @@ class ContractTest(unittest.TestCase):
 
     def assert_reviewer_renders(self, name):
         text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
-        for phrase in ("**Render the real page.**", "serve.py --port <free port>", "headless", "390", "1440",
+        for phrase in ("**Render the real page.**", "serve.py --port <free port>", "headless", "430", "1920",
                        "Stop the server and Chrome you started", "Bash is read-only, with one exception",
                        "Rendered: yes", "Rendered: no", "VERDICT: CHANGES",
                        "Never PASS a UI diff you did not render", "You must see the new element on the rendered page"):
@@ -2916,13 +2970,35 @@ class ContractTest(unittest.TestCase):
         for phrase in ("Only when `round-$N/dev-url.txt` holds a URL, run `B render-paths $ID`",
                        "render.py <url> \"$F/jobs/$ID/round-$N/render\" <paths>", "Bash timeout 600000",
                        "`- Render auth: <repo-relative path>`", "--cookies \"$WT/<path>\"",
-                       "any other exit, or an empty `paths`, passes none"):
+                       "any other exit, or an empty `paths`, passes none",
+                       "each page's manifest `fails` list and `layout-fails.md` are produced by the render",
+                       "`scrum-review-ui` gets them through `RENDER_DIR`"):
             self.assertIn(phrase, render, phrase)
+        ui = next(l for l in (ROOT / "agents" / "scrum-review-ui.md").read_text().splitlines()
+                  if l.startswith("**Shared render.**"))
+        self.assertIn("Each page's manifest `fails` entry is a `[blocking]` finding you report as given (touch target or "
+                      "mobile dialog width) and need not look for; the judgment rules stay yours.", ui)
         self.assertLess(steps.index("write `round-$N/dev-url.txt` containing exactly"), steps.index("B render-paths $ID"))
         step3 = self.section(text, "3. Spawn **in ONE message**", "4. **WAIT FOR ALL.**")
         self.assertIn("When step 2's **Shared render** exited 0, the `scrum-review-ui` and `scrum-review-ux` spawns, and "
                       "any step 4 re-spawn of them, also get `RENDER_DIR=$F/jobs/$ID/round-$N/render`; no other "
                       "reviewer gets it.", step3)
+
+    def test_review_runs_render_webkit_after_render(self):
+        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "review.md").read_text()
+        steps = self.section(text, "2. **Which reviewers run.**", "4. **WAIT FOR ALL.**")
+        render = next(l for l in steps.splitlines() if l.lstrip().startswith("- **Shared render"))
+        self.assertLess(render.index("render.py <url>"), render.index("render-webkit.mjs"))
+        for phrase in ("on any exit and never blocking `RENDER_DIR`, run `node ~/.claude/skills/trevskills-scrum/"
+                       "render-webkit.mjs --url <url> --out \"$F/jobs/$ID/round-$N/render\"", "with the same `--cookies` and paths "
+                       "and Bash timeout 600000"):
+            self.assertIn(phrase, render, phrase)
+        for name in ("ui", "ux"):
+            text = (ROOT / "agents" / f"scrum-review-{name}.md").read_text()
+            para = next(l for l in text.splitlines() if l.startswith("**Shared render.**"))
+            self.assertIn("a `-430-webkit.png` exists in `RENDER_DIR`", para, name)
+            self.assertIn("it is the phone shot of record", para, name)
+            self.assertIn("a layout difference from the Chrome 430 shot is a finding", para, name)
 
     def test_review_ui_ux_read_shared_render(self):
         for name in ("ui", "ux"):
@@ -3055,7 +3131,7 @@ class ContractTest(unittest.TestCase):
                     "under 44 px, UB-15) is `[blocking]` with confidence ≥ 80, never `[minor]`.")
         self.assertIn(debt + "\n" + blocking + "\n", ux)
         harness = ("When the page needs a signed-in session or a database you cannot reach, render the new "
-                   "component in a throwaway harness in `/tmp` with mock data at 390 px and 1440 px, and say so "
+                   "component in a throwaway harness in `/tmp` with mock data at 430 px and 1920 px, and say so "
                    "in the `Rendered:` line. If you could not render or exercise the page, write "
                    "`Rendered: no — <reason>`;")
         self.assertIn(debt + "\n", ui)
@@ -3114,7 +3190,7 @@ class ContractTest(unittest.TestCase):
         para = next(l for l in text.splitlines() if l.startswith("**Database.**"))
         for phrase in ("DB port and start command that PROJECT's Notes name", "`docker start boisepartyco-pg`", "5433",
                        "do not probe 5432", "start it, then sign in with the `Test sign-in:` line",
-                       "unmigrated or unreachable", "`/tmp` harness with mock data at 390 and 1440 px",
+                       "unmigrated or unreachable", "`/tmp` harness with mock data at 430 and 1920 px",
                        "never write `Rendered: blocked` or `Rendered: no` for a database reason"):
             self.assertIn(phrase, para, phrase)
         self.assertNotIn("a required DB or session backend was unreachable", text)
@@ -3134,13 +3210,13 @@ class ContractTest(unittest.TestCase):
                            "a mock only when the DB is unreachable, and then with sparse rows (optional columns empty) "
                            "as well as full ones",
                            "loading, empty or error state is not `Rendered: yes`", "wait for the data and re-shoot",
-                           "data table at 1440px", "UB-3 (no big empty column beside cramped or wrapping ones)",
+                           "data table at 1920px", "UB-3 (no big empty column beside cramped or wrapping ones)",
                            "UB-4 (no wrapped headers)"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         sec = self.lane("review").split("\n## Visual diff (Check gate)\n")[1].split("\n## ")[0]
         for phrase in ("never counts as a table-layout pass",
                        "no BASE install or render happened",
-                       "`scrum-review-ui` and `scrum-review-ux` must render the real table at 1440px themselves"):
+                       "`scrum-review-ui` and `scrum-review-ux` must render the real table at 1920px themselves"):
             self.assertIn(phrase, sec, phrase)
 
     def test_review_ux_ui_find_cloud_chromium(self):
@@ -4855,19 +4931,39 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertLess(check.index("B check-reuse $ID"), check.index("2. **Runtime files**"))
         self.assertNotIn("a full run outlasts the 600 s Bash timeout", check)
 
-    def test_e2e_runs_only_in_standard_and_bigboy_children(self):
+    def test_e2e_runs_in_standard_bigboy_children_and_scoped_fast(self):
         check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
         step2 = self.section(check, "2. **Runtime files**", "3. Write `round-$N/check.md`")
-        rule = "E2E runs only for a job whose `lane` is `standard` (or unset), or whose `parent` on the board is a `bigboy` job."
+        rule = "E2E runs only for a job whose `lane` is `standard` (or unset), or whose `parent` on the board is a `bigboy` job, or a `fast` job"
         self.assertIn(rule, step2)
         self.assertIn("`E2E: skipped, <lane> lane`", step2)
-        self.assertIn("Any other job (`fast`, `debug`) runs no `B e2e-specs`, E2E command or spec file but the debug exception", step2)
+        self.assertIn("and a `debug` job, runs no `B e2e-specs`, E2E command or spec file but the debug exception", step2)
         self.assertLess(step2.index(rule), step2.index("run `B e2e-specs $ID`"))
         fast = self.section(skill_text(), "## Fast lane", "## Check gate")
         self.assertIn("`scrum-review-e2e` when the Check gate's **E2E lanes** rule allows E2E", fast)
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
         step3 = self.section(review, "3. Spawn **in ONE message**", "4. **WAIT FOR ALL.**")
         self.assertIn("also spawn `scrum-review-e2e` only when the **Check gate**'s **E2E lanes** rule lets the job run E2E", step3)
+
+    def test_fast_lane_runs_scoped_e2e_only(self):
+        check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
+        step2 = self.section(check, "2. **Runtime files**", "3. Write `round-$N/check.md`")
+        for phrase in ("`fast` job when `project.md` has an `E2E:` line that isn't `none` and a runtime file matches `UI globs`",
+                       "A `fast` job runs `B e2e-specs $ID` and its `command` through the `e2e.lock` wrapper only for `mode` `scoped`, never `full`",
+                       "`E2E: skipped, fast lane, full suite`",
+                       "A `fast` job with no UI-glob runtime file or no `E2E:` line",
+                       "`E2E: skipped, <lane> lane`", "with neither, step 3 writes `E2E: skipped, debug lane`"):
+            self.assertIn(phrase, step2, phrase)
+        fast = self.section(skill_text(), "## Fast lane", "## Check gate")
+        for phrase in ("`scrum-review-e2e` when the Check gate's **E2E lanes** rule allows E2E",
+                       "does not skip it as already checked",
+                       "`uncovered` is empty has every spec the diff maps to already run by Check, so it spawns neither here",
+                       "gets the 5 lines without `LANE=fast` and adds one spec file for the changed screen"):
+            self.assertIn(phrase, fast, phrase)
+        agent = (ROOT / "agents" / "scrum-review-e2e.md").read_text()
+        for phrase in ("`lane` (read from `JOB_DIR/../../board.json`) is `fast`, add exactly one spec file for the changed screen",
+                       "commit it, and list it under `Specs added:`"):
+            self.assertIn(phrase, agent, phrase)
 
     def test_debug_lane_runs_named_e2e_specs(self):
         check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
@@ -4905,7 +5001,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 30750)
+        self.assertLessEqual(len(self.lane("newjob")), 32320)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5244,7 +5340,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 30750)
+        self.assertLessEqual(len(self.lane("newjob")), 32320)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""
@@ -5584,12 +5680,44 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         step5 = next(l for l in section.splitlines() if l.startswith("5. "))
         self.assertIn("~/.claude/skills/*/SKILL.md", step5)
 
+    def test_digester_shared_skills_contract(self):
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertLess(digester.index("**Stops.**"), digester.index("**Shared skills.**"))
+        self.assertLess(digester.index("**Shared skills.**"), digester.index("**Time sinks.**"))
+        sl = digester[digester.index("**Stops.**"):digester.index("**Time sinks.**")]
+        for phrase in ("gets no proposal, except a row whose cause names a shared skill",
+                       "`/trevskills-<name>`", "SKILL.md", "exactly one kind `edit` per skill",
+                       "starts `Shared skill:`", "at most 2 skills", "reserves 1 of the 8",
+                       "after `Trevor asked`", "`history.md`"):
+            self.assertIn(phrase, sl, phrase)
+        self.assertEqual(digester.count("gets no proposal, except"), 1)
+        self.assertNotIn("Automate `no` gets no proposal.", digester)
+
     def test_app_opens_dashboard_in_main_chrome_profile(self):
         script = (ROOT / "app" / "make-app.sh").read_text()
         applescript = script[script.index("<<'APPLESCRIPT'"):script.index("\nAPPLESCRIPT\n")]
         self.assertIn("open-link --which main", applescript)
         self.assertIn("--profile-directory=", applescript)
 
+
+    def test_lilguy_render_proof(self):
+        """Job 2335: a lilguy UI change is rendered at 430 and 1920 px and fails on a console error or an error page."""
+        text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
+        step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
+        self.assertEqual(step.count("**Render proof.**"), 1)
+        for phrase in ("`B render-paths $ID`", "render.py <url>", '"$F/jobs/$ID/proof"', "`- Render auth:`",
+                       "**Render auth refresh**", "**Shared dev server**", "1920", "430",
+                       "`console_errors`", "`http_error`", "a login redirect",
+                       "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
+            self.assertIn(phrase, step)
+
+    def test_merge_pr_body_proof_line(self):
+        """Job 2335: a UI job's PR body links its screenshots on any lane, and a job with none gets no Proof line."""
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        line = next(l for l in text.splitlines() if l.startswith("   - No PR, or reusing one:"))
+        for phrase in ("`Proof: scrum/jobs/$ID/proof/ (<the png file names>)`", "any lane",
+                       "last `round-N/render/*.png`", "no screenshots gets no Proof line"):
+            self.assertIn(phrase, line)
 
 if __name__ == "__main__":
     unittest.main()

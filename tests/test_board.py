@@ -431,7 +431,7 @@ class BoardTest(unittest.TestCase):
                 self.assertIsNone(board.ASK_COMMAND_RE.fullmatch(bad))
 
     # --- ask: behind main with a prisma diff ---
-    def behind_repo(self, prisma=True, behind=True):
+    def behind_repo(self, prisma=True, behind=True, branch_prisma=False):
         repo = Path(self.tmp.name) / "wt"
         def g(*a):
             subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
@@ -445,6 +445,10 @@ class BoardTest(unittest.TestCase):
             (repo / ("prisma" if prisma else "src") / "x.prisma").write_text("x")
             g("add", "-A"); g("commit", "-qm", "b")
         g("checkout", "-q", "feat")
+        if branch_prisma:
+            (repo / "prisma").mkdir()
+            (repo / "prisma" / "y.prisma").write_text("y")
+            g("add", "-A"); g("commit", "-qm", "c")
         return repo
 
     def ask_db(self, repo, rework=None):
@@ -465,6 +469,11 @@ class BoardTest(unittest.TestCase):
         job = self.jobs()[0]
         self.assertEqual(job["stage"], "merging")
         self.assertNotIn("question", job)
+
+    def test_ask_database_change_allowed_when_only_branch_edits_prisma(self):
+        _, ask = self.ask_db(self.behind_repo(prisma=False, branch_prisma=True))
+        ask()
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
 
     def test_ask_database_change_allowed_when_up_to_date(self):
         _, ask = self.ask_db(self.behind_repo(behind=False))
@@ -3754,28 +3763,35 @@ class BoardTest(unittest.TestCase):
             self.assertFalse(board.cooldown_stale(), "no flag: never stale, and no sysctl")
 
     def test_cooldown_eta(self):
-        """Job 1994: the latest expected end among the running steps: a step's start (updatedAt) plus its (lane, stage)
-        median (no lane: standard); now + 60 for a step already past it; a stage-cloud shop job walks spec, build,
-        check, review from its shop_at; None when nothing runs or any running step has no median or no start."""
-        med = {("standard", "spec"): 200, ("standard", "build"): 600, ("standard", "check"): 300,
-               ("standard", "review"): 100, ("fast", "spec"): 120}
+        """Job 1994, 2416: the latest expected end among the running steps: a step's start (updatedAt) plus the median
+        of its (lane, stage)'s past spans longer than it has run (no lane: standard); None once it has run longer than
+        every span; a stage-cloud shop job walks spec, build, check, review from its shop_at by plain medians through
+        finished columns and by longer-than-elapsed in the column now falls in, None past them all; None when nothing
+        runs or any running step has no spans or no start."""
+        med = {("standard", "spec"): [200], ("standard", "build"): [600], ("standard", "check"): [300],
+               ("standard", "review"): [100], ("fast", "spec"): [120]}
         no_review = {k: v for k, v in med.items() if k != ("standard", "review")}
+        several = {**med, ("standard", "build"): [100, 500, 700, 900]}
         iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
         build = {"stage": "build", "lane": "standard", "updatedAt": iso(9700)}
         cases = (
             ("nothing running", [], med, None),
             ("one step", [build], med, 10300),
             ("the latest of two", [build, {"stage": "check", "lane": "standard", "updatedAt": iso(9900)}], med, 10300),
-            ("past its median", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, 10060),
-            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, 10060),
+            ("past its median, no longer span", [{"stage": "build", "lane": "standard", "updatedAt": iso(9000)}], med, None),
+            ("ends exactly now", [{"stage": "build", "lane": "standard", "updatedAt": iso(9400)}], med, None),
+            ("overrun with longer past spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9500)}], several, 10300),
+            ("overrun past every span", [{"stage": "build", "lane": "standard", "updatedAt": iso(8000)}], several, None),
+            ("on time with several spans", [{"stage": "build", "lane": "standard", "updatedAt": iso(9700)}], several, 10400),
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
-            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, 10060),
-            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, 10300),
+            ("shop walk past", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}], med, None),
+            ("shop overrun column with a longer span", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], several, 10400),
+            ("shop past and a local step", [{"stage": "cloud", "lane": "standard", "shop_at": 8000}, build], med, None),
             ("shop lane with no history", [{"stage": "cloud", "lane": "odd", "shop_at": 9500}], med, None),
             ("shop with no dispatch time", [{"stage": "cloud", "lane": "standard"}], med, None),
             ("walk ends before a missing median", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], no_review, 10300),
@@ -3786,7 +3802,7 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.cooldown_eta(jobs, medians, 10000.0), want)
 
     def test_stage_medians_from_done_jobs(self):
-        """Job 1994: per (lane, stage) the median seconds of the newest done local jobs' stage spans, read from their
+        """Job 1994, 2416: per (lane, stage) the sorted seconds of the newest done local jobs' stage spans, read from their
         file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
         the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
         check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
@@ -3840,11 +3856,12 @@ class BoardTest(unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "board.json").write_text(json.dumps({"jobs": board_jobs}), encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root),
-                         {("standard", "spec"): 300, ("standard", "build"): 500, ("standard", "check"): 350,
-                          ("standard", "review"): 100, ("standard", "approve"): 125, ("standard", "merging"): 200,
-                          ("fast", "spec"): 80, ("fast", "check"): 140, ("fast", "merging"): 100})
+                         {("standard", "spec"): [200, 300, 900], ("standard", "build"): [400, 500, 800],
+                          ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
+                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200, 250],
+                          ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140], ("fast", "merging"): [100, 100]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
-            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], 550)
+            self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
         (self.root / "board.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(board.stage_medians(self.root), {}, "an unreadable board")
@@ -4780,6 +4797,41 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((status["verdict"], status["invalid"]), ("INVALID", ["ux"]))
         self.assertEqual(status["missing"], [])
 
+    def test_sync_unrendered_lists_pass_ui_ux_left_unrendered(self):
+        # job 2389: billmeez jobs 789, 824, 880 passed ui/ux with changed screens unrendered
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: yes\n## Notes\n- Manual smoke: open the modal and save\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome crashed\n- Manual smoke: open it\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe empty state was Not Separately Rendered.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux", "ui"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: n/a\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: CHANGES\nRendered: yes\n- Manual smoke: open it\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nError path not exercised.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ux"])
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\nThe saved row is not two words rendered.\n")
+        self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
+    def test_sync_unrendered_lists_blocked_without_tmp_harness(self):
+        # job 2403: onewitharts jobs 3026, 3033, 3034 passed with `Rendered: blocked` and no harness tried
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: PASS\nRendered: blocked — Docker is not running, the render was not attempted\n")
+        self.write(f"{job_id}/round-1/review-ux.md",
+                   "VERDICT: PASS\nRendered: blocked — /tmp harness failed: Chrome could not launch\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+        self.write(f"{job_id}/round-1/review-ui.md",
+                   "VERDICT: CHANGES\nRendered: blocked — Docker is not running, the render was not attempted\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
         for r in board.REVIEWERS:
@@ -4991,6 +5043,15 @@ class BoardTest(unittest.TestCase):
         items = board.backlog_items(self.root)
         self.assertEqual((items[-1]["done"], items[-1]["text"]), (False, "Short title with the full details on line two"))
 
+    def test_abort_requeue_keeps_a_request_over_the_item_cap_and_its_points(self):
+        job_id = board.cmd_new(self.root, "Short title")
+        details = "word " * (board.ITEM_MAX // 4)
+        (self.root / "jobs" / job_id / "feature.md").write_text(f"Short title\nPoints: 2\n{details}\nthe last rule\n")
+        board.cmd_abort(self.root, job_id, requeue=True)
+        item = board.backlog_items(self.root)[-1]
+        self.assertTrue(item["text"].endswith("the last rule"), item["text"][-60:])
+        self.assertEqual(item["points"], 2)
+
     def test_requeue_reason_naming_unmerged_jobs_adds_after_markers(self):
         repo = self.root.parent.name
         ids = {n: board.cmd_new(self.root, f"dep {n}") for n in (1, 2, 3)}
@@ -5065,7 +5126,7 @@ class BoardTest(unittest.TestCase):
                 claimed = f"- [x] [5] Add rora basics {{#rora}} {marks} → JOB <!-- one page -->"
                 job_id, lines = self.requeued("Add rora basics\n", claimed=claimed)
                 self.assertEqual(lines, ["# Backlog", claimed.replace("JOB", job_id).replace(" {#rora}", ""),
-                                         f"- [ ] Add rora basics {{#rora}} {kept}"])
+                                         f"- [ ] [5] Add rora basics {{#rora}} {kept}"])
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
 
@@ -5573,6 +5634,62 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 6, "questionsGrowth": 0, "reason": None})
         self.assertEqual(board.digested_ids(self.root), set(done[:4]))
 
+    def fresh_digests(self, n, error=False):
+        """n new digests/<NNN> folders (made now), numbered 101 up; error.md in each when `error`."""
+        for i in range(n):
+            d = self.root / "digests" / f"{101 + i:03d}"
+            d.mkdir(parents=True)
+            if error:
+                (d / "error.md").write_text("failed\n")
+
+    def test_cap_holds_ten_done(self):
+        self.assertEqual(board.DIGEST_DAY_MAX, 4)
+        self.done_jobs(10)
+        self.fresh_digests(4)
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 10, "questionsGrowth": 0, "reason": None})
+        (self.root / "digests" / "104").rmdir()
+        self.assertEqual(self.cli("digest-due"), {"due": True, "undigested": 10, "questionsGrowth": 0, "reason": "10 done"})
+
+    def test_cap_holds_questions_and_bad_window(self):
+        self.fresh_digests(4, error=True)
+        self.write_questions_log(15)
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 0, "questionsGrowth": 15, "reason": None})
+        shutil.rmtree(self.root / "digests" / "104")
+        self.assertEqual(self.cli("digest-due"), {"due": True, "undigested": 0, "questionsGrowth": 15, "reason": "questions"})
+        self.write_questions_log(0)
+        self.done_jobs(3)
+        self.scorecard("five_hour-1000.json", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds"))
+        (self.root / "digests" / "104").mkdir()  # back to 4
+        self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 3, "questionsGrowth": 0, "reason": None})
+        shutil.rmtree(self.root / "digests" / "101")
+        self.assertEqual(self.cli("digest-due"),
+                         {"due": True, "undigested": 3, "questionsGrowth": 0, "reason": "bad window five_hour-1000.json"})
+
+    def test_digests_last_day_counts_and_window(self):
+        self.assertEqual(board.digests_last_day(self.root), 0)  # no digests/
+        self.done_jobs(10)
+        made = time.time()
+        self.fresh_digests(3)
+        (self.root / "digests" / "104").mkdir()
+        (self.root / "digests" / "104" / "error.md").write_text("failed\n")  # spent tokens: counts
+        (self.root / "digests" / "abc").mkdir()
+        (self.root / "digests" / "0001").mkdir()
+        (self.root / "digests" / "105").write_text("a plain file\n")
+        self.assertEqual(board.digests_last_day(self.root, made), 4)
+        self.assertEqual(board.digests_last_day(self.root), 4)
+        later = made + 86401
+        self.assertEqual(board.digests_last_day(self.root, later), 0)
+        self.assertEqual(board.cmd_digest_due(self.root)["due"], False)
+        with mock.patch.object(board.time, "time", return_value=later):
+            self.assertEqual(board.cmd_digest_due(self.root),
+                             {"due": True, "undigested": 10, "questionsGrowth": 0, "reason": "10 done"})
+
+    def test_cap_keeps_undigested_count(self):
+        self.done_jobs(10)
+        self.fresh_digests(4)
+        due = board.cmd_digest_due(self.root)
+        self.assertEqual((due["due"], due["undigested"]), (False, 10))  # serve.py digest_now's `undigested or due` still lets the button through
+
     def test_failed_digest_releases_its_jobs(self):
         a, b = self.done_jobs(2)
         d = self.root / "digests" / "001"
@@ -5676,91 +5793,126 @@ class BoardTest(unittest.TestCase):
         self.codex_line(b, outcome="skipped", runner="skip", secs=0)
         self.codex_line(c, outcome="invalid-artifact")
         self.assertEqual(board.pipeline_health_counts(self.root, [a, b, c])["codex-review"], [c])
+        self.scrum_backlog()
         self.assertEqual(board.pipeline_health(self.root, "001", [a, b]), [])
 
+    def scrum_backlog(self):
+        """Register a temp trevskills-scrum repo as the only project; returns a reader of its open backlog lines."""
+        repo = Path(self.tmp.name) / "trevskills-scrum"
+        (repo / "scrum").mkdir(parents=True)
+        reg = Path(self.tmp.name) / "health-reg.json"
+        reg.write_text(json.dumps([str(repo)]))
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lambda: [i["text"] for i in board.read_backlog(repo / "scrum")[1] if not i["done"]]
+
     def test_pipeline_health_threshold(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(10)
         for j in ids[:4]:
             self.codex_line(j)
         self.assertEqual(board.pipeline_health(self.root, "001", ids), [])
-        self.assertEqual(self.health_jobs(), [])
+        self.assertEqual(open_items(), [])
         self.codex_line(ids[4])
-        created = board.pipeline_health(self.root, "001", ids)
-        self.assertEqual(len(created), 1)
-        self.assertEqual([j["title"] for j in self.health_jobs()], ["Pipeline health: codex-review"])
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        self.assertEqual(len(open_items()), 1)
         one = self.done_jobs(1)  # a single failing job never flags, even at 1 of 1
         self.round_file(one[0], 1, "check.md", "timed out\n")
         self.assertEqual(board.pipeline_health(self.root, "002", one), [])
 
-    def test_pipeline_health_raises_needs_human(self):
+    def test_pipeline_health_adds_backlog_item_not_a_job(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(10)
         for j in ids[:6]:
             self.codex_line(j)
-        (created,) = board.pipeline_health(self.root, "001", ids)
-        job = board.find(board.read_board(self.root), created)
-        self.assertEqual(job["title"], "Pipeline health: codex-review")
-        self.assertEqual(job["stage"], "needs-human")
-        self.assertEqual(job["question"], "pipeline health: codex-review failed in 6 of 10 jobs in digest 001, 60 min lost")
-        self.assertEqual(job["stopTitle"], "DIGEST")
-        self.assertEqual(job["options"], [
-            {"key": "a", "label": "Got it", "command": f"abort {created}"},
-            {"key": "b", "label": "Add a fix to the backlog", "command": f"abort {created} --requeue"}])
-        feature = (self.root / "jobs" / created / "feature.md").read_text()
-        self.assertIn("digest 001", feature)
+        before = board.read_board(self.root)["jobs"]
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        self.assertEqual(board.read_board(self.root)["jobs"], before)  # no job created, nothing asked
+        (item,) = open_items()
+        self.assertTrue(item.startswith("Pipeline health: codex-review failed in 6 of 10 jobs of "))
+        self.assertIn("in digest 001, 60 min lost.", item)
         for j in ids[:6]:
-            self.assertIn(j, feature)
+            self.assertIn(j, item)
         for j in ids[6:]:
-            self.assertNotIn(j, feature)
+            self.assertNotIn(j, item)
         e2e = self.done_jobs(2)
         for j in e2e:
             self.round_file(j, 1, "review-e2e.md", "Reviewer produced no output.\n")
-        (other,) = board.pipeline_health(self.root, "002", e2e)
-        self.assertEqual(board.find(board.read_board(self.root), other)["question"],
-                         "pipeline health: review-e2e failed in 2 of 2 jobs in digest 002, time lost not logged")
+        self.assertEqual(board.pipeline_health(self.root, "002", e2e), ["review-e2e"])
+        self.assertIn("in digest 002, time lost not logged.", open_items()[-1])
 
     def test_pipeline_health_runs_from_digest_start(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(2)
         for j in ids:
             self.codex_line(j)
         self.assertEqual(self.cli("digest-start"), {"id": "001", "jobs": ids, "windows": []})
-        (job,) = self.health_jobs()
-        self.assertEqual((job["title"], job["stage"]), ("Pipeline health: codex-review", "needs-human"))
+        self.assertEqual(len(open_items()), 1)
+        self.assertTrue(open_items()[0].startswith("Pipeline health: codex-review"))
         healthy = self.done_jobs(2)
         self.assertEqual(self.cli("digest-start"), {"id": "002", "jobs": healthy, "windows": []})
-        self.assertEqual(len(self.health_jobs()), 1)
+        self.assertEqual(len(open_items()), 1)
 
     def test_pipeline_health_no_duplicate_while_open(self):
+        open_items = self.scrum_backlog()
         ids = self.done_jobs(2)
         for j in ids:
             self.codex_line(j)
-        (first,) = board.pipeline_health(self.root, "001", ids)
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
         self.assertEqual(board.pipeline_health(self.root, "002", ids), [])  # re-claimed after a failed digest
-        self.assertEqual(len(self.health_jobs()), 1)
-        board.cmd_abort(self.root, first, requeue=False)
-        (second,) = board.pipeline_health(self.root, "003", ids)
-        self.assertNotEqual(second, first)
-        self.assertEqual(board.find(board.read_board(self.root), second)["stage"], "needs-human")
+        self.assertEqual(len(open_items()), 1)
+        board.cmd_backlog_add(self.root, ["unrelated"])  # another project's item never blocks it
+        self.assertEqual(len(open_items()), 1)
+
+    def test_pipeline_health_refiles_after_item_is_done(self):
+        open_items = self.scrum_backlog()
+        ids = self.done_jobs(2)
+        for j in ids:
+            self.codex_line(j)
+        board.pipeline_health(self.root, "001", ids)
+        repo_scrum = Path(self.tmp.name) / "trevskills-scrum" / "scrum"
+        path = repo_scrum / "backlog.md"
+        path.write_text(path.read_text().replace("- [ ]", "- [x]", 1))
+        self.assertEqual(open_items(), [])
+        self.assertEqual(board.pipeline_health(self.root, "003", ids), ["codex-review"])
+        self.assertEqual(len(open_items()), 1)
+
+    def test_pipeline_health_caps_a_long_job_list(self):
+        open_items = self.scrum_backlog()
+        ids = [f"{n:03d}-" + "x" * 60 for n in range(60)]
+        for j in ids:
+            self.codex_line(j)
+        self.assertEqual(board.pipeline_health(self.root, "001", ids), ["codex-review"])
+        (item,) = open_items()
+        self.assertLess(len(item), board.ITEM_MAX)
+        self.assertTrue(item.endswith(", ..."))
+
+    def test_pipeline_health_without_scrum_project_files_nothing(self):
+        reg = Path(self.tmp.name) / "empty-reg.json"
+        reg.write_text("[]")
+        ids = self.done_jobs(2)
+        for j in ids:
+            self.codex_line(j)
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)}):
+            self.assertEqual(board.pipeline_health(self.root, "001", ids), [])
 
     def test_pipeline_health_missing_files_and_errors(self):
+        self.scrum_backlog()
         ids = self.done_jobs(3)
         shutil.rmtree(self.root / "jobs" / ids[0])  # no folder
         (self.root / "jobs" / ids[1] / "spec.md").write_text("trimmed\n")  # no routing.log, no round-*
         self.assertEqual(board.pipeline_health(self.root, "001", ids + ["999-never-existed"]), [])
         self.assertEqual(self.cli("digest-start"), {"id": "001", "jobs": ids, "windows": []})
-        self.assertEqual(self.health_jobs(), [])
-        for target in ("cmd_new", "cmd_ask"):
-            for err in (SystemExit("board says no"), OSError("disk says no")):
-                more = self.done_jobs(2)  # fresh done jobs each pass, so digest-start claims something
-                for j in more:
-                    self.codex_line(j)
-                with self.subTest(target=target, err=err), mock.patch.object(board, target, side_effect=err), \
-                        redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", io.StringIO()) as errout:
-                    board.main(["--dir", str(self.root), "digest-start"])  # no SystemExit: exit status 0
-                    self.assertEqual(json.loads(out.getvalue())["jobs"], more)
-                    self.assertIn(str(err), errout.getvalue())
-                for j in self.health_jobs():  # a job cmd_ask failed on is left behind; clear it for the next pass
-                    if j["stage"] != "aborted":
-                        board.cmd_abort(self.root, j["id"], requeue=False)
+        for err in (SystemExit("board says no"), OSError("disk says no")):
+            more = self.done_jobs(2)  # fresh done jobs each pass, so digest-start claims something
+            for j in more:
+                self.codex_line(j)
+            with self.subTest(err=err), mock.patch.object(board, "cmd_backlog_add", side_effect=err), \
+                    redirect_stdout(io.StringIO()) as out, mock.patch.object(sys, "stderr", io.StringIO()) as errout:
+                board.main(["--dir", str(self.root), "digest-start"])  # no SystemExit: exit status 0
+                self.assertEqual(json.loads(out.getvalue())["jobs"], more)
+                self.assertIn(str(err), errout.getvalue())
 
     def test_digest_start_claims_account_window(self):
         self.done_jobs(1)
@@ -9200,6 +9352,46 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._iso(0, "minutes"), "1970-01-01T00:00+00:00")
 
 
+class HoistHeadersTest(unittest.TestCase):
+    setUp, tearDown, write = BoardTest.setUp, BoardTest.tearDown, BoardTest.write
+    BELOW = "Title line\n\n## Tests\nLane: fast\nComplex: no\nmore\n"
+
+    def test_moves_both_lines_above_first_heading(self):
+        out = board.hoist_headers(self.BELOW)
+        self.assertEqual(out, "Title line\nLane: fast\nComplex: no\n\n## Tests\nmore\n")
+        self.assertEqual(board.header_in(out, "Lane", board.LANES), "fast")
+        self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
+
+    def test_quoted_lines_stay(self):
+        for body in ("```\nLane: fast\n```\n", "> Lane: fast\n", "run `Lane: fast` here\n", "x `a\nLane: fast\nb`\n"):
+            text = "Title\n\n## Tests\n" + body
+            self.assertEqual(board.hoist_headers(text), text, body)
+            self.assertIsNone(board.header_in(board.hoist_headers(text), "Lane", board.LANES))
+
+    def test_existing_header_and_no_heading_unchanged(self):
+        for text in ("T\nLane: debug\n\n## A\nLane: fast\n", "T\nLane: fast\n", "T\n\n## A\nLane: sideways\n"):
+            self.assertEqual(board.hoist_headers(text), text)
+
+    def test_feature_text_hoists(self):
+        out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
+        self.assertEqual(board.header_in(out, "Lane", board.LANES), "debug")
+
+    def test_hoist_feature_idempotent(self):
+        p = self.write("001-a/feature.md", self.BELOW)
+        self.assertTrue(board.hoist_feature(p.parent))
+        first = p.read_bytes()
+        self.assertFalse(board.hoist_feature(p.parent))
+        self.assertEqual(p.read_bytes(), first)
+        self.assertFalse(board.hoist_feature(p.parent / "nope"))
+
+    def test_cmd_set_stage_hoists(self):
+        job_id = board.cmd_new(self.root, "hoist me")
+        p = self.write(f"{job_id}/feature.md", self.BELOW)
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        self.assertEqual(board.header_in(p.read_text(), "Lane", board.LANES), "fast")
+        self.assertEqual(board.header_in(p.read_text(), "Complex", ("yes", "no")), "no")
+
+
 class CurrentGateTextTest(unittest.TestCase):
     def test_note_current_gate_stores_text(self):
         """Job 1437: each head keeps {"at", "text"}: the reason, else the full gate string; a second call updates it."""
@@ -11070,8 +11262,10 @@ class ReviewPlanTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
                               capture_output=True, text=True).stdout.strip()
 
-    def project(self, globs, has_ui=None):
+    def project(self, globs, has_ui=None, output=None):
         line = "" if globs is None else f"- UI globs: {globs}\n"
+        if output is not None:
+            line += f"- Output globs: {output}\n"
         if has_ui is not None:
             line += f"- Has UI: {has_ui}\n"
         (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n{line}- Notes: x\n")
@@ -11132,6 +11326,19 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertEqual(out["spawn"], ["code"])  # a.py and b.py: no UI file, nothing sensitive
         self.assertEqual(self.read(2, "ui"), self.UI_SKIP)
         self.assertEqual(self.read(2, "security"), self.SEC_SKIP)
+
+    def test_review_plan_incremental_when_round_only_merges_unrelated_main_file(self):
+        since = self.round_one(self.MIXED)
+        self.git(self.repo, "checkout", "-q", "-b", "side")
+        (self.repo / "other.py").write_text("o = 1\n")
+        self.git(self.repo, "add", "other.py")
+        self.git(self.repo, "commit", "-q", "-m", "main change")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", "side")
+        self.git(self.wt, "merge", "-q", "--no-edit", "main")  # round 2 only merges main
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["security", "code"], "since": since})
+        self.assertEqual(self.read(2, "ux"), self.CARRIED)
 
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
@@ -11202,6 +11409,68 @@ class ReviewPlanTest(unittest.TestCase):
                 self.assertIn("ui", out["spawn"])
                 self.assertIn("ux", out["spawn"])
 
+    # --- job 2404: print output code outside UI globs gets a ux look ---
+    def test_review_plan_output_glob_file_keeps_ux(self):
+        self.project("*.tsx", output="src/lib/filmSeparation.ts src/lib/filmGang.ts")
+        self.commit("src/lib/filmSeparation.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertNotIn("ui", out["spawn"])
+        self.assertFalse((self.root / "jobs" / self.job / "round-1" / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
+    def test_review_plan_output_glob_keeps_ux_past_nomarkup_skip(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 1;\n}\n")
+        board.cmd_set(self.root, self.job, ["round=2"])
+        self.commit("src/q.tsx", "export function f(a) {\n  return a + 2;\n}\n")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(2, "ui"), self.NOMARKUP_SKIP)
+
+    def test_review_plan_output_glob_api_route_keeps_ux(self):  # job 2406
+        self.project("*.tsx", output="src/app/api/print/")
+        self.commit("src/app/api/print/route.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+
+    def test_review_plan_output_glob_unmatched_or_test_file_still_skips_ux(self):
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/other.ts", "export const a = 1;\n")
+        self.commit("src/lib/filmGang.test.ts", "export const a = 1;\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertNotIn("ux", out["spawn"])
+        self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
+
+    def test_review_plan_incremental_output_glob_change_respawns_ux(self):  # job 2407
+        self.project("*.html", output="src/print/")
+        self.commit("src/print/out.ts", "export const o = 1;\n")
+        self.commit("src/print/out.test.ts", "export const t = 0;\n")
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"})
+        with self.subTest("non-output-file"):
+            self.commit("src/a.py", "a = 3\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["code"], "since": since})
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        with self.subTest("test-file-only"):
+            self.commit("src/print/out.test.ts", "export const t = 1;\n")  # a file round 1 saw
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["code"])
+            self.assertEqual(self.read(2, "ux"), self.CARRIED)
+        self.commit("src/print/out.ts", "export const o = 2;\n")
+        with self.subTest("output-file"):
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since})
+            self.assertNotIn("review-ux.md", self.files(2))
+        with self.subTest("visual-skip-keeps-ux"):
+            (self.root / "jobs" / self.job / "spec.md").write_text("UI surface: no\nComplex: no\n")
+            (self.rdir(2) / "visual-diff.md").write_text("VISUAL: same\n- / 390: same\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["ux", "code"])
+            self.assertNotIn("review-ux.md", self.files(2))
+
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
         self.project("src/app/")
@@ -11265,6 +11534,15 @@ class ReviewPlanTest(unittest.TestCase):
         self.rdir(n).mkdir(parents=True, exist_ok=True)
         if first_line is not None:
             (self.rdir(n) / "visual-diff.md").write_text(f"{first_line}\n- / 390: same\n")
+
+    def test_review_plan_visual_same_keeps_ux_for_output_glob_file(self):  # job 2404 round 1
+        self.project("*.tsx", output="src/lib/filmGang.ts")
+        self.commit("src/lib/filmGang.ts", "export const g = 1;\n")
+        self.visual("VISUAL: same")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": None})
+        self.assertFalse((self.rdir(1) / "review-ux.md").exists())
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
 
     def test_review_plan_visual_same_skips_ui_ux(self):
         self.commit("web/page.html", "<p>x</p>\n")
@@ -11961,9 +12239,9 @@ class RenderPathsTest(unittest.TestCase):
                                      "src/components/Price.tsx"),
                          {"paths": ["/pricing"], "skipped": ["/order/[id]: dynamic route"]})
         out = self.commit(*[f"src/app/p{i}/page.tsx" for i in range(1, 10)])
-        self.assertEqual(out["paths"], ["/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7", "/p8"])
-        self.assertEqual(out["skipped"], ["/order/[id]: dynamic route", "/p9: over the 8-page cap",
-                                          "/pricing: over the 8-page cap"])
+        self.assertEqual(out["paths"], ["/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7", "/pricing"])
+        self.assertEqual(out["skipped"], ["/order/[id]: dynamic route", "/p8: over the 8-page cap",
+                                          "/p9: over the 8-page cap"])
         with self.assertRaises(SystemExit):
             board.render_paths(self.repo, "-x", self.pfile)
 
@@ -12045,6 +12323,36 @@ class RenderPathsTest(unittest.TestCase):
         self.commit("src/components/Orphan.tsx")
         self.assertEqual(board.render_paths(self.repo, "main", self.pfile, self.spec("Render path: /q?id=7\n")),
                          {"paths": ["/q?id=7"], "skipped": []})
+
+    def pages(self, **imports):
+        """Commit pages {route: component} to base: each page imports its component, so a change to it reaches the page."""
+        for route, comp in imports.items():
+            f = self.repo / f"src/app/{route}/page.tsx"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f"import C from '@/components/{comp}'\nexport default () => <C />\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "pages")
+        self.git("branch", "-f", "main", "HEAD")
+
+    def test_render_paths_renders_mapped_dynamic_route_url(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /order/[id]=/order/14, /pricing=/pricing?x=1 (dev ids)\n")
+        out = self.commit("src/app/order/[id]/page.tsx", "src/components/Price.tsx")
+        self.assertEqual(out, {"paths": ["/order/14", "/pricing?x=1"], "skipped": []})
+
+    def test_render_paths_skips_unmapped_dynamic_route(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /other/[id]=/other/3\n")
+        out = self.commit("src/app/order/[id]/page.tsx", "src/components/Price.tsx")
+        self.assertEqual(out, {"paths": ["/pricing"], "skipped": ["/order/[id]: dynamic route"]})
+
+    def test_render_paths_unreached_render_url_adds_nothing(self):
+        self.pfile.write_text(self.pfile.read_text() + "- Render urls: /quoteBuilder=/quoteBuilder?orderId=14\n")
+        self.assertEqual(self.commit("src/components/Price.tsx"), {"paths": ["/pricing"], "skipped": []})
+
+    def test_render_paths_cap_is_fair_over_changed_files(self):
+        self.pages(**{f"a{i}": "A" for i in range(1, 7)}, **{f"b{i}": "B" for i in range(1, 7)})
+        out = self.commit("src/components/A.tsx", "src/components/B.tsx")
+        self.assertEqual(out["paths"], ["/a1", "/a2", "/a3", "/a4", "/b1", "/b2", "/b3", "/b4"])
+        self.assertEqual(out["skipped"], [f"/{r}: over the 8-page cap" for r in ("a5", "a6", "b5", "b6")])
 
     def test_render_paths_cli(self):
         self.assertIn("render-paths <id>", board.__doc__)
@@ -12731,11 +13039,118 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promote_null_when_small_and_plain(self):
         self.assertIsNone(self.promote({"src/util.py": "x = 1\n"}))
 
+    def test_route_check_recheck_on_promoted_related_only(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        r = self.route()
+        self.assertEqual(r["promote"], "diff over 100 lines (101)")
+        self.assertIs(r["recheck"], True)
+
+    def test_route_check_no_recheck_cases(self):
+        self.fast()
+        self.commit({"src/a.py": "x\n" * 101})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: python3 tests/run_parallel.py\n")
+        self.assertNotIn("recheck", self.route())
+
+    def test_route_check_no_recheck_without_promote(self):
+        self.fast()
+        self.commit({"src/b.py": "x\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
+        self.assertNotIn("recheck", self.route())
+
+    def test_route_check_raises_cited_red_test_item_to_p5(self):
+        """Job 2428: a `Test: pre-existing, <file> on backlog (#id)` line raises that item; with no id, the first open item naming the file."""
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] [1] Fix packageScripts.test.ts {#0r0a} {p:3}\n- [ ] Other thing {#zzzz} {p:3}\n"
+            "- [ ] [2] Fix b.test.ts {#bbbb} {p:2}\n- [ ] Also b.test.ts {#cccc} {p:2}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, packageScripts.test.ts on backlog (#0r0a)\nTest: pre-existing, b.test.ts on backlog\n")
+        self.route()
+        prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
+        self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
+
+    def red_item(self, tail=""):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] Fix x.test.ts {{#abcd}} {{p:3}}{tail}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: pre-existing, tests/x.test.ts on backlog (#abcd)\n")
+
+    def test_route_check_claims_red_test_item_queued(self):
+        """Job 2432: the raised item is claimed and left queued as a start launch, so hand_queue_tick launches it."""
+        self.red_item()
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertTrue(item["done"])
+        kid = next(j for j in board.read_board(self.root)["jobs"] if j["id"] != self.job)
+        self.assertEqual((kid["stage"], kid["queued_launch"]["action"], kid["started_by"]), ("spec", "start", "hand"))
+        self.assertTrue(kid.get("play_queued"))
+
+    def test_route_check_cooling_down_leaves_red_item_open_at_p5(self):
+        self.red_item()
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+        self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], [self.job])
+
+    def test_route_check_needs_marker_leaves_red_item_open(self):
+        self.red_item(" {needs #zzzz}")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+
     def test_route_check_promotes_on_binary(self):
         self.assertEqual(self.promote({"img/logo.bin": b"\x00\x01\x02\xff" * 10}), "binary file img/logo.bin")
 
     def test_route_check_promotes_on_over_100_lines(self):
         self.assertEqual(self.promote({"src/a.py": "x\n" * 60, "src/b.py": "y\n" * 41}), "diff over 100 lines (101)")
+
+    def e2e_note(self, line, n=1):
+        d = self.jd / f"round-{n}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "review-e2e.md").write_text(f"VERDICT: PASS\n{line}\n")
+
+    def test_fast_reviewer_added_spec_not_counted(self):
+        self.e2e_note("Specs added: 1 — e2e/new.spec.ts")
+        self.assertIsNone(self.promote({"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}))
+
+    def test_fast_unlisted_file_still_counted(self):
+        self.e2e_note("Specs added: 1 — e2e/other.spec.ts")
+        self.assertEqual(self.promote({"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}),
+                         "diff over 100 lines (130)")
+
+    def test_fast_listed_spec_keeps_binary_and_path_triggers(self):
+        self.e2e_note("Specs added: 1 — e2e/shot.bin")
+        self.assertEqual(self.promote({"e2e/shot.bin": b"\x00\x01\xff" * 10}), "binary file e2e/shot.bin")
+        self.e2e_note("Specs added: 1 — src/auth.spec.ts")
+        self.commit({"src/auth.spec.ts": "z\n"})
+        self.assertEqual(self.route()["promote"], "binary file e2e/shot.bin")  # earlier binary still in the diff
+        self.git("rm", "-q", "e2e/shot.bin")
+        self.git("commit", "-q", "-m", "drop")
+        self.assertEqual(self.route()["promote"], "sensitive path src/auth.spec.ts")
+
+    def test_fast_specs_added_none_or_missing(self):
+        files = {"src/a.py": "x\n" * 90, "e2e/new.spec.ts": "y\n" * 40}
+        self.assertEqual(self.promote(files), "diff over 100 lines (130)")  # no review-e2e.md
+        self.e2e_note("Specs added: none")
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (130)")
+        self.e2e_note("Specs added e2e/new.spec.ts")
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (130)")
+
+    def test_fast_builder_lines_over_limit_still_promote(self):
+        self.e2e_note("Specs added: 1 — e2e/new.spec.ts")
+        self.assertEqual(self.promote({"src/a.py": "x\n" * 101, "e2e/new.spec.ts": "y\n" * 5}),
+                         "diff over 100 lines (101)")
 
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
@@ -12889,6 +13304,25 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_clean_round_true(self):
         self.clean_setup()
         self.assertTrue(self.route(clean_start=True)["clean_round"])
+        board.cmd_set(self.root, self.job, ["lane=standard"])
+        self.assertTrue(self.route(clean_start=True)["clean_round"])
+
+    def build_md(self, line):
+        (self.jd / "build.md").write_text(f"# Build\n## Acceptance criteria\n1. PASS `cmd`\n2. {line}\n")
+
+    def test_route_check_fast_build_md_not_run_promotes(self):
+        self.build_md("NOT RUN: needs the live site")
+        self.assertEqual(self.promote({"src/util.py": "x = 1\n"}), "build.md NOT RUN")
+
+    def test_route_check_standard_build_md_not_run_no_clean_round(self):
+        self.clean_setup()
+        board.cmd_set(self.root, self.job, ["lane=standard"])
+        self.build_md("NOT RUN: needs the live site")
+        self.assertFalse(self.route(clean_start=True)["clean_round"])
+
+    def test_route_check_build_md_all_pass_unchanged(self):
+        self.build_md("PASS `cmd`")
+        self.assertIsNone(self.promote({"src/util.py": "x = 1\n"}))
         board.cmd_set(self.root, self.job, ["lane=standard"])
         self.assertTrue(self.route(clean_start=True)["clean_round"])
 
@@ -13107,6 +13541,11 @@ class RouteCheckTest(unittest.TestCase):
         self.assertTrue(board.glob_match("app/x/api/page.tsx", ["app/"]))
         self.assertTrue(board.glob_match("src/router.ts", ["*.ts"]))
 
+    def test_glob_match_server_ok_lets_server_only_paths_match(self):  # job 2406
+        self.assertTrue(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"], server_ok=True))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/app/api/print/"]))
+        self.assertFalse(board.glob_match("src/app/api/print/route.ts", ["src/lib/"], server_ok=True))
+
     def test_ui_globs_and_glob_match(self):
         self.assertEqual(board.ui_globs(self.root), ["*.html", "components/", "app/page.tsx"])
         (self.root / "project.md").write_text("- UI globs: none\n")
@@ -13118,6 +13557,120 @@ class RouteCheckTest(unittest.TestCase):
             self.assertTrue(board.glob_match(path, globs), path)
         for path in ("a.ts", "mycomponents/x.py", "src/app/layout.ts", "app/layout.js", "components"):
             self.assertFalse(board.glob_match(path, globs), path)
+
+
+# job 2333: the markers are built by concatenation, so this file's own lines never trip the Check gate's skip-markers scan
+IT_SKIP, TS_IGNORE, ESLINT_OFF, TS_EXPECT = "it" + ".skip", "@ts" + "-ignore", "eslint" + "-disable", "@ts" + "-expect-error"
+
+
+class SkipMarkersTest(unittest.TestCase):
+    """board.py skip-markers: the Check gate's scan for a test skip or lint/type silencer the job's diff adds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root, self.wt = base / "scrum", base / "wt"
+        self.wt.mkdir()
+        self.commit({"README.md": "readme\n"})
+        self.job = board.cmd_new(self.root, "Skip markers")
+        self.jd = self.root / "jobs" / self.job
+        board.cmd_set(self.root, self.job, [f"worktree={self.wt}", f"base={self.head()}"])
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.wt), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
+
+    def commit(self, files):
+        if not (self.wt / ".git").exists():
+            self.git("init", "-q", "-b", "main")
+        for rel, text in files.items():
+            (self.wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.wt / rel).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    def found(self):
+        return board.cmd_skip_markers(self.root, self.job)
+
+    def test_skip_markers_flags_added_lines(self):
+        self.commit({"src/a.test.ts": "describe('a', () => {\n  " + IT_SKIP + "('x', () => {})\n})\n",
+                     "src/b.ts": "const a = 1\n// " + TS_IGNORE + "\nconst b: number = 'x'\n",
+                     "src/c.js": "/* " + ESLINT_OFF + " */\nmodule.exports = 1\n"})
+        self.assertEqual(self.found(), {"found": [{"file": "src/a.test.ts", "line": 2, "marker": IT_SKIP},
+                                                  {"file": "src/b.ts", "line": 2, "marker": TS_IGNORE},
+                                                  {"file": "src/c.js", "line": 1, "marker": ESLINT_OFF}]})
+
+    def test_skip_markers_ignores_context_and_removed_lines(self):
+        self.commit({"src/b.ts": "one\n// " + TS_IGNORE + "\ntwo\n// " + ESLINT_OFF + "-next-line\nthree\n"})
+        board.cmd_set(self.root, self.job, [f"base={self.head()}"])
+        self.commit({"src/b.ts": "one changed\n// " + TS_IGNORE + "\ntwo changed\nthree\n"})
+        self.assertEqual(self.found(), {"found": []})
+        self.commit({"src/b.ts": "one changed\n// " + TS_IGNORE + "\ntwo changed\nthree\n// " + TS_EXPECT + "\n"})
+        self.assertEqual(self.found(), {"found": [{"file": "src/b.ts", "line": 5, "marker": TS_EXPECT}]})
+
+    def test_skip_markers_allowed_by_spec(self):
+        self.commit({"src/b.ts": "// " + TS_IGNORE + "\n/* " + ESLINT_OFF + " */\n  " + IT_SKIP + "(1)\n"})
+        (self.jd / "spec.md").write_text("# Spec\nThe vendored file keeps its `" + TS_IGNORE + "` line.\n")
+        (self.jd / "feature.md").write_text("Allow " + ESLINT_OFF + " on the generated file.\n")
+        self.assertEqual(self.found(), {"found": [{"file": "src/b.ts", "line": 3, "marker": IT_SKIP}]})
+
+    def test_skip_markers_cli_and_unreadable(self):
+        self.commit({"src/b.ts": "// " + TS_IGNORE + "\n"})
+        r = run_board("--dir", str(self.root), "skip-markers", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"found": [{"file": "src/b.ts", "line": 1, "marker": TS_IGNORE}]})
+        self.assertEqual(r.stdout.count("\n"), 1)
+        r = run_board("--dir", str(self.root), "skip-markers", "999-nope")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("999-nope", r.stderr)
+        for base in ("no-such-branch", "--output=x"):
+            board.cmd_set(self.root, self.job, [f"base={base}"])
+            r = run_board("--dir", str(self.root), "skip-markers", self.job)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {"found": [], "unreadable": True})
+        self.assertFalse((self.wt / "x").exists())
+
+
+class BuildCriteriaTest(unittest.TestCase):
+    """board.py build-criteria (job 2369): spec.md criteria that build.md leaves unanswered."""
+
+    SPEC = "# t\n## Acceptance criteria\n1. one\n2. two\n3. three\n4. four\n\n## Other\n5. not a criterion\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.job = board.cmd_new(self.root, "Build criteria")
+        self.jd = self.root / "jobs" / self.job
+        (self.jd / "spec.md").write_text(self.SPEC)
+
+    def build(self, lines):
+        (self.jd / "build.md").write_text("STATUS: READY\n## Acceptance criteria\n" + lines + "\n## Rulings\n9. x\n")
+        return board.cmd_build_criteria(self.root, self.job)
+
+    def test_all_answered(self):
+        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed")
+        self.assertEqual(r, {"missing": []})
+
+    def test_missing_partial_and_not_run(self):
+        r = self.build("1. a - PASS\n2. b - partial PASS\n4. d - NOT RUN, no time")
+        self.assertEqual(r, {"missing": [{"n": 2, "why": "partial"}, {"n": 3, "why": "no build.md line"},
+                                          {"n": 4, "why": "NOT RUN without a command"}]})
+
+    def test_no_build_md_lists_every_criterion(self):
+        r = board.cmd_build_criteria(self.root, self.job)
+        self.assertEqual([m["n"] for m in r["missing"]], [1, 2, 3, 4])
+
+    def test_cli(self):
+        self.build("1. a - PASS")
+        r = run_board("--dir", str(self.root), "build-criteria", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["n"] for m in json.loads(r.stdout)["missing"]], [2, 3, 4])
+        self.assertNotEqual(run_board("--dir", str(self.root), "build-criteria", "999-nope").returncode, 0)
 
 
 class LilguyPromptTest(unittest.TestCase):
@@ -14910,9 +15463,16 @@ class DigestQuestionsTest(unittest.TestCase):
         self.runs(*(f"20261115-003000-resume-{n}.log" for n in ("701-a", "702-b", "703-c", "704-d", "705-e", "706-f")))
         _, text = self.run_q()
         self.assertEqual(self.section(text, "## Stops"), self.HEADER + [
-            "| stalled: at since | 2 | 703-c, 704-d | resume 2 | no |",
-            "| stalled: before since | 2 | 701-a, 702-b | resume 2 | no |",
             "| stalled: one after since | 2 | 705-e, 706-f | resume 2 | yes |"])
+
+    def test_stops_none_when_all_before_since(self):
+        self.since(self.at(10))
+        self.write(self.stop("721-a", "stall", "stalled: all before since", date=self.at(1)),
+                   self.stop("722-b", "stall", "stalled: all before since", date=self.at(10)),
+                   self.ask("723-c", "Old ask?", date=self.at(3)), self.pick("723-c", "Yes", date=self.at(4)))
+        got, text = self.run_q()
+        self.assertEqual(self.section(text, "## Stops"), ["None"])
+        self.assertEqual(got, {"id": "138", "questions": 0, "stops": 0})
 
     def test_digest_138_regression(self):
         """Digest 138: a stale "wrong project" question listed 9 times, `blocked` unblock lines in a Stops row, and the
@@ -14957,13 +15517,12 @@ class DigestQuestionsTest(unittest.TestCase):
                                "## Stops\n"
                                "| Cause | Count | Jobs | Picks | Automate |\n"
                                "|---|---|---|---|---|\n"
-                               "| wrong project: this job edits the | 9 | 1153-e, 1222-f, 1301-g | close it here 9 | no |\n"
                                "| Merge with the failing check? | 3 | 1780-a, 1781-b, 1782-c | merge anyway 3 | yes |\n"
                                "| waiting: swap used | 2 | 1770-a, 1771-b | resume 2 | yes |\n")
         self.assertNotIn("wrong project", "\n".join(self.section(text, "## Repeated questions")))
         self.assertNotIn("project .claude edits", text)
         self.assertFalse([l for l in self.section(text, "## Stops") if l.startswith("| blocked")])
-        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 3})
+        self.assertEqual(got, {"id": "138", "questions": 1, "stops": 2})
 
 
 class PipelineFitTest(unittest.TestCase):
@@ -15826,6 +16385,19 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual(counts("002", old), [(0, [])] * 3, "dated before 001's birth time")
         self.assertEqual(counts("002", new), [(1, ["101-alpha"])] * 3, "dated after 001's birth time")
         self.assertEqual(counts("002", None), [(1, ["101-alpha"])] * 3, "no date: still counts")
+
+    def test_process_health_counts_stop_before_previous_since_of_job_first_listed_now(self):
+        # Job 2322: a job that stopped before the previous digest and finished after it was in no earlier jobs.txt,
+        # so its old ask still counts; only a job an earlier digest listed keeps the Since cutoff.
+        self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
+        old = "2020-01-01T00:00:00+00:00"
+        ask = {"kind": "ask", "date": old, "question": "See .claude/skills/x/SKILL.md first?"}
+        self.lines("questions.log", [{**ask, "job": j, "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]}
+                                     for j in ("101-alpha", "102-beta")])
+        self.digest("001", "101-alpha")
+        self.digest("002", "101-alpha", "102-beta")
+        m = self.run_health("002")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-beta"]))
 
     def test_followup_option_not_resume_abort_stop(self):
         self.board(("101-alpha", "done", "standard", None, "merged"))
@@ -17789,6 +18361,59 @@ class NewSameTitleTest(unittest.TestCase):
         self.assertEqual(self.titles()[:2], ["Weekly ask", "Weekly ask"])
 
 
+class FastSizedStandardRefusalTest(unittest.TestCase):
+    """Digests 060, 061 (job 949): lane=standard is refused on an unlaned job whose spec.md is fast-sized."""
+    MSG = "set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.id = board.cmd_new(self.root, "x")
+        self.dir = self.root / "jobs" / self.id
+
+    def spec(self, size="Size: about 10 files, 40 lines", hard="Hard stops: none", lane="Lane: standard"):
+        lines = [lane, "## Assumptions", size, hard]
+        (self.dir / "spec.md").write_text("\n".join(l for l in lines if l) + "\n")
+
+    def lane(self):
+        return next(j for j in board.read_board(self.root)["jobs"] if j["id"] == self.id).get("lane")
+
+    def test_job_949_spec_is_refused(self):
+        self.spec()
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(str(e.exception), self.MSG)
+        self.assertIsNone(self.lane())
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertEqual(self.lane(), "fast")
+
+    def test_other_cases_still_set_standard(self):
+        cases = {"size over": dict(size="Size: about 3 files, 101 lines"),
+                 "files over": dict(size="Size: about 11 files, 40 lines"),
+                 "hard stop": dict(hard="Hard stops: touches auth"),
+                 "no size": dict(size=""),
+                 "no hard stops": dict(hard="")}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.spec(**kw)
+                board.cmd_set(self.root, self.id, ["lane=standard"])
+                self.assertEqual(self.lane(), "standard")
+                board.cmd_set(self.root, self.id, ["lane="])
+
+    def test_feature_lane_standard_sets_standard(self):
+        self.spec()
+        (self.dir / "feature.md").write_text("Lane: standard\n\n## Request\nx\n")
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+    def test_fast_job_promotion_to_standard_sets_standard(self):
+        self.spec()
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -17873,6 +18498,14 @@ class ObsoleteFeaturesToTest(unittest.TestCase):
         self.assertFalse((self.root / "backlog.md").exists())
         with board.locked_board(self.root) as b:
             self.assertEqual(board.find(b, job_id)["stage"], "aborted")
+
+    def test_e2e_slow_item_files_nothing_but_another_feature_does(self):
+        slow = "# Speed up\nLane: fast\n\n" + board.E2E_SLOW_ITEM + ": a.spec.ts 90s (job 1 E2E ran past the budget)\n"
+        board.cmd_abort(self.root, self.job("Speed up", slow), False, "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog(), "")
+        board.cmd_abort(self.root, self.job("Other", "# T\nSpeed up the slowest job in the list\n"), False,
+                        "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog().count("- [ ] "), 1)
 
     def test_missing_feature_never_blocks_the_abort(self):
         job_id = self.job("Add a thing", "# T\nDo it\n")
@@ -18287,6 +18920,12 @@ class HeavyCapReadyTest(HeavyCapBase):
         p = board.find(board.read_board(self.root), "010-p")
         self.assertEqual(p["stage"], "running")
         self.assertNotEqual(p.get("stopTitle"), "BIGBOY_BLOCKED")
+
+    def test_ready_heavy_child_with_unmet_depends_on_is_not_heavy_listed(self):  # job 2401
+        self.runall({"id": "011-h", "depends_on": ["001-a"]})
+        out = board.cmd_ready(self.root, "010-p")
+        self.assertEqual(out["ready"], [])
+        self.assertNotIn("heavy", out)
 
     def test_ready_shop_tagged_child_is_left_not_heavy(self):
         self.runall({"id": "011-h", "runs_on": "shop"})

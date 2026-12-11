@@ -393,7 +393,7 @@ class OffloadSetupTest(OffloadBase):
         self.envfile.write_text(ENV_TEXT.replace("PROVEN=1\n", ""))
         held("unproven", "no route: a CLOUD_SETUP stop is open")
         self.envfile.write_text(ENV_TEXT)
-        self.api_credit(5)  # the api credit out, the cloud credit usable
+        self.api_credit(0.5)  # the api credit out, the cloud credit usable
         self.cloud_credit()
         with mock.patch.object(self.cr, "start_cloud", side_effect=RuntimeError("no real claude --cloud")):
             held("cloudonly", "no route: a CLOUD_SETUP stop is open")
@@ -403,7 +403,7 @@ class OffloadSetupTest(OffloadBase):
 
     def test_base_stubs_start_cloud(self):
         """Job 2217: with no test-local patch, the cloud-credit route reaches OffloadBase's stub, never `claude --cloud`."""
-        self.api_credit(5)  # the api credit out, the cloud credit usable
+        self.api_credit(0.5)  # the api credit out, the cloud credit usable
         self.cloud_credit()
         self.project()
         clouds, real_run = [], subprocess.run
@@ -427,7 +427,7 @@ class OffloadSetupTest(OffloadBase):
 class OffloadCloudRouteTest(OffloadBase):
     def setUp(self):
         super().setUp()
-        self.api_credit(5)
+        self.api_credit(0.5)
         self.runs = []
         real = self.real_start_cloud
 
@@ -475,6 +475,32 @@ class OffloadCloudRouteTest(OffloadBase):
         self.tick()
         self.assertEqual(len(self.skipped()), 2)
 
+    def test_worker_claim_prefix_is_the_same_reason_once_an_hour(self):
+        log = self.serve.offload_skip_log
+        t = time.time()
+        log("mm", self.base, "cloud credit unknown", t)
+        log("mm", self.base, "no route: " + self.serve.OFFLOAD_WORKER_PREFIX + "cloud credit unknown", t + 1)
+        self.assertEqual(len(self.skipped()), 1)
+
+    def test_spent_expired_unknown_api_with_unknown_cloud_logs_once_a_day(self):
+        log = self.serve.offload_skip_log
+        t = time.time()
+        r = "no route: owa api credit spent, main api credit expired; cloud credit unknown: type it on the dashboard"
+        log("mm", self.base, r, t)
+        log("mm", self.base, r, t + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 1)
+        log("mm", self.base, r, t + self.serve.OFFLOAD_SKIP_DAY + 1)
+        self.assertEqual(len(self.skipped()), 2)
+        log("mm", self.base, "no route: owa api credit under $3.50 after $5.00 held, main api credit spent; cloud credit unknown",
+            t + 5)
+        log("mm", self.base, "no route: owa api credit under $3.50 after $5.00 held, main api credit spent; cloud credit unknown",
+            t + 5 + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 4)  # a held clause or a known cloud credit keeps the hourly line
+        log("mm", self.base, "no route: owa api credit spent; cloud credit at its $5 + $1 a job floor", t + 9)
+        log("mm", self.base, "no route: owa api credit spent; cloud credit at its $5 + $1 a job floor",
+            t + 9 + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 6)
+
     def test_machine_hold_logs_once_while_its_reading_moves(self):
         self.project()
         for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
@@ -490,14 +516,14 @@ class OffloadCloudRouteTest(OffloadBase):
         self.assertEqual([l["reason"] for l in self.skipped()], ["nothing claimable"])
 
     def test_held_dollars_moving_is_the_same_reason(self):
-        self.api_credit(12)
+        self.api_credit(0.5)
         self.project()
-        self.tick()
-        self.project("other", items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": 5,
-                                               "apiAccount": "owa"}])
-        self.tick()
+        for name, cap in (("other", 5), ("more", 1)):
+            self.project(name, items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": cap,
+                                                "apiAccount": "owa"}])
+            self.tick()
         line, = self.skipped()
-        self.assertIn("after $0.00 held", line["reason"])
+        self.assertIn("after $5.00 held", line["reason"])
 
     def test_in_flight_cap_and_excluded_project_log_their_reason(self):
         self.project("busy", items=(), jobs=[{"id": f"{100 + i}-c", "stage": "cloud"} for i in range(4)])
@@ -646,7 +672,7 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_owa_out_runs_on_main_with_mains_key(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(5, 200)
+        self.credits_file(0.5, 200)
         self.project()
         self.tick()
         job = self.assert_offloaded()
@@ -673,15 +699,15 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_held_dollars_count_per_account(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(30, 200)  # owa: $30 - $10 floor leaves $20, all held by a running owa job
+        self.credits_file(25, 200)  # owa: $25 - $1 floor leaves $24, $22 held by a running owa job: $2 is under $2.50
         self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
-                                               "apiSession": "sesn_9", "apiCap": 20}])
+                                               "apiSession": "sesn_9", "apiCap": 22}])
         self.project()
         self.tick()
         self.assertEqual(self.assert_offloaded()["apiAccount"], "main")
 
     def test_main_without_keys_asks_for_mains_setup(self):
-        self.credits_file(5, 200)  # only main's credit is left, and cloud-runner.env has no main key
+        self.credits_file(0.5, 200)  # only main's credit is left, and cloud-runner.env has no main key
         self.project()
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), mock.patch.object(self.serve, "cpu_hot", return_value=False):
             self.tick()  # a worker claim never asks
@@ -698,7 +724,7 @@ class OffloadAccountSwapTest(OffloadBase):
 
     def test_settle_books_mains_session_to_main(self):
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)
-        self.credits_file(5, 200)
+        self.credits_file(0.5, 200)
         self.project()
         self.tick()
         job = self.assert_offloaded()
@@ -706,7 +732,7 @@ class OffloadAccountSwapTest(OffloadBase):
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"):
             self.tick(now=time.time())
         saved = json.loads((self.credits / "api-credit.json").read_text())
-        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (195, 2.5))
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (199.5, 2.5))
         self.assertEqual(self.jobs()[0]["apiCost"], 2.5)
         self.assertEqual([e["ANTHROPIC_API_KEY"] for e in self.client.envs], [MAIN_KEY, MAIN_KEY],
                          "the session is read with the key of the account that ran it")
@@ -723,7 +749,7 @@ class OffloadAutoSetupTest(OffloadBase):
         p.start()
         self.addCleanup(p.stop)
         (self.credits / "api-credit.json").write_text(json.dumps({  # only main's credit is left
-            "owa": {"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 195},
+            "owa": {"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 199.5},
             "main": {"grant_usd": 200, "expires_at": "2099-02-01T00:00:00Z", "spent_usd": 0}}))
         self.envfile.write_text(ENV_TEXT + f"ANTHROPIC_API_KEY_MAIN={MAIN_KEY}\n")  # main's key saved, no ids
         self.calls = []
@@ -873,7 +899,7 @@ class OffloadWorkerTest(OffloadBase):
             return self.tick(name)
 
     def test_machine_room_offloads_on_api_route(self):
-        self.api_credit(30)
+        self.api_credit(21)
         self.project("other", items=(), jobs=[{"id": "100-held", "stage": "cloud", "runner": "api",
                                                "apiSession": "sesn_9", "apiCap": 4.25}])
         root = self.project()
@@ -882,7 +908,7 @@ class OffloadWorkerTest(OffloadBase):
         self.tick_room()
         job = self.assert_offloaded()
         start, = self.client.starts
-        self.assertEqual(start["budget_cents"], 1575)  # min($20 standard cap, $30 - $4.25 held - $10 floor)
+        self.assertEqual(start["budget_cents"], 1575)  # min($20 standard cap, $21 - $4.25 held - $1 floor)
         self.assertEqual(job["apiCap"], 15.75)
         self.assertEqual([(r["url"], r["authorization_token"], r["mount_path"]) for r in start["resources"]],
                          [("https://github.com/trevorwhecht/scrum", GH, "/workspace/scrum-tooling"),
@@ -895,11 +921,11 @@ class OffloadWorkerTest(OffloadBase):
         self.board.spec_path(self.projects["fast"] / "scrum", "Fix the gadget").write_text(
             "# Spec\nLane: fast\n\n## Likely files\n- `src/g.py`\n")
         self.tick_room("fast")
-        self.assertEqual(self.assert_offloaded("fast")["apiCap"], 8)  # the fast cap: $60 - $20 held - $10 leaves $30
+        self.assertEqual(self.assert_offloaded("fast")["apiCap"], 8)  # the fast cap: $60 - $20 held - $1 leaves $39
         self.assertEqual(self.client.starts[1]["budget_cents"], 800)
 
     def test_machine_room_never_uses_cloud_credit(self):
-        self.api_credit(12)  # under the $10 floor plus the $3 smallest cap
+        self.api_credit(0.5)  # under the $1 last-session minimum
         self.cloud_credit()
         self.project()
         with mock.patch.object(self.cr, "start_cloud", side_effect=AssertionError("no claude --cloud from room")):
@@ -911,7 +937,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
         pre = "no route: a worker claim needs an api credit with its keys: "
         first, second = [l["reason"] for l in self.logs()]
-        self.assertTrue(first.startswith(pre + "owa api credit under $13 after $0.00 held"), first)
+        self.assertTrue(first.startswith(pre + "owa api credit spent"), first)
         self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):

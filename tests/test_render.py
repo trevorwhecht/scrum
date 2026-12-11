@@ -1,5 +1,6 @@
 """render.py: the shared review render (job 652). Headless Chrome over a stdlib CDP websocket client."""
 import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
+from collections import deque
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +47,48 @@ CLICK_PAGES = {
     "/click-throw": b"<!doctype html><title>c</title><button id=go onclick=\"setTimeout(() => {throw new Error('late')})\">"
                     b"Go</button>",
 }
+LAYOUT_HEAD = '<!doctype html><title>l</title><meta name="viewport" content="width=device-width">'
+LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
+    "/lay-small": '<button id=save style="box-sizing:border-box;width:30px;height:30px;padding:0">Save</button>',
+    "/lay-narrow": '<div role=dialog id=dlg style="width:300px;height:100px">Narrow</div>',
+    "/lay-wide": '<div role=dialog id=dlg style="width:398px;height:100px">Wide</div>',
+    "/lay-ok": '<button style="box-sizing:border-box;width:44px;height:44px;padding:0">Ok</button>'
+               '<p>Read <a href="/x">more</a> here.</p>'
+               '<button style="display:none;width:10px;height:10px">x</button><input type=hidden name=h value=1>',
+    "/lay-click": '<button id=open style="box-sizing:border-box;width:44px;height:44px;padding:0" onclick="'
+                  "document.body.insertAdjacentHTML('beforeend','<div role=dialog id=late style=&quot;width:300px&quot;>"
+                  "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
+                  "</div>')\">Go</button>",
+}.items()}
+TITLE_CSS = "margin:0;font:32px/32px sans-serif"  # a 32 px line: 3 lines = 96 px (13% of 739), 2 lines = 64 px (9%)
+BAR_CSS = "position:fixed;left:0;right:0;bottom:0;background:#ccc"
+PAD_MAIN = '<main style="padding-bottom:100px">'  # keeps the last row clear of a 100 px bar at scroll end
+LAYOUT_PAGES.update({k: (LAYOUT_HEAD + '<body style="margin:0">' + v).encode() for k, v in {
+    "/lay-title3": f'<h1 style="{TITLE_CSS}">A<br>B<br>C</h1>',
+    "/lay-title2": f'<h1 style="{TITLE_CSS}">A<br>B</h1>',
+    "/lay-title1": f'<h1 style="{TITLE_CSS}">Order</h1>',
+    "/lay-dialog-title": f'<div role=dialog style="width:398px"><h2 style="{TITLE_CSS}">A<br>B<br>C</h2></div>',
+    "/lay-title-clipped": '<h1 style="margin:0;font:20px/24px sans-serif;width:200px;overflow:hidden;white-space:nowrap">'
+                          'A very long title that does not fit</h1>',
+    "/lay-bar-over": f'<div style="{BAR_CSS};height:240px">bar</div>',
+    "/lay-bar-under": f'<div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-button": PAD_MAIN + '<div style="height:660px"></div><button type=submit style="width:100px;height:50px">'
+                       f'Save</button><div style="height:1200px"></div></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-lastrow": f'<main><p style="height:1500px;margin:0">Long</p></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-bar-clear": PAD_MAIN + '<button type=submit style="width:100px;height:44px">Save</button>'
+                      f'<p style="height:1500px;margin:0">Long</p></main><div style="{BAR_CSS};height:100px">bar</div>',
+    "/lay-top-static": '<div style="position:fixed;top:0;left:0;right:0;height:300px">head</div>'
+                       '<div style="height:739px">static</div>',
+    "/lay-nothing": "<p>hello</p>",
+}.items()})
+# Calibration (job 2374): (case, path that must fail, the FAIL string it gets, path that must pass). onewitharts 2694
+# and 1815 are not here: neither commit changes an h1, a dialog title or a fixed/sticky element, so no measurement
+# here sees them (build.md says what would).
+CALIBRATION = (
+    ("title 3 lines at 32px, 2 lines passes", "/lay-title3", 'h1 "A B C" 3 lines (max 2)', "/lay-title2"),
+    ("bar 240px = 32% fails, 100px = 14% passes", "/lay-bar-over", "fixed bar 32% of viewport height (max 20%)",
+     "/lay-bar-under"),
+)
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -66,7 +109,7 @@ class Page(BaseHTTPRequestHandler):
             self.server.release.wait(90)  # held open until the test ends
             self.server.hangs_ended += 1
             return
-        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES}.get(self.path, PAGE)
+        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES}.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -399,6 +442,21 @@ class RenderChromeSkipTest(unittest.TestCase):
 
 
 class RenderUnitTest(unittest.TestCase):
+    def test_viewport_override_is_trevors_real_sizes(self):
+        sent = []
+        cdp = mock.Mock()
+        cdp.call.side_effect = lambda m, p=None: sent.append((m, p)) or {}
+        cdp.events = deque()
+        cdp.event.return_value = None
+        for width, mobile in render.WIDTHS:
+            try:
+                render._load(cdp, "http://x/", "/", width, mobile, time.monotonic() - 1, io.StringIO())
+            except Exception:
+                pass
+        overrides = [p for m, p in sent if m == "Emulation.setDeviceMetricsOverride"]
+        self.assertEqual(overrides, [{"width": 430, "height": 739, "deviceScaleFactor": 2, "mobile": True},
+                                     {"width": 1920, "height": 960, "deviceScaleFactor": 1, "mobile": False}])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -425,11 +483,11 @@ class RenderUnitTest(unittest.TestCase):
 
     def test_missing_chrome_writes_error_manifest(self):
         (self.out).mkdir()
-        (self.out / "old-390.png").write_bytes(b"x")
+        (self.out / "old-430.png").write_bytes(b"x")
         code, _, _ = run_main(["http://127.0.0.1:1", str(self.out), "/"],
                               {"SCRUM_CHROME": str(Path(self.tmp.name) / "no-chrome")})
         self.assertEqual(code, 1)
-        self.assertFalse((self.out / "old-390.png").exists())
+        self.assertFalse((self.out / "old-430.png").exists())
         m = json.loads((self.out / "manifest.json").read_text())
         self.assertEqual(m["pages"], [])
         self.assertEqual(m["error"], f"no Chrome found at {Path(self.tmp.name) / 'no-chrome'}")
@@ -448,6 +506,24 @@ class RenderUnitTest(unittest.TestCase):
         code, _, err = run_main(["http://127.0.0.1:1", str(self.out), "/"])
         self.assertEqual(code, 2)
         self.assertTrue((self.out / "notes.txt").exists())
+
+    def test_layout_fails_file_is_ours(self):
+        self.out.mkdir()
+        (self.out / "layout-fails.md").write_text("/ 430: button 30x30 (min 44x44)\n")
+        code, _, err = run_main(["http://127.0.0.1:1", str(self.out), "/"],
+                                {"SCRUM_CHROME": str(Path(self.tmp.name) / "no-chrome")})
+        self.assertEqual(code, 1, err)  # not 2: the out_dir is ours, so it was cleared and the render ran
+        self.assertNotIn("refusing", err)
+        self.assertFalse((self.out / "layout-fails.md").exists())
+
+    def test_measure_unreadable_is_empty(self):
+        """The empty case: a page whose measure cannot be read gives no fails, never an error."""
+        for result in ({}, {"result": {"value": None}}, RuntimeError("x"), TimeoutError("x")):
+            cdp = mock.Mock()
+            cdp.call.side_effect = [result] if isinstance(result, Exception) else None
+            if not isinstance(result, Exception):
+                cdp.call.return_value = result
+            self.assertEqual(render._measure(cdp), [], result)
 
 
 class RenderHoldTest(unittest.TestCase):
@@ -525,26 +601,26 @@ class RenderChromeTest(unittest.TestCase):
     def test_renders_local_page(self):
         code, _, err = run_chrome([self.url, str(self.out), "/"])
         self.assertEqual(code, 0, err)
-        self.assertTrue((self.out / "root-390.png").read_bytes().startswith(b"\x89PNG"))
-        self.assertTrue((self.out / "root-1440.png").read_bytes().startswith(b"\x89PNG"))
-        self.assertIn("/ 390 error: boom", (self.out / "console.log").read_text().splitlines())
+        self.assertTrue((self.out / "root-430.png").read_bytes().startswith(b"\x89PNG"))
+        self.assertTrue((self.out / "root-1920.png").read_bytes().startswith(b"\x89PNG"))
+        self.assertIn("/ 430 error: boom", (self.out / "console.log").read_text().splitlines())
         m = json.loads((self.out / "manifest.json").read_text())
         self.assertEqual(m["cookies"], None)
         self.assertEqual(len(m["pages"]), 1)
         page = m["pages"][0]
         self.assertEqual((page["path"], page["status"], page["http_status"], page["shots"], page["console_errors"]),
-                         ("/", "ok", 200, ["root-390.png", "root-1440.png"], 2))
+                         ("/", "ok", 200, ["root-430.png", "root-1920.png"], 2))
 
     def test_click_opens_modal(self):
         code, _, err = run_chrome([self.url, str(self.out), "--click", "/click-modal=#open", "/click-modal"])
         self.assertEqual(code, 0, err)
-        for n in ("click-modal-390", "click-modal-1440", "click-modal-clicked-390", "click-modal-clicked-1440"):
+        for n in ("click-modal-430", "click-modal-1920", "click-modal-clicked-430", "click-modal-clicked-1920"):
             self.assertTrue((self.out / f"{n}.png").read_bytes().startswith(b"\x89PNG"), n)
-        self.assertNotEqual((self.out / "click-modal-390.png").read_bytes(),
-                            (self.out / "click-modal-clicked-390.png").read_bytes())
+        self.assertNotEqual((self.out / "click-modal-430.png").read_bytes(),
+                            (self.out / "click-modal-clicked-430.png").read_bytes())
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
-        self.assertEqual(page["shots"], ["click-modal-390.png", "click-modal-clicked-390.png",
-                                         "click-modal-1440.png", "click-modal-clicked-1440.png"])
+        self.assertEqual(page["shots"], ["click-modal-430.png", "click-modal-clicked-430.png",
+                                         "click-modal-1920.png", "click-modal-clicked-1920.png"])
         self.assertEqual((page["status"], page["clicks"]), ("ok", ["#open"]))
         self.assertEqual(self.srv.hits, ["/hit-open", "/hit-open"])
 
@@ -562,7 +638,7 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
         self.assertEqual((page["status"], page["clicks"], page["shots"]),
-                         ("click_failed", ["#nope"], ["click-modal-390.png", "click-modal-1440.png"]))
+                         ("click_failed", ["#nope"], ["click-modal-430.png", "click-modal-1920.png"]))
         self.assertFalse(list(self.out.glob("*clicked*")))
 
     def _click_page(self, path, sel):
@@ -573,7 +649,7 @@ class RenderChromeTest(unittest.TestCase):
     def test_click_skips_hidden_first_match(self):
         page = self._click_page("/click-hidden-first", ".b")
         self.assertEqual(page["status"], "ok")
-        self.assertTrue((self.out / "click-hidden-first-clicked-390.png").exists())
+        self.assertTrue((self.out / "click-hidden-first-clicked-430.png").exists())
 
     def test_click_all_matches_hidden(self):
         page = self._click_page("/click-all-hidden", ".b")
@@ -589,15 +665,109 @@ class RenderChromeTest(unittest.TestCase):
         page = self._click_page("/click-console", "#go")
         self.assertEqual((page["status"], page["console_errors"]), ("ok", 2))
         lines = (self.out / "console.log").read_text().splitlines()
-        self.assertIn("/click-console 390 warning: careful", lines)
-        self.assertIn("/click-console 390 error: click boom", lines)
-        self.assertIn("/click-console 1440 error: click boom", lines)
+        self.assertIn("/click-console 430 warning: careful", lines)
+        self.assertIn("/click-console 430 error: click boom", lines)
+        self.assertIn("/click-console 1920 error: click boom", lines)
 
     def test_click_exception_counted(self):
         page = self._click_page("/click-throw", "#go")
         self.assertEqual(page["console_errors"], 2)
         lines = (self.out / "console.log").read_text().splitlines()
-        self.assertTrue(any(l.startswith("/click-throw 390 error: Error: late") for l in lines), lines)
+        self.assertTrue(any(l.startswith("/click-throw 430 error: Error: late") for l in lines), lines)
+
+    def _layout(self, path, *extra):
+        """Render path (with extra args before it); (exit code, manifest page, layout-fails.md lines)."""
+        code, _, err = run_chrome([self.url, str(self.out), *extra, path])
+        page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
+        md = self.out / "layout-fails.md"
+        return code, page, (md.read_text().splitlines() if md.exists() else []), err
+
+    def test_small_button_fails(self):
+        code, page, lines, err = self._layout("/lay-small")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], ['button#save "Save" 30x30 (min 44x44)'])
+        self.assertEqual(lines, ['/lay-small 430: button#save "Save" 30x30 (min 44x44)'])
+
+    def test_narrow_dialog_fails(self):
+        code, page, lines, err = self._layout("/lay-narrow")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], ["dialog#dlg 300 px wide (min 398 at viewport 430)"])
+        self.assertEqual(lines, ["/lay-narrow 430: dialog#dlg 300 px wide (min 398 at viewport 430)"])
+
+    def test_full_width_dialog_passes(self):
+        code, page, lines, err = self._layout("/lay-wide")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((page["fails"], lines), ([], []))
+
+    def test_compliant_page_has_no_fails(self):
+        code, page, lines, err = self._layout("/lay-ok")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(page["fails"], [])
+        self.assertEqual([l for l in lines if l.strip()], [])
+
+    def test_click_opened_dialog_measured(self):
+        code, page, lines, err = self._layout("/lay-click", "--click", "/lay-click=#open")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((page["status"], page["clicks"]), ("ok", ["#open"]))
+        self.assertEqual(page["fails"], ['button#tiny "X" 20x20 (min 44x44)',
+                                         "dialog#late 300 px wide (min 398 at viewport 430)"])
+        self.assertEqual(lines, ['/lay-click 430: button#tiny "X" 20x20 (min 44x44)',
+                                 "/lay-click 430: dialog#late 300 px wide (min 398 at viewport 430)"])
+
+    def _fails(self, path):
+        code, page, lines, err = self._layout(path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(lines, [f"{path} 430: {f}" for f in page["fails"]])
+        return page["fails"]
+
+    def test_title_three_lines_fails(self):
+        self.assertEqual(self._fails("/lay-title3"), ['h1 "A B C" 3 lines (max 2)'])
+
+    def test_title_one_line_passes(self):
+        self.assertEqual(self._fails("/lay-title1"), [])
+
+    def test_dialog_title_wraps_fails(self):
+        self.assertEqual(self._fails("/lay-dialog-title"), ['dialog title "A B C" 3 lines (max 2)'])
+
+    def test_title_clipped_sideways_fails(self):
+        fails = self._fails("/lay-title-clipped")
+        self.assertEqual(len(fails), 1, fails)
+        self.assertRegex(fails[0], r'^h1 "A very long title that does no" clipped sideways \(scrollWidth \d+ > clientWidth 200\)$')
+
+    def test_bottom_bar_over_limit_fails(self):
+        self.assertEqual(self._fails("/lay-bar-over"), ["fixed bar 32% of viewport height (max 20%)"])
+
+    def test_bottom_bar_under_limit_passes(self):
+        self.assertEqual(self._fails("/lay-bar-under"), [])
+
+    def test_bottom_bar_covers_main_button_fails(self):
+        self.assertEqual(self._fails("/lay-bar-button"), ['fixed bar covers the main button "Save"'])
+
+    def test_bottom_bar_covers_last_row_fails(self):
+        self.assertEqual(self._fails("/lay-bar-lastrow"), ['fixed bar covers the last row of content "Long" at scroll end'])
+
+    def test_bottom_bar_clear_passes(self):
+        self.assertEqual(self._fails("/lay-bar-clear"), [])
+
+    def test_top_fixed_and_static_ignored(self):
+        self.assertEqual(self._fails("/lay-top-static"), [])
+
+    def test_no_title_no_bar_no_fails(self):
+        self.assertEqual(self._fails("/lay-nothing"), [])
+
+    def test_new_fails_keep_exit_code(self):
+        code, page, lines, err = self._layout("/lay-bar-over")
+        self.assertEqual((code, page["status"], len(page["fails"])), (0, "ok", 1), err)
+
+    def test_calibration_cases(self):
+        for case, before, fail, after in CALIBRATION:
+            with self.subTest(case):
+                self.assertEqual(self._fails(before), [fail])
+                self.assertEqual(self._fails(after), [])
+        self.assertEqual((render.TITLE_MAX_LINES, render.TITLE_MAX_VH, render.BOTTOM_MAX_VH), (2, 0.15, 0.20))
+        src = (ROOT / "skills" / "trevskills-scrum" / "render.py").read_text()
+        for case in ("2694", "1815"):
+            self.assertIn(case, src.split("MEASURE_JS = ")[0].split("TITLE_MAX_LINES = ")[0])
 
     def test_cookie_file_missing_is_noted(self):
         missing = Path(self.tmp.name) / "auth.json"
@@ -625,8 +795,8 @@ class RenderChromeTest(unittest.TestCase):
         code, _, err = run_chrome([self.url, str(self.out), "/fetch"])
         self.assertEqual(code, 0, err)
         lines = (self.out / "console.log").read_text().splitlines()
-        self.assertIn("/fetch 390 error: fetched", lines)
-        self.assertIn("/fetch 1440 error: fetched", lines)
+        self.assertIn("/fetch 430 error: fetched", lines)
+        self.assertIn("/fetch 1920 error: fetched", lines)
 
     def test_waits_for_loading_indicator(self):
         for k in MARKERS:
@@ -634,8 +804,8 @@ class RenderChromeTest(unittest.TestCase):
                 code, _, err = run_chrome([self.url, str(self.out), f"/load-{k}"])
                 self.assertEqual(code, 0, err)
                 lines = (self.out / "console.log").read_text().splitlines()
-                self.assertIn(f"/load-{k} 390 error: ready", lines)
-                self.assertIn(f"/load-{k} 1440 error: ready", lines)
+                self.assertIn(f"/load-{k} 430 error: ready", lines)
+                self.assertIn(f"/load-{k} 1920 error: ready", lines)
 
     def test_loading_indicator_cap(self):
         code, err, took = timed_chrome([self.url, str(self.out), "/load-never"], LOAD_CAP=3)
@@ -645,20 +815,20 @@ class RenderChromeTest(unittest.TestCase):
             self.assertGreaterEqual(t, 3)
             self.assertLess(t, 45)
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
-        self.assertEqual((page["status"], page["shots"]), ("ok", ["load-never-390.png", "load-never-1440.png"]))
+        self.assertEqual((page["status"], page["shots"]), ("ok", ["load-never-430.png", "load-never-1920.png"]))
 
     def test_empty_status_is_busy(self):
         code, _, err = run_chrome([self.url, str(self.out), "/load-empty"])
         self.assertEqual(code, 0, err)
         lines = (self.out / "console.log").read_text().splitlines()
-        self.assertIn("/load-empty 390 error: ready", lines)
-        self.assertIn("/load-empty 1440 error: ready", lines)
+        self.assertIn("/load-empty 430 error: ready", lines)
+        self.assertIn("/load-empty 1920 error: ready", lines)
 
     def test_skeleton_is_busy(self):
         code, _, err = run_chrome([self.url, str(self.out), "/load-skeleton"])
         self.assertEqual(code, 0, err)
         lines = (self.out / "console.log").read_text().splitlines()
-        self.assertIn("/load-skeleton 390 error: ready", lines)
+        self.assertIn("/load-skeleton 430 error: ready", lines)
 
     def assert_not_busy(self, path):
         busy, real = [], render._busy
@@ -693,7 +863,7 @@ class RenderChromeTest(unittest.TestCase):
             self.assertGreaterEqual(t, 2)
         self.assertEqual(self.srv.hangs_ended, 0)  # each width stopped at the cap while /hang was still held open
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
-        self.assertEqual((page["status"], page["shots"]), ("ok", ["hung-390.png", "hung-1440.png"]))
+        self.assertEqual((page["status"], page["shots"]), ("ok", ["hung-430.png", "hung-1920.png"]))
 
     def test_redirect_compares_path_and_query(self):
         paths = ["/p?view=leads", "/q?view=leads", "/a", "/t/"]

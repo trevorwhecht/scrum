@@ -42,6 +42,7 @@ class CheckoutAlert(unittest.TestCase):
 
     def test_element_sits_between_header_and_board(self):
         self.assertIn('</header>\n<p class="error" id="checkoutAlert" role="alert" hidden></p>\n'
+                      '<p class="error" id="chatsError" role="alert" hidden></p>\n<p id="chatsNote" role="status" hidden></p>\n'  # job 2412
                       '<select id="colPick" aria-label="Show stage"></select>\n<main id="board">',
                       DASHBOARD.read_text())
 
