@@ -22551,8 +22551,113 @@ class ProjectLineTickTest(unittest.TestCase):
         self.assertEqual((self.root / "project.md").read_text(), "- Stack: x\n- Notes: still works.\n")
 
 
+class ParkedResumeTickTest(unittest.TestCase):
+    """Job 2421: once cool down ends, parked_resume_tick resumes the jobs it parked oldest park first across every
+    project, before any project's queued start or other resume spends the tick's room."""
+    CPU = "CPU load 340% of 8 cores (> 300%)"
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.roots = {}
+        for name in ("billmeez", "onewitharts"):  # billmeez is first in board.projects(), as on 2026-12-10
+            root = Path(tmp.name) / name / "scrum"
+            (root / "jobs").mkdir(parents=True)
+            self.roots[name] = root
+        reg = Path(tmp.name) / "projects.json"
+        reg.write_text(json.dumps([str(r.parent) for r in self.roots.values()]))
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg)),
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test")),
+                  mock.patch.object(serve.board, "pick_account", return_value=("acct", None)),
+                  mock.patch.object(serve, "AUTO_RESUME", {})):
+            p.start()
+            self.addCleanup(p.stop)
+        for name in ("RESUME_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY", "CLAIM_OFF_BY"):
+            self.addCleanup(setattr, serve, name, None)
+        self.queued = {"id": "794-queued", "stage": "spec", "play_queued": "2026-12-10T15:20:00+00:00",
+                       "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 794-queued", "stage": "spec"}}
+        self.parked = {"id": "2967-parked", "stage": "check", "stalled": True, "worktree": "/tmp/wt", "runlog": "x.log",
+                       "reason": "stalled: parked for cool down; resumes when cool down ends",
+                       "updatedAt": "2026-12-10T21:18:00+00:00"}
+        self.put("billmeez", self.queued)
+        self.put("onewitharts", self.parked)
+
+    def put(self, project, *jobs):
+        (self.roots[project] / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+
+    def test_parked_job_resumes_before_first_projects_queued_start(self):
+        s = self.serve
+        s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume, \
+                mock.patch.object(s, "spawn", return_value="log") as spawn:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+            first = s.board.read_board(self.roots["billmeez"])["jobs"]
+            self.assertEqual(s.launch_queued("billmeez", self.roots["billmeez"], first[0], first), "stop")
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["2967-parked"])
+        self.assertEqual(resume.call_args.args[:2], ("onewitharts", self.roots["onewitharts"]))
+        spawn.assert_not_called()
+        self.assertEqual(s.RESUME_ROOM, 0)
+        self.assertEqual(s.CLAIM_OFF_BY, ["2967-parked"])
+        self.assertEqual(s.AUTO_RESUME["onewitharts/2967-parked"][0], 1)
+
+    def test_oldest_park_first_across_projects(self):
+        s = self.serve
+        older = dict(self.parked, id="754-older", updatedAt="2026-12-10T21:00:00+00:00")
+        self.put("billmeez", dict(older))
+        s.RESUME_ROOM = 2
+        self.parked["updatedAt"] = "2026-12-10T21:18:00+00:00"
+        self.put("onewitharts", self.parked)
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), {"billmeez", "onewitharts"})
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["754-older", "2967-parked"])
+
+    def test_still_cooling_resumes_nothing(self):
+        s = self.serve
+        s.RESUME_ROOM = 3
+        with mock.patch.object(s.board, "cooling_down", return_value=True), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        resume.assert_not_called()
+        self.assertEqual(s.RESUME_ROOM, 3)
+
+    def test_machine_refusal_resumes_nothing_and_zeroes_room(self):
+        s = self.serve
+        s.RESUME_ROOM = 3
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=self.CPU), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        resume.assert_not_called()
+        self.assertEqual((s.RESUME_ROOM, s.MACHINE_WHY), (0, self.CPU))
+
+    def test_solo_only_job_skipped(self):
+        s = self.serve
+        s.RESUME_ROOM = 3
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "solo_only", return_value=True), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        resume.assert_not_called()
+        self.assertEqual(s.RESUME_ROOM, 3)
+
+    def test_watchdog_runs_it_right_after_hand_queue_tick(self):
+        src = inspect.getsource(self.serve.watchdog_tick)
+        hand = src.index("hand = hand_queue_tick()")
+        parked = src.index("parked_resume_tick()")
+        self.assertLess(hand, parked)
+        self.assertLess(parked, src.index("for project in hand:"))
+
+
 class MachineHoldTest(unittest.TestCase):
-    """Job 1540: a queued launch the machine_ok gate holds names that reason on the job (machine_hold), and the reason
+    """Job 1540:a queued launch the machine_ok gate holds names that reason on the job (machine_hold), and the reason
     goes once the launch starts, is dropped or unqueued."""
     CPU = "CPU load 340% of 8 cores (> 300%)"
 
