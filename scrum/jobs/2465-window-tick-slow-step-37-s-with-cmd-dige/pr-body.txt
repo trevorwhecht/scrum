@@ -1,0 +1,8 @@
+- cmd_digest_due reads questions_marker and questions_lines once and passes them to questions_growth and questions_due as optional arguments (sentinel default), so questions.log is parsed once and digests/ listed once per call
+- due, reason and questionsGrowth are unchanged
+- tests/test_board.py: test_digest_due_reads_questions_once pins one call each, with and without a digest
+
+Scrum lane: fast
+Fast lane: check gate + code review. Spec and review: scrum/jobs/2465-window-tick-slow-step-37-s-with-cmd-dige/
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

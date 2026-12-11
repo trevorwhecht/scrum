@@ -1,0 +1,1 @@
+The change reuses question counts and available digest markers without changing digest eligibility behavior. The added test covers the optimized path; tests were inspected but not run, as instructed.
