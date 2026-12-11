@@ -6038,6 +6038,30 @@ class BoardTest(unittest.TestCase):
         (self.root / "questions.log").unlink()
         self.assertEqual(board.questions_lines(self.root), 0)
 
+    def test_digest_due_reads_questions_once(self):
+        self.write_questions_log(20)
+        self.marker("001", "3\n")
+        want = {"due": True, "undigested": 0, "questionsGrowth": 17, "reason": "questions"}
+        old = time.time() - 7 * 3600
+        os.utime(self.root / "digests" / "001" / "questions.lines", (old, old))
+        calls = {"lines": 0, "marker": 0}
+
+        def counted(name, fn):
+            def wrap(*a, **k):
+                calls[name] += 1
+                return fn(*a, **k)
+            return wrap
+        with mock.patch.object(board, "_json_lines", counted("lines", board._json_lines)), \
+                mock.patch.object(board, "questions_marker", counted("marker", board.questions_marker)):
+            self.assertEqual(board.cmd_digest_due(self.root), want)
+        self.assertEqual(calls, {"lines": 1, "marker": 1})
+        calls.update(lines=0, marker=0)
+        shutil.rmtree(self.root / "digests")
+        with mock.patch.object(board, "_json_lines", counted("lines", board._json_lines)), \
+                mock.patch.object(board, "questions_marker", counted("marker", board.questions_marker)):
+            self.assertEqual(board.cmd_digest_due(self.root)["questionsGrowth"], 20)
+        self.assertEqual(calls, {"lines": 1, "marker": 1})
+
     def test_questions_trigger_waits_six_hours(self):
         self.write_questions_log(20)
         self.marker("001", "5\n")
