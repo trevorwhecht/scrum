@@ -1,0 +1,2 @@
+Cool down finishes the current agent, then parks at the next column (1 time, Trevor 2026-12-05: "lets remove the soft cool down. this should work fine as long as all tickets resume right after"; mygirlfriendsbox digest 001): already built by trevskills-scrum jobs 1994, 2041, 2420, 2421 and 2423 in `skills/trevskills-scrum/serve.py` and `skills/trevskills-scrum/board.py`, no further change.
+Lane: lilguy
