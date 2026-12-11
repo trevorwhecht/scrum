@@ -2129,18 +2129,21 @@ def questions_marker(root):
     return None
 
 
-def questions_growth(root):
+def questions_growth(root, marker=None, lines=None):
     """Own questions.log lines added since the newest digest with an integer questions.lines and no error.md, floored
-    at 0. With no such digest, the whole line count."""
-    m = questions_marker(root)
-    return max(questions_lines(root) - m[0], 0) if m else questions_lines(root)
+    at 0. With no such digest, the whole line count. `marker` (a questions_marker result) and `lines` (a
+    questions_lines result) are read once by a caller that already has them; None reads them here."""
+    m = questions_marker(root) if marker is None else marker
+    n = questions_lines(root) if lines is None else lines
+    return max(n - m[0], 0) if m else n
 
 
-def questions_due(root):
+def questions_due(root, marker=None, lines=None):
     """True when questions_growth reaches QUESTIONS_DIGEST_LINES and the last digest (questions_marker) is at least
-    QUESTIONS_DIGEST_MIN_SECS old; with no such digest there is no age gate."""
-    m = questions_marker(root)
-    return questions_growth(root) >= QUESTIONS_DIGEST_LINES and (m is None or time.time() - m[1] >= QUESTIONS_DIGEST_MIN_SECS)
+    QUESTIONS_DIGEST_MIN_SECS old; with no such digest there is no age gate. `marker` and `lines` are as in
+    questions_growth."""
+    m = questions_marker(root) if marker is None else marker
+    return questions_growth(root, m, lines) >= QUESTIONS_DIGEST_LINES and (m is None or time.time() - m[1] >= QUESTIONS_DIGEST_MIN_SECS)
 
 
 def bad_window(card: dict) -> bool:
@@ -2202,9 +2205,10 @@ def cmd_digest_due(root):
     while DIGEST_DAY_MAX digests started in the last 24 h (digests_last_day)."""
     path = Path(root) / "board.json"
     n = len(undigested(root, json.loads(path.read_text()) if path.exists() else {"jobs": []}))
-    growth = questions_growth(root)
+    marker, lines = questions_marker(root), questions_lines(root)
+    growth = questions_growth(root, marker, lines)
     capped = digests_last_day(root) >= DIGEST_DAY_MAX
-    reason = None if capped else "10 done" if n >= 10 else "questions" if questions_due(root) else None
+    reason = None if capped else "10 done" if n >= 10 else "questions" if questions_due(root, marker, lines) else None
     if reason is None and not capped and n >= EARLY_DIGEST_MIN and (name := early_window(root)):
         reason = f"bad window {name}"
     return {"due": reason is not None, "undigested": n, "questionsGrowth": growth, "reason": reason}
