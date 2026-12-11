@@ -1066,12 +1066,15 @@ def unqueue(root, job):
 def launch_taken(root, job_id) -> bool:
     """True when the live board no longer holds job_id as a queued launch here (job 1928): offload_take claimed it for
     the API runner (cloudClaim), its queued_launch is gone, or the job left the board. launch_queued and idle_claim
-    check it right before spawn, since their job dict is the watchdog tick's snapshot."""
+    check it right before spawn, since their job dict is the watchdog tick's snapshot. cloudClaim counts only against a
+    queued `start`, the one launch offload_take claims (and pops); it stays set after an API job comes home, so a
+    queued rework or resume of that job is never taken (castatsea job 044 waited 56 h)."""
     try:
         live = board.find(board.read_board(root), job_id)
     except (SystemExit, OSError, ValueError, KeyError):
         return True
-    return bool(live.get("cloudClaim")) or not live.get("queued_launch")
+    launch = live.get("queued_launch")
+    return not launch or (bool(live.get("cloudClaim")) and launch.get("action") == "start")
 
 
 LAUNCHING, LAUNCHING_LOCK = set(), threading.Lock()  # (root, job id) a local launch holds between launch_taken and spawn's return (job 1932)
