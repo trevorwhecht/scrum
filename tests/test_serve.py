@@ -24491,3 +24491,27 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             mock.call("Watchdog", "slow request", path="/p/other/board.json", secs=8),
             mock.call("Watchdog", "slow request", path="/api/machine", secs=12),
             mock.call("Watchdog", "slow request", path="/p/repo/board.json", secs=10)])
+
+    def test_concurrent_slow_requests_log_once(self):
+        class SlowDict(dict):  # each read stalls after reading, so a check and set that are not one step let both threads through
+            def get(self, *a):
+                v = super().get(*a)
+                time.sleep(0.2)
+                return v
+
+            def __contains__(self, k):
+                v = super().__contains__(k)
+                time.sleep(0.2)
+                return v
+
+            def __getitem__(self, k):
+                v = super().__getitem__(k)
+                time.sleep(0.2)
+                return v
+        with mock.patch.object(self.serve, "SLOW_REQUEST_AT", SlowDict()):
+            threads = [threading.Thread(target=self.serve.note_slow_request, args=("/api/machine", 8)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(self.log.call_args_list, [mock.call("Watchdog", "slow request", path="/api/machine", secs=8)])
