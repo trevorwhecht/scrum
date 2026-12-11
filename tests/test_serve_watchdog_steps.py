@@ -57,7 +57,7 @@ class TimeStepsTest(unittest.TestCase):
         """Job 1466: the hand pass (job 1454) is a timed watchdog step, so a slow one is named on stderr."""
         self.assertIn("hand_queue_tick", serve.TIMED_STEPS)
         self.assertTrue(serve.hand_queue_tick.timed)
-        ticks = iter([0.0, 31.0])
+        ticks = iter([0.0, 0.0, 0.0, 31.0])  # timed_step start, hand_queue_tick start, log_slowest, timed_step end (job 2434)
         with mock.patch.object(serve, "launch_queued", return_value=None), \
                 mock.patch.object(serve.board, "projects", return_value={}), \
                 mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)), \

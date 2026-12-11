@@ -1171,13 +1171,26 @@ def hand_queue_tick() -> set[str]:
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
     ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
     queued by a "stop", so watchdog_tick claims nothing new. A
-    "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start."""
+    "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start. When the pass runs
+    past SLOW_STEP_S, its slowest timed call (read_board, machine_ok, note_machine_hold, note_queue_gate, launch_queued)
+    is logged as a Watchdog `slow step` with step=hand_queue_tick (log_slowest, job 2434), as play_queue_tick does."""
+    calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
+    started, timers = time.monotonic(), {}
+    try:
+        return hand_queue_pass(calls, timers)
+    finally:
+        log_slowest("hand_queue_tick", calls, started)
+
+
+def hand_queue_pass(calls, timers) -> set[str]:
+    """hand_queue_tick's body; timers is {project: step_timer(calls, project)}, one per project (job 2434)."""
     global RESUME_ROOM, MACHINE_WHY
+    timer = lambda project: timers.setdefault(project, step_timer(calls, project))
     found = []
     for project, repo in board.projects().items():
         root = repo / "scrum"
         try:
-            jobs = board.read_board(root)["jobs"]
+            jobs = timer(project)("read_board", board.read_board, root)["jobs"]
         except (SystemExit, OSError, ValueError, KeyError):
             continue
         found += [(j.get("play_queued") or "", project, j["id"], root, j, jobs) for j in jobs if board.hand_queued(root, j)]
@@ -1185,18 +1198,19 @@ def hand_queue_tick() -> set[str]:
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         if solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
-        refused = board.machine_ok(root)
+        timed = timer(project)
+        refused = timed("machine_ok", board.machine_ok, root)
         if refused and refused.startswith("free disk"):
             continue  # only this project's volume is full: a later project's start may still go
         if refused:
             if RESUME_ROOM is not None:
                 RESUME_ROOM = 0  # inside watchdog_tick: no room on this machine, nothing starts or resumes this tick
                 MACHINE_WHY = refused  # job 2206: later queued launches this tick note this refusal, not tick_budget
-            note_machine_hold(root, job_id, refused)
-            board.note_queue_gate(root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
-                                  reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
+            timed("note_machine_hold", note_machine_hold, root, job_id, refused)
+            timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
+                  reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             break
-        result = launch_queued(project, root, job, jobs)
+        result = timed("launch_queued", launch_queued, project, root, job, jobs)
         if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
             pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
         elif result in ("started", "waits", "stop"):
