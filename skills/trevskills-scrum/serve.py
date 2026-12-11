@@ -7139,7 +7139,7 @@ def stop_same_tests(procs: list[tuple[int, int, float, str]] | None = None) -> l
 HOG_PCT = 100  # report_hogs: % of one core every interval must be strictly above; fixed, not a setting
 HOG_SPAN_S = 600  # report_hogs: seconds a process must stay over HOG_PCT before it is reported; fixed, not a setting
 # ponytail: in-memory, like LEFTOVER_LOGGED; a serve.py restart starts every reading over and may log a hog once more
-HOG_READINGS: dict[tuple[int, str], dict] = {}  # (pid, command) -> {"readings": [(t, cpu min)], "run": t or None, "logged"}
+HOG_READINGS: dict[tuple[int, str], dict] = {}  # (pid, command) -> {"readings": [(t, cpu min)], "run": t or None}
 HOGS: list[dict] = []  # report_hogs' last list, replaced whole (never edited in place) so machine_status can read it
 
 
@@ -7169,8 +7169,8 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
     above HOG_PCT starts or continues a run and any other rate ends it; a call whose now is not past a key's newest
     reading adds nothing for it. A process qualifies once its run is HOG_SPAN_S old, and becomes {"name": hog_name,
     "pid", "pct": its % of one core from the anchor (newest reading at or before now - HOG_SPAN_S) to now, "minutes":
-    whole minutes since its run started}, sorted by pct descending, then pid. A run's first report writes one
-    board.log_waste("cpu-hog") line. The list replaces HOGS and is returned. procs defaults to process_scan() and now
+    whole minutes since its run started}, sorted by pct descending, then pid. It writes no waste line: hog_alert's
+    caught line is the only cpu-hog writer. The list replaces HOGS and is returned. procs defaults to process_scan() and now
     to time.monotonic(). SCRUM_IDLE_CLEANUP=0 returns [] with no scan, as stop_same_tests."""
     global HOGS
     if os.environ.get("SCRUM_IDLE_CLEANUP") == "0":
@@ -7184,7 +7184,7 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
         del HOG_READINGS[key]
     due = []
     for pid, _, cpu, cmd in procs:
-        st = HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None, "logged": False})
+        st = HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None})
         rs = st["readings"]
         if not rs or now > rs[-1][0]:
             if rs:
@@ -7192,7 +7192,7 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
                 if (cpu - c0) * 60 / (now - t0) * 100 > HOG_PCT:
                     st["run"] = t0 if st["run"] is None else st["run"]
                 else:
-                    st.update(run=None, logged=False)
+                    st["run"] = None
             rs = rs + [(now, cpu)] if st["run"] is not None else [(now, cpu)]  # a reading before the run is never an anchor
             old = [r for r in rs if r[0] <= now - HOG_SPAN_S]
             st["readings"] = old[-1:] + [r for r in rs if r[0] > now - HOG_SPAN_S]
@@ -7221,10 +7221,6 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
         (t0, c0), (t1, c1) = st["readings"][0], st["readings"][-1]
         pct = round((c1 - c0) * 60 / (t1 - t0) * 100)
         hogs.append({"name": hog_name(cmd), "pid": pid, "pct": pct, "minutes": int((now - st["run"]) // 60)})
-        if not st["logged"]:
-            st["logged"] = True
-            board.log_waste("cpu-hog", project=None, jobs=[], pids=[], cpu_min=round(c1 - c0, 1), name=hogs[-1]["name"],
-                            pid=pid, pct=pct)
     HOGS = sorted(hogs, key=lambda h: (-h["pct"], h["pid"]))
     return HOGS
 
