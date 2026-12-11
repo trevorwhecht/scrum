@@ -482,6 +482,25 @@ class OffloadCloudRouteTest(OffloadBase):
         log("mm", self.base, "no route: " + self.serve.OFFLOAD_WORKER_PREFIX + "cloud credit unknown", t + 1)
         self.assertEqual(len(self.skipped()), 1)
 
+    def test_spent_expired_unknown_api_with_unknown_cloud_logs_once_a_day(self):
+        log = self.serve.offload_skip_log
+        t = time.time()
+        r = "no route: owa api credit spent, main api credit expired; cloud credit unknown: type it on the dashboard"
+        log("mm", self.base, r, t)
+        log("mm", self.base, r, t + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 1)
+        log("mm", self.base, r, t + self.serve.OFFLOAD_SKIP_DAY + 1)
+        self.assertEqual(len(self.skipped()), 2)
+        log("mm", self.base, "no route: owa api credit under $3.50 after $5.00 held, main api credit spent; cloud credit unknown",
+            t + 5)
+        log("mm", self.base, "no route: owa api credit under $3.50 after $5.00 held, main api credit spent; cloud credit unknown",
+            t + 5 + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 4)  # a held clause or a known cloud credit keeps the hourly line
+        log("mm", self.base, "no route: owa api credit spent; cloud credit at its $5 + $1 a job floor", t + 9)
+        log("mm", self.base, "no route: owa api credit spent; cloud credit at its $5 + $1 a job floor",
+            t + 9 + self.serve.OFFLOAD_SKIP_EVERY + 1)
+        self.assertEqual(len(self.skipped()), 6)
+
     def test_machine_hold_logs_once_while_its_reading_moves(self):
         self.project()
         for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
@@ -499,12 +518,12 @@ class OffloadCloudRouteTest(OffloadBase):
     def test_held_dollars_moving_is_the_same_reason(self):
         self.api_credit(0.5)
         self.project()
-        self.tick()
-        self.project("other", items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": 5,
-                                               "apiAccount": "owa"}])
-        self.tick()
+        for name, cap in (("other", 5), ("more", 1)):
+            self.project(name, items=(), jobs=[{"id": "100-c", "stage": "cloud", "apiSession": "s", "apiCap": cap,
+                                                "apiAccount": "owa"}])
+            self.tick()
         line, = self.skipped()
-        self.assertIn("after $0.00 held", line["reason"])
+        self.assertIn("after $5.00 held", line["reason"])
 
     def test_in_flight_cap_and_excluded_project_log_their_reason(self):
         self.project("busy", items=(), jobs=[{"id": f"{100 + i}-c", "stage": "cloud"} for i in range(4)])
@@ -918,7 +937,7 @@ class OffloadWorkerTest(OffloadBase):
         self.assertEqual([l["result"] for l in self.logs()], ["offload skipped"] * 2)  # one line per reason, once an hour
         pre = "no route: a worker claim needs an api credit with its keys: "
         first, second = [l["reason"] for l in self.logs()]
-        self.assertTrue(first.startswith(pre + "owa api credit under $3.50 after $0.00 held"), first)
+        self.assertTrue(first.startswith(pre + "owa api credit spent"), first)
         self.assertTrue(second.startswith(pre + "owa api credit expired"), second)
 
     def test_machine_room_unready_env_claims_nothing_and_asks_nothing(self):
