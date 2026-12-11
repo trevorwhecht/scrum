@@ -24146,6 +24146,17 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertTrue(self.candidate(self.ask()))
         self.assertFalse(self.candidate(self.ask(), running=True))
 
+    def test_held_pick_is_not_a_candidate(self):
+        for field in ("play_queued", "queued_launch"):
+            with self.subTest(field=field):
+                jid = self.ask()
+                path = self.root / "board.json"
+                data = json.loads(path.read_text())
+                next(j for j in data["jobs"] if j["id"] == jid)[field] = True
+                path.write_text(json.dumps(data))
+                self.assertFalse(self.candidate(jid))
+        self.assertTrue(self.candidate(self.ask()))
+
     def test_jev_no_leaves_job(self):
         self.ask()
         gate, ans = self.tick(yes=set())

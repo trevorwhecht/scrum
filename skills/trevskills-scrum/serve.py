@@ -5960,8 +5960,11 @@ def auto_answer_candidate(job, now, project=None):
     """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
     updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
     command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
-    (given project) no running session. shell:, datafix and lilguy commands are refused."""
+    (given project) no running session. shell:, datafix and lilguy commands are refused. A job with `play_queued` or
+    `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
+        return False
+    if job.get("play_queued") or job.get("queued_launch"):
         return False
     if job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES or not (opt := auto_answer_option(job)):
         return False
