@@ -1207,6 +1207,63 @@ def hand_queue_tick() -> set[str]:
     return pending
 
 
+def parked_resume_tick() -> set[str]:
+    """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
+    play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
+    project's stalled board.COOLDOWN_PARK job, oldest updatedAt first across projects (ties: project, then id), so the
+    first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
+    gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held and
+    spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
+    (a free-disk refusal skips that job; any other sets RESUME_ROOM to 0 and MACHINE_WHY, notes the stall hold and ends
+    the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
+    job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
+    park branch does. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    global RESUME_ROOM, MACHINE_WHY
+    if board.cooling_down():
+        return set()
+    found, now = [], time.time()
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        try:
+            jobs = board.read_board(root)["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
+                  if str(j.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.stalled(j)
+                  and not j.get("paused") and not board.no_pr_job(j) and not board.lilguy_in_checkout(j)
+                  and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
+    started = set()
+    for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
+        key = f"{project}/{job_id}"
+        tries = AUTO_RESUME.get(key, [0, 0.0])[0]
+        if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
+                or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
+            continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
+        machine = board.resume_gate(root, job)
+        if machine and machine.startswith("free disk"):
+            continue  # only this project's volume is full: a later project's park may still resume
+        if machine:
+            if RESUME_ROOM is not None:
+                RESUME_ROOM, MACHINE_WHY = 0, machine  # inside watchdog_tick: nothing starts or resumes this tick
+            tok = held_gate(machine)
+            note_stall_hold(root, job_id, cpu_token() if tok == "cpu_load" else tok)
+            break
+        refusal = resume_refusal(project, root, job)
+        if refusal and getattr(refusal, "blocker", None):
+            note_stall_hold(root, job_id, "overlap:" + ",".join(refusal.blocker.ids))
+            continue
+        if refusal:
+            break  # a machine or usage wait holds every later park too
+        if not take_room(root, job_id):
+            note_stall_hold(root, job_id, "resume_room")
+            break
+        AUTO_RESUME[key] = [tries + 1, now]
+        resume_job(project, root, job, jobs)
+        started.add(project)
+        claim_cause(job_id)
+    return started
+
+
 def note_left_queued(root, left, refusal=None):
     """Job 2297: note_queue_gate on each queued launch (queued_launch) in `left` that play_queue_tick's stop or machine
     wait leaves behind, so timing.md's Queue gate is never blank: held_gate(`refusal`) with the refusal as its reason
@@ -7515,7 +7572,8 @@ def api_merge_tick(project, root):
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
-       project it names is busy and the tick pending). Then per project, move old .claude parks into the Terminal batch (claude_migrate), flag exited and stalled sessions (respawn_exited, cmd_watchdog), then start Trevor's queued
+       project it names is busy and the tick pending), then, once cool down is over, resume the cool-down parks oldest
+       first across projects (parked_resume_tick, job 2421; its projects are busy the same way). Then per project, move old .claude parks into the Terminal batch (claude_migrate), flag exited and stalled sessions (respawn_exited, cmd_watchdog), then start Trevor's queued
        Plays (play_queue_tick) and auto-resume stalled or limit-held jobs (auto_resume), sharing one session budget
        from resume_budget() (RESUME_ROOM: board.ram_room(), 0 while a solo run holds the Mac, job 1361); a board.machine_ok refusal ends the pass for every project (a free-disk
        refusal first runs reclaim_disk on that project and checks again). Then resume
@@ -7632,6 +7690,10 @@ def watchdog_tick():
             hand = hand_queue_tick()
         except (Exception, SystemExit) as e:
             print(f"watchdog: hand queue: {e}", file=sys.stderr, flush=True)
+        try:  # job 2421: then cool-down parks across projects, oldest first, before any project's own pass spends the room
+            hand |= parked_resume_tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: parked resume: {e}", file=sys.stderr, flush=True)
         for project in hand:
             busy[project] = pending = True
         for project, repo in board.projects().items():

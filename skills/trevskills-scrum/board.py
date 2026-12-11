@@ -2399,7 +2399,7 @@ def pulse_path():
 PROCESSES = (
     ("Session starts", ("spawn", "auto_continue_tick", "play_queue_tick", "auto_resume", "auto_play", "idle_claim",
                         "start_ready", "wake_waiting", "queue_ready_waiting", "sweep_parents", "main_ff_tick", "terminal_batch_tick",
-                        "resume_budget", "hand_queue_tick", "launch_queued"), ()),
+                        "resume_budget", "hand_queue_tick", "parked_resume_tick", "launch_queued"), ()),
     ("Stalls and exits", ("cmd_watchdog", "respawn_exited", "record_outcomes", "cmd_migrate_paused", "claude_migrate", "read_board"),
      ("questions.log",)),
     ("Full E2E on main", ("e2e_full_tick", "e2e_full_run", "hot_stop_tick", "e2e_full_durations", "e2e_full_perf_log", "e2e_full_slower",
