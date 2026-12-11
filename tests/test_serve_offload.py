@@ -1257,6 +1257,27 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertTrue(job["cloudClaim"])
         self.assertNotIn("queued_launch", job)
 
+    def test_homed_job_with_cloud_claim_still_launches_a_queued_rework(self):
+        """A needs-human job that came home keeps cloudClaim: its queued rework launches, a taken start is still dropped."""
+        launch = {"stage": "build", "action": "rework", "prompt": "/trevskills-scrum rework 1-a"}
+        root = self.setup_project([("1-a", "swap", {"stage": "build", "cloudClaim": True, "queued_launch": launch})], items=())
+        self.assertFalse(self.serve.launch_taken(root, "1-a"))
+        jobs = self.board.read_board(root)["jobs"]
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve, "running", return_value=False), \
+                mock.patch.object(self.serve, "take_room", return_value=True), \
+                mock.patch.object(self.serve, "cpu_hot", return_value=False), \
+                mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "live_sessions", return_value=0), \
+                mock.patch.object(self.board, "stored_runs_on", return_value=None):
+            self.assertEqual(self.serve.launch_queued("mm", root, jobs[0], jobs), "started")
+        spawn.assert_called_once()
+        start = {"stage": "spec", "action": "start", "prompt": "/trevskills-scrum start 1-a"}
+        board = json.loads((root / "board.json").read_text())
+        board["jobs"][0].update(stage="spec", queued_launch=start)
+        (root / "board.json").write_text(json.dumps(board))
+        self.assertTrue(self.serve.launch_taken(root, "1-a"))
+
     def test_offload_take_waits_out_a_local_launch(self):
         """Job 1932: a launch reserved between launch_taken and spawn is never claimed by offload_take, and is again
         once released."""
