@@ -13075,6 +13075,40 @@ class RouteCheckTest(unittest.TestCase):
         prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
         self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
 
+    def red_item(self, tail=""):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] Fix x.test.ts {{#abcd}} {{p:3}}{tail}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: pre-existing, tests/x.test.ts on backlog (#abcd)\n")
+
+    def test_route_check_claims_red_test_item_queued(self):
+        """Job 2432: the raised item is claimed and left queued as a start launch, so hand_queue_tick launches it."""
+        self.red_item()
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertTrue(item["done"])
+        kid = next(j for j in board.read_board(self.root)["jobs"] if j["id"] != self.job)
+        self.assertEqual((kid["stage"], kid["queued_launch"]["action"], kid["started_by"]), ("spec", "start", "hand"))
+        self.assertTrue(kid.get("play_queued"))
+
+    def test_route_check_cooling_down_leaves_red_item_open_at_p5(self):
+        self.red_item()
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+        self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], [self.job])
+
+    def test_route_check_needs_marker_leaves_red_item_open(self):
+        self.red_item(" {needs #zzzz}")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            self.route()
+        item = next(i for i in board.backlog_items(self.root) if i["id"] == "abcd")
+        self.assertEqual((item["done"], item["priority"]), (False, 5))
+
     def test_route_check_promotes_on_binary(self):
         self.assertEqual(self.promote({"img/logo.bin": b"\x00\x01\x02\xff" * 10}), "binary file img/logo.bin")
 
