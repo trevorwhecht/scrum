@@ -6055,6 +6055,12 @@ class BoardTest(unittest.TestCase):
                 mock.patch.object(board, "questions_marker", counted("marker", board.questions_marker)):
             self.assertEqual(board.cmd_digest_due(self.root), want)
         self.assertEqual(calls, {"lines": 1, "marker": 1})
+        calls.update(lines=0, marker=0)
+        shutil.rmtree(self.root / "digests")
+        with mock.patch.object(board, "_json_lines", counted("lines", board._json_lines)), \
+                mock.patch.object(board, "questions_marker", counted("marker", board.questions_marker)):
+            self.assertEqual(board.cmd_digest_due(self.root)["questionsGrowth"], 20)
+        self.assertEqual(calls, {"lines": 1, "marker": 1})
 
     def test_questions_trigger_waits_six_hours(self):
         self.write_questions_log(20)

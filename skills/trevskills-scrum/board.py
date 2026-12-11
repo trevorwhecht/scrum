@@ -2129,20 +2129,23 @@ def questions_marker(root):
     return None
 
 
-def questions_growth(root, marker=None, lines=None):
+_UNREAD = object()  # questions_growth/questions_due: argument not passed (None is a real marker result)
+
+
+def questions_growth(root, marker=_UNREAD, lines=_UNREAD):
     """Own questions.log lines added since the newest digest with an integer questions.lines and no error.md, floored
     at 0. With no such digest, the whole line count. `marker` (a questions_marker result) and `lines` (a
-    questions_lines result) are read once by a caller that already has them; None reads them here."""
-    m = questions_marker(root) if marker is None else marker
-    n = questions_lines(root) if lines is None else lines
+    questions_lines result) are read once by a caller that already has them; omitted, they are read here."""
+    m = questions_marker(root) if marker is _UNREAD else marker
+    n = questions_lines(root) if lines is _UNREAD else lines
     return max(n - m[0], 0) if m else n
 
 
-def questions_due(root, marker=None, lines=None):
+def questions_due(root, marker=_UNREAD, lines=_UNREAD):
     """True when questions_growth reaches QUESTIONS_DIGEST_LINES and the last digest (questions_marker) is at least
     QUESTIONS_DIGEST_MIN_SECS old; with no such digest there is no age gate. `marker` and `lines` are as in
     questions_growth."""
-    m = questions_marker(root) if marker is None else marker
+    m = questions_marker(root) if marker is _UNREAD else marker
     return questions_growth(root, m, lines) >= QUESTIONS_DIGEST_LINES and (m is None or time.time() - m[1] >= QUESTIONS_DIGEST_MIN_SECS)
 
 
