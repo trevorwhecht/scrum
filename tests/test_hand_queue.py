@@ -131,6 +131,20 @@ class HandQueueTickTest(Base):
         self.assertEqual(serve.RESUME_ROOM, 0)
         self.assertTrue(self.jobs(self.a)["001-hand"].get("play_queued"))
 
+    def test_machine_refusal_notes_gate_on_later_hand_queued_jobs(self):
+        """Job 2464: the refusal breaks the pass, yet the second hand-queued job's queue-gates.txt names the gate."""
+        self.put(self.a, start("001-hand", "2026-11-24T22:40:00+00:00", started_by="hand"),
+                 start("002-hand", "2026-11-24T22:45:00+00:00", started_by="hand"))
+        for j in ("001-hand", "002-hand"):
+            (self.a / "scrum" / "jobs" / j).mkdir()
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
+                mock.patch.object(board, "machine_ok", return_value="free RAM 10% (< 20%)"):
+            serve.RESUME_ROOM = 3
+            serve.hand_queue_tick()
+        spawn.assert_not_called()
+        gates = (self.a / "scrum" / "jobs" / "002-hand" / "queue-gates.txt")
+        self.assertTrue(gates.exists() and gates.read_text().strip(), "the second job names no gate")
+
     def test_play_queue_tick_leaves_hand_start_to_hand_pass(self):
         hand = start("001-hand", "2026-11-24T22:40:00+00:00", started_by="hand")
         other = start("002-wake", "2026-11-24T22:45:00+00:00", started_by="wake")
