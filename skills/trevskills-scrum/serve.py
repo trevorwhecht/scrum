@@ -5373,7 +5373,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     tick resumed or Played a job) skips both start_ready calls; everything else still runs. First, on every tick, a
     runall or bigboy parent whose reason starts with board.MACHINE_WAIT notes held_gate(reason less that prefix) on its ready waiting
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
-    A claim=False tick counts as claim=True for a runall parent once one of its ready waiting children has been held over
+    A claim=False tick counts as claim=True for a runall or bigboy parent (job 2449) once one of its ready waiting children has been held over
     WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638).
     That fresh gate is read once per pass for every machine-waiting parent (job 2274: 10 parents took 35 to 54 s a tick);
@@ -5422,7 +5422,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 or p.get("paused"):
             continue
         kids = [by_id[k] for k in p["children"] if k in by_id]
-        claim = claim_all or (p["lane"] == "runall" and timed("claim_off_overheld", claim_off_overheld, root, p["id"]))  # job 1961
+        claim = claim_all or timed("claim_off_overheld", claim_off_overheld, root, p["id"])  # job 1961; job 2449: a bigboy parent too
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
         fresh = None
