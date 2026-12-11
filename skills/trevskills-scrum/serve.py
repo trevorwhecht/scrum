@@ -9221,33 +9221,50 @@ def restart_state_path() -> Path:
 
 def restart_state_save() -> None:
     """Write which Macs have Restart when safe armed (`on`) to restart_state_path(), so a serve.py restart keeps the option
-    (the countdown, outcome and blocked reason are not kept). Never raises; under unittest the real path is never written."""
+    (the countdown, outcome and blocked reason are not kept), with `armed_at` ("this_mac" or alias -> epoch it was armed)
+    so restart_state_load and restart_when_safe_tick can end it at that Mac's next boot. Keeps `this_mac` and `workers`
+    for older readers. Never raises; under unittest the real path is never written."""
     with RESTART_STATE_SAVE_LOCK:
         with RESTART_WHEN_SAFE_LOCK:
             armed = [k for k, st in RESTART_WHEN_SAFE.items() if st.get("on")]
+            armed_at = {("this_mac" if k is None else k): RESTART_WHEN_SAFE[k]["armed_at"] for k in armed
+                        if RESTART_WHEN_SAFE[k].get("armed_at") is not None}
         path = restart_state_path()
         if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "restart-when-safe.json":
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            board._write_json(path, {"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None)}, indent=None)
+            board._write_json(path, {"this_mac": None in armed, "workers": sorted(k for k in armed if k is not None),
+                                   "armed_at": armed_at}, indent=None)
         except OSError as e:
             print(f"restart: state not saved: {e}", file=sys.stderr, flush=True)
 
 
 def restart_state_load() -> None:
     """serve.py's startup: re-arm each Mac restart_state_save recorded (a shop Mac only while it is still in
-    shop.workers()). A missing or malformed file arms nothing."""
+    shop.workers()) with its saved armed_at (a file with no armed_at uses the file's mtime). A Mac whose last boot is
+    newer than its armed_at is not re-armed: an armed option ends at that Mac's next boot. A missing or malformed file
+    arms nothing."""
     try:
-        data = json.loads(restart_state_path().read_text())
+        path = restart_state_path()
+        data = json.loads(path.read_text())
+        mtime = path.stat().st_mtime
+        saved = data.get("armed_at")
+        saved = saved if isinstance(saved, dict) else {}
         keys = ([None] if data.get("this_mac") is True else []) + [w for w in data.get("workers") or [] if isinstance(w, str)]
         live = {w.alias for w in shop.workers()}
     except (OSError, ValueError, AttributeError):
         return
     with RESTART_WHEN_SAFE_LOCK:
         for key in keys:
-            if key is None or key in live:
-                _restart_state(key).update(on=True)
+            if key is not None and key not in live:
+                continue
+            at = saved.get("this_mac" if key is None else key)
+            at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else mtime
+            boot = board.boot_time() if key is None else None  # a shop Mac's boot is not read yet: the tick ends it
+            if boot is not None and boot > at:
+                continue
+            _restart_state(key).update(on=True, armed_at=at)
 
 
 def _restart_state(key) -> dict:
@@ -9270,7 +9287,8 @@ def restart_when_safe_overlay(value: dict) -> dict:
 
 def set_restart_when_safe(on, worker=None):
     """POST /api/restart-when-safe {"on": bool, "worker": alias|absent} (job 2018): arm or disarm one Mac's restart. Same
-    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason."""
+    validation as set_cooldown. on:false is also Cancel: it drops the countdown. Arming clears an earlier blocked reason
+    and records armed_at (now), so the option ends at that Mac's next boot (restart_when_safe_tick)."""
     if type(on) is not bool:
         return 400, {"error": "on must be true or false"}
     if worker is not None and worker not in [w.alias for w in shop.workers()]:
@@ -9280,6 +9298,9 @@ def set_restart_when_safe(on, worker=None):
         st.update(on=on, restart_at=None)
         if on:
             st["blocked"] = None
+            st["armed_at"] = time.time()
+        else:
+            st["armed_at"] = None
     restart_state_save()
     return 200, {"on": on} if worker is None else {"on": on, "worker": worker}
 
@@ -9318,7 +9339,8 @@ def restart_fire(key, now) -> None:
 
 def restart_when_safe_tick(now=None) -> list:
     """Watchdog pass (job 2018, after cooldown_boot_end and cooldown_eta_tick). For this Mac and each shop.workers()
-    alias: a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
+    alias: an option armed before that Mac's last boot (_restart_boot newer than armed_at) is turned off and saved first, so
+    it ends at the Mac's next boot however it restarted; a call that succeeded RESTART_STILL_UP_S ago with its boot time unmoved sets "blocked" (an unreadable shop boot
     time counts as restarting). With the option on, the Mac's cool down on and its restart_blockers empty, the first tick
     sets restart_at = now + RESTART_COUNTDOWN_S and notifies; a blocker or a cool down that goes drops the countdown and
     the option stays armed; at the deadline all three are re-read, then under the lock the option and its deadline are checked again (a Cancel
@@ -9328,6 +9350,7 @@ def restart_when_safe_tick(now=None) -> list:
     the tick, so e2e_full_tick starts no run on a Mac that is about to reboot; job 2034) and rewrites the saved option (restart_state_save)."""
     now = time.time() if now is None else now
     called = []
+    ended = False
     for key in [None] + [w.alias for w in shop.workers()]:
         with RESTART_WHEN_SAFE_LOCK:
             st = RESTART_WHEN_SAFE.get(key)
@@ -9340,6 +9363,14 @@ def restart_when_safe_tick(now=None) -> list:
                 st["check"] = None
                 if boot is not None and boot == check[1]:
                     st["blocked"] = "Restart command ran but the Mac was still up 5 min after restart"
+        with RESTART_WHEN_SAFE_LOCK:
+            armed_at, boot = st.get("armed_at"), None
+        if st["on"] and armed_at is not None:
+            boot = _restart_boot(key)
+            with RESTART_WHEN_SAFE_LOCK:
+                if st["on"] and boot is not None and boot > armed_at:
+                    st.update(on=False, restart_at=None)
+                    ended = True
         if not st["on"]:
             continue
         safe = board.cooling_down(key) and not restart_blockers(worker=key)
@@ -9363,7 +9394,7 @@ def restart_when_safe_tick(now=None) -> list:
         else:
             called.append(key)
             restart_async(restart_fire, key, now)
-    if called:
+    if called or ended:
         restart_state_save()  # the option is cleared: a serve.py restart must not re-arm it
     return called
 
