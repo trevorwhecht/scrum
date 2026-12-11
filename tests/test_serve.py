@@ -16945,6 +16945,12 @@ class RestartBlockersTest(unittest.TestCase):
         self.serve.E2E_FULL["running"] = "proj"
         self.assertEqual(self.blockers(quiet), ["proj/E2E full run"])
 
+    def test_queued_start_not_a_restart_blocker(self):
+        """Job 2418: a job whose start is only queued (queued_launch, no session) holds no work a restart would lose, and
+        cool down holds that start, so it never clears; a running job of the same stage still blocks."""
+        queued = {"id": "012-queued", "stage": "build", "queued_launch": {"action": "start", "prompt": "p", "stage": "build"}}
+        self.assertEqual(self.blockers([queued, {"id": "013-run", "stage": "build"}]), ["proj/013"])
+
     def test_parked_job_not_a_restart_blocker(self):
         """Job 1994: a job parked at its next column for cool down never keeps a restart unsafe, and respawn_exited
         never respawns its ended session."""
