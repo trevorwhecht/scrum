@@ -2248,7 +2248,7 @@ def e2e_full_regressed(root, key, min_base) -> list[dict]:
     def secs(run, spec):
         table = run.get(key)
         v = table.get(spec) if isinstance(table, dict) else None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        return float(v) if board.is_num(v) else None
 
     newest = last2[1].get(key)
     out = []
@@ -5996,7 +5996,7 @@ def auto_answer_tick(project, root, jobs, now=None):
     now = time.time() if now is None else now
     path = Path(root) / "auto-answer.json"
     last = board._health_file(path, dict).get("lastSweep")
-    if isinstance(last, (int, float)) and not isinstance(last, bool) and now - last < AUTO_ANSWER_EVERY:
+    if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
     cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
     if not cands:
@@ -6074,7 +6074,7 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         state = state if isinstance(state, dict) and isinstance(state.get("seen"), dict) else {}
     except (OSError, ValueError):
         state = {}
-    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+    num = lambda v: v if board.is_num(v) else None  # noqa: E731
     if now - (num(state.get("lastSweep")) or 0) < PROD_ERRORS_EVERY or now - (num(state.get("errorAt")) or 0) < PROD_ERRORS_RETRY:
         return
     if board.machine_ok(root) is not None:
@@ -9379,7 +9379,7 @@ def restart_state_load() -> None:
             if key is not None and key not in live:
                 continue
             at = saved.get("this_mac" if key is None else key)
-            at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else mtime
+            at = at if board.is_num(at) else mtime
             boot = board.boot_time() if key is None else None  # a shop Mac's boot is not read yet: the tick ends it
             if boot is not None and boot > at:
                 continue
@@ -9823,7 +9823,7 @@ def add_closed_chat(body) -> tuple[int, dict]:
     idle = body.get("idleSince")
     entry = {"session": session, "configDir": config, "cwd": cwd,
              "status": str(body.get("status") or ""), "first": str(body.get("first") or ""), "end": str(body.get("end") or ""),
-             "idleSince": idle if isinstance(idle, (int, float)) and not isinstance(idle, bool) else time.time()}
+             "idleSince": idle if board.is_num(idle) else time.time()}
     with CLOSED_CHATS_LOCK:
         write_closed_chats([r for r in read_closed_chats() if r["session"] != session] + [entry])
     board.play(board.sound("needs-human"))
@@ -12497,7 +12497,7 @@ def transcript_counts():
         if str(att.get("type", "")).startswith("hook_") and isinstance(att.get("command"), str):
             bump("hook", att["command"])
             ms = att.get("durationMs")
-            if isinstance(ms, (int, float)) and not isinstance(ms, bool):
+            if board.is_num(ms):
                 slow[att["command"]] = max(slow.get(att["command"], 0), ms)
     return c, slow
 
