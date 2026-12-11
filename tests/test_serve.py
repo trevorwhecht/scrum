@@ -24475,3 +24475,19 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         busy = lambda: [t for t in threading.enumerate() if "process_request_thread" in t.name]  # each GET's finally has run
         self.assertTrue(self.wait_for(lambda: not busy(), timeout=30))
         self.assertEqual(sorted(seen), ["/api/machine", "/p/nope/board.json", "/p/repo/board.json"])
+
+    def test_once_per_path_per_hour(self):
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+            self.serve.note_slow_request("/p/repo/board.json", 6)
+            clock[0] = 1000.0 + 3599
+            self.serve.note_slow_request("/p/repo/board.json", 9)  # within the hour: nothing
+            self.serve.note_slow_request("/p/other/board.json", 8)  # another project's board logs on its own
+            self.serve.note_slow_request("/api/machine", 12)  # and /api/machine after a board.json one
+            clock[0] = 1000.0 + 3600
+            self.serve.note_slow_request("/p/repo/board.json", 10)
+        self.assertEqual(self.log.call_args_list, [
+            mock.call("Watchdog", "slow request", path="/p/repo/board.json", secs=6),
+            mock.call("Watchdog", "slow request", path="/p/other/board.json", secs=8),
+            mock.call("Watchdog", "slow request", path="/api/machine", secs=12),
+            mock.call("Watchdog", "slow request", path="/p/repo/board.json", secs=10)])

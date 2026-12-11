@@ -13774,6 +13774,11 @@ def note_slow_request(path: str, secs: float) -> None:
     logs one Watchdog `slow request` line with the url `path` and rounded `secs`. Never raises."""
     if secs <= SLOW_REQUEST_S:
         return
+    now = time.monotonic()
+    last = SLOW_REQUEST_AT.get(path)
+    if last is not None and now - last < SLOW_REQUEST_EVERY:
+        return
+    SLOW_REQUEST_AT[path] = now
     board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
 
 
