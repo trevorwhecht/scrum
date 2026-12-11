@@ -24436,3 +24436,108 @@ class RenderRouteTest(_OwnServer, unittest.TestCase):
         self.assertEqual(code, 200)
         for s in states:
             self.assertNotIn("render", s)
+
+
+class SlowRequestTest(_OwnServer, unittest.TestCase):
+    """Job 2456: a GET of /api/machine or /p/<project>/board.json over SLOW_REQUEST_S seconds logs one Watchdog
+    `slow request` line, at most once per path per SLOW_REQUEST_EVERY seconds."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
+        at.start()
+        self.addCleanup(at.stop)
+        log = mock.patch.object(serve.board, "log_process")
+        self.log = log.start()
+        self.addCleanup(log.stop)
+
+    def test_slow_machine_request_logs_once(self):
+        self.serve.note_slow_request("/api/machine", 7.4)
+        self.assertEqual(self.log.call_args_list, [mock.call("Watchdog", "slow request", path="/api/machine", secs=7)])
+
+    def test_fast_request_logs_nothing(self):
+        self.serve.note_slow_request("/api/machine", 5)
+        self.serve.note_slow_request("/p/repo/board.json", 0.2)
+        self.assertEqual(self.log.call_args_list, [])
+
+    def test_do_get_times_board_and_machine_only(self):
+        self.start_server()
+        seen = []
+        rec = mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path))
+        rec.start()
+        self.addCleanup(rec.stop)
+        machine = mock.patch.object(self.serve, "cached_machine_status", return_value={"ok": True})  # never the real Mac
+        machine.start()
+        self.addCleanup(machine.stop)
+        for url in ("/api/machine?stamp=1-2", "/p/repo/board.json?active=1", "/p/nope/board.json", "/api/projects", "/p/repo/backlog.md"):
+            self.call("GET", url)
+        busy = lambda: [t for t in threading.enumerate() if "process_request_thread" in t.name]  # each GET's finally has run
+        self.assertTrue(self.wait_for(lambda: not busy(), timeout=30))
+        self.assertEqual(sorted(seen), ["/api/machine", "/p/nope/board.json", "/p/repo/board.json"])
+
+    def test_once_per_path_per_hour(self):
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+            self.serve.note_slow_request("/p/repo/board.json", 6)
+            clock[0] = 1000.0 + 3599
+            self.serve.note_slow_request("/p/repo/board.json", 9)  # within the hour: nothing
+            self.serve.note_slow_request("/p/other/board.json", 8)  # another project's board logs on its own
+            self.serve.note_slow_request("/api/machine", 12)  # and /api/machine after a board.json one
+            clock[0] = 1000.0 + 3600
+            self.serve.note_slow_request("/p/repo/board.json", 10)
+        self.assertEqual(self.log.call_args_list, [
+            mock.call("Watchdog", "slow request", path="/p/repo/board.json", secs=6),
+            mock.call("Watchdog", "slow request", path="/p/other/board.json", secs=8),
+            mock.call("Watchdog", "slow request", path="/api/machine", secs=12),
+            mock.call("Watchdog", "slow request", path="/p/repo/board.json", secs=10)])
+
+    def test_concurrent_slow_requests_log_once(self):
+        class SlowDict(dict):  # each read stalls after reading, so a check and set that are not one step let both threads through
+            def get(self, *a):
+                v = super().get(*a)
+                time.sleep(0.2)
+                return v
+
+            def __contains__(self, k):
+                v = super().__contains__(k)
+                time.sleep(0.2)
+                return v
+
+            def __getitem__(self, k):
+                v = super().__getitem__(k)
+                time.sleep(0.2)
+                return v
+        with mock.patch.object(self.serve, "SLOW_REQUEST_AT", SlowDict()):
+            threads = [threading.Thread(target=self.serve.note_slow_request, args=("/api/machine", 8)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(self.log.call_args_list, [mock.call("Watchdog", "slow request", path="/api/machine", secs=8)])
+
+    def test_log_failure_keeps_response(self):
+        self.log.side_effect = OSError("disk full")
+        self.serve.note_slow_request("/api/machine", 9)  # never raises
+        self.start_server()
+        slow = mock.patch.object(self.serve, "SLOW_REQUEST_S", -1)  # every timed GET counts as slow
+        slow.start()
+        self.addCleanup(slow.stop)
+        machine = mock.patch.object(self.serve, "cached_machine_status", return_value={"ok": True})
+        machine.start()
+        self.addCleanup(machine.stop)
+        code, out = self.call_json("GET", "/api/machine")
+        self.assertEqual((code, out["ok"]), (200, True))
+        code, out = self.call_json("GET", "/p/repo/board.json")
+        self.assertEqual((code, out["jobs"]), (200, []))
+        self.assertEqual(self.call_json("GET", "/p/nope/board.json"), (404, {"error": "not found"}))
+
+    def test_route_error_still_timed(self):
+        seen = []
+        h = object.__new__(self.serve.Handler)
+        h.path = "/api/machine?stamp=1"
+        with mock.patch.object(self.serve.Handler, "get_route", side_effect=KeyError("boom")), \
+                mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path)):
+            with self.assertRaises(KeyError) as e:
+                h.do_GET()
+        self.assertEqual((str(e.exception), seen), ("'boom'", ["/api/machine"]))

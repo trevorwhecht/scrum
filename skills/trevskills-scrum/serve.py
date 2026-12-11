@@ -13762,6 +13762,30 @@ def note_stale_tab(current, tab_stamp, now=None):
         pass
 
 
+SLOW_REQUEST_S = 5  # note_slow_request: a timed GET slower than this many seconds logs a Watchdog `slow request` line
+SLOW_REQUEST_EVERY = 3600  # at most one line per path this many seconds apart
+SLOW_REQUEST_AT: dict[str, float] = {}  # url path -> time.monotonic() of its last `slow request` line
+SLOW_REQUEST_LOCK = threading.Lock()  # SLOW_REQUEST_AT's check and set as one step: ThreadingHTTPServer serves polls at once
+SLOW_REQUEST_PATHS = re.compile(r"/api/machine|/p/[^/]+(?:%2F[^/]+)?/board\.json")  # the two dashboard polls do_GET times
+
+
+def note_slow_request(path: str, secs: float) -> None:
+    """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
+    logs one Watchdog `slow request` line with the url `path` and rounded `secs`. Never raises."""
+    try:
+        if secs <= SLOW_REQUEST_S:
+            return
+        with SLOW_REQUEST_LOCK:
+            now = time.monotonic()
+            last = SLOW_REQUEST_AT.get(path)
+            if last is not None and now - last < SLOW_REQUEST_EVERY:
+                return
+            SLOW_REQUEST_AT[path] = now
+        board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
+    except Exception as e:  # a timing note never breaks the response it timed
+        print(f"slow request: {e}", file=sys.stderr)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -13790,6 +13814,17 @@ class Handler(BaseHTTPRequestHandler):
         return urlparse("//" + (self.headers.get("Host") or "")).hostname in LOCAL | TAILNET
 
     def do_GET(self):
+        """get_route timed from here to after the response is sent; the two dashboard polls (SLOW_REQUEST_PATHS) report
+        a slow one to note_slow_request, whatever the route returned or raised (job 2456)."""
+        start = time.monotonic()
+        try:
+            return Handler.get_route(self)  # through the class: test_serve_github's FakeHandler calls Handler.do_GET(h)
+        finally:
+            path = urlparse(self.path).path
+            if SLOW_REQUEST_PATHS.fullmatch(path):
+                note_slow_request(path, time.monotonic() - start)
+
+    def get_route(self):
         path = urlparse(self.path).path
         if not self.local_host():
             return self.send_json(403, {"error": "forbidden host"})
