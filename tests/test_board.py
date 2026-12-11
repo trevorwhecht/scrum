@@ -18446,6 +18446,14 @@ class ObsoleteFeaturesToTest(unittest.TestCase):
         with board.locked_board(self.root) as b:
             self.assertEqual(board.find(b, job_id)["stage"], "aborted")
 
+    def test_e2e_slow_item_files_nothing_but_another_feature_does(self):
+        slow = "# Speed up\nLane: fast\n\n" + board.E2E_SLOW_ITEM + ": a.spec.ts 90s (job 1 E2E ran past the budget)\n"
+        board.cmd_abort(self.root, self.job("Speed up", slow), False, "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog(), "")
+        board.cmd_abort(self.root, self.job("Other", "# T\nSpeed up the slowest job in the list\n"), False,
+                        "obsolete: features to billmeez: moved")
+        self.assertEqual(self.backlog().count("- [ ] "), 1)
+
     def test_missing_feature_never_blocks_the_abort(self):
         job_id = self.job("Add a thing", "# T\nDo it\n")
         (self.root / "jobs" / job_id / "feature.md").unlink()

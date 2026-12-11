@@ -1216,7 +1216,10 @@ def file_features_to(root, job_id, feature, reason):
         repo = Path(root).resolve().parent.name
         why = " ".join(m[2].split())
         note = f" (from {repo} job {job_id}, moved at abort: {why})"
-        item = " ".join(" ".join(lines).split()) + note + (f" {{needs #{target[1]}}}" if target[1] else "")
+        text = " ".join(" ".join(lines).split())
+        if text.startswith(E2E_SLOW_ITEM):
+            return  # the target repo's own cmd_e2e_budget files this item from its own E2E times
+        item = text + note + (f" {{needs #{target[1]}}}" if target[1] else "")
         cmd_backlog_add(dest, [item], unless_open=f"(from {repo} job {job_id},")
     except (OSError, ValueError, SystemExit) as e:
         print(f"abort {job_id}: features-to backlog add failed: {e}", file=sys.stderr)
