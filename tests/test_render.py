@@ -104,6 +104,10 @@ BUSY_PAGES = {k: (LAYOUT_HEAD + "<style>button{min-width:44px;min-height:44px}</
                   "<button onclick=\"fetch('/hit-pay')\" aria-label=\"Pay now\">$5</button>"
                   "<button onclick=\"this.textContent = 'Shown'\">Show more</button>"
                   "<button disabled onclick=\"fetch('/hit-disabled')\">Saved</button></div>",
+    "/busy-poll": "<script>setInterval(() => fetch('/hit-poll'), 60)</script><form><button type=button "
+                  "onclick=\"this.textContent = 'Shown'\">Show more</button></form>",
+    "/busy-poll-click": "<script>setInterval(() => fetch('/hit-poll'), 60)</script><form><button type=button "
+                        "id=go onclick=\"fetch('/hit-save')\">Save and continue</button></form>",
     "/busy-nav": "<form><button type=button onclick=\"fetch('/hit-nav'); location.reload()\">Reload</button></form>",
 }.items()}
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
@@ -818,6 +822,22 @@ class RenderChromeTest(unittest.TestCase):
         self.assertIn("/busy-click 1920 error: held true", log)
         self.assertIn('/busy-click 1920 hold: 1 request held 800 ms after "Next": busy shown', log)
         self.assertEqual(self.srv.hits, ["/hit-save", "/hit-off"] * 2)
+
+    def test_busy_polling_without_click_request_passes(self):
+        page, lines, log = self._busy_render("/busy-poll")  # the probe: the click starts no request, only polls are held
+        self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
+        self.assertFalse([l for l in log if " hold: " in l], log)
+        page, lines, log = self._busy_render("/busy-poll", "--click", "/busy-poll=button")  # as a --click step
+        self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
+        self.assertFalse([l for l in log if " hold: " in l], log)
+
+    def test_busy_polling_page_click_request_still_fails(self):
+        page, lines, log = self._busy_render("/busy-poll-click", "--click", "/busy-poll-click=#go")
+        miss = 'UB-47 busy: "Save and continue" on /busy-poll-click'
+        self.assertEqual((page["status"], page["fails"]), ("ok", [miss]))
+        self.assertIn("/busy-poll-click 430: " + miss, lines)
+        holds = [l for l in log if " hold: " in l]
+        self.assertTrue(holds and all("1 request held" in l for l in holds), log)
 
     def test_busy_probe_skips_risky_and_requestless_buttons(self):
         page, lines, log = self._busy_render("/busy-skip")
