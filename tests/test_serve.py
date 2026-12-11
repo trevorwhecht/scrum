@@ -14208,6 +14208,22 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         self.assertEqual(spawned, ["002-kid", "102-kid", "202-kid"])
         self.assertEqual(marked, {"p/002-kid": "build", "p/102-kid": "build", "p/202-kid": "build"})
 
+    def refused_calls(self, text):
+        """resume_refusal calls in one pass over 3 orphans when it refuses each with `text`."""
+        self.orphan_parents()
+        with mock.patch.object(self.serve, "resume_refusal", return_value=text) as refusal, \
+                mock.patch.object(self.serve, "spawn") as spawn, \
+                mock.patch.dict(self.serve.ORPHAN_RESPAWN, clear=True):
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: False), claim=False)
+        spawn.assert_not_called()
+        return refusal.call_count
+
+    def test_machine_wait_refusal_is_asked_once_per_pass_job_2424(self):
+        self.assertEqual(self.refused_calls(self.board.MACHINE_WAIT + "free RAM 3%. Fix: click Resume."), 1)
+
+    def test_per_child_refusal_is_asked_for_every_orphan_job_2424(self):
+        self.assertEqual(self.refused_calls("can't resume yet: 5 is live. Fix: click Resume."), 3)
+
     def test_slow_resume_refusal_names_respawn_orphans_call_job_2321(self):
         self.orphan_parents(more=0)
         self.now = [1000.0]
