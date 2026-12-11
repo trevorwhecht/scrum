@@ -13762,6 +13762,21 @@ def note_stale_tab(current, tab_stamp, now=None):
         pass
 
 
+SLOW_REQUEST_S = 5  # note_slow_request: a timed GET slower than this many seconds logs a Watchdog `slow request` line
+SLOW_REQUEST_EVERY = 3600  # at most one line per path this many seconds apart
+SLOW_REQUEST_AT: dict[str, float] = {}  # url path -> time.monotonic() of its last `slow request` line
+SLOW_REQUEST_LOCK = threading.Lock()  # SLOW_REQUEST_AT's check and set as one step: ThreadingHTTPServer serves polls at once
+SLOW_REQUEST_PATHS = re.compile(r"/api/machine|/p/[^/]+(?:%2F[^/]+)?/board\.json")  # the two dashboard polls do_GET times
+
+
+def note_slow_request(path: str, secs: float) -> None:
+    """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
+    logs one Watchdog `slow request` line with the url `path` and rounded `secs`. Never raises."""
+    if secs <= SLOW_REQUEST_S:
+        return
+    board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass

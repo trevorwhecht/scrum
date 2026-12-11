@@ -24436,3 +24436,27 @@ class RenderRouteTest(_OwnServer, unittest.TestCase):
         self.assertEqual(code, 200)
         for s in states:
             self.assertNotIn("render", s)
+
+
+class SlowRequestTest(_OwnServer, unittest.TestCase):
+    """Job 2456: a GET of /api/machine or /p/<project>/board.json over SLOW_REQUEST_S seconds logs one Watchdog
+    `slow request` line, at most once per path per SLOW_REQUEST_EVERY seconds."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
+        at.start()
+        self.addCleanup(at.stop)
+        log = mock.patch.object(serve.board, "log_process")
+        self.log = log.start()
+        self.addCleanup(log.stop)
+
+    def test_slow_machine_request_logs_once(self):
+        self.serve.note_slow_request("/api/machine", 7.4)
+        self.assertEqual(self.log.call_args_list, [mock.call("Watchdog", "slow request", path="/api/machine", secs=7)])
+
+    def test_fast_request_logs_nothing(self):
+        self.serve.note_slow_request("/api/machine", 5)
+        self.serve.note_slow_request("/p/repo/board.json", 0.2)
+        self.assertEqual(self.log.call_args_list, [])
