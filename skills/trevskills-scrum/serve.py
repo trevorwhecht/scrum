@@ -13818,7 +13818,7 @@ class Handler(BaseHTTPRequestHandler):
         a slow one to note_slow_request, whatever the route returned or raised (job 2456)."""
         start = time.monotonic()
         try:
-            return self.get_route()
+            return Handler.get_route(self)  # through the class: test_serve_github's FakeHandler calls Handler.do_GET(h)
         finally:
             path = urlparse(self.path).path
             if SLOW_REQUEST_PATHS.fullmatch(path):
