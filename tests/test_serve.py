@@ -10752,6 +10752,57 @@ class ResumeFirstTest(unittest.TestCase):
         self.assertEqual(self.board.cmd_ready(root, "001-par")["ready"], ["002-w"], "a needs-human job holds nothing")
 
 
+class CloudTickThreadTest(unittest.TestCase):
+    """Job 2307: cloud_tick_bg runs every project's cloud_tick, in turn, on one daemon thread, one pass at a time."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+
+    def join(self):
+        for t in list(self.serve.CLOUD_TICK_THREADS):
+            t.join(30)
+            self.assertFalse(t.is_alive(), "cloud thread finished")
+
+    def test_cloud_tick_bg_one_pass_at_a_time(self):
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        self.addCleanup(self.join)
+
+        def tick(project, root, jobs):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(self.serve, "cloud_tick", side_effect=tick):
+            self.assertTrue(self.serve.cloud_tick_bg([("mm", "root", [])]))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.cloud_tick_bg([("nn", "root", [])]), "first pass still in flight")
+            release.set()
+            self.join()
+            self.assertTrue(self.serve.cloud_tick_bg([("mm", "root", []), ("nn", "root", [])]))
+            self.join()
+        self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def test_failing_project_does_not_skip_next(self):
+        runs = []
+
+        def tick(project, root, jobs):
+            runs.append(project)
+            if project == "mm":
+                raise SystemExit("sync fell over")
+
+        with mock.patch.object(self.serve, "cloud_tick", side_effect=tick), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertTrue(self.serve.cloud_tick_bg([("mm", "root", []), ("nn", "root", [])]))
+            self.join()
+        self.assertEqual(runs, ["mm", "nn"])
+        self.assertEqual(err.getvalue(), "watchdog: mm: cloud: sync fell over\n")
+
+    def test_nothing_to_poll_starts_no_thread(self):
+        self.assertFalse(self.serve.cloud_tick_bg([]))
+
+
 class CloudPollTest(unittest.TestCase):
     """The 60 s watchdog loop polls board.py cloud-sync every 10 min while a project has a job in stage cloud, and
     spawns cloud-home only for a moved job with artifacts or a schema / agent-rules hard stop."""
@@ -22587,7 +22638,7 @@ class ProjectNotesTickTest(unittest.TestCase):
     def test_watchdog_runs_it_guarded_between_cloud_and_shop(self):
         src = inspect.getsource(self.serve.watchdog_tick)
         at = src.index("project_notes_tick(project, root, jobs)")
-        self.assertLess(src.index("cloud_tick(project, root, jobs)"), at)
+        self.assertLess(src.index("clouds.append((project, root, jobs))"), at)
         self.assertLess(at, src.index("shop_tick(project, repo, root)"))
         self.assertTrue(src[:at].rstrip().endswith("try:  # its own guard: a project note failure must not skip shop_tick"))
 

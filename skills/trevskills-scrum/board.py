@@ -2428,7 +2428,7 @@ PROCESSES = (
     ("Digest retry", ("digest_retry_tick",), ()),
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
-    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
+    ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "shop_tunnel_tick", "project_notes_tick"), ()),
     ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",

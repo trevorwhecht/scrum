@@ -3838,7 +3838,8 @@ def cloud_tick(project, root, jobs, now=None):
     spawn keeps the mark, so a later poll reports the id again. Held during cool-down (no sync, no spawn, CLOUD_LAST
     unstamped, so the first tick after it polls at once). Errors are printed, never raised.
     Between polls, a stage-cloud `shop` job is probed with shop.ended at most every SHOP_ENDED_EVERY seconds, and a
-    session that has ended runs the sync at once (so shop_tick can refill the slot in the same tick).
+    session that has ended runs the sync at once (it runs on cloud_tick_bg's thread, job 2307, so shop_tick refills the
+    slot on the first shop pass that starts after the sync's board write).
     Before the sync, each stage-cloud job with a `shop` pid asks shop.ended on its own worker (its `worker` alias, else
     shop.ALIAS: jobs dispatched before workers.txt ran on shopmac). The ids whose session ended (a str) go to the sync
     as ended (job 1414), which brings such a job's open unlabelled PR, or its pushed scrum/<id> branch with no PR, home
@@ -4326,6 +4327,32 @@ def offload_tick_bg(offloads) -> bool:
         finally:
             OFFLOAD_TICK_LOCK.release()
     return start_bg(OFFLOAD_TICK_LOCK, OFFLOAD_TICK_THREADS, "offload-tick", run)
+
+
+CLOUD_TICK_LOCK = threading.Lock()  # held while cloud_tick_bg's thread runs its passes; one at a time, every project
+CLOUD_TICK_THREADS: list[threading.Thread] = []  # cloud_tick_bg's threads still alive at the last start (tests join them)
+
+
+def cloud_tick_bg(clouds) -> bool:
+    """Run cloud_tick(project, root, jobs) for each tuple of `clouds`, in turn, on one daemon thread, so a slow
+    cmd_cloud_sync or shop.ended probe never holds the watchdog thread, as offload_tick_bg does (job 2307). One thread
+    at a time across every project (CLOUD_TICK_LOCK, non-blocking): while the last one runs this returns False and
+    starts nothing, so no job is synced, spawned or aborted by two passes at once. A pass that fails prints
+    `watchdog: <project>: cloud: <e>` and the next project still gets its pass. True when it started the thread."""
+    if not clouds or not CLOUD_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = cloud_tick
+
+    def run():
+        try:
+            for project, root, jobs in clouds:
+                try:
+                    tick(project, root, jobs)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: cloud: {e}", file=sys.stderr, flush=True)
+        finally:
+            CLOUD_TICK_LOCK.release()
+    return start_bg(CLOUD_TICK_LOCK, CLOUD_TICK_THREADS, "cloud-tick", run)
 
 SHOP_RETRY_EVERY = 600  # seconds shop_tick calls a worker no shop function after a failed dispatch step there
 SHOP_RETRY_AT = {}  # worker alias -> time.time() before which shop_tick sends that worker nothing (md_sync, setup, start failed)
@@ -7613,7 +7640,8 @@ def watchdog_tick():
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
-       (offload_tick too, on offload_tick_bg's one thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
+       (cloud_tick on cloud_tick_bg's one thread after the loop, job 2307; offload_tick too, on offload_tick_bg's one
+       thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
        the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
@@ -7794,6 +7822,7 @@ def watchdog_tick():
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
+    clouds = []  # job 2307: (project, root, jobs) for cloud_tick_bg, after the loop
     offloads = []  # job 1889: (project, repo, root, jobs) for offload_tick_bg, after the loop
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
@@ -7816,7 +7845,7 @@ def watchdog_tick():
                 sweep_parents(project, root, jobs, alive, claim=claim, cause=cause)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
-            cloud_tick(project, root, jobs)
+            clouds.append((project, root, jobs))  # job 2307: cloud_tick runs on cloud_tick_bg's thread
             try:  # its own guard: a merge-spawn failure must not skip the offload or shop ticks
                 api_merge_tick(project, root)
             except (Exception, SystemExit) as e:
@@ -7846,6 +7875,10 @@ def watchdog_tick():
                 print(f"watchdog: {project}: actions alert: {e}", file=sys.stderr, flush=True)
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        cloud_tick_bg(clouds)  # job 2307: every project's cloud_tick, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: cloud: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         shop_tick_bg(shops)  # job 1794: every project's shop_tick, in turn, on one thread; none while the last still runs
     except (Exception, SystemExit) as e:
