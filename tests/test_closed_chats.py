@@ -1,6 +1,6 @@
 """Closed chats (job 1832): serve.py stores unresolved idle chats the closer reports, lists them, resumes or dismisses
 them; dashboard.html's Chats button opens the 4 Jev ranks highest (job 2412)."""
-import json, os, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+import json, os, shlex, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -276,6 +276,65 @@ class ResumeTop(GridBase):
             self.assertEqual(post_route(server, "/api/closed-chats/resume-all")[0], 404)
         rt.assert_not_called()
         self.assertEqual(len(serve.read_closed_chats()), 1)
+
+
+class OpenChats(GridBase):
+    """A stored chat already open in another pane is never opened a second time (job 2442)."""
+
+    def setUp(self):
+        super().setUp()
+        self.commands = {}  # pid -> what ps says it runs
+        ps = mock.patch.object(serve.subprocess, "run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0, stdout=self.commands.get(int(argv[-1]), "") + "\n"))
+        ps.start()
+        self.addCleanup(ps.stop)
+
+    def open_session(self, session, config=".claude", kind="interactive", command="/opt/homebrew/bin/claude", pid=None):
+        """A session file under the mocked home; pid defaults to this test process, which is alive."""
+        pid = pid or os.getpid()
+        d = self.home / config / "sessions"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{session}.json").write_text(json.dumps({"pid": pid, "sessionId": session, "kind": kind}))
+        self.commands[pid] = command
+
+    def test_helper_counts_only_live_interactive_claude(self):
+        self.open_session(S1, ".claude")
+        self.open_session(S2, ".claude-owa")
+        self.assertEqual(serve.open_chat_sessions(), {S1, S2})
+        self.open_session(S1, kind="sdk-cli")
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+        self.open_session(S1, pid=os.getppid(), command="/bin/zsh")  # pid reused by another program
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+        self.open_session(S1, pid=2 ** 22 + 12345)  # no such pid
+        self.assertEqual(serve.open_chat_sessions(), {S2})
+
+    def test_resume_of_an_open_chat_is_409_and_opens_nothing(self):
+        serve.add_closed_chat(self.body())
+        self.open_session(S1)
+        patch, calls = self.grid([self.ALL_OK])
+        with patch:
+            self.assertEqual(serve.resume_closed_chat(S1), (409, {"error": "That chat is already open in another window."}))
+        self.assertEqual(calls, [])
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [S1])
+
+    def test_resume_top_skips_open_chats_and_keeps_them_listed(self):
+        chats = self.five(3)
+        self.open_session(chats[0][1])
+        patch, calls = self.grid(["ok 1\nok 2"])
+        with patch, mock.patch.object(serve.jev, "rank", return_value=[0.5, 0.9]) as rank:
+            self.assertEqual(serve.resume_top_closed_chats(), (200, {"message": "2 chats reopened in 1 Ghostty window."}))
+        self.assert_grid(calls[0], [chats[2], chats[1]], 2)
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [chats[0][1]])
+        self.assertEqual(len(rank.call_args[0][1]), 2)
+
+    def test_resume_top_with_every_chat_open_is_409_before_jev(self):
+        for _, session, _ in self.five(2):
+            self.open_session(session)
+        with mock.patch.object(serve.jev, "rank") as rank, mock.patch.object(serve, "run_terminal") as rt:
+            self.assertEqual(serve.resume_top_closed_chats(), (409, {"error": "Every listed chat is already open."}))
+        rank.assert_not_called()
+        rt.assert_not_called()
+        self.assertEqual(len(serve.read_closed_chats()), 2)
 
 
 if __name__ == "__main__":

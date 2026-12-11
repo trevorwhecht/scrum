@@ -9833,12 +9833,32 @@ def resume_chats(rows, message):
     return 500, {"error": f"{len(rows) - opened} of {len(rows)} chats didn't open; they stay listed."}
 
 
+def open_chat_sessions() -> set[str]:
+    """Session ids open right now: each live interactive session file of either account whose pid is still a claude
+    process (a file can outlive its pid, and pids get reused; same rule as close-idle-chats.py)."""
+    open_ids = set()
+    for config in (".claude", ".claude-owa"):
+        for f in (Path.home() / config / "sessions").glob("*.json"):
+            try:
+                s = json.loads(f.read_text())
+                pid, session = int(s["pid"]), s["sessionId"]
+                os.kill(pid, 0)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            argv = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+            if s.get("kind") == "interactive" and argv and os.path.basename(argv[0]) == "claude":
+                open_ids.add(session)
+    return open_ids
+
+
 def resume_closed_chat(session) -> tuple[int, dict]:
     """POST /api/closed-chats/resume: reopen the chat (claude --resume) in the top-left pane of a new 2x2 Ghostty
     window, then drop the entry (resume_chats)."""
     hit = next((r for r in read_closed_chats() if r["session"] == session), None) if isinstance(session, str) else None
     if not hit:
         return 404, {"error": "no such closed chat"}
+    if session in open_chat_sessions():
+        return 409, {"error": "That chat is already open in another window."}
     return resume_chats([hit], lambda n, w: "Chat reopened in a new Ghostty window.")
 
 
@@ -9862,10 +9882,15 @@ def top_closed_chats(rows: list[dict], n: int = 4) -> tuple[list[dict], bool]:
 
 def resume_top_closed_chats() -> tuple[int, dict]:
     """POST /api/closed-chats/resume-top (the dashboard's Chats button): the 4 chats top_closed_chats picks, in one 2x2
-    Ghostty window (resume_chats); the rest stay listed. 404 when none are stored, before asking Jev."""
+    Ghostty window (resume_chats); the rest stay listed. 404 when none are stored,
+    409 when every one is open in another window (open_chat_sessions; open ones are never ranked or opened), before asking Jev."""
     rows = read_closed_chats()
     if not rows:
         return 404, {"error": "no closed chats"}
+    open_now = open_chat_sessions()
+    rows = [r for r in rows if r["session"] not in open_now]
+    if not rows:
+        return 409, {"error": "Every listed chat is already open."}
     top, ranked = top_closed_chats(rows)
     plural = lambda n, word: f"{n} {word}{'' if n == 1 else 's'}"
     suffix = "" if ranked else " (Jev unavailable: newest 4)"
