@@ -8075,6 +8075,7 @@ STUCK_ALERT_CLEAR = 6  # stuck_alert: clear pulses in a row that end an episode 
 STUCK_ALERT_REPEAT_S = 3 * 3600  # stuck_alert: still held this long after the last text: text once more
 STUCK_IDLE_S = 15 * 60  # stuck_alert (job 1498): 0 sessions and nothing holding or running this long: text that nothing is running
 STUCK_IDLE_REPEAT_S = 24 * 3600  # stuck_alert: the idle text repeats at most once in this long
+STUCK_BOOT_GRACE_S = 900  # stuck_alert: a pulse this soon after the Mac booted never counts as held (the boot CPU spike, 2026-12-10)
 PULSE_SNAPSHOT: tuple | None = None  # (now, projects) of the pulse_tick that is calling stuck_alert
 DEV_SERVER_RE = re.compile(r"\bnext(-server\b| dev\b)|\bvite\b|\b(npm|pnpm|yarn|bun) (run )?dev\b|webpack-dev-server")
 SYSTEM_PATHS = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/")  # stuck_process: never kill
@@ -8469,6 +8470,12 @@ def stuck_idle_text(now: float) -> str:
     return f"Nothing is running though {claim} items could start: {', '.join(gates) or 'no gate shown'}"
 
 
+def stuck_boot_grace(now: float) -> bool:
+    """True when `now` is within STUCK_BOOT_GRACE_S of this Mac's last boot (board.boot_time); no boot time means no grace."""
+    boot = board.boot_time()
+    return boot is not None and now - boot < STUCK_BOOT_GRACE_S
+
+
 def stuck_alert(now: float, why: str | None, sessions: int, send=None, background=None) -> str | None:
     """Text Trevor when this Mac holds every start with nothing running (job 1413). why is the first project's
     board.machine_ok(claim=False) refusal (pulse_tick; never COOLING, never a usage hold). It fires when why is set
@@ -8490,7 +8497,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     board.log_process("Stuck alert", sent / unsent / failed, reason=why); an imsg-send.sh that exits nonzero also logs
     failed, with its last output line (stderr, else stdout, else `exit <code>`) as error and exit=<code>, prints one
     `watchdog: stuck alert:` line and returns None (job 1420). Under unittest nothing is sent or run without `send`.
-    Returns the text it sent inline, else None.
+    Returns the text it sent inline, else None. A pulse within STUCK_BOOT_GRACE_S of board.boot_time() never counts as held (the
+    boot CPU spike; boot_time is read only on a pulse that would count, None means no grace); the idle trigger below is unchanged.
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
     running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
@@ -8500,7 +8508,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     with STUCK_LOCK:
         old = board._health_file(path, dict)  # unreadable: no state
         num = lambda k: old[k] if board.is_num(old.get(k)) else None
-        held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 else 0
+        held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 and not stuck_boot_grace(now) else 0
         clear = 0 if held else min((num("clear") or 0) + 1, STUCK_ALERT_CLEAR)
         sent = None if clear >= STUCK_ALERT_CLEAR else num("sent")  # the episode ended
         fire = held >= STUCK_ALERT_PULSES and (sent is None or now - sent >= STUCK_ALERT_REPEAT_S)
