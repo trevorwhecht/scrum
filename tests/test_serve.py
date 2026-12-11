@@ -24460,3 +24460,18 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.serve.note_slow_request("/api/machine", 5)
         self.serve.note_slow_request("/p/repo/board.json", 0.2)
         self.assertEqual(self.log.call_args_list, [])
+
+    def test_do_get_times_board_and_machine_only(self):
+        self.start_server()
+        seen = []
+        rec = mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path))
+        rec.start()
+        self.addCleanup(rec.stop)
+        machine = mock.patch.object(self.serve, "cached_machine_status", return_value={"ok": True})  # never the real Mac
+        machine.start()
+        self.addCleanup(machine.stop)
+        for url in ("/api/machine?stamp=1-2", "/p/repo/board.json?active=1", "/p/nope/board.json", "/api/projects", "/p/repo/backlog.md"):
+            self.call("GET", url)
+        busy = lambda: [t for t in threading.enumerate() if "process_request_thread" in t.name]  # each GET's finally has run
+        self.assertTrue(self.wait_for(lambda: not busy(), timeout=30))
+        self.assertEqual(sorted(seen), ["/api/machine", "/p/nope/board.json", "/p/repo/board.json"])

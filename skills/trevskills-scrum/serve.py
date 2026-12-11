@@ -13805,6 +13805,17 @@ class Handler(BaseHTTPRequestHandler):
         return urlparse("//" + (self.headers.get("Host") or "")).hostname in LOCAL | TAILNET
 
     def do_GET(self):
+        """get_route timed from here to after the response is sent; the two dashboard polls (SLOW_REQUEST_PATHS) report
+        a slow one to note_slow_request, whatever the route returned or raised (job 2456)."""
+        start = time.monotonic()
+        try:
+            return self.get_route()
+        finally:
+            path = urlparse(self.path).path
+            if SLOW_REQUEST_PATHS.fullmatch(path):
+                note_slow_request(path, time.monotonic() - start)
+
+    def get_route(self):
         path = urlparse(self.path).path
         if not self.local_host():
             return self.send_json(403, {"error": "forbidden host"})
