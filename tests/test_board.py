@@ -18361,6 +18361,59 @@ class NewSameTitleTest(unittest.TestCase):
         self.assertEqual(self.titles()[:2], ["Weekly ask", "Weekly ask"])
 
 
+class FastSizedStandardRefusalTest(unittest.TestCase):
+    """Digests 060, 061 (job 949): lane=standard is refused on an unlaned job whose spec.md is fast-sized."""
+    MSG = "set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.id = board.cmd_new(self.root, "x")
+        self.dir = self.root / "jobs" / self.id
+
+    def spec(self, size="Size: about 10 files, 40 lines", hard="Hard stops: none", lane="Lane: standard"):
+        lines = [lane, "## Assumptions", size, hard]
+        (self.dir / "spec.md").write_text("\n".join(l for l in lines if l) + "\n")
+
+    def lane(self):
+        return next(j for j in board.read_board(self.root)["jobs"] if j["id"] == self.id).get("lane")
+
+    def test_job_949_spec_is_refused(self):
+        self.spec()
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(str(e.exception), self.MSG)
+        self.assertIsNone(self.lane())
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertEqual(self.lane(), "fast")
+
+    def test_other_cases_still_set_standard(self):
+        cases = {"size over": dict(size="Size: about 3 files, 101 lines"),
+                 "files over": dict(size="Size: about 11 files, 40 lines"),
+                 "hard stop": dict(hard="Hard stops: touches auth"),
+                 "no size": dict(size=""),
+                 "no hard stops": dict(hard="")}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.spec(**kw)
+                board.cmd_set(self.root, self.id, ["lane=standard"])
+                self.assertEqual(self.lane(), "standard")
+                board.cmd_set(self.root, self.id, ["lane="])
+
+    def test_feature_lane_standard_sets_standard(self):
+        self.spec()
+        (self.dir / "feature.md").write_text("Lane: standard\n\n## Request\nx\n")
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+    def test_fast_job_promotion_to_standard_sets_standard(self):
+        self.spec()
+        board.cmd_set(self.root, self.id, ["lane=fast"])
+        board.cmd_set(self.root, self.id, ["lane=standard"])
+        self.assertEqual(self.lane(), "standard")
+
+
 if __name__ == "__main__":
     unittest.main()
 
