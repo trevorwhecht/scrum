@@ -24167,6 +24167,15 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertTrue(self.candidate(self.ask()))
         self.assertFalse(self.candidate(self.ask(), running=True))
 
+    def test_for_trevor_digest_ask_is_not_a_candidate(self):
+        jid = self.ask("DIGEST", "approve {id}")
+        for title, want in (("Digest 199 p1", False), ("Weekly digest 002 p1: tweak", True)):
+            path = self.root / "board.json"
+            data = json.loads(path.read_text())
+            next(j for j in data["jobs"] if j["id"] == jid)["title"] = title
+            path.write_text(json.dumps(data))
+            self.assertEqual(self.candidate(jid), want, title)
+
     def test_held_pick_is_not_a_candidate(self):
         for field in ("play_queued", "queued_launch"):
             with self.subTest(field=field):
