@@ -14124,6 +14124,41 @@ class IdleClaimSlowStepTest(unittest.TestCase):
                                           secs=31, n=1, total=31)])
 
 
+class HandQueueTickSlowStepTest(unittest.TestCase):
+    """Job 2434: when hand_queue_tick runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog `slow step`
+    with step=hand_queue_tick, the call and the project. A fake monotonic clock advances by each mocked call's cost."""
+
+    def run_tick(self, launch_secs):
+        import serve
+        s, now = serve, [1000.0]
+        job = {"id": "001-hq", "stage": "build", "play_queued": "2026-12-11T01:00:00"}
+
+        def launch(*a, **kw):
+            now[0] += launch_secs
+            return "started"
+        with mock.patch.object(s.board, "projects", return_value={"hq": Path("/nonexistent/hq")}), \
+                mock.patch.object(s.board, "read_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s.board, "hand_queued", return_value=True), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "solo_only", return_value=False), \
+                mock.patch.object(s, "claim_cause"), \
+                mock.patch.object(s, "launch_queued", side_effect=launch), \
+                mock.patch.object(s.board, "log_process") as log, \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            got = getattr(s.hand_queue_tick, "__wrapped__", s.hand_queue_tick)()  # not the generic wrapper's log
+        return got, [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_slow_launch_logs_slow_step(self):
+        got, slow = self.run_tick(41.0)
+        self.assertEqual(got, {"hq"})
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="hand_queue_tick", call="launch_queued",
+                                          project="hq", secs=41, n=1, total=41)])
+
+    def test_fast_pass_logs_nothing(self):
+        got, slow = self.run_tick(1.0)
+        self.assertEqual((got, slow), ({"hq"}, []))
+
+
 class SweepParentsSlowStepTest(SweepParentsHeldTest):
     """Job 2215: when sweep_parents runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog `slow step` with
     step=sweep_parents, the call and the project. A fake monotonic clock advances by each mocked call's cost."""
