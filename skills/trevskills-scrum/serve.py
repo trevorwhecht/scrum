@@ -1530,7 +1530,7 @@ def idle_claim(project, root, jobs) -> bool:
         if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
-            return claim_picked(project, root, pick, timed)
+            return claim_picked(project, root, pick, timed, ok)
         finally:
             if pick.get("queued_launch"):
                 release_launch(root, pick["id"])  # job 1932
@@ -1538,17 +1538,21 @@ def idle_claim(project, root, jobs) -> bool:
         log_slowest("idle_claim", calls, started)
 
 
-def claim_picked(project, root, pick, timed=None) -> bool:
+def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     """idle_claim's gates and spawn for its pick, a queued launch reserved by reserve_launch (job 1932). timed is
-    idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155)."""
+    idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155). ok is
+    idle_claim's ready list: a cpu_hot or take_room refusal stamps the same gate on each ready job not picked too, so
+    no held job's queue time is unnamed (job 2454)."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
-        board.note_queue_gate(root, pick["id"], cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
+        for j in {pick["id"]: 0, **{o["id"]: 0 for o in ok}}:  # job 2454: every ready job, not just the pick
+            board.note_queue_gate(root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
         return False
     if not timed("take_room", take_room, root, pick["id"]):
         if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
-            board.note_queue_gate(root, pick["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, pick),
-                                  reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
+            for j in {pick["id"]: pick, **{o["id"]: o for o in ok}}.values():  # job 2454: every ready job
+                board.note_queue_gate(root, j["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j),
+                                      reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):

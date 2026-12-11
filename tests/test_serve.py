@@ -13980,6 +13980,17 @@ class IdleClaimTest(unittest.TestCase):
         self.assertEqual((got, spawn.call_args_list), (False, []))
         self.assertTrue(gates("002-big").startswith("overlap:006-run:src/a.py\ncpu_load("))
 
+    def test_cpu_hold_names_every_ready_job(self):
+        """Job 2454: idle_claim with two ready jobs and a refusing cpu_hot writes the cpu gate for the job not picked too."""
+        self.write()
+        with mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.serve, "cpu_hot", return_value=True):
+            got, spawn = self.claim(age=610)
+        self.assertEqual((got, spawn.call_args_list), (False, []))
+        for job in ("002-big", "003-small"):
+            gates = self.root / "jobs" / job / "queue-gates.txt"
+            self.assertTrue(gates.exists() and gates.read_text().startswith("cpu_load"), job)
+
     def test_unknown_files_only_when_nothing_runs(self):
         self.write({"id": "006-run", "stage": "build"}, kids={"002-nofiles": []})
         self.files("006-run", ["z.py"])
