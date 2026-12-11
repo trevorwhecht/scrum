@@ -5205,7 +5205,8 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=
     as respawn_orphans.<call>, so a slow one names itself in sweep_parents' slow step (job 2321). held is a list
     _sweep_parents shares across one pass's parents: once a spawn returns None (held or queued) it gets that child's id,
     and every later orphan that pass skips resume_refusal and spawn and stays unmarked in ORPHAN_RESPAWN, so a later
-    tick retries it (job 2409, as play_queue_tick's skip_starts does)."""
+    tick retries it (job 2409, as play_queue_tick's skip_starts does). A resume_refusal starting board.MACHINE_WAIT
+    (a resume_gate or pick_account hold) does the same (job 2424); a Refusal from board.resume_blocker stays per child."""
     held = [] if held is None else held
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     spawned, by_id = False, by_id or {k["id"]: k for k in kids}
@@ -5216,8 +5217,12 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=
                 or kid.get("paused") or kid.get("stalled") or board.queue_waiting(kid) \
                 or not board.stalled_since(kid, cutoff) or ORPHAN_RESPAWN.get(key) == stage or shop_may_send(project, kid) \
                 or timed("respawn_orphans.family_live", family_live, project, root, kid, by_id, alive) \
-                or held or timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
+                or held:
             continue  # a refused (or, after a held spawn, skipped) child keeps its stage, reason and once-per-stage attempt for a later tick
+        if refusal := timed("respawn_orphans.resume_refusal", resume_refusal, project, root, kid):
+            if str(refusal).startswith(board.MACHINE_WAIT):
+                held.append(kid["id"])  # job 2424: a machine or usage hold refuses every later orphan too
+            continue
         action = "resume" if (root / "jobs" / kid["id"] / "spec.md").is_file() and kid.get("worktree") else "start"
         if action == "resume":  # `resume` only accepts a stalled job
             if not timed("respawn_orphans.flag_stalled", flag_stalled, root, kid, ORPHANED):
