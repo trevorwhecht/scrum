@@ -21195,10 +21195,11 @@ class RestartWhenSafeTest(unittest.TestCase):
         with mock.patch.object(s, "restart_state_path", return_value=path):
             s.set_restart_when_safe(True)
             s.set_restart_when_safe(True, "shopmac")
-            self.assertEqual(json.loads(path.read_text()), {"this_mac": True, "workers": ["shopmac"]})
+            saved = json.loads(path.read_text())
+            self.assertEqual((saved["this_mac"], saved["workers"], sorted(saved["armed_at"])), (True, ["shopmac"], ["shopmac", "this_mac"]))
             s.restart_when_safe_tick(1000.0)
             self.assertEqual(s.restart_when_safe_tick(1060.0), [None, "shopmac"])
-            self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": []})
+            self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": [], "armed_at": {}})
 
     def test_two_interleaved_saves_leave_the_later_snapshot(self):
         """Job 2034 round 1: a save paused after its snapshot never overwrites a later save's file with its older snapshot."""
@@ -21229,7 +21230,42 @@ class RestartWhenSafeTest(unittest.TestCase):
             release.set()
             a.join(30)
             b.join(30)
-        self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": []})
+        self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": [], "armed_at": {}})
+
+    def test_armed_option_ends_at_a_newer_boot(self):
+        s = self.s
+        path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with mock.patch.object(s, "restart_state_path", return_value=path):
+            s._restart_state(None).update(on=True, armed_at=500.0)
+            s._restart_state("shopmac").update(on=True, armed_at=1500.0)
+            s.restart_when_safe_tick(1000.0)  # this Mac booted at 1000 > 500: off; the shop Mac booted at 2000 > 1500: off
+            self.assertEqual((self.view()["on"], self.view("shopmac")["on"]), (False, False))
+            self.restart.assert_not_called()
+            self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": [], "armed_at": {}})
+
+    def test_option_armed_after_the_boot_stays_on(self):
+        s = self.s
+        s._restart_state(None).update(on=True, armed_at=1000.5)
+        s._restart_state("shopmac").update(on=True, armed_at=2000.5)
+        s.restart_when_safe_tick(1000.0)
+        self.assertEqual((self.view()["on"], self.view("shopmac")["on"]), (True, True))
+        self.boot[None] = 3000.0  # a later boot of this Mac only
+        s.restart_when_safe_tick(1001.0)
+        self.assertEqual((self.view()["on"], self.view("shopmac")["on"]), (False, True))
+
+    def test_legacy_file_older_than_the_boot_does_not_rearm(self):
+        s = self.s
+        path = Path(tempfile.mkdtemp()) / "restart-when-safe.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        path.write_text(json.dumps({"this_mac": True, "workers": []}))
+        os.utime(path, (900.0, 900.0))  # no armed_at: the mtime stands in
+        with mock.patch.object(s, "restart_state_path", return_value=path):
+            s.restart_state_load()
+            self.assertFalse(self.view()["on"])
+            self.boot[None] = 800.0  # the boot was before the file was written: re-armed
+            s.restart_state_load()
+            self.assertTrue(self.view()["on"])
 
     def test_state_load_rearms_only_what_was_saved_and_still_exists(self):
         s = self.s
