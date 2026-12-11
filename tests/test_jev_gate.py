@@ -506,12 +506,12 @@ class JevGateTest(unittest.TestCase):
         self.assertIn("prod-error", err.split("<")[1].split(">")[0].split("|"))
 
     # --- safe-pick ---
-    SAFE_Q = ("Is the recommended option safe to take without Trevor: it touches no production data, money, auth, migration, "
-              "business or pricing rule or words under his name, and it removes no work?")
+    SAFE_Q = ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
+              "Trevor's name?")
     SAFE_IN = "001-a\nQ one\nResume | resume 001-a\nwhy one\n---\n002-b\nQ two\nApprove | approve 002-b\nwhy two\n"
 
-    def test_safe_pick_all_yes(self):
-        out, f = self.gate("safe-pick", self.SAFE_IN, noul_ask(1))
+    def test_safe_pick_all_no(self):
+        out, f = self.gate("safe-pick", self.SAFE_IN, noul_ask(0))
         self.assertEqual(out, "001-a 002-b")
         self.assertEqual(f[1:3], ["safe-pick", self.SAFE_Q])
         self.assertEqual(len(self.sent), 1)
@@ -520,15 +520,16 @@ class JevGateTest(unittest.TestCase):
         self.assertIn("approve 002-b", state["002-b"])
         self.assertEqual(set(questions), {"001-a", "002-b"})
 
-    def test_safe_pick_one_no(self):
+    def test_safe_pick_yes_leaves_it_out(self):
+        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, noul_ask(1))[0], "")
         ask = lambda state, questions, timeout=jev.TIMEOUT, key=None: {
-            q: {"type": "noul", "noul": 0.9 if q == "001-a" else 1} for q in questions}
+            q: {"type": "noul", "noul": 0.9 if q == "001-a" else 0.4} for q in questions}
         self.assertEqual(self.gate("safe-pick", self.SAFE_IN, ask)[0], "002-b")
 
     def test_safe_pick_error_prints_empty_line(self):
         out, f = self.gate("safe-pick", self.SAFE_IN, RuntimeError("boom"))
         self.assertEqual((out, f[4]), ("", ""))
-        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, lambda *a: {"001-a": {"noul": 1}})[0], "")  # an answer missing
+        self.assertEqual(self.gate("safe-pick", self.SAFE_IN, lambda *a: {"001-a": {"noul": 0}})[0], "")  # an answer missing
 
     def test_safe_pick_no_blocks_asks_nothing(self):
         self.assertEqual(self.gate("safe-pick", "  \n")[0], "")
