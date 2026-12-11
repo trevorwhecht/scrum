@@ -31,7 +31,7 @@ If the job's `lane` is `fast`, see **Fast lane** instead of this section.
 
      The PR, schema guard and `Restart:` line are handled as in **Fast lane** step 3, with the body line `Clean round: check gate + reviews. Spec and reviews: scrum/jobs/$ID/` instead.
    - `verdict` is `PASS` otherwise (`clean_round` is `false`, or `route-check` exits non-zero): go to **Approve**.
-   - `verdict` is `CHANGES` and `round < limit`: resume the builder (see **Sonnet promotion**) with `Review round N has CHANGES: read every review-*.md in JOB_DIR/round-N/, fix blocking findings, commit, update build.md.` (`review-*.md` includes `review-e2e.md` when it exists.) Run `B set $ID stage=build`, then go to **Check gate**.
+   - `verdict` is `CHANGES` and `round < limit`: resume the builder only after reading `lanes/merge.md` **Resuming the builder** and **Sonnet promotion** (in a headless session one fresh foreground builder, never SendMessage, and never a second builder while one may still run: job 3056 sent SendMessage, then spawned two fresh builders beside it) with `Review round N has CHANGES: read every review-*.md in JOB_DIR/round-N/, fix blocking findings, commit, update build.md.` (`review-*.md` includes `review-e2e.md` when it exists.) Run `B set $ID stage=build`, then go to **Check gate**.
    - `verdict` is `CHANGES` and `round >= limit`: go to **Approve**.
 
 ## Approve
