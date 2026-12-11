@@ -13772,15 +13772,18 @@ SLOW_REQUEST_PATHS = re.compile(r"/api/machine|/p/[^/]+(?:%2F[^/]+)?/board\.json
 def note_slow_request(path: str, secs: float) -> None:
     """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
     logs one Watchdog `slow request` line with the url `path` and rounded `secs`. Never raises."""
-    if secs <= SLOW_REQUEST_S:
-        return
-    with SLOW_REQUEST_LOCK:
-        now = time.monotonic()
-        last = SLOW_REQUEST_AT.get(path)
-        if last is not None and now - last < SLOW_REQUEST_EVERY:
+    try:
+        if secs <= SLOW_REQUEST_S:
             return
-        SLOW_REQUEST_AT[path] = now
-    board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
+        with SLOW_REQUEST_LOCK:
+            now = time.monotonic()
+            last = SLOW_REQUEST_AT.get(path)
+            if last is not None and now - last < SLOW_REQUEST_EVERY:
+                return
+            SLOW_REQUEST_AT[path] = now
+        board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
+    except Exception as e:  # a timing note never breaks the response it timed
+        print(f"slow request: {e}", file=sys.stderr)
 
 
 class Handler(BaseHTTPRequestHandler):

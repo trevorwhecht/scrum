@@ -24515,3 +24515,29 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             for t in threads:
                 t.join(30)
         self.assertEqual(self.log.call_args_list, [mock.call("Watchdog", "slow request", path="/api/machine", secs=8)])
+
+    def test_log_failure_keeps_response(self):
+        self.log.side_effect = OSError("disk full")
+        self.serve.note_slow_request("/api/machine", 9)  # never raises
+        self.start_server()
+        slow = mock.patch.object(self.serve, "SLOW_REQUEST_S", -1)  # every timed GET counts as slow
+        slow.start()
+        self.addCleanup(slow.stop)
+        machine = mock.patch.object(self.serve, "cached_machine_status", return_value={"ok": True})
+        machine.start()
+        self.addCleanup(machine.stop)
+        code, out = self.call_json("GET", "/api/machine")
+        self.assertEqual((code, out["ok"]), (200, True))
+        code, out = self.call_json("GET", "/p/repo/board.json")
+        self.assertEqual((code, out["jobs"]), (200, []))
+        self.assertEqual(self.call_json("GET", "/p/nope/board.json"), (404, {"error": "not found"}))
+
+    def test_route_error_still_timed(self):
+        seen = []
+        h = object.__new__(self.serve.Handler)
+        h.path = "/api/machine?stamp=1"
+        with mock.patch.object(self.serve.Handler, "get_route", side_effect=KeyError("boom")), \
+                mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path)):
+            with self.assertRaises(KeyError) as e:
+                h.do_GET()
+        self.assertEqual((str(e.exception), seen), ("'boom'", ["/api/machine"]))
