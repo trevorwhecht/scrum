@@ -3833,8 +3833,18 @@ def cmd_process_health(root, digest_id: str) -> dict:
     for p in (root / "digests").iterdir():
         if DIGEST_RE.fullmatch(p.name) and int(p.name) < int(digest_id) and (p / "jobs.txt").is_file():
             seen.update((p / "jobs.txt").read_text(errors="replace").split())
-    for q in _json_lines(root / "questions.log"):
+    qlines, open_ask, answered = list(_json_lines(root / "questions.log")), {}, set()
+    for i, q in enumerate(qlines):  # an ask whose next pick line the auto answer made: cleared without Trevor
+        if "pick" in q:
+            if q.get("by") == "auto-answer" and q.get("job") in open_ask:
+                answered.add(open_ask[q["job"]])
+            open_ask.pop(q.get("job"), None)
+        elif q.get("kind") == "ask":
+            open_ask[q.get("job")] = i
+    for i, q in enumerate(qlines):
         job, kind = q.get("job"), q.get("kind")
+        if i in answered:
+            continue
         if since is not None and str(job) in seen and (at := _epoch(q.get("date"))) is not None and at <= since:
             continue  # counted by an earlier digest that listed this job; a dateless line still counts
         if q.get("auto") is True:  # cleared without Trevor (log_stop auto): never a stop

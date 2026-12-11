@@ -16019,6 +16019,17 @@ class ProcessHealthTest(unittest.TestCase):
         self.lines("questions.log", [{"job": "102-b", "kind": "ask", "question": "Pick a layout?"}])
         self.assertEqual(self.run_health("001")["auto_stalls"], {"value": 0, "jobs": []})
 
+    def test_process_health_auto_answered_ask_never_stops(self):
+        self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
+        self.digest("001", "101-a", "102-b")
+        self.lines("questions.log", [
+            {"job": "101-a", "kind": "ask", "question": "Pick a layout?"},
+            {"job": "101-a", "pick": "Go on", "by": "auto-answer"},
+            {"job": "102-b", "kind": "ask", "question": "Pick a layout?"},
+            {"job": "102-b", "pick": "Go on"}])
+        m = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-b"]))
+
     def test_machine_load_waits_not_stops(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
         self.digest("001", "101-a", "102-b")
