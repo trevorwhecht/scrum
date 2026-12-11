@@ -1195,7 +1195,8 @@ def hand_queue_pass(calls, timers) -> set[str]:
             continue
         found += [(j.get("play_queued") or "", project, j["id"], root, j, jobs) for j in jobs if board.hand_queued(root, j)]
     pending = set()
-    for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
+    ordered = sorted(found, key=lambda f: f[:3])
+    for n, (_, project, job_id, root, job, jobs) in enumerate(ordered):
         if solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
         timed = timer(project)
@@ -1209,6 +1210,7 @@ def hand_queue_pass(calls, timers) -> set[str]:
             timed("note_machine_hold", note_machine_hold, root, job_id, refused)
             timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
+            note_hand_queued_behind(ordered[n + 1:], refused)
             break
         result = timed("launch_queued", launch_queued, project, root, job, jobs)
         if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
@@ -1217,8 +1219,18 @@ def hand_queue_pass(calls, timers) -> set[str]:
             pending.add(project)
             claim_cause(job_id)  # job 1640: the first one names this tick's claim_off
         if result == "stop":
+            note_hand_queued_behind(ordered[n + 1:], MACHINE_WHY)
             break
     return pending
+
+
+def note_hand_queued_behind(later, why):
+    """Job 2464: hand_queue_pass breaks at a machine refusal or a launch_queued stop, so every later hand-queued entry
+    (a solo_only one is skipped) gets its gate noted as note_left_queued does: held_gate(`why`) with `why` as the reason,
+    else budget_gate."""
+    for _, _, job_id, root, job, _ in later:
+        if not solo_only(root, job_id):
+            board.note_queue_gate(root, job_id, held_gate(why) if why else budget_gate(root, job), reason=why)
 
 
 def parked_resume_tick() -> set[str]:
