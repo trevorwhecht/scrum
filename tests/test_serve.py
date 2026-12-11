@@ -11567,6 +11567,15 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.sweep(claim=False)
         self.assertEqual(self.gates("002-kid")[self.serve.held_gate(reason.removeprefix(self.board.MACHINE_WAIT))]["text"], reason)
 
+    def test_usage_hold_without_pace_reads_usage_allowance(self):
+        reason = self.board.MACHINE_WAIT + "no account has room: main limited until 16:00"
+        self.set_reason(reason)
+        self.fresh = None
+        self.sweep(claim=False)
+        gates = self.gates("002-kid")
+        self.assertEqual(gates["usage_allowance"]["text"], reason)
+        self.assertNotIn("other", gates)
+
     def test_claim_off_tick_notes_claim_off_when_not_machine_waiting(self):
         """Job 1604: a claim=False tick skips start_ready; the ready waiting child still reads a named gate."""
         self.set_reason(None)
