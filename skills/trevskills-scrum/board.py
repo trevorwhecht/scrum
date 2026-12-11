@@ -272,6 +272,7 @@ SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-
           "shop": re.compile(r"^[0-9]{1,10}$"),  # the shop Mac pid of a stage-cloud job's session (serve.py shop_tick)
           "worker": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")}  # the workers.txt ssh alias that session runs on
 ID_RE = re.compile(r"^\d{3,}-[a-z0-9-]+$")
+PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")  # owner, repo, number of a GitHub PR URL
 # Every needs-human stop's fixed title (lanes/stops.md): key -> one-line meaning. The dashboard shows the key with
 # "_" replaced by a space.
 STOP_TITLES = {
@@ -3124,7 +3125,7 @@ def _fit_diff(root, job):
             return None, None, None, None
         rows, names = diff
         return sum(a for a, _, _ in rows), sum(d for _, d, _ in rows), len(names), diff
-    m = re.fullmatch(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", job.get("pr") or "")
+    m = PR_URL_RE.fullmatch(job.get("pr") or "")
     if not m:
         return None, None, None, None
     try:
@@ -9831,7 +9832,7 @@ def merge_refusal(job: dict) -> str | None:
     pr = job.get("pr")
     if not pr:
         return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or lilguy_in_checkout(job) else NO_PR_REFUSAL
-    m = re.fullmatch(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", pr)
+    m = PR_URL_RE.fullmatch(pr)
     if not m:
         return f"not done: could not confirm PR {pr} is merged: not a GitHub pull request URL"
     try:  # REST, not `gh pr view`: cloud sessions block GitHub GraphQL (SKILL.md Cloud lane)
