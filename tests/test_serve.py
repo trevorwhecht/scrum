@@ -14431,6 +14431,17 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         self.fresh = None
         self.assertEqual(self.claiming_sweep().call_count, 3)
 
+    def test_machine_held_parents_read_the_board_at_most_once_a_pass_job_2468(self):
+        """Job 2468: 3 machine-held parents note their ready waiting children from the pass's board, not one read each."""
+        self.fresh = "free RAM 3% (< 10%)"
+        self.machine_parents(self.board.MACHINE_WAIT + self.fresh)  # reason already current: no cmd_set read
+        with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(self.serve, "note_held") as note, \
+                mock.patch.object(self.board, "read_board", wraps=self.board.read_board) as read:
+            self.serve.sweep_parents("p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=True)
+        self.assertEqual([c.args[2] for c in note.call_args_list], [["002-kid"], ["102-kid"], ["202-kid"]])
+        self.assertLessEqual(read.call_count, 1)
+
     def held_sweep(self, out):
         """A claiming sweep over three parents with the real start_ready returning `out` (cmd_ready's output), note_held mocked."""
         with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \

@@ -785,9 +785,11 @@ def note_held(root, reason, job_ids, text=None):
         note_hold(root, reason, text)
 
 
-def ready_waiting(root, parent_id=None):
-    """Ids of waiting jobs whose depends_on are all done: parked parentless ones, or `parent_id`'s waiting children."""
-    jobs = board.read_board(root)["jobs"]
+def ready_waiting(root, parent_id=None, jobs=None):
+    """Ids of waiting jobs whose depends_on are all done: parked parentless ones, or `parent_id`'s waiting children.
+    `jobs` is a board's job list the caller already read (job 2468: _sweep_parents reads board.json once per pass)."""
+    if jobs is None:
+        jobs = board.read_board(root)["jobs"]
     done = {j["id"] for j in jobs if j["stage"] == "done"}
     return [j["id"] for j in jobs if all(d in done for d in j.get("depends_on") or [])
             and (j.get("parent") == parent_id and j["stage"] == "waiting" and not j.get("paused") if parent_id
@@ -5408,6 +5410,13 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     turns, skipped = [], []  # parents start_ready ran for this pass; parents the cap passed over
     gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
 
+    pass_jobs = [jobs]  # job 2468: the pass's board for every note_held's ready_waiting; None after a start_ready that started a child, so the next read is fresh
+
+    def waiting(pid):
+        if pass_jobs[0] is None:
+            pass_jobs[0] = timed("ready_waiting", lambda: board.read_board(root)["jobs"])
+        return timed("ready_waiting", ready_waiting, root, pid, pass_jobs[0])
+
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
     orphan_held = []  # job 2409: the child whose orphan spawn this pass returned None; later orphans wait for a later tick
 
@@ -5420,15 +5429,17 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                        for k in p["children"] if k in by_id):
                 return None
             if pass_held:
-                timed("note_held", note_held, root, held_token(pass_held[0]), ready_waiting(root, p["id"]), pass_held[0])
+                timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0])
                 return {"ready": [], "held": pass_held[0]}
             if len(turns) >= SWEEP_TURN_MAX:
                 skipped.append(p["id"])
-                timed("note_held", note_held, root, "sweep_turn", ready_waiting(root, p["id"]),
+                timed("note_held", note_held, root, "sweep_turn", waiting(p["id"]),
                       f"sweep_turn: this pass started its {SWEEP_TURN_MAX} other parents first")
                 return None
             turns.append(p["id"])
             out = start_ready(project, root, p["id"], timed=timed)
+            if out and out.get("ready"):
+                pass_jobs[0] = None
             if out and out.get("held"):
                 pass_held.append(out["held"])
             return out
@@ -5451,7 +5462,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             held = fresh or (why.removeprefix(board.MACHINE_WAIT) if usage else None)
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
             if machine_wait:
-                timed("note_held", note_held, root, held_token(held), ready_waiting(root, p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
+                timed("note_held", note_held, root, held_token(held), waiting(p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
         if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
                                                                         held=orphan_held):
             continue  # a child was just respawned (a resumed one now reads stalled, i.e. idle): not idle this tick
@@ -5460,7 +5471,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 if not board.chain_lock_live(root, p["id"]) and claim:
                     ready(p, why, fresh)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
-                    timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), ready_waiting(root, p["id"]))
+                    timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), waiting(p["id"]))
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
                 if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
@@ -5468,7 +5479,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
-                            timed("note_held", note_held, root, f"bigboy_sibling:{k['id']}", ready_waiting(root, p["id"]))
+                            timed("note_held", note_held, root, f"bigboy_sibling:{k['id']}", waiting(p["id"]))
             continue
         if finished_bigboy(p, by_id):
             # backstop for a missed chain-back: mark it MAIN_FF once it sits idle, so main_ff_tick resumes its final review
@@ -5494,7 +5505,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 or any(running(project, k["id"]) for k in kids) or any(alive()(k) for k in kids) or not claim:
             if any(k.get("stage") == "waiting" for k in kids) and not machine_wait \
                     and (not claim or board.chain_lock_live(root, p["id"])):
-                timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", ready_waiting(root, p["id"]))
+                timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", waiting(p["id"]))
             continue
         ready(p, why, fresh)
     if skipped:
