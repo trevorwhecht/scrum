@@ -6025,6 +6025,25 @@ def reviewer_specs(job_dir) -> set[str]:
     return out
 
 
+PRE_EXISTING_TEST_RE = re.compile(r"^Test: pre-existing, (\S+) on backlog(?: \(#([a-z0-9]{4})\))?", re.M)
+
+
+def _raise_red_test_items(root, check_md) -> None:
+    """Job 2428: a test red on main waits at p:3 like any agent follow-up, so every job trips on it. For each
+    `Test: pre-existing, <file> on backlog (#<id>)` line in check.md, raise that open item to p:5 (backlog_op only raises).
+    With no id, or an id no open item carries, raise the first open item whose text names <file>."""
+    try:
+        text = Path(check_md).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    for name, item_id in PRE_EXISTING_TEST_RE.findall(text):
+        open_items = [i for i in read_backlog(root)[1] if not i["done"]]
+        if not any(i["id"] == item_id for i in open_items):
+            item_id = next((i["id"] for i in open_items if name in i["text"] and i["id"]), None)
+        if item_id:
+            backlog_op(root, "priority", priority=5, id=item_id)
+
+
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
     """{"promote", "clean_round", "approver_sonnet"} for the job's latest round. Whatever can't be read counts against
     the shortcut: an unreadable diff promotes a passed fast job and gives neither a clean round nor a Sonnet approver."""
@@ -6080,6 +6099,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     clean_round = green and not not_run and lane == "standard" and last_n == 1 and bool(hard) and hard.group(1).strip() == "none" \
         and not blocked and not any(ENV_RE.search(p) or SENSITIVE_RE.search(p) for p in names)
     out = {"promote": promote, "clean_round": bool(clean_round), "approver_sonnet": bool(green)}
+    _raise_red_test_items(root, last / "check.md" if rounds else d / "check.md")
     if lane == "fast" and check == "PASS" and promote:
         # job 2408: a promoted fast job's `Test: related only` check must not stand for the standard lane's full Test
         try:

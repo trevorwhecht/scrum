@@ -13062,6 +13062,19 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nTest: related only\n")
         self.assertNotIn("recheck", self.route())
 
+    def test_route_check_raises_cited_red_test_item_to_p5(self):
+        """Job 2428: a `Test: pre-existing, <file> on backlog (#id)` line raises that item; with no id, the first open item naming the file."""
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] [1] Fix packageScripts.test.ts {#0r0a} {p:3}\n- [ ] Other thing {#zzzz} {p:3}\n"
+            "- [ ] [2] Fix b.test.ts {#bbbb} {p:2}\n- [ ] Also b.test.ts {#cccc} {p:2}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, packageScripts.test.ts on backlog (#0r0a)\nTest: pre-existing, b.test.ts on backlog\n")
+        self.route()
+        prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
+        self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
+
     def test_route_check_promotes_on_binary(self):
         self.assertEqual(self.promote({"img/logo.bin": b"\x00\x01\x02\xff" * 10}), "binary file img/logo.bin")
 
