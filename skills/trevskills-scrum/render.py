@@ -17,7 +17,8 @@ BOTTOM_MAX_VH of its height or covering the main button or the last row of conte
 (max 20%)`). Each FAIL string is kept once in the page's
 "fails" and written to out_dir/layout-fails.md as `<path> <width>: <string>`; a FAIL never changes the exit code.
 Busy check (UB-47, job 2375): each --click step, and at 430 px each enabled button in a dialog or form (a probe, last
-at that width), is clicked with its fetch/XHR requests held HOLD s; a click that started a request and did not navigate
+at that width), is clicked with its fetch/XHR requests held HOLD s; a click that started a request (not one started
+before it or by a timer) and did not navigate
 must show, BUSY_WITHIN s after it, a spinner in the button, disabled or aria-busy, else it FAILs as
 `UB-47 busy: "<button text>" on <path>`, and a `<path> <width> hold:` line goes to console.log. A probe never clicks a
 button reading as delete, remove, send, pay or charge, also holds navigations, and aborts what it held (never submits).
@@ -629,18 +630,34 @@ def _unhold(cdp: CDP, abort: bool):
     _answer(cdp, held, abort)
 
 
+TIMERS = ("setTimeout", "setInterval", "requestAnimationFrame", "requestIdleCallback")
+
+
+def _timer_started(ev: dict) -> bool:
+    """True when a Network.requestWillBeSent event's initiator stack runs under a timer callback (a polling page)."""
+    stack = ev.get("params", {}).get("initiator", {}).get("stack")
+    while stack:
+        if stack.get("description") in TIMERS:
+            return True
+        stack = stack.get("parent")
+    return False
+
+
 def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: bool = False):
     """Click selector with its requests held (_hold already on); (clicked, UB-47 FAIL string or None). A click that
     starts no request or navigates is not checked; a checked one writes a `<path> <width> hold:` line to log. The
     held requests are answered HOLD s after the click: a probe aborts them, a --click step lets them go on."""
     t0 = time.monotonic()
+    before = len(cdp.held)  # requests held before the click (a polling page's) are never the click's
     if (text := _click(cdp, selector, probe)) is None:
         return False, None
     events = []
     while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
         if (ev := cdp.event(left)) is not None:
             events.append(ev)
-    held = list(cdp.held)
+    timers = {e["params"].get("requestId") for e in events
+              if e.get("method") == "Network.requestWillBeSent" and _timer_started(e)}
+    held = [p for p in cdp.held[before:] if p.get("networkId") not in timers]  # only the click's own requests
     nav = any(e.get("method") in NAV_EVENTS for e in events) or any(
         p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
         or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
@@ -723,6 +740,8 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
             cdp = CDP(ws)
             for domain in ("Page", "Runtime", "Log", "Network"):
                 cdp.call(f"{domain}.enable")
+            cdp.call("Debugger.enable")  # async stacks, set before the page loads, name the timer behind a request
+            cdp.call("Debugger.setAsyncCallStackDepth", {"maxDepth": 16})
             cdp.call("Fetch.enable", {"patterns": CACHE_PATTERNS})
         except (OSError, RuntimeError, TimeoutError) as e:
             manifest["error"] = f"cannot connect to the CDP websocket: {e}"
