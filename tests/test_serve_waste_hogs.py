@@ -61,7 +61,7 @@ class HogsTest(unittest.TestCase):
             return []
         return [{k: v for k, v in json.loads(l).items() if k != "t"} for l in self.waste.read_text().splitlines()]
 
-    def test_hog_reported_and_logged_once(self):
+    def test_hog_reported_and_never_logged(self):
         self.cwds = {4242: "/opt/fake"}
         spin = lambda t: [(4242, 1, 10 + 1.5 * (t // 60), SPIN)]  # 1.5 CPU minutes a call, one call a minute
         got = self.series(spin, range(0, 601, 60))
@@ -69,12 +69,10 @@ class HogsTest(unittest.TestCase):
         hog = [{"name": "spin", "pid": 4242, "pct": 150, "minutes": 10}]
         self.assertEqual(got[-1], hog)
         self.assertEqual(serve.HOGS, hog)
-        logged = [{"kind": "cpu-hog", "project": None, "jobs": [], "pids": [], "cpu_min": 15.0, "name": "spin",
-                   "pid": 4242, "pct": 150}]
-        self.assertEqual(self.lines(), logged)
+        self.assertEqual(self.lines(), [], "hog_alert's caught line is the only cpu-hog writer")
         later = self.series(spin, range(660, 901, 60))
         self.assertEqual(later, [[{"name": "spin", "pid": 4242, "pct": 150, "minutes": m}] for m in (11, 12, 13, 14, 15)])
-        self.assertEqual(self.lines(), logged, "one line per run")
+        self.assertEqual(self.lines(), [])
 
     def test_hog_name(self):
         with tempfile.TemporaryDirectory() as d:
@@ -124,7 +122,7 @@ class HogsTest(unittest.TestCase):
         self.assertEqual(got[:-1], [[]] * 10)
         self.assertEqual([(h["pid"], h["pct"]) for h in got[-1]], [(7600, 200), (7650, 200), (7700, 200), (7800, 200),
                                                                   (7801, 200)])
-        self.assertEqual([l["pid"] for l in self.lines()], [7600, 7650, 7700, 7800, 7801])
+        self.assertEqual(self.lines(), [])
         self.assertEqual(self.cwd_calls, [(600, [7400, 7401, 7600, 7650, 7700, 7800, 7801])],
                          "one lsof call, on only the pids past the span, ancestry and command checks")
 
@@ -162,19 +160,18 @@ class HogsTest(unittest.TestCase):
         self.assertIs(serve.HOGS, held)
         self.assertEqual(serve.HOG_READINGS, before)
         self.assertEqual(self.run_pass([spin(720)], 720), [{**hog[0], "minutes": 12}], "CPU growth measured across the gap")
-        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.lines(), [])
 
-    def test_hog_logged_again_after_dropping(self):
+    def test_hog_run_again_after_dropping_writes_no_line(self):
         # 150% to t=600, one interval at 50% (600 -> 660), then 150% again from t=660
         cpu = lambda t: 10 + 1.5 * min(t, 600) / 60 + (0.5 if t >= 660 else 0) + 1.5 * max(t - 660, 0) / 60
         scan = lambda t: [(4242, 1, cpu(t), SPIN)]
         hog = {"name": "spin", "pid": 4242, "pct": 150}
         self.assertEqual(self.series(scan, range(0, 601, 60))[-1], [{**hog, "minutes": 10}])
-        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.lines(), [])
         self.assertEqual(self.series(scan, range(660, 1201, 60)), [[]] * 10, "it left the list at the 50% interval")
-        self.assertEqual(len(self.lines()), 1, "never logged again in between")
         self.assertEqual(self.run_pass(scan(1260), 1260), [{**hog, "minutes": 10}])
-        self.assertEqual([l["pct"] for l in self.lines()], [150, 150], "logged again after a full span back over the line")
+        self.assertEqual(self.lines(), [], "report_hogs writes no waste line on either run")
 
     def test_machine_status_carries_hogs(self):
         status = lambda: serve.machine_status()["hogs"]
