@@ -435,8 +435,10 @@ class ServeTest(unittest.TestCase):
         code, items = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Export PDF"})
         self.assertEqual(code, 200)
         self.assertIsNone(items[-1]["points"])
-        self.assertTrue(self.wait_for(lambda: self.serve.board.backlog_items(self.root)[-1]["points"] == 5))
-        est = [c for c in self.calls() if any("Export PDF" in a for a in c)][0]
+        self.assertEqual(self.wait_until(lambda: self.serve.board.backlog_items(self.root)[-1]["points"], lambda v: v == 5, 60), 5)
+        ests = self.wait_until(lambda: [c for c in self.calls() if any("Export PDF" in a for a in c)], bool, 60)
+        self.assertTrue(ests)
+        est = ests[0]
         self.assertIn("--model", est)
         self.assertEqual(est[est.index("--model") + 1], "sonnet")
 
