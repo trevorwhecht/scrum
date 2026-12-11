@@ -6030,7 +6030,8 @@ PRE_EXISTING_TEST_RE = re.compile(r"^Test: pre-existing, (\S+) on backlog(?: \(#
 
 def _raise_red_test_items(root, check_md) -> None:
     """Job 2428: a test red on main waits at p:3 like any agent follow-up, so every job trips on it. For each
-    `Test: pre-existing, <file> on backlog (#<id>)` line in check.md, raise that open item to p:5 (backlog_op only raises).
+    `Test: pre-existing, <file> on backlog (#<id>)` line in check.md, raise that open item to p:5 (backlog_op only raises),
+    then (job 2432) claim it with cmd_next(index) and queue_start it unless it has a {needs} marker or cooling_down().
     With no id, or an id no open item carries, raise the first open item whose text names <file>."""
     try:
         text = Path(check_md).read_text(encoding="utf-8", errors="replace")
@@ -6042,6 +6043,14 @@ def _raise_red_test_items(root, check_md) -> None:
             item_id = next((i["id"] for i in open_items if name in i["text"] and i["id"]), None)
         if item_id:
             backlog_op(root, "priority", priority=5, id=item_id)
+            item = next((i for i in read_backlog(root)[1] if i["id"] == item_id), None)
+            if item and not item["done"] and not item["needs"] and not cooling_down():
+                try:  # job 2432: claim it now, queued so hand_queue_tick launches it ahead of the Run-all children
+                    job = cmd_next(root, index=item["index"]).get("id")
+                except SystemExit:
+                    job = None  # waits, setup or a flag: it stays open at p:5
+                if job:
+                    queue_start(root, job)
 
 
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
