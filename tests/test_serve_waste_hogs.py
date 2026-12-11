@@ -1,7 +1,7 @@
 """Job 1179 (BigBoy 1165, waste kind `cpu-hog`): serve.py report_hogs finds a process outside the scrum that held more
 than one core for every interval of the last 10 minutes, reports it in /api/machine "hogs", logs it once per run to
 waste.log and never signals it."""
-import copy, io, json, os, tempfile, unittest
+import copy, io, json, os, shutil, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -12,6 +12,22 @@ board = serve.board
 SPIN = "/opt/fake/bin/spin --x"
 
 
+def remove_tree(path, wait=10):
+    """Delete path, retrying until a deadline: a thread another test left running can still write into it, and one
+    rmtree pass then fails with 'Directory not empty' under full-suite load."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def steady(pid, pct, cmd, ppid=1, start=0):
     """A process at a steady pct % of one core since start: its scan line at time t (CPU minutes from 10)."""
     return lambda t: (pid, ppid, 10 + pct / 100 * max(t - start, 0) / 60, cmd)
@@ -19,9 +35,9 @@ def steady(pid, pct, cmd, ppid=1, start=0):
 
 class HogsTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        base = Path(os.path.realpath(tmp.name))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(remove_tree, tmp)
+        base = Path(os.path.realpath(tmp))
         self.repo = base / "app"
         (self.repo / "scrum").mkdir(parents=True)
         (base / "projects.json").write_text(json.dumps([str(self.repo)]))
