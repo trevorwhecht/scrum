@@ -8280,6 +8280,7 @@ class DigestTest(unittest.TestCase):
         self.assertTrue(job["reason"].startswith("digest apply: git push failed: remote: origin says no"), job["reason"])
         self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
                          [("Abort", f"abort {job['id']}"), ("Remove this job", f"abort {job['id']} --cascade")])
+        self.assertEqual(job["recommend"], {"key": "a", "why": "the edit was undone; the next digest proposes it again"})
         self.assertEqual(self.statuses(), ["queued", "queued"])
         self.assertEqual(self.board.backlog_items(self.scrum), [])  # job 1574: digest_retry_tick re-applies the holds
 
@@ -16158,6 +16159,22 @@ class WeeklyTest(unittest.TestCase):
         self.assertEqual(self.entries(path), [("p1", "queued", "asked: reg 001-weekly-digest-001-p1-claude-md"),
                                               ("p2", "queued", "asked: other 001-weekly-digest-001-p2-docs-x-md")])
 
+    def test_ask_recommend_follows_the_digester_pick(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        for n, (pick, key) in enumerate([("build", "a"), ("backlog", "b"), ("skip", "c")]):
+            self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", pick=pick, pickWhy=f"why {pick}")], f"10{n}")
+            self.serve.weekly_ask(f"10{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 10{n} " in j["title"]]
+            self.assertEqual(job["recommend"], {"key": key, "why": f"why {pick}"})
+
+    def test_ask_without_a_known_pick_has_no_recommend(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        for n, extra in enumerate([{}, {"pick": "apply", "pickWhy": "x"}, {"pick": "build"}]):
+            self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", **extra)], f"20{n}")
+            self.serve.weekly_ask(f"20{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 20{n} " in j["title"]]
+            self.assertIsNone(job.get("recommend"))
+
     def test_ask_skips_global_denied_skill_and_stale(self):
         (self.reg / "CLAUDE.md").write_text("old line\nold line\n")
         (self.reg / ".claude" / "settings.json").write_text("old line\n")
@@ -16225,6 +16242,14 @@ class WeeklyTest(unittest.TestCase):
     def test_option_command_apply(self):
         self.assertEqual(self.serve.option_command("apply 012"), ("apply", None))
         self.assertIsNone(self.serve.option_command("apply 012 x"))
+
+    def test_ask_global_recommend_follows_the_pick(self):
+        rule = self.rule()
+        for n, (pick, key) in enumerate([("apply", "a"), ("skip", "b"), ("build", None)]):
+            self.weekly_digest([self.prop("p1", rule, pick=pick, pickWhy=f"why {pick}")], f"30{n}")
+            self.serve.weekly_ask(f"30{n}")
+            [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 30{n} " in j["title"]]
+            self.assertEqual(job.get("recommend"), {"key": key, "why": f"why {pick}"} if key else None)
 
     def test_ask_global_without_research_home_is_skipped(self):
         path = self.weekly_digest([self.prop("p1", self.rule())])
