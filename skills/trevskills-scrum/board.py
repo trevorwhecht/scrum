@@ -9716,6 +9716,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             waits = waits or list(dict.fromkeys(  # a live outside job a waiting child depends on; a missing one blocks
                 d for k in kids if k["stage"] == "waiting" for d in k.get("depends_on") or []
                 if d not in sibs and stage.get(d) not in (None, "done", "aborted")))
+            waits = waits or [f"{k['id']} until {_iso(k['wake_at'])[:10]}" for k in kids  # cmd_wait_until: wake_waiting claims it
+                              if k["stage"] == "waiting" and isinstance(k.get("wake_at"), (int, float)) and k["wake_at"] > time.time()]
             aborted = [k["id"] for k in kids if k["stage"] == "aborted" and k["id"] not in met]
             if waits:  # every action is on a child, so the parent keeps running and names them
                 new = "running", WAITING_ON + ", ".join(waits)
