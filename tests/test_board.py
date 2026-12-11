@@ -3093,6 +3093,26 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((p["stage"], p["reason"]), ("running", None))
         play.assert_not_called()
 
+    def waiting_last_child(self, wake_at):
+        parent, (c1, c2, c3) = self.three()
+        board.cmd_set(self.root, c1, ["stage=done"])
+        board.cmd_set(self.root, c2, ["stage=done"])
+        with board.locked_board(self.root) as bd:
+            board.find(bd, c3).update(stage="waiting", depends_on=[], wake=f"approve {c3}", wake_at=wake_at)
+        with mock.patch.object(board, "play"):
+            board.cmd_ready(self.root, parent)
+        return c3, self.child(parent)
+
+    def test_ready_parent_keeps_running_while_child_waits_on_future_wake_at(self):
+        at = time.time() + 12 * 86400
+        c3, p = self.waiting_last_child(at)
+        self.assertEqual((p["stage"], p["reason"]), ("running", f"{board.WAITING_ON}{c3} until {board._iso(at)[:10]}"))
+
+    def test_ready_parent_blocks_when_waiting_child_wake_at_has_passed(self):
+        c3, p = self.waiting_last_child(time.time() - 60)
+        self.assertEqual(p["stage"], "needs-human")
+        self.assertTrue(p["reason"].startswith(f"{board.BLOCKED}: {c3}."))
+
     def test_ready_never_writes_empty_waiting_list(self):
         parent, (c1, c2, c3) = self.three()
         board.cmd_set(self.root, c1, ["stage=done"])
