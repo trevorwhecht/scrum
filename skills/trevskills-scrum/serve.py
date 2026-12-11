@@ -3953,12 +3953,15 @@ OFFLOAD_SKIP_EVERY = 3600  # seconds between two `offload skipped` lines of one 
 OFFLOAD_SKIP_DAY = 86400  # the same for `project is not offloadable`, which no tick changes
 
 
+OFFLOAD_CREDIT_OUT_RE = re.compile(r"(?:no route: )?(?:\w+ api credit (?:spent|expired|unknown))(?:, \w+ api credit (?:spent|expired|unknown))*"
+                                   r"; cloud credit unknown")  # every api clause out and the cloud credit untyped: no tick changes it
 OFFLOAD_WORKER_PREFIX = "a worker claim needs an api credit with its keys: "  # left out of offload_skip_log's dedupe key
 
 
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
-    once a day for `project is not offloadable`. pick_route's dollar amounts and dispatched count move as jobs start
+    once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
+    credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
     and settle, so they do not make a new reason. The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
     day old or more dropped). A missing or bad file counts as empty; a failed write only prints. Under unittest the
@@ -3972,7 +3975,8 @@ def offload_skip_log(project, repo, reason, now):
         except (OSError, ValueError, TypeError):
             pass
     key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "")))
-    every = OFFLOAD_SKIP_DAY if "project is not offloadable" in reason else OFFLOAD_SKIP_EVERY
+    every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
+             or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
         return
     OFFLOAD_SKIP_LOGGED[key] = now

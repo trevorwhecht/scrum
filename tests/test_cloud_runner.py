@@ -143,6 +143,13 @@ class PickRouteTest(unittest.TestCase):
         self.assertIn("$37.00 held", why)
         self.assertIsNone(account)
 
+    def test_unheld_account_under_last_minimum_is_spent(self):
+        why = cloud_runner.pick_route({"api": apis(api(0.5)), "cloud": None}, NOW, {})[1]
+        self.assertTrue(why.startswith("owa api credit spent, "), why)
+        self.assertNotIn("$3.50", why)
+        why = cloud_runner.pick_route({"api": apis(api(3.4)), "cloud": None}, NOW, {"owa": 5})[1]
+        self.assertIn("owa api credit under $3.50 after $5.00 held", why)  # a hold keeps the minimum wording
+
     def test_api_expired_falls_to_cloud(self):
         self.assertEqual(cloud_runner.pick_route({"api": apis(api(150, expired=True)), "cloud": cloud(100)}, NOW, {})[0],
                          "cloud")

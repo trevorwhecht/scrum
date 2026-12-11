@@ -297,6 +297,8 @@ def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[st
         elif a["left"] - h - API_FLOOR_USD >= API_MIN_CAP_USD or (not h and a["left"] >= API_LAST_USD):
             usable.append((_when(a["expires_at"]), ready is not None and name not in ready, name,
                            f"{name} api credit ${a['left']:.2f} left, ${h:.2f} held"))
+        elif not h:  # nothing held and under API_LAST_USD: the credit is spent, not short of the minimum
+            why.append(f"{name} api credit spent")
         else:
             why.append(f"{name} api credit under ${API_FLOOR_USD + API_MIN_CAP_USD:.2f} after ${h:.2f} held")
     if usable:
