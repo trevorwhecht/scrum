@@ -20118,6 +20118,12 @@ class StuckAlertTest(unittest.TestCase):
                   mock.patch.object(serve.board, "boot_time", return_value=self.NOW - 100_000)):
             p.start()
             self.addCleanup(p.stop)
+        self.notes = []  # job 2472: restart_notify texts, never a real osascript
+        p = mock.patch.object(serve, "restart_notify", self.notes.append)
+        p.start()
+        self.addCleanup(p.stop)
+        serve.STUCK_FAILS.clear()
+        self.addCleanup(serve.STUCK_FAILS.clear)
 
     def alert(self, t, why=MEM, sessions=0):
         return self.serve.stuck_alert(self.NOW + t, why, sessions, send=self.sent.append)
@@ -20592,6 +20598,45 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(self.logged()[2:], [failed("last stdout line", 3), failed("exit 4", 4)])
         self.assertEqual(episode(2100, 0, "", ""), (self.LEFTOVER, ""))
         self.assertEqual(self.logged()[4:], [{"process": "Stuck alert", "result": "sent", "reason": self.MEM}])
+
+    def test_failed_send_notifies_once_and_retries_every_10_min(self):
+        """Job 2472: a nonzero exit shows on this Mac once per reason and error; the same error twice waits 10 min."""
+        calls = []
+
+        def fail(error):
+            def send(argv):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr=error)
+            return send
+        def go(t, error="syntax error (-2741)"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=fail(error))
+        self.alert(0)
+        go(150)
+        self.assertEqual(self.notes, [self.LEFTOVER + " (text not sent: syntax error (-2741))"])
+        go(300)  # the same error twice: the third pulse waits
+        go(450)
+        go(740)
+        self.assertEqual(len(calls), 2, "no second try inside 10 min of the repeat")
+        go(901)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1, "the same error notifies once")
+        go(1600, "other error")
+        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(len(calls), 4, "a new error is tried at once")
+        self.assertEqual(self.alert(1750), self.LEFTOVER, "a success ends the failures")
+        self.assertEqual(self.serve.STUCK_FAILS, {})
+
+    def test_timeout_never_notifies_or_waits(self):
+        """Job 2472: a timeout (job 1458) retries on the next pulse and sends no notification."""
+        def timed_out(argv):
+            raise subprocess.TimeoutExpired(argv, 120)
+        self.alert(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for t in (150, 300, 450):
+                self.assertIsNone(self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=timed_out))
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.alert(600), self.LEFTOVER)
 
     def test_never_sends_under_unittest_without_a_sender(self):
         for t in (0, 150, 300):
