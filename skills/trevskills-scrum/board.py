@@ -5941,6 +5941,10 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
+        incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
+    except OSError:
+        pass
     inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base) if incremental and n >= 2 \
         and not base.startswith("-") else None
     if inc:
