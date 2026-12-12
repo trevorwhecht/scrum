@@ -11490,6 +11490,7 @@ class SignedOutTest(unittest.TestCase):
     def write(self, jobs):
         for j in jobs:
             j.setdefault("updatedAt", self.board.now()); j.setdefault("reason", None)
+            (self.root / "jobs" / j["id"]).mkdir(exist_ok=True)
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
 
     def job(self, jid):
