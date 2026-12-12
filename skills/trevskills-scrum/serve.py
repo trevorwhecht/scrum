@@ -3435,7 +3435,9 @@ def auto_resume(project, root, jobs):
     most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
     for an hour), and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
     hold when its probe passed; a stall in a WATCHED stage whose log tail holds the subscription refusal (billing_in) is
-    held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent."""
+    held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent. A stalled
+    job at review or later whose decision.md says APPROVE (board.approved_stall) is tried first and skips the CPU load
+    hold (board.resume_gate), so its light merge never waits behind a heavier resume (job 2480)."""
     global E2E_RESUMED, RESUME_ROOM
     now, busy, e2e_resumed, check_resumed, build_resumed = time.time(), False, bool(E2E_RESUMED), False, False
     solo_run = False  # a solo job resumed in this call: nothing else resumes after it (job 1361)
@@ -3483,6 +3485,7 @@ def auto_resume(project, root, jobs):
             except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit):
                 continue
     prev_id, caused = None, False
+    jobs = sorted(jobs, key=lambda j: not board.approved_stall(root, j))  # job 2480: approved stalls first, stable
     for job in jobs:
         if busy and not caused:  # the previous job turned the claim off (job 1638)
             caused = True
