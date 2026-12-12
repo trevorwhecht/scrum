@@ -3459,7 +3459,7 @@ def auto_resume(project, root, jobs):
         return False
 
     if not BILLING:
-        login_marker_clear(now, root)
+        login_marker_clear(now, root, project)
     released = billing_release(now).get(project, {}) if BILLING else {}  # job 1541: a passed probe ends every billing hold
     for j in jobs:  # so this call's snapshot sees the release too
         if j.get("id") in released:
@@ -5193,7 +5193,7 @@ def login_hold_alert(now, exit_fn=None):
     return True
 
 
-def login_marker_clear(now, root):
+def login_marker_clear(now, root, project):
     """With no BILLING (a fresh serve.py after the self-restart), a run started after the login-restart marker that has
     stayed alive BILLING_PROBE_OK with no refusal in its log tail has signed in: delete the marker so the next loss
     restarts again (job 2471)."""
@@ -5203,7 +5203,7 @@ def login_marker_clear(now, root):
     except OSError:
         return False
     with RUNS_LOCK:
-        runs = list(RUNS.values())
+        runs = [r for k, r in RUNS.items() if k.startswith(f"{project}/")]
     for run in runs:
         if run.get("started", 0) <= at or run["proc"].poll() is not None or now - run["started"] < BILLING_PROBE_OK:
             continue

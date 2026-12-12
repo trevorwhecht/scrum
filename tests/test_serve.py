@@ -11392,9 +11392,11 @@ class BillingHoldTest(unittest.TestCase):
         run["proc"].poll = lambda: None
         s.BILLING.clear()
         with mock.patch.object(s.board, "pulse_path", return_value=pulse):
-            self.assertFalse(s.login_marker_clear(run["started"] + 10, self.root))
+            self.assertFalse(s.login_marker_clear(run["started"] + 10, self.root, "p"))
             self.assertTrue(marker.exists())
-            self.assertTrue(s.login_marker_clear(run["started"] + s.BILLING_PROBE_OK + 1, self.root))
+            self.assertFalse(s.login_marker_clear(run["started"] + s.BILLING_PROBE_OK + 1, self.root, "other"))
+            self.assertTrue(marker.exists())
+            self.assertTrue(s.login_marker_clear(run["started"] + s.BILLING_PROBE_OK + 1, self.root, "p"))
         self.assertFalse(marker.exists())
 
     def test_login_with_marker_does_not_exit_again(self):
