@@ -1994,6 +1994,10 @@ LIMIT_RE = re.compile(r"^\W*(?:(?:you've|you have) )?hit your (?:[\w-]+ )?limit|
 # Job 1541: Claude Code's account-wide refusal, "Claude Code can't use your Claude subscription, usually because a payment
 # is past due · Pay or renew at https://claude.ai/settings/billing". No reset time: it ends when Trevor pays.
 BILLING_RE = re.compile(r"^\W*Claude Code can['’]t use your Claude subscription", re.I | re.M)
+# Job 2471: a serve.py that lost Keychain access has every session print only "Not logged in · Please run /login". Held
+# through the same BILLING machinery; billing_hold picks its own text and the one self-restart.
+LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)
+LOGIN_MARKER_MAX_AGE = 6 * 3600  # a login-restart marker older than this no longer blocks a second self-restart
 BILLING_RETRY_EVERY = 10 * 60  # a billing-held job's hold, and the gap between two probe resumes
 BILLING_PROBE_OK = 120  # a probe run alive this long with no refusal line has got past the refusal
 BILLING: dict = {}  # the account-wide billing hold, empty when none: since, probe_at, alerted, probe (project, root, id, at)
@@ -2047,7 +2051,7 @@ def net_error(root, job):
 def billing_in(tail: str) -> bool:
     """True when a session log's tail holds Claude Code's subscription refusal (BILLING_RE) at the start of a line; an
     agent's prose quoting it mid-sentence is no refusal."""
-    return bool(BILLING_RE.search(tail))
+    return bool(BILLING_RE.search(tail) or LOGIN_RE.search(tail))
 
 
 def limit_reset(root, job):
@@ -3452,6 +3456,8 @@ def auto_resume(project, root, jobs):
         note_stall_hold(root, job["id"], "resume_room")
         return False
 
+    if not BILLING:
+        login_marker_clear(now, root)
     released = billing_release(now).get(project, {}) if BILLING else {}  # job 1541: a passed probe ends every billing hold
     for j in jobs:  # so this call's snapshot sees the release too
         if j.get("id") in released:
@@ -5139,9 +5145,74 @@ def billing_hold(project, root, job, stage=None):
         BILLING.update(probe=None, probe_at=now + BILLING_RETRY_EVERY)
     if not BILLING["alerted"]:
         BILLING["alerted"] = True  # before the send: one text per episode, sent or not
-        alert_dispatch(board.pulse_path().with_name("billing-alert.json"), now, "Claude subscription refused",
-                       BILLING_TEXT, "sent")
+        if LOGIN_RE.search(run_log_tail(Path(root), job)[0]):
+            login_hold_alert(now)
+        else:
+            alert_dispatch(board.pulse_path().with_name("billing-alert.json"), now, "Claude subscription refused",
+                           BILLING_TEXT, "sent")
     return True
+
+
+LOGIN_TEXT_FIRST = ("Scrum sessions on this Mac can't find the Claude sign in, so every job is held (none parked). "
+                    "Scrum restarts itself once to fix it; if this text comes again, run /login in Claude Code.")
+LOGIN_TEXT_AGAIN = ("Scrum sessions on this Mac still can't find the Claude sign in after a restart, so every job is "
+                    "held (none parked). Run /login in Claude Code.")
+
+
+def login_exit():
+    """Exit serve.py cleanly so the continue LaunchAgent starts a fresh process (held jobs keep billingHold on the boards)."""
+    os._exit(0)
+
+
+def login_hold_alert(now, exit_fn=None):
+    """The 'Not logged in' episode's one text (job 2471). With no fresh login-restart marker beside billing-alert.json:
+    write it, send the self-restart text, wait for the send, then exit. With one: the text says run /login, no exit."""
+    marker = board.pulse_path().with_name("login-restart.json")
+    try:
+        again = now - marker.stat().st_mtime < LOGIN_MARKER_MAX_AGE
+    except OSError:
+        again = False
+    path = board.pulse_path().with_name("login-alert.json")
+    if again:
+        alert_dispatch(path, now, "Claude sign in missing", LOGIN_TEXT_AGAIN, "sent")
+        return False
+    try:
+        marker.write_text(json.dumps({"at": int(now)}), encoding="utf-8")
+    except OSError as e:
+        print(f"watchdog: login restart marker: {e}", file=sys.stderr, flush=True)
+        alert_dispatch(path, now, "Claude sign in missing", LOGIN_TEXT_AGAIN, "sent")
+        return False  # no marker, no restart: it could loop
+    alert_dispatch(path, now, "Claude sign in missing", LOGIN_TEXT_FIRST, "sent")
+    t = STUCK_SEND
+    if t is not None:
+        t.join(30)
+    print("watchdog: Claude sign in missing: exiting once so the LaunchAgent starts a fresh serve.py", file=sys.stderr, flush=True)
+    (exit_fn or login_exit)()
+    return True
+
+
+def login_marker_clear(now, root):
+    """With no BILLING (a fresh serve.py after the self-restart), a run started after the login-restart marker that has
+    stayed alive BILLING_PROBE_OK with no refusal in its log tail has signed in: delete the marker so the next loss
+    restarts again (job 2471)."""
+    marker = board.pulse_path().with_name("login-restart.json")
+    try:
+        at = marker.stat().st_mtime
+    except OSError:
+        return False
+    with RUNS_LOCK:
+        runs = list(RUNS.values())
+    for run in runs:
+        if run.get("started", 0) <= at or run["proc"].poll() is not None or now - run["started"] < BILLING_PROBE_OK:
+            continue
+        if billing_in(run_log_tail(root, {"runlog": run.get("log")})[0]):
+            continue
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        return True
+    return False
 
 
 def billing_release(now):
@@ -5190,6 +5261,10 @@ def billing_release(now):
         except (OSError, ValueError, AttributeError, SystemExit) as e:
             print(f"watchdog: billing release: {name}: {e}", file=sys.stderr, flush=True)
     BILLING.clear()
+    try:
+        board.pulse_path().with_name("login-restart.json").unlink()  # a run signed in: the next loss may self-restart again
+    except OSError:
+        pass
     print(f"watchdog: billing hold released: {sum(len(v) for v in out.values())} jobs", file=sys.stderr, flush=True)
     return out
 

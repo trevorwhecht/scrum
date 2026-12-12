@@ -11342,6 +11342,76 @@ class BillingHoldTest(unittest.TestCase):
         self.assertNotRegex(self.sent[0], r"^\w+: ")
         self.assertEqual([self.job(j)["limitResetAt"] for j in "abc"], [self.T0 + 600] * 3)
 
+    LOGIN = "Not logged in \u00b7 Please run /login\n"
+
+    def die_on_login(self, ids, at, marker=None):
+        """Like die_on_refusal with the sign-in loss; the self-restart exit is mocked and its calls returned."""
+        s = self.serve
+        pulse = self.repo / "pulse.json"
+        self.write([{"id": jid, "stage": "build", "runlog": f"runs/{jid}.log"} for jid in ids])
+        for jid in ids:
+            self.exited(jid, self.LOGIN)
+        if marker:
+            (self.repo / "login-restart.json").write_text("{}")
+            os.utime(self.repo / "login-restart.json", (at - 60, at - 60))
+        with mock.patch.object(s.board, "pulse_path", return_value=pulse), \
+                mock.patch.object(s, "login_exit") as ex, mock.patch.object(s.time, "time", return_value=at), \
+                mock.patch.object(s, "resume_job") as resume:
+            flagged = s.respawn_exited("p", self.root)
+        return flagged, resume, ex
+
+    def test_login_loss_holds_job_not_parked(self):
+        flagged, resume, _ = self.die_on_login(["a"], self.T0)
+        self.assertEqual(flagged, [])
+        resume.assert_not_called()
+        live = self.job("a")
+        self.assertEqual((live["stage"], live["limitResetAt"], live["billingHold"]), ("build", self.T0 + 600, True))
+        self.assertNotIn("stalled", live)
+        self.assertNotIn("p/a", self.serve.AUTO_RESUME)
+        self.assertEqual(self.serve.STALL_RESUMED, set())
+
+    def test_login_phrase_mid_sentence_is_no_hold(self):
+        b = self.serve.billing_in
+        self.assertTrue(b("x\n" + self.LOGIN))
+        self.assertFalse(b("The run printed Not logged in \u00b7 Please run /login and stopped.\n"))
+
+    def test_login_first_episode_writes_marker_and_exits(self):
+        _, _, ex = self.die_on_login(["a"], self.T0)
+        ex.assert_called_once_with()
+        self.assertTrue((self.repo / "login-restart.json").exists())
+
+    def test_login_marker_cleared_by_signed_in_run_without_billing(self):
+        s = self.serve
+        pulse = self.repo / "pulse.json"
+        self.write([{"id": "a", "stage": "build", "runlog": "runs/a.log"}])
+        self.exited("a", "working\n")
+        run = s.RUNS["p/a"]
+        marker = self.repo / "login-restart.json"
+        marker.write_text("{}")
+        os.utime(marker, (run["started"] - 60, run["started"] - 60))
+        run["proc"].poll = lambda: None
+        s.BILLING.clear()
+        with mock.patch.object(s.board, "pulse_path", return_value=pulse):
+            self.assertFalse(s.login_marker_clear(run["started"] + 10, self.root))
+            self.assertTrue(marker.exists())
+            self.assertTrue(s.login_marker_clear(run["started"] + s.BILLING_PROBE_OK + 1, self.root))
+        self.assertFalse(marker.exists())
+
+    def test_login_with_marker_does_not_exit_again(self):
+        _, _, ex = self.die_on_login(["a"], self.T0, marker=True)
+        ex.assert_not_called()
+        self.assertTrue(self.job("a")["billingHold"])
+
+    def test_login_one_text_per_episode(self):
+        self.die_on_login(["a", "b", "c"], self.T0, marker=True)
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.assertIn("Run /login", self.sent[0])
+
+    def test_login_first_text_says_restart(self):
+        self.die_on_login(["a", "b"], self.T0)
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.assertIn("restarts itself once", self.sent[0])
+
     def test_one_probe_per_interval(self):
         self.die_on_refusal(["a", "b", "c"], self.T0)
         self.assertEqual(self.sweep(self.T0 + 300), [], "before the probe is due")
