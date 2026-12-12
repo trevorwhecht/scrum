@@ -1271,8 +1271,8 @@ def parked_resume_tick() -> set[str]:
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
-                or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
-            continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
+                or (board.stall_stage(job) in board.WATCHED and (billing_in(tail := run_log_tail(root, job)[0]) or login_in(tail))):
+            continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold, signed out)
         machine = board.resume_gate(root, job)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
@@ -3596,9 +3596,20 @@ def auto_resume(project, root, jobs):
                 resume_job(project, root, job, jobs)
             continue
         stage = board.stall_stage(job)
-        if stage in board.WATCHED and billing_in(run_log_tail(root, job)[0]):  # job 1541: held, no try spent
+        tail, written = run_log_tail(root, job) if stage in board.WATCHED else ("", None)
+        if billing_in(tail):  # job 1541: held, no try spent
             busy = True  # moved into its billing hold this tick
             billing_hold(project, root, job, stage)
+            continue
+        if login_in(tail):  # job 2470: signed out: waits out the hold, then resumes with no try spent, never parked
+            if written and now - written.timestamp() < SIGNED_OUT_EVERY and not signed_out(now) \
+                    and not (SIGNED_OUT and now < SIGNED_OUT["until"] + SIGNED_OUT_EVERY):
+                signed_out_hold(job.get("account"), now)  # a fresh death respawn_exited never saw (a serve.py restart)
+            if signed_out(now):
+                note_stall_hold(root, job["id"], "signed_out")
+            elif refused(job) is None and room(job):
+                busy = True
+                resume_job(project, root, job, jobs)
             continue
         tries, due = AUTO_RESUME.get(key, [0, 0.0])
         if tries >= AUTO_RESUME_MAX:
