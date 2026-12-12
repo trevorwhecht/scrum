@@ -5159,6 +5159,36 @@ def billing_hold(project, root, job, stage=None):
     return True
 
 
+SIGNED_OUT_TEXT = ("Claude account {name} is signed out (Not logged in), so scrum sessions die at start. Automatic starts "
+                   "and resumes wait 10 minutes at a time. Run: {login}")
+
+
+def login_command(name):
+    """The shell command that signs account `name` back in: `claude auth login` for the first account, else with its
+    CLAUDE_CONFIG_DIR (board.account_env holds that rule). An unknown name is the first account."""
+    accs = board.accounts()
+    acc = next((a for a in accs if a.name == name), accs[0])
+    cfg = board.account_env(acc, {}).get("CLAUDE_CONFIG_DIR")
+    return f"CLAUDE_CONFIG_DIR={cfg} claude auth login" if cfg else "claude auth login"
+
+
+def signed_out_hold(account, now=None):
+    """Arm or renew the Mac-wide signed-out hold (SIGNED_OUT): until = now + SIGNED_OUT_EVERY, so spawn queues every
+    automatic launch and auto_resume waits. A refusal during the hold or within SIGNED_OUT_EVERY after it ended (the
+    retry dying again) renews it silently; any other starts an episode with one text to Trevor (alert_dispatch) naming
+    `account` (None: the first account) and its login command (login_command)."""
+    now = time.time() if now is None else now
+    same = bool(SIGNED_OUT) and now < SIGNED_OUT["until"] + SIGNED_OUT_EVERY
+    name = account or board.accounts()[0].name
+    SIGNED_OUT["until"] = now + SIGNED_OUT_EVERY
+    if same:
+        return
+    SIGNED_OUT["account"] = name
+    print(f"watchdog: signed out: {name}: automatic starts held {SIGNED_OUT_EVERY // 60} min", file=sys.stderr, flush=True)
+    alert_dispatch(board.pulse_path().with_name("signed-out-alert.json"), now, "Claude account signed out",
+                   SIGNED_OUT_TEXT.format(name=name, login=login_command(name)), "sent")
+
+
 def billing_release(now):
     """While BILLING holds and its probe run is alive BILLING_PROBE_OK seconds after it started (or has exited) with no
     refusal line in its log tail, end the episode: on every registered board (and the probe's own), under that board's
@@ -5246,6 +5276,9 @@ def respawn_exited(project, root):
         if not flag_stalled(root, job, EXITED):
             continue
         flagged.append(job["id"])
+        if login_in(tail):  # job 2470: signed out; auto_resume resumes it once the hold ends, with no try spent
+            signed_out_hold(run.get("account") or job.get("account"))
+            continue
         if run.get("respawn") or resume_refusal(project, root, job):
             continue  # left stalled for auto_resume; no sound, a stall is not a human stop
         if resume_job(project, root, job, jobs):  # the stage's one non-limit resume; a raised or queued launch spends none

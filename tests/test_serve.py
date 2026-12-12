@@ -11530,7 +11530,7 @@ class SignedOutTest(unittest.TestCase):
             billing.assert_not_called()
             live = self.job("a")
             self.assertTrue(live["stalled"], action)
-            self.assertIn("ended its turn", live["reason"])
+            self.assertEqual(live["reason"], "stalled: session exited while the job was still in build.")
             self.assertEqual(self.serve.SIGNED_OUT["until"], self.T0 + 600, action)
             self.assertNotIn("p/a", self.serve.AUTO_RESUME)
         self.serve.SIGNED_OUT.clear()
