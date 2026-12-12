@@ -11611,6 +11611,20 @@ class SignedOutTest(unittest.TestCase):
             park.assert_not_called()
             self.assertEqual(s.AUTO_RESUME, before, "no try spent")
 
+    def test_auto_resume_arms_on_fresh_death(self):
+        """A stalled job whose log was just written with the line (respawn_exited never saw it, e.g. after a serve.py
+        restart) arms the hold and texts once; a log older than SIGNED_OUT_EVERY is resumed as a probe."""
+        s, now = self.serve, time.time()
+        self.stalled_job()
+        got, _ = self.sweep(now)
+        self.assertEqual(got, [])
+        self.assertEqual((s.SIGNED_OUT["until"], self.dispatch.call_count), (now + 600, 1))
+        s.SIGNED_OUT.clear()
+        os.utime(self.root / "runs" / "s.log", (now - 700, now - 700))
+        got, _ = self.sweep(now)
+        self.assertEqual((got, s.SIGNED_OUT, self.dispatch.call_count), (["s"], {}, 1))
+        self.assertEqual(s.AUTO_RESUME, {}, "no try spent")
+
     def test_parked_resume_skips_signed_out(self):
         s = self.serve
         self.stalled_job()

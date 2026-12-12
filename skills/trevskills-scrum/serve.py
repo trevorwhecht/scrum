@@ -1246,8 +1246,8 @@ def parked_resume_tick() -> set[str]:
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
     project's stalled board.COOLDOWN_PARK job, oldest updatedAt first across projects (ties: project, then id), so the
     first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
-    gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held and
-    spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
+    gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held, signed-out
+    (login_in) and spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
     (a free-disk refusal skips that job; any other sets RESUME_ROOM to 0 and MACHINE_WHY, notes the stall hold and ends
     the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
@@ -3444,7 +3444,10 @@ def auto_resume(project, root, jobs):
     most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
     for an hour), and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
     hold when its probe passed; a stall in a WATCHED stage whose log tail holds the subscription refusal (billing_in) is
-    held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent."""
+    held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent. Job 2470:
+    a stall in a WATCHED stage whose log tail holds `Not logged in` (login_in) waits while signed_out() (noted
+    signed_out), then resumes, spending no try and never parked as spent; a log written within SIGNED_OUT_EVERY outside
+    any episode arms the hold first (signed_out_hold)."""
     global E2E_RESUMED, RESUME_ROOM
     now, busy, e2e_resumed, check_resumed, build_resumed = time.time(), False, bool(E2E_RESUMED), False, False
     solo_run = False  # a solo job resumed in this call: nothing else resumes after it (job 1361)
@@ -5259,7 +5262,8 @@ def respawn_exited(project, root):
     ended its turn mid-job): flag the job stalled, then respawn `resume` once. A run that was itself that respawn,
     or a job resume_refusal blocks, is only flagged and left for Resume/auto_resume. A run killed by the usage limit
     is held in its stage instead (hold_limited): no flag, no sound, no respawn; one killed by Claude Code's subscription
-    refusal (billing_in) is held the same way by billing_hold, with no limit marker. Returns the flagged ids."""
+    refusal (billing_in) is held the same way by billing_hold, with no limit marker. One that died signed out (login_in,
+    job 2470) is flagged but not respawned: signed_out_hold arms the Mac-wide hold. Returns the flagged ids."""
     with RUNS_LOCK:
         runs = [(k, r) for k, r in RUNS.items() if k.startswith(f"{project}/") and r.get("action") in ("start", "resume")
                 and not r.get("handled") and r["proc"].poll() is not None]
