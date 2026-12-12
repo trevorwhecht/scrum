@@ -3605,7 +3605,7 @@ def auto_resume(project, root, jobs):
             billing_hold(project, root, job, stage)
             continue
         if login_in(tail):  # job 2470: signed out: waits out the hold, then resumes with no try spent, never parked
-            if written and now - written.timestamp() < SIGNED_OUT_EVERY and not signed_out(now) \
+            if written and now - written.timestamp() < SIGNED_OUT_EVERY \
                     and not (SIGNED_OUT and now < SIGNED_OUT["until"] + SIGNED_OUT_EVERY):
                 signed_out_hold(job.get("account"), now)  # a fresh death respawn_exited never saw (a serve.py restart)
             if signed_out(now):
