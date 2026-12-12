@@ -11566,12 +11566,20 @@ def finish_first(root=None, jobs=None) -> str | None:
 
 def resume_gate(root, job: dict, manual=False) -> str | None:
     """machine_ok for resuming `job`. A stalled job whose own session is still alive and idle (cmd_watchdog's LIVE_IDLE
-    stall, and session_alive_fn still sees it) skips the CPU load gate: that session is already counted in the load."""
+    stall, and session_alive_fn still sees it) skips the CPU load gate: that session is already counted in the load.
+    So does a stalled job at review or later whose decision.md says APPROVE (approved_stall): only its light merge is
+    left, so it never waits behind new work's CPU hold (job 2480). RAM and disk still hold it."""
     why = machine_ok(root, manual=manual)
-    if why and why.startswith("CPU load") and stalled(job) and LIVE_IDLE in str(job.get("reason") or "") \
-            and session_alive_fn()(job):
+    if why and why.startswith("CPU load") and stalled(job) and (
+            LIVE_IDLE in str(job.get("reason") or "") and session_alive_fn()(job) or approved_stall(root, job)):
         why = machine_ok(root, manual=manual, own_load=True)
     return why
+
+
+def approved_stall(root, job: dict) -> bool:
+    """True when `job` is stalled at review or later and its decision.md first word is APPROVE (job 2480)."""
+    return stall_stage(job) in ("review", "approve", "merging", "deploying") and first_word(
+        Path(root) / "jobs" / str(job.get("id")) / "decision.md", ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE"
 
 
 def stall_stage(job: dict) -> str | None:

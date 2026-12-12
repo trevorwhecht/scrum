@@ -211,6 +211,34 @@ class FinishFirst(unittest.TestCase):
             with mock.patch.object(board, "session_alive_fn", return_value=lambda j: False):
                 self.assertEqual(board.resume_gate(self.root, self.live_idle()), cpu, "its session died meanwhile")
 
+    def approved_stall(self, jid, verdict="APPROVE", stage="merging"):
+        (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
+        if verdict:
+            (self.root / "jobs" / jid / "decision.md").write_text(f"{verdict}\n")
+        return {"id": jid, "stage": stage, "stalled": True, "reason": "stalled: no live session"}
+
+    def test_resume_gate_skips_cpu_load_for_an_approved_stall(self):
+        """Job 2480: APPROVE at review or later skips the CPU hold; REWORK, no decision.md, an earlier stage and low RAM do not."""
+        cpu = f"CPU load 400% of {os.cpu_count()} cores (> 300%)"
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda j: False):
+            self.assertIsNone(board.resume_gate(self.root, self.approved_stall("090-ok")))
+            self.assertEqual(board.resume_gate(self.root, self.approved_stall("091-rw", "REWORK")), cpu)
+            self.assertEqual(board.resume_gate(self.root, self.approved_stall("092-none", None)), cpu)
+            self.assertEqual(board.resume_gate(self.root, self.approved_stall("093-early", stage="build")), cpu)
+            with mock.patch.dict(os.environ, SCRUM_FREE_RAM="10"):
+                self.assertEqual(board.resume_gate(self.root, self.approved_stall("090-ok")), "free RAM 10% (< 20%)")
+
+    def test_auto_resume_spends_the_one_slot_on_the_approved_stall(self):
+        jobs = [self.approved_stall("094-heavy", None, "build"), self.approved_stall("095-approved")]
+        with mock.patch.object(serve, "resume_job") as resume, mock.patch.object(serve, "running", return_value=False), \
+                mock.patch.object(serve, "resume_refusal", return_value=None), \
+                mock.patch.object(serve, "take_room", side_effect=[True, False]):
+            serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear()
+            serve.auto_resume("repo", self.root, jobs)
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["095-approved"])
+        self.assertEqual((self.root / "jobs" / "094-heavy" / "stall-holds.txt").read_text(), "resume_room\n")
+
     def test_resume_refusal_lets_own_idle_session_resume(self):
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), \
                 mock.patch.object(board, "session_alive_fn", return_value=lambda j: True):
