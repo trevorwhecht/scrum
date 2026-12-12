@@ -1998,6 +1998,10 @@ BILLING_RETRY_EVERY = 10 * 60  # a billing-held job's hold, and the gap between 
 BILLING_PROBE_OK = 120  # a probe run alive this long with no refusal line has got past the refusal
 BILLING: dict = {}  # the account-wide billing hold, empty when none: since, probe_at, alerted, probe (project, root, id, at)
 # ponytail: in memory, like AUTO_RESUME; after a serve.py restart the next refused run sets it again (a second text)
+# Job 2470: Claude Code's "Not logged in · Please run /login" at a session's start: the account is signed out.
+SIGNED_OUT_RE = re.compile(r"^\W*Not logged in\b", re.M)
+SIGNED_OUT_EVERY = 10 * 60  # the hold's length, and how long after it ends a refusal still counts as the same episode
+SIGNED_OUT: dict = {}  # the Mac-wide signed-out hold, empty when none seen: until (epoch s), account (name texted)
 NET_RE = re.compile(r"ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|Can't reach the API server", re.I)
 NET_RETRY_EVERY = 5 * 60  # a network outage ends on its own: retry soon, sharing AUTO_RESUME_MAX (~1 h of outage)
 RESET_RE = re.compile(r"resets?(?: at)?(?:\s+([A-Z][a-z]{2}) (\d{1,2})(?: at)?)?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
@@ -2048,6 +2052,17 @@ def billing_in(tail: str) -> bool:
     """True when a session log's tail holds Claude Code's subscription refusal (BILLING_RE) at the start of a line; an
     agent's prose quoting it mid-sentence is no refusal."""
     return bool(BILLING_RE.search(tail))
+
+
+def login_in(tail: str) -> bool:
+    """True when a session log's tail holds Claude Code's `Not logged in` line (SIGNED_OUT_RE) at the start of a line;
+    an agent's prose quoting it mid-sentence is no refusal."""
+    return bool(SIGNED_OUT_RE.search(tail))
+
+
+def signed_out(now: float | None = None) -> bool:
+    """True while the signed-out hold (SIGNED_OUT, set by signed_out_hold) lasts: no automatic start or resume."""
+    return (time.time() if now is None else now) < SIGNED_OUT.get("until", 0)
 
 
 def limit_reset(root, job):

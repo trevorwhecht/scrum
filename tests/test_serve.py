@@ -11462,6 +11462,254 @@ class BillingHoldTest(unittest.TestCase):
         self.assertNotIn("billingHold", self.job("l"))
 
 
+class SignedOutTest(unittest.TestCase):
+    """Job 2470: a session that dies on `Not logged in · Please run /login` holds every automatic start and resume for
+    10 min, spends no AUTO_RESUME try and texts Trevor once per episode with the account's login command."""
+    LINE = "Not logged in · Please run /login\n"
+    REFUSAL = BillingHoldTest.REFUSAL
+    T0 = 1_800_000_000
+
+    def setUp(self):
+        import serve
+        self.serve, self.board = serve, serve.board
+        for state in (serve.SIGNED_OUT, serve.AUTO_RESUME, serve.STALL_RESUMED, serve.BILLING):
+            state.clear()
+            self.addCleanup(state.clear)
+        holds = mock.patch.dict(serve.PULSE_HOLDS, clear=True)
+        holds.start(); self.addCleanup(holds.stop)
+        self.repo = Path(os.path.realpath(tempfile.mkdtemp())); self.root = self.repo / "scrum"
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        (self.root / "runs").mkdir(parents=True); (self.root / "jobs").mkdir()
+        self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("p/")])
+        self.dispatch = mock.patch.object(serve, "alert_dispatch").start()
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(serve, "resume_refusal", return_value=None).start()
+        mock.patch.object(serve, "take_room", return_value=True).start()
+        mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: False).start()
+
+    def write(self, jobs):
+        for j in jobs:
+            j.setdefault("updatedAt", self.board.now()); j.setdefault("reason", None)
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+
+    def job(self, jid):
+        return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == jid)
+
+    def exited(self, jid, text, action="start", account=None):
+        (self.root / "runs" / f"{jid}.log").write_text(text)
+        proc = mock.Mock(); proc.poll.return_value = 1
+        with self.serve.RUNS_LOCK:
+            self.serve.RUNS[f"p/{jid}"] = {"action": action, "started": self.T0 - 30, "proc": proc,
+                                           "log": f"runs/{jid}.log", "account": account}
+
+    def die(self, jid, text, at, stage="build", action="start", run_account=None, **job):
+        """Job `jid` in `stage` whose `action` run exited with `text`; one respawn_exited pass at `at`."""
+        self.write([{"id": jid, "stage": stage, "runlog": f"runs/{jid}.log", **job}])
+        self.exited(jid, text, action, run_account)
+        with mock.patch.object(self.serve.time, "time", return_value=at), \
+                mock.patch.object(self.serve, "resume_job") as resume, \
+                mock.patch.object(self.serve, "billing_hold") as billing:
+            flagged = self.serve.respawn_exited("p", self.root)
+        return flagged, resume, billing
+
+    def test_login_in_anchored(self):
+        f = self.serve.login_in
+        self.assertTrue(f(self.LINE))
+        self.assertTrue(f("Reading spec.md\n" + self.LINE))
+        self.assertTrue(f("  ⎿  Not logged in · Please run /login"))
+        self.assertFalse(f("The session said: Not logged in · Please run /login"))
+        self.assertFalse(f("## Summary\nJob 2088 died because the account was Not logged in.\n"))
+        self.assertFalse(f(""))
+
+    def test_respawn_exited_signed_out_holds_without_respawn(self):
+        for action in ("start", "resume"):
+            self.serve.SIGNED_OUT.clear()
+            flagged, resume, billing = self.die("a", "starting\n" + self.LINE, self.T0, action=action)
+            self.assertEqual(flagged, ["a"], action)
+            resume.assert_not_called()
+            billing.assert_not_called()
+            live = self.job("a")
+            self.assertTrue(live["stalled"], action)
+            self.assertIn("ended its turn", live["reason"])
+            self.assertEqual(self.serve.SIGNED_OUT["until"], self.T0 + 600, action)
+            self.assertNotIn("p/a", self.serve.AUTO_RESUME)
+        self.serve.SIGNED_OUT.clear()
+        flagged, resume, billing = self.die("b", self.REFUSAL + self.LINE, self.T0)
+        billing.assert_called_once()
+        self.assertEqual((flagged, self.serve.SIGNED_OUT), ([], {}), "billing is checked first")
+
+    def spawn(self, jid, manual=False):
+        s, b = self.serve, self.board
+        with mock.patch.object(b, "ram_room", return_value=5), mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                mock.patch.object(s, "cpu_exempt", return_value=False), mock.patch.object(s, "cpu_first_pass", return_value=None), \
+                mock.patch.object(b, "spawn", return_value=(mock.Mock(), f"runs/{jid}-start.log")) as start:
+            return s.spawn("p", self.root, jid, "start", f"/trevskills-scrum start {jid}", manual=manual), start
+
+    def test_spawn_queues_while_signed_out(self):
+        s = self.serve
+        self.write([{"id": "a", "stage": "spec"}])
+        s.SIGNED_OUT.update(until=self.T0 + 600, account="main")
+        with mock.patch.object(s, "PULSE_STARTS", []) as starts:
+            with mock.patch.object(s.time, "time", return_value=self.T0 + 300):
+                log, start = self.spawn("a")
+            self.assertIsNone(log)
+            start.assert_not_called()
+            self.assertEqual(starts, [])
+            live = self.job("a")
+            self.assertTrue(live.get("play_queued"), live)
+            self.assertEqual(live["queued_launch"]["action"], "start")
+            self.assertEqual((self.root / "jobs" / "a" / "queue-gates.txt").read_text(), "signed_out\n")
+            with mock.patch.object(s.time, "time", return_value=self.T0 + 601), \
+                    mock.patch.object(s.board, "ram_room", return_value=5), \
+                    mock.patch.object(s.board, "cpu_load_pct", return_value=0.0), \
+                    mock.patch.object(s, "cpu_exempt", return_value=False), \
+                    mock.patch.object(s, "cpu_first_pass", return_value=None), \
+                    mock.patch.object(s.board, "spawn", return_value=(mock.Mock(), "runs/a-start.log")) as later:
+                s.play_queue_tick("p", self.root, s.board.read_board(self.root)["jobs"])
+            later.assert_called_once()
+            self.assertNotIn("queued_launch", self.job("a"))
+
+    def test_spawn_manual_passes_signed_out(self):
+        s = self.serve
+        self.write([{"id": "a", "stage": "spec"}])
+        s.SIGNED_OUT.update(until=time.time() + 600, account="main")
+        log, start = self.spawn("a", manual=True)
+        self.assertEqual(log, "runs/a-start.log")
+        start.assert_called_once()
+        self.assertFalse((self.root / "jobs" / "a" / "queue-gates.txt").exists())
+
+    def stalled_job(self, jid="s", tries=None):
+        (self.root / "runs" / f"{jid}.log").write_text("starting\n" + self.LINE)
+        self.write([{"id": jid, "stage": "build", "stalled": True, "runlog": f"runs/{jid}.log",
+                     "reason": "stalled: session ended its turn mid-stage"}])
+        if tries is not None:
+            self.serve.AUTO_RESUME[f"p/{jid}"] = [tries, self.T0 - 5000]
+
+    def sweep(self, at):
+        s = self.serve
+        with mock.patch.object(s.time, "time", return_value=at), mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_job", return_value="runs/new.log") as resume, \
+                mock.patch.object(s, "park_spent") as park:
+            s.auto_resume("p", self.root, json.loads((self.root / "board.json").read_text())["jobs"])
+        return [c.args[2]["id"] for c in resume.call_args_list], park
+
+    def test_auto_resume_waits_then_resumes_without_try(self):
+        s = self.serve
+        for tries in (None, s.AUTO_RESUME_MAX):
+            s.AUTO_RESUME.clear()
+            self.stalled_job(tries=tries)
+            s.SIGNED_OUT.update(until=self.T0 + 600, account="main")
+            before = dict(s.AUTO_RESUME)
+            got, park = self.sweep(self.T0 + 300)
+            self.assertEqual(got, [], tries)
+            park.assert_not_called()
+            self.assertEqual(s.AUTO_RESUME, before)
+            self.assertIn("signed_out", (self.root / "jobs" / "s" / "stall-holds.txt").read_text())
+            got, park = self.sweep(self.T0 + 601)
+            self.assertEqual(got, ["s"], tries)
+            park.assert_not_called()
+            self.assertEqual(s.AUTO_RESUME, before, "no try spent")
+
+    def test_parked_resume_skips_signed_out(self):
+        s = self.serve
+        self.stalled_job()
+        jobs = json.loads((self.root / "board.json").read_text())["jobs"]
+        jobs[0]["reason"] = self.board.STALL + self.board.COOLDOWN_PARK
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        with mock.patch.object(self.board, "projects", return_value={"p": self.repo}), \
+                mock.patch.object(self.board, "cooling_down", return_value=False), \
+                mock.patch.object(self.board, "resume_gate", return_value=None), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_job", return_value="runs/new.log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+            resume.assert_not_called()
+            (self.root / "runs" / "s.log").write_text("starting\nok\n")  # the same job with no signed-out line resumes
+            self.assertEqual(s.parked_resume_tick(), {"p"})
+        resume.assert_called_once()
+
+    def test_pulse_tick_gates_auto_projects_while_signed_out(self):
+        s = self.serve
+        base = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, base, True)
+        for name in ("on", "off"):
+            (base / name / "scrum").mkdir(parents=True)
+            (base / name / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+            (base / name / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] A\n")
+        (base / "projects.json").write_text(json.dumps([str(base / "on"), str(base / "off")]))
+        log = base / "pulse.log"
+        auto = lambda root: 1 if Path(root).parent.name == "on" else None
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"), SCRUM_PULSE=str(log)), \
+                mock.patch.object(s, "auto_continue", side_effect=auto), \
+                mock.patch.object(s, "stuck_alert"), mock.patch.object(s, "PULSE_STARTS", []):
+            now = time.time()
+            s.SIGNED_OUT.update(until=now + 600, account="main")
+            s.pulse_tick({}, now=now)
+            s.SIGNED_OUT["until"] = now - 1
+            s.pulse_tick({}, now=now + 1)
+        first, second = [json.loads(l) for l in log.read_text().splitlines()]
+        self.assertIn("held:signed_out", first["projects"]["on"]["gates"])
+        self.assertNotIn("held:signed_out", first["projects"]["off"]["gates"])
+        self.assertNotIn("held:signed_out", second["projects"]["on"]["gates"], "no gate once the hold expired")
+        self.assertNotIn("held:signed_out", second["projects"]["off"]["gates"])
+
+    def test_signed_out_texts_once_per_episode(self):
+        s = self.serve
+        s.signed_out_hold("main", now=self.T0)
+        self.assertEqual(self.dispatch.call_count, 1)
+        path = self.dispatch.call_args.args[0]
+        self.assertEqual(path, self.board.pulse_path().with_name("signed-out-alert.json"))
+        s.signed_out_hold("main", now=self.T0 + 300)  # during the hold
+        self.assertEqual((self.dispatch.call_count, s.SIGNED_OUT["until"]), (1, self.T0 + 900))
+        s.signed_out_hold("main", now=self.T0 + 1400)  # 500 s after the hold ended: the retry failing again
+        self.assertEqual((self.dispatch.call_count, s.SIGNED_OUT["until"]), (1, self.T0 + 2000))
+        self.assertTrue(s.signed_out(self.T0 + 1999))
+        self.assertFalse(s.signed_out(self.T0 + 2000))
+        s.signed_out_hold("main", now=self.T0 + 2601)  # 601 s after the last hold ended: a new episode
+        self.assertEqual(self.dispatch.call_count, 2)
+        # through respawn_exited: the run's account is named, a second death in the hold sends nothing more
+        s.SIGNED_OUT.clear()
+        self.dispatch.reset_mock()
+        self.die("a", self.LINE, self.T0, run_account="main")
+        self.die("b", self.LINE, self.T0 + 60, run_account="main")
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertIn("main", self.dispatch.call_args.args[3])
+
+    def test_signed_out_text_names_account_login(self):
+        s, b = self.serve, self.board
+        other = self.repo / "acct2"; other.mkdir()
+        accs = [b.Account("main", Path.home() / ".claude", None), b.Account("second", other, None)]
+        with mock.patch.object(b, "accounts", return_value=accs):
+            s.signed_out_hold("main", now=self.T0)
+            text = self.dispatch.call_args.args[3]
+            self.assertIn("Claude account main is signed out", text)
+            self.assertTrue(text.endswith("Run: claude auth login"), text)
+            s.SIGNED_OUT.clear()
+            self.die("a", self.LINE, self.T0 + 10, run_account="second")
+            text = self.dispatch.call_args.args[3]
+            self.assertIn("Claude account second is signed out", text)
+            self.assertTrue(text.endswith(f"Run: CLAUDE_CONFIG_DIR={other} claude auth login"), text)
+            s.SIGNED_OUT.clear()
+            self.die("c", self.LINE, self.T0 + 20)
+            self.assertIn("Claude account main is signed out", self.dispatch.call_args.args[3])
+            s.SIGNED_OUT.clear()
+            self.die("d", self.LINE, self.T0 + 30, account="second")
+            self.assertIn("Claude account second is signed out", self.dispatch.call_args.args[3])
+
+    def test_ordinary_exit_unchanged(self):
+        flagged, resume, _ = self.die("a", "working...\nDone for now.\n", self.T0)
+        self.assertEqual(flagged, ["a"])
+        resume.assert_called_once()
+        self.assertEqual(self.serve.SIGNED_OUT, {})
+        self.dispatch.assert_not_called()
+        for job in ({"paused": True}, {"stage": "done"}):
+            self.serve.RUNS.pop("p/b", None)
+            flagged, resume, _ = self.die("b", self.LINE, self.T0, **job)
+            self.assertEqual(flagged, [], job)
+            resume.assert_not_called()
+            self.assertEqual(self.serve.SIGNED_OUT, {}, job)
+        self.dispatch.assert_not_called()
+
+
 class SweepParentsHeldTest(unittest.TestCase):
     """sweep_parents keeps a machine-waiting runall parent's waiting children's held minutes running every tick (job 1584)."""
     REASON = "waiting: swap used 9.1 GB (max 8 GB). Fix: wait for it to drop."
