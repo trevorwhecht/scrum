@@ -1,0 +1,1 @@
+The changes preserve existing behavior while adding request-local call timing and lock-wait reporting. No actionable regressions were identified; tests were inspected but not run, as instructed.

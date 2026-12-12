@@ -1,0 +1,9 @@
+- Watchdog `slow request` lines for board.json and /api/machine now carry call, n, total, untimed and wait from a per-request thread-local
+- board_with_activity and machine_status time each named call; board and machine lock waits are recorded
+- log_slowest and note_slow_request share a new slowest_call helper; tests added in tests/test_serve.py
+
+Approved by the scrum approver. Spec, reviews and decision: scrum/jobs/2477-watchdog-slow-request-lines-name-only-th/
+
+Scrum lane: standard
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
