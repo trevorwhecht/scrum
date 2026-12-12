@@ -2401,6 +2401,99 @@ class DispatchTest(SetupCase):
         self.assertFalse((clone / "pwned").exists() or (clone / "pwned2").exists())
         self.assertNotIn("test_x.py", self.calls[-1][0])  # the lines are base64 in the command, never raw shell text
 
+    def attach_setup(self):
+        """(shop home, its clone, home's scrum/attachments folder outside that home) with a fake claude that writes
+        its -p prompt to $HOME/prompt."""
+        h = Path(self.home)
+        clone = h / "scrum-work" / "onewitharts"
+        (clone / ".git").mkdir(parents=True)
+        (h / ".local" / "bin").mkdir(parents=True)
+        claude = h / ".local" / "bin" / "claude"
+        claude.write_text('#!/bin/sh\nprintf "%s" "$2" > "$HOME/prompt"\ntouch "$HOME/done"\n')
+        claude.chmod(0o755)
+        (h / ".claude-owa").mkdir()
+        (h / ".claude-owa" / "oauth-token").write_text("tok\n")
+        home_repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home_repo, ignore_errors=True)
+        att = home_repo / "castatsea" / "scrum" / "attachments"
+        att.mkdir(parents=True)
+        return h, clone, att
+
+    def wait_done(self, h):
+        deadline = time.monotonic() + 30
+        while not (h / "done").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((h / "done").exists())
+
+    def test_start_sends_named_attachments_and_names_the_worker_path(self):
+        """Job 2475: a feature naming two of home's scrum/attachments files sends both to the clone's
+        scrum/attachments/ (bytes on stdin only) and the session's prompt names them there."""
+        h, clone, att = self.attach_setup()
+        (att / "orbit-brief.md").write_bytes(b"# Brief\n$(touch pwned)\n")
+        (att / "3f2a9c1b7d0e.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00shot")
+        (att / "unnamed.png").write_bytes(b"not named")
+        prompt = (f"/trevskills-scrum cloud-job 964-shop-x FULL BRIEF, read it first: {att}/orbit-brief.md\n"
+                  f"[screenshot: {att}/3f2a9c1b7d0e.png]\nSee {att}/orbit-brief.md.")  # no final newline: $(cat) drops it
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual(sorted(p.name for p in there.iterdir()), ["3f2a9c1b7d0e.png", "orbit-brief.md"])
+        self.assertEqual((there / "orbit-brief.md").read_bytes(), b"# Brief\n$(touch pwned)\n")
+        self.assertEqual((there / "3f2a9c1b7d0e.png").read_bytes(), b"\x89PNG\r\n\x1a\n\x00shot")
+        self.assertEqual(stat.S_IMODE((there / "orbit-brief.md").stat().st_mode), 0o600)
+        w = f"{h}/scrum-work/onewitharts/scrum/attachments"
+        self.assertEqual((h / "prompt").read_text(),
+                         f"/trevskills-scrum cloud-job 964-shop-x FULL BRIEF, read it first: {w}/orbit-brief.md\n"
+                         f"[screenshot: {w}/3f2a9c1b7d0e.png]\nSee {w}/orbit-brief.md.")
+        self.assertFalse([c for c in self.calls if "Brief" in c[0] or "shot" in c[0]], "bytes on stdin only")
+        self.assertFalse(list(h.rglob("pwned")))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
+        """Job 2475: `../`, a sub-folder or a dot-led name is never read or sent, and its path stays as written."""
+        h, clone, att = self.attach_setup()
+        (att.parent / "secret.txt").write_bytes(b"secret-2475")
+        (att / "sub").mkdir()
+        (att / "sub" / "x.png").write_bytes(b"secret-2475")
+        (att / ".hidden").write_bytes(b"secret-2475")
+        prompt = (f"/trevskills-scrum cloud-job 964-shop-x read {att}/../secret.txt and {att}/sub/x.png "
+                  f"and {att}/.hidden")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        self.assertEqual([c[0] for c in self.calls if "scrum/attachments" in c[0]], [])
+        self.assertFalse([c for c in self.calls if c[2] and b"secret-2475" in c[2]])
+        self.assertFalse((clone / "scrum").exists())
+        self.assertEqual((h / "prompt").read_text(), prompt)
+        self.assertEqual(err.getvalue().splitlines(), [
+            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a plain file name)",
+            "shop: onewitharts: 964-shop-x: attachment 'sub/x.png' refused (not a plain file name)",
+            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a plain file name)"])
+
+    def test_start_fails_with_no_session_when_an_attachment_copy_fails(self):
+        """Job 2475: a failed copy starts no session (shop_tick's `start failed` retry runs), and a named file missing
+        here is sent nowhere and keeps its path."""
+        h, clone, att = self.attach_setup()
+        (att / "a.png").write_bytes(b"a")
+        prompt = f"/trevskills-scrum cloud-job 964-shop-x {att}/a.png {att}/gone.png"
+        self.shop(("scrum/attachments", 1, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual([c[2] for c in self.calls], [b"a"])
+        self.assertFalse([c for c in self.calls if "nohup claude" in c[0]])
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        self.assertEqual((h / "prompt").read_text(), f"/trevskills-scrum cloud-job 964-shop-x "
+                         f"{h}/scrum-work/onewitharts/scrum/attachments/a.png {att}/gone.png")
+        self.assertEqual(err.getvalue(), "shop: onewitharts: 964-shop-x: attachment 'gone.png' not found here\n")
+
     def test_start_refuses_bad_names(self):
         self.shop()
         for project, job, account in (("-x", "964-a", "main"), ("../x", "964-a", "main"), ("a b", "964-a", "main"),

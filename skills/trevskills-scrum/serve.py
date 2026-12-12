@@ -5000,7 +5000,7 @@ def shop_tick(project, repo, root) -> bool:
     except (OSError, ValueError):
         return fail("feature.md")
     pid = timed("start", shop.start, repo.name, job_id, prompt, account, model=board.orchestrator_model(root, job_id),
-                alias=alias, backlog=shop_tracked_tests(root))
+                alias=alias, backlog=shop_tracked_tests(root), attachments=str(Path(root) / "attachments"))  # job 2475
     if pid is None:
         return fail("start")
     try:

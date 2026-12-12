@@ -1394,6 +1394,12 @@ class ShopTickTest(unittest.TestCase):
                          ["- [ ] [2] MemAlertTest fails in tests/test_serve.py {#m9xs}",
                           "  - [ ] tests/test_sub.py sub", "- [ ] Fix tests/test_board.py clock"])
 
+    def test_dispatch_passes_home_attachments_folder_to_start(self):
+        """Job 2475: shop.start gets home's scrum/attachments folder, so the files feature.md names there go along."""
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual(self.sh.start.call_args.kwargs["attachments"], f"{self.projects['mm']}/scrum/attachments")
+
     # --- criterion 4: the steps and the mark ---
     def test_dispatch_marks_job_cloud_with_pid_and_account(self):
         with self.subTest("waiting child"):
@@ -1407,7 +1413,8 @@ class ShopTickTest(unittest.TestCase):
                 mock.call.env_copy("mm", str(repo), alias="shopmac"),
                 mock.call.profile_copy("mm", str(repo), alias="shopmac"),
                 mock.call.start("mm", "043-a", "/trevskills-scrum cloud-job 043-a Fix the widget\n\n\n## Pre-written spec"
-                                "\n\n# Spec\n## Likely files\n- `src/a.py`\n", "owa", model="sonnet", alias="shopmac", backlog=[])])
+                                "\n\n# Spec\n## Likely files\n- `src/a.py`\n", "owa", model="sonnet", alias="shopmac", backlog=[],
+                                attachments=str(root / "attachments"))])
             job = self.job(root, "043-a")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))
@@ -1424,7 +1431,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertIs(self.tick("nn")[0], True)
             self.assertEqual(self.sh.start.call_args, mock.call(
                 "nn", "050-q", "/trevskills-scrum cloud-job 050-q Fix the widget\n", "owa", model="sonnet",
-                alias="shopmac", backlog=[]))
+                alias="shopmac", backlog=[], attachments=str(root / "attachments")))
             job = self.job(root, "050-q")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))

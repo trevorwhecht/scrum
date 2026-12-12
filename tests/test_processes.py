@@ -307,7 +307,8 @@ IGNORED_CALLS = {"live_sessions", "machine_ok", "projects", "ram_room", "session
                  "launched_since", "once", "run_exits", "running"}  # watchdog_tick helpers, no process of their own
 EXEMPT_FILES = {"jobs", "board.json", "project.md", "digests", "backlog.md", ".board.lock", "backlog-specs",
                 "backlog-sources.done", "runs", ".claude", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md",
-                "backlog-spool.jsonl"}  # backlog-spool.jsonl: serve.py's async backlog-add queue, backlog.md plumbing
+                "backlog-spool.jsonl", "attachments"}  # backlog-spool.jsonl: serve.py's async backlog-add queue, backlog.md plumbing
+# attachments: the Backlog add input's dropped files (serve.py save_attachment), which shop_tick only reads (job 2475)
 
 
 def _registry(board_tree):
