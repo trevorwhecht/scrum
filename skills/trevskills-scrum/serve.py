@@ -8203,7 +8203,8 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     unrecognised) for the first project's machine_ok(claim=True) refusal other than COOLING. A gates list that raised
     is null. A hold start_ready or auto_continue_tick noted (note_hold: a child left to the shop, finish_first, a running
     run-all, SWEEP_HELD, a machine or usage hold; play_queue_tick's queued_launch:<id> for a launch spawn still holds) in the last PULSE_HOLD_TTL_S (read from a copy taken under PULSE_LOCK) adds `held:<token>` to that project's gates, which
-    board.write_pulse counts as gated even beside claimable work. guard: the first project's machine_ok(claim=False) refusal, else the allowance reason when
+    board.write_pulse counts as gated even beside claimable work. While signed_out(now) (job 2470) every auto project
+    notes the signed_out hold this tick, and no project shows it once the hold has ended. guard: the first project's machine_ok(claim=False) refusal, else the allowance reason when
     board.pick_account has no account or the live count reaches its allowance (the 5h pace included), else null.
     stuck_alert gets the machine_ok refusal alone (never the allowance reason) and the same sessions count, in its own
     guard.
@@ -8238,8 +8239,13 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             for hit in hits if hits and all(hits) else []:  # one resumable job means the project is not gated
                 gates += ["runs_alone"] if hit == "this job runs alone" else [f"overlap:{i}" for i in hit.ids]
             key = root.resolve()
+            held_out = signed_out(now)
+            if held_out and projects[project]["auto"]:  # job 2470: refreshed each tick, older than PULSE_HOLD_TTL_S drops
+                note_hold(root, "signed_out", SIGNED_OUT_GATE)
             with PULSE_LOCK:  # note_hold writes from other threads; iterate a copy
                 holds = dict(PULSE_HOLDS.get(key, {}))
+            if not held_out:
+                holds.pop("signed_out", None)  # the hold ended: no lingering gate for the TTL
             gates += [f"held:{r}" for r, t in holds.items() if now - t <= PULSE_HOLD_TTL_S]
             projects[project]["gates"] = list(dict.fromkeys(gates))
         except (Exception, SystemExit) as e:
