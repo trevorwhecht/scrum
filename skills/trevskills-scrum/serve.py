@@ -1459,25 +1459,29 @@ def step_timer(calls, project):
     return timed
 
 
+def slowest_call(calls, elapsed):
+    """The fields log_slowest and note_slow_request log for non-empty calls ((project, call, seconds)): call (the name
+    with the largest summed seconds; job 2316: a call made once per held job outweighs one slow single call), project
+    and secs (its slowest single call), n (calls of that name), total (their summed seconds), all rounded, plus
+    `untimed` (elapsed minus every timed call's seconds) only when more than total."""
+    sums: dict[str, float] = {}
+    for _, name, secs in calls:
+        sums[name] = sums.get(name, 0.0) + secs
+    name = max(sums, key=sums.get)
+    same = [c for c in calls if c[1] == name]
+    project, _, secs = max(same, key=lambda c: c[2])
+    out = {"call": name, "project": project, "secs": round(secs), "n": len(same), "total": round(sums[name])}
+    if (untimed := elapsed - sum(sums.values())) > sums[name]:
+        out["untimed"] = round(untimed)
+    return out
+
+
 def log_slowest(step, calls, started):
-    """When time.monotonic() is past started + SLOW_STEP_S, log the call name with the largest summed seconds of
-    calls ((project, call, seconds)) as a Watchdog `slow step` with step, call, project, secs (the slowest single call
-    of that name), n (calls of that name) and total (their summed seconds); job 2316: a call made once per held job
-    (heavy_held, job 2300) outweighs one slow single call. `untimed` is the run's seconds outside every timed call,
-    added only when more than total. Nothing when calls is empty."""
+    """When time.monotonic() is past started + SLOW_STEP_S, log slowest_call(calls, the run's seconds) as a Watchdog
+    `slow step` with step. Nothing when calls is empty."""
     elapsed = time.monotonic() - started
     if calls and elapsed > SLOW_STEP_S:
-        sums: dict[str, float] = {}
-        for _, name, secs in calls:
-            sums[name] = sums.get(name, 0.0) + secs
-        name = max(sums, key=sums.get)
-        same = [c for c in calls if c[1] == name]
-        project, _, secs = max(same, key=lambda c: c[2])
-        extra = {}
-        if (untimed := elapsed - sum(sums.values())) > sums[name]:
-            extra["untimed"] = round(untimed)
-        board.log_process("Watchdog", "slow step", step=step, call=name, project=project, secs=round(secs),
-                          n=len(same), total=round(sums[name]), **extra)
+        board.log_process("Watchdog", "slow step", step=step, **slowest_call(calls, elapsed))
 
 
 def idle_claim(project, root, jobs) -> bool:
@@ -10327,8 +10331,11 @@ def cached_machine_status():
     """GET /api/machine: machine_status(), reused while younger than MACHINE_TTL, since memory_pressure and sysctl fork
     on every read. The claim and resume gates call board.machine_ok directly, uncached. Every return overlays
     "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and "eta_at" from
-    COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading taken before it."""
+    COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading taken before it.
+    The seconds spent waiting on MACHINE_LOCK go to note_lock_wait (job 2477)."""
+    t0 = time.monotonic()
     with MACHINE_LOCK:  # held while reading, so concurrent tabs share one set of forks
+        note_lock_wait(time.monotonic() - t0)
         if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
         value = MACHINE_CACHE["value"]
@@ -10420,23 +10427,29 @@ def machine_status():
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers(worker=<its alias>).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
-    list (top runs in the background, never on this poll); "credits" is credit_status()."""
+    list (top runs in the background, never on this poll); "credits" is credit_status(). Each read is timed into the
+    GET's SLOW_CALLS (request_timer, project "machine"; job 2477)."""
     r = lambda v: None if v is None else round(v, 1)
-    now, ram, cpu = time.time(), r(board.free_ram_pct()), r(board.cpu_load_pct())
-    return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(board.swap_used_pct()),
-            "free_disk_gb": r(board.free_disk_gb(HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
+    timed = request_timer("machine")
+    now, ram, cpu = time.time(), r(timed("free_ram_pct", board.free_ram_pct)), r(timed("cpu_load_pct", board.cpu_load_pct))
+    return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(timed("swap_used_pct", board.swap_used_pct)),
+            "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
-            "verdict": board.machine_ok(HERE, claim=True), "usage": machine_usage(now), "cooldown": board.cooling_down(),
-            "eta_at": COOLDOWN_ETA.get(None), "sessions": board.live_sessions(), "cpu_busy_pct": r(board.cpu_busy_pct()),
+            "verdict": timed("machine_ok", board.machine_ok, HERE, claim=True),
+            "usage": timed("machine_usage", machine_usage, now), "cooldown": timed("cooling_down", board.cooling_down),
+            "eta_at": COOLDOWN_ETA.get(None), "sessions": timed("live_sessions", board.live_sessions),
+            "cpu_busy_pct": r(timed("cpu_busy_pct", board.cpu_busy_pct)),
             "max_cpu_busy_pct": board.MAX_CPU_BUSY_PCT, "cpu_load_pct": cpu,
             "cpu_cores": os.cpu_count(), "max_cpu_load_pct": board.MAX_CPU_LOAD_PCT,
-            "restart_waiting": restart_blockers(), "history": machine_history("mac", ram, cpu, now),
-            "shop": [{**s, "cooldown": board.cooling_down(s["name"]), "eta_at": COOLDOWN_ETA.get(s["name"]),
-                      "restart_waiting": restart_blockers(worker=s["name"]),
+            "restart_waiting": timed("restart_blockers", restart_blockers), "history": machine_history("mac", ram, cpu, now),
+            "shop": [{**s, "cooldown": timed("cooling_down", board.cooling_down, s["name"]),
+                      "eta_at": COOLDOWN_ETA.get(s["name"]),
+                      "restart_waiting": timed("restart_blockers", restart_blockers, worker=s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
-                     for s in shop_stats()], "hogs": HOGS, "memory_holders": memory_holders_cached(),
-            "ttd": ttd_status(), "credits": credit_status()})
+                     for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
+            "memory_holders": timed("memory_holders_cached", memory_holders_cached),
+            "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status)})
 
 
 def machine_usage(now):
@@ -11781,18 +11794,20 @@ def board_with_activity(root, project):
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
-    no live field outlives the poll that computed it."""
+    no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
+    (request_timer; job 2477)."""
+    timed = request_timer(project)
     cached = cached_board(root)
     stage = {j.get("id"): j.get("stage") for j in cached.get("jobs", [])}
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
-    costs = job_costs(project)
+    costs = timed("job_costs", job_costs, project)
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
             job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
-            job["activity"] = act = activity(root, job)
+            job["activity"] = act = timed("activity", activity, root, job)
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
@@ -11808,7 +11823,8 @@ def board_with_activity(root, project):
             # ponytail: machine_ok runs per resumable job each poll; compute it once per board if many sit paused
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
-            refusal = resume_refusal(project, root, job, manual=not job.get("play_queued") or bool(job.get("play_queued_manual")))
+            refusal = timed("resume_refusal", resume_refusal, project, root, job,
+                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")))
             job["resumeRefusal"] = str(refusal) if refusal else None
             job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
@@ -11841,23 +11857,23 @@ def board_with_activity(root, project):
             job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
         if job.get("liveCheck") and (info := live_check_info(root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
-    data["checkoutAlert"] = checkout_alert(root.parent, data.get("jobs", []))
+    data["checkoutAlert"] = timed("checkout_alert", checkout_alert, root.parent, data.get("jobs", []))
     data["memAlert"] = mem_alert()  # memory twin of hogAlert, machine-wide too
     data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
-    data["digestAlerts"] = digest_alerts(project, root)  # job 1733: digest_ended's error.md lines, from the files
-    data["replyAlerts"] = reply_alerts(root)  # job 1922: a vendor replied to a manual check whose backlog line is open
+    data["digestAlerts"] = timed("digest_alerts", digest_alerts, project, root)  # job 1733: digest_ended's error.md lines, from the files
+    data["replyAlerts"] = timed("reply_alerts", reply_alerts, root)  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
-    rec = e2e_full_record(root)  # the dashboard's "E2E main" header line
+    rec = timed("e2e_full_record", e2e_full_record, root)  # the dashboard's "E2E main" header line
     data["e2eFull"] = {k: rec.get(k) for k in ("at", "head", "result", "failed")} if rec else None
     if rec and rec.get("heldLogged"):  # a due run the swap gate held E2E_FULL_HELD_ALERT shows red, as a failed one
         data["e2eFull"]["result"] = "error"
-    rec = ui_sweep_record(root)  # the same line's "UI sweep" part
+    rec = timed("ui_sweep_record", ui_sweep_record, root)  # the same line's "UI sweep" part
     data["uiSweep"] = {k: rec.get(k) for k in ("at", "head", "result", "findings")} if rec else None
     if rec:  # open: the sweep's backlog items still open; 0 once all were retired, so a fail sweep is not red
-        data["uiSweep"]["open"] = sum(1 for i in board.read_backlog(root)[1]
+        data["uiSweep"]["open"] = sum(1 for i in timed("read_backlog", board.read_backlog, root)[1]
                                       if not i["done"] and i["text"].startswith("UI sweep"))
-    data["autoOff"] = auto_off(project, root)  # the dashboard's "Auto continue off since" header line
-    data["claimHold"] = claim_hold_text(root)  # the dashboard's "New work held:" header line
+    data["autoOff"] = timed("auto_off", auto_off, project, root)  # the dashboard's "Auto continue off since" header line
+    data["claimHold"] = timed("claim_hold_text", claim_hold_text, root)  # the dashboard's "New work held:" header line
     return data
 
 
@@ -11892,10 +11908,12 @@ def cached_board_with_activity(root, project):
     """GET /p/<project>/board.json: board_with_activity(root, project), reused while board.json keeps its file_key and
     the result is younger than BOARD_ACTIVITY_TTL. A per-root lock is held across the compute, so a burst of polls on an
     uncached board waits for one compute and shares it. A ValueError (malformed or mid-write) caches nothing and is raised.
-    Callers never mutate the result."""
+    Callers never mutate the result. The seconds spent waiting on the lock go to note_lock_wait (job 2477)."""
     with BOARD_ACTIVITY_GUARD:
         lock = BOARD_ACTIVITY_LOCKS.setdefault(str(root), threading.Lock())
+    t0 = time.monotonic()
     with lock:
+        note_lock_wait(time.monotonic() - t0)
         key = file_key(root / "board.json")
         hit = BOARD_ACTIVITY_CACHE.get(str(root))
         if hit and hit[0] == key and time.monotonic() - hit[1] < BOARD_ACTIVITY_TTL:
@@ -13873,11 +13891,29 @@ SLOW_REQUEST_EVERY = 3600  # at most one line per path this many seconds apart
 SLOW_REQUEST_AT: dict[str, float] = {}  # url path -> time.monotonic() of its last `slow request` line
 SLOW_REQUEST_LOCK = threading.Lock()  # SLOW_REQUEST_AT's check and set as one step: ThreadingHTTPServer serves polls at once
 SLOW_REQUEST_PATHS = re.compile(r"/api/machine|/p/[^/]+(?:%2F[^/]+)?/board\.json")  # the two dashboard polls do_GET times
+# Handler.do_GET's per-request timing (job 2477): `calls`, a (project, call, seconds) list request_timer appends to (None
+# outside a GET), and `wait`, the seconds note_lock_wait added while waiting on BOARD_ACTIVITY_LOCKS or MACHINE_LOCK
+SLOW_CALLS = threading.local()
 
 
-def note_slow_request(path: str, secs: float) -> None:
+def request_timer(project):
+    """step_timer over this thread's GET's SLOW_CALLS list, or over a throwaway list outside a GET (a watchdog or
+    POST caller), so nothing outlives the request that timed it."""
+    calls = getattr(SLOW_CALLS, "calls", None)
+    return step_timer([] if calls is None else calls, project)
+
+
+def note_lock_wait(secs: float) -> None:
+    """Adds secs to this thread's GET's SLOW_CALLS wait; nothing outside a GET."""
+    if getattr(SLOW_CALLS, "calls", None) is not None:
+        SLOW_CALLS.wait += secs
+
+
+def note_slow_request(path: str, secs: float, calls=None, wait=None) -> None:
     """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
-    logs one Watchdog `slow request` line with the url `path` and rounded `secs`. Never raises."""
+    logs one Watchdog `slow request` line with the url `path` and rounded `secs`. With calls (the request's SLOW_CALLS,
+    job 2477) it adds slowest_call's call, n, total and untimed (seconds outside every timed call and the lock wait), and
+    `wait` (rounded lock-wait seconds) whenever calls is non-empty or wait is above 0. Never raises."""
     try:
         if secs <= SLOW_REQUEST_S:
             return
@@ -13887,7 +13923,13 @@ def note_slow_request(path: str, secs: float) -> None:
             if last is not None and now - last < SLOW_REQUEST_EVERY:
                 return
             SLOW_REQUEST_AT[path] = now
-        board.log_process("Watchdog", "slow request", path=path, secs=round(secs))
+        extra = {}
+        if calls:
+            top = slowest_call(calls, secs - (wait or 0))
+            extra = {k: top[k] for k in ("call", "n", "total", "untimed") if k in top}
+        if wait is not None and (calls or wait > 0):
+            extra["wait"] = round(wait)
+        board.log_process("Watchdog", "slow request", path=path, secs=round(secs), **extra)
     except Exception as e:  # a timing note never breaks the response it timed
         print(f"slow request: {e}", file=sys.stderr)
 
@@ -13921,14 +13963,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """get_route timed from here to after the response is sent; the two dashboard polls (SLOW_REQUEST_PATHS) report
-        a slow one to note_slow_request, whatever the route returned or raised (job 2456)."""
+        a slow one to note_slow_request, whatever the route returned or raised (job 2456), with the calls and lock wait
+        the route recorded in SLOW_CALLS, reset at the start and cleared at the end of every GET (job 2477)."""
         start = time.monotonic()
+        SLOW_CALLS.calls, SLOW_CALLS.wait = [], 0.0
         try:
             return Handler.get_route(self)  # through the class: test_serve_github's FakeHandler calls Handler.do_GET(h)
         finally:
+            calls, wait, SLOW_CALLS.calls = SLOW_CALLS.calls, SLOW_CALLS.wait, None
             path = urlparse(self.path).path
             if SLOW_REQUEST_PATHS.fullmatch(path):
-                note_slow_request(path, time.monotonic() - start)
+                note_slow_request(path, time.monotonic() - start, calls, wait)
 
     def get_route(self):
         path = urlparse(self.path).path

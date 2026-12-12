@@ -24567,7 +24567,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
     def test_do_get_times_board_and_machine_only(self):
         self.start_server()
         seen = []
-        rec = mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path))
+        rec = mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs, *a: seen.append(path))
         rec.start()
         self.addCleanup(rec.stop)
         machine = mock.patch.object(self.serve, "cached_machine_status", return_value={"ok": True})  # never the real Mac
@@ -24640,7 +24640,130 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         h = object.__new__(self.serve.Handler)
         h.path = "/api/machine?stamp=1"
         with mock.patch.object(self.serve.Handler, "get_route", side_effect=KeyError("boom")), \
-                mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs: seen.append(path)):
+                mock.patch.object(self.serve, "note_slow_request", side_effect=lambda path, secs, *a: seen.append(path)):
             with self.assertRaises(KeyError) as e:
                 h.do_GET()
         self.assertEqual((str(e.exception), seen), ("'boom'", ["/api/machine"]))
+
+    # Job 2477: the line names the slowest timed call of the request, as log_slowest does for a slow step.
+
+    def test_line_names_slowest_call_and_wait(self):
+        calls = [("repo", "activity", 1.2), ("repo", "activity", 1.4), ("repo", "activity", 1.3),
+                 ("repo", "job_costs", 2.1), ("repo", "read_backlog", 0.4)]
+        self.serve.note_slow_request("/p/repo/board.json", 9.2, calls, 1.6)
+        # untimed: 9.2 - 1.6 wait - 6.4 timed = 1.2, not over activity's 3.9, so left out
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=9, call="activity", n=3, total=4, wait=2)])
+
+    def test_line_names_untimed_when_over_total(self):
+        self.serve.note_slow_request("/api/machine", 10.4, [("machine", "free_ram_pct", 0.6), ("machine", "machine_ok", 2.2)], 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/api/machine", secs=10, call="machine_ok", n=1, total=2, untimed=8, wait=0)])
+
+    def test_lock_wait_without_calls_still_named(self):
+        """A poll that waited on another poll's compute and then read the cache times no call of its own."""
+        self.serve.note_slow_request("/p/repo/board.json", 7.0, [], 6.8)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=7, wait=7)])
+
+    def test_do_get_passes_thread_local_calls_and_wait(self):
+        seen, s = [], self.serve
+
+        def route(h):
+            s.SLOW_CALLS.calls.append(("repo", "activity", 6.0))
+            s.SLOW_CALLS.wait += 0.5
+        h = object.__new__(s.Handler)
+        h.path = "/p/repo/board.json"
+        with mock.patch.object(s.Handler, "get_route", route), \
+                mock.patch.object(s, "note_slow_request", side_effect=lambda path, secs, calls, wait: seen.append((path, calls, wait))):
+            h.do_GET()
+            h.do_GET()  # each GET starts from an empty list
+        self.assertEqual(seen, [("/p/repo/board.json", [("repo", "activity", 6.0)], 0.5)] * 2)
+        self.assertIsNone(s.SLOW_CALLS.calls)  # cleared after the request: a later caller on this thread times into nothing
+
+    def _fake_lock(self, clock, secs):
+        class Lock:  # entering it moves the fake clock on by secs, as a wait on another poll's compute would
+            def __enter__(self):
+                clock[0] += secs
+
+            def __exit__(self, *a):
+                return False
+        return Lock()
+
+    def _request_state(self):
+        s = self.serve
+        s.SLOW_CALLS.calls, s.SLOW_CALLS.wait = [], 0.0
+        self.addCleanup(setattr, s.SLOW_CALLS, "calls", None)
+
+    def test_board_lock_wait_recorded(self):
+        s, clock = self.serve, [100.0]
+        root = Path("/tmp/scrum-2477-none/scrum")
+        self._request_state()
+        with mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.dict(s.BOARD_ACTIVITY_LOCKS, {str(root): self._fake_lock(clock, 4.5)}), \
+                mock.patch.dict(s.BOARD_ACTIVITY_CACHE, {}, clear=True), \
+                mock.patch.object(s, "board_with_activity", return_value={"jobs": []}):
+            s.cached_board_with_activity(root, "repo")
+        self.assertEqual(s.SLOW_CALLS.wait, 4.5)
+
+    def test_machine_lock_wait_recorded(self):
+        s, clock = self.serve, [100.0]
+        self._request_state()
+        with mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "MACHINE_LOCK", self._fake_lock(clock, 3.0)), \
+                mock.patch.dict(s.MACHINE_CACHE, {}, clear=True), \
+                mock.patch.object(s, "machine_status", return_value={"shop": []}), \
+                mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s, "restart_when_safe_overlay", side_effect=lambda v: v):
+            s.cached_machine_status()
+        self.assertEqual(s.SLOW_CALLS.wait, 3.0)
+
+    def test_board_with_activity_times_named_calls(self):
+        s, b = self.serve, self.serve.board
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "scrum"
+        (root / "jobs").mkdir(parents=True)
+        jobs = [{"id": "1-a", "stage": "build"}, {"id": "2-b", "stage": "build"}]
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "resumable", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "mem_alert", return_value=None), \
+                mock.patch.object(s, "hog_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value={"at": 1, "result": "pass"}), \
+                mock.patch.object(b, "read_backlog", return_value=("", [])), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None):
+            s.board_with_activity(root, "repo")
+        names = [n for _, n, _ in s.SLOW_CALLS.calls]
+        self.assertEqual(sorted(names), sorted([
+            "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "digest_alerts",
+            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text"]))
+        self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})
+
+    def test_machine_status_times_its_calls(self):
+        s, b = self.serve, self.serve.board
+        self._request_state()
+        with mock.patch.multiple(b, free_ram_pct=mock.DEFAULT, cpu_load_pct=mock.DEFAULT, swap_used_pct=mock.DEFAULT,
+                                 free_disk_gb=mock.DEFAULT, machine_ok=mock.DEFAULT, cooling_down=mock.DEFAULT,
+                                 live_sessions=mock.DEFAULT, cpu_busy_pct=mock.DEFAULT) as m, \
+                mock.patch.multiple(s, machine_usage=mock.DEFAULT, restart_blockers=mock.DEFAULT,
+                                    memory_holders_cached=mock.DEFAULT, ttd_status=mock.DEFAULT,
+                                    credit_status=mock.DEFAULT), \
+                mock.patch.object(s, "shop_stats", return_value=[]), \
+                mock.patch.object(s, "restart_when_safe_overlay", side_effect=lambda v: v):
+            for k in ("free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "cpu_busy_pct"):
+                m[k].return_value = 50.0
+            s.machine_status()
+        self.assertEqual(sorted(n for _, n, _ in s.SLOW_CALLS.calls), sorted([
+            "free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "machine_ok", "machine_usage", "cooling_down",
+            "live_sessions", "cpu_busy_pct", "restart_blockers", "shop_stats", "memory_holders_cached", "ttd_status",
+            "credit_status"]))
