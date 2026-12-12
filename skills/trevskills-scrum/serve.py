@@ -2132,6 +2132,7 @@ E2E_FULL_MERGES, E2E_FULL_EVERY, E2E_FULL_STALE = 5, 86400, 7200
 E2E_FULL_LOADED_WAIT = 600  # the first wait after a loaded stop; each further one doubles, up to E2E_FULL_EVERY, whatever the HEAD
 E2E_FULL_HELD_ALERT = 86400  # a due run the swap gate has held this long logs one `held` line and shows red (job 1512)
 E2E_FULL_BUSY_WAIT = 1800  # a `busy` record naming a live pid waits for that pid to exit, or this many seconds (job 1352)
+E2E_FULL_FSEVENT = "unable to start FSEvent stream"  # e2e_full_run records a run whose log holds it as loaded
 E2E_FULL_LOAD_SECS = 60  # e2e_full_run samples board.cpu_load_pct once per this many seconds of the run, and at exit
 E2E_FULL_FAILED_RE = re.compile(r"^\s*(\d+) failed\s*$")
 E2E_FULL_ENTRY_RE = re.compile(r"^\s*(?:\[[^\]]*\]\s*›\s*)?(\S+?):(\d+):\d+\s*›\s*(.+?)[\s─]*$")  # ─ pads the line
@@ -3137,13 +3138,14 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         test_dir = board._e2e_dir(Path(wt))
         hot = E2E_FULL.get("hot_stop")  # hot_stop_tick's reason: stopped under load, whatever the CPU readings
         failed = e2e_full_failures(output, test_dir) if code and not hot else []
-        loaded = bool(hot) or (code != 0 and any((load or 0) > board.MAX_CPU_LOAD_PCT for load in loads))
+        fsevent = bool(code) and not hot and E2E_FULL_FSEVENT in output  # Turbopack's watcher fault, not a spec
+        loaded = bool(hot) or fsevent or (code != 0 and any((load or 0) > board.MAX_CPU_LOAD_PCT for load in loads))
         held = lock[0] if lock and lock[0] and not board.pid_gone(lock[0]) else None  # the live pid holding the lock
         busy = not hot and (held if retried else lock or E2E_FULL_EARLY in ANSI_RE.sub("", output))
         result = "pass" if code == 0 and not hot else "loaded" if loaded else "fail" if failed else "busy" if busy else "error"
         prior = (e2e_full_record(root) or {}).get("loads") or 0  # the tick's running record carries this head's count
         rec = {"at": at, "head": head, "result": result, "exit": code, "failed": failed,
-               "lastGreen": head if code == 0 and not hot else last_green, **({"reason": hot} if hot else {}),
+               "lastGreen": head if code == 0 and not hot else last_green, **({"reason": hot or "FSEvent stream"} if hot or fsevent else {}),
                **({"loads": prior + 1, "secs": int(time.time() - at)} if result == "loaded" else {}),
                **({"pid": lock[0]} if result == "busy" and lock and lock[0] else {})}
         write_e2e_full(root, rec)

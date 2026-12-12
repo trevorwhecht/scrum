@@ -18344,6 +18344,17 @@ class E2eFullTest(unittest.TestCase):
         self.assertFalse(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + 1))
         self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + rec["secs"] + self.serve.E2E_FULL_LOADED_WAIT))
 
+    def test_fsevent_stream_fault_is_loaded_and_retried(self):
+        """castatsea digest 006: Turbopack's `unable to start FSEvent stream` exited 1 with failed 0 and was `error`."""
+        out = ("[WebServer] Error [TurbopackInternalError]: unable to start FSEvent stream\n"
+               "Error: Process from config.webServer was not able to start.\n")
+        with mock.patch.object(self.serve.board, "cpu_load_pct", return_value=1.0):
+            rec = self.run_suite(out, 1, last_green=self.base)
+        self.assertEqual((rec["result"], rec["reason"], rec["failed"], rec["loads"]), ("loaded", "FSEvent stream", [], 1))
+        self.assertEqual(self.open_items(), [])
+        self.assertFalse(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + 1))
+        self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + rec["secs"] + self.serve.E2E_FULL_LOADED_WAIT))
+
     def test_loaded_wait_doubles_per_head_and_resets(self):
         """Job 1345: each loaded stop on a head doubles the wait from E2E_FULL_LOADED_WAIT, capped at E2E_FULL_EVERY;
         a finished run starts over; a moved HEAD keeps the count (job 1512)."""
