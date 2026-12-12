@@ -11362,6 +11362,14 @@ class ReviewPlanTest(unittest.TestCase):
         for name in self.files(n):
             self.assertNotIn("Carried forward", (self.rdir(n) / name).read_text())
 
+    def test_review_plan_check_reused_round_is_incremental_without_flag(self):
+        self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"})  # HEAD unchanged in round 2
+        self.rdir(2).mkdir(parents=True, exist_ok=True)
+        (self.rdir(2) / "check.md").write_text("CHECK: PASS\nCheck: reused from round 1, HEAD unchanged\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out["spawn"], [])  # no role the previous round passed is re-run
+        self.assertEqual(self.read(2, "code"), self.CARRIED)
+
     def test_review_plan_full_fallback_when_fix_touches_new_file(self):
         self.round_one(self.MIXED)
         self.commit("src/b.py", "b = 1\n")
