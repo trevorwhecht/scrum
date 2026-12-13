@@ -13982,6 +13982,9 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
         (self.jd / "feature.md").write_text("Ask Trevor which TTL to use, then add a cache.\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
+        for line in ("- Ask Trevor: which TTL?", "  * Ask Trevor which TTL?", "   Ask Trevor: which TTL?"):
+            (self.jd / "feature.md").write_text(f"Add a cache.\n{line}\n")
+            self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"}, line)
         (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n\n## Q&A\n- Q: which TTL\n  A: 5 minutes\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
         (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")

@@ -6270,7 +6270,7 @@ LILGUY_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya
 # edits there in an unattended session, so such a job never takes the unattended Lilguy route.
 CLAUDE_DIR_RE = re.compile(r"(?<![\w~/.$}])\.claude/(?!worktrees/)")
 # A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
-ASK_TREVOR_RE = re.compile(r"(?:^|[.!?]\s+)Ask Trevor\b", re.M)
+ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", re.M)
 
 
 def _request_text(feature_text: str) -> str:
