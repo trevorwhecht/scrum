@@ -14754,6 +14754,17 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         self.held()
         self.assertEqual(self.tick(ready=self.costs(0.1, None)), [])
 
+    def test_unchanged_folder_without_queued_proposal_is_read_once(self):
+        """Job 2484: a folder whose last read held no queued proposal is not read again while its mtime is unchanged."""
+        target = self.reg / "agents" / "scrum-x.md"
+        self.digest([self.prop("p1", target, status="applied")], digest_id="001")
+        s = self.serve
+        reads = self.costs(0.1, wraps=s.read_proposals)
+        for _ in range(2):
+            with mock.patch.object(s, "digest_ended", self.costs(0.1)), mock.patch.object(s, "read_proposals", reads):
+                getattr(s.digest_retry_tick, "__wrapped__", s.digest_retry_tick)("reg", self.reg, self.scrum)
+        self.assertEqual(reads.call_count, 1)
+
     def test_three_digests_on_one_repo_check_it_once(self):
         """Job 2303: three held digests on one repo run digest_apply_ready's git calls once per tick, not per digest."""
         for d in ("001", "002", "003"):

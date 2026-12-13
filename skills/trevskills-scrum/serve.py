@@ -13611,6 +13611,9 @@ def digest_alerts(project, root) -> list[str]:
     return out
 
 
+_DIGEST_IDLE_MTIME: dict[str, int] = {}  # proposals.json path -> mtime_ns of a read that held no queued proposal (_digest_retry skips it while unchanged)
+
+
 def digest_retry_tick(project, repo, root):
     """_digest_retry (below, which holds the rules), with each call timed (digest_ended; read_proposals, one call over
     all digest folders, lock waits included; read_board; digest_apply_ready; digest_apply). Past SLOW_STEP_S, a raising
@@ -13641,8 +13644,20 @@ def _digest_retry(project, repo, root, timed):
         out = []
         for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:
             if board.DIGEST_RE.fullmatch(d.name):
+                f = d / "proposals.json"
+                try:
+                    mtime = f.stat().st_mtime_ns  # taken before the read: a write after it changes the mtime
+                except OSError:
+                    mtime = None
+                if mtime is not None and _DIGEST_IDLE_MTIME.get(str(f)) == mtime:
+                    continue  # last read held no queued proposal and the file is unchanged
                 with DIGEST_LOCK:
-                    out.append((d, read_proposals(d / "proposals.json")[1]))
+                    raw = read_proposals(f)[1]
+                out.append((d, raw))
+                if mtime is not None and not any(isinstance(e, dict) and e.get("status") == "queued" for e in raw):
+                    _DIGEST_IDLE_MTIME[str(f)] = mtime
+                else:
+                    _DIGEST_IDLE_MTIME.pop(str(f), None)
         return out
     for d, raw in timed("read_proposals", read_all):
         for v in raw:
