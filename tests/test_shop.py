@@ -2452,6 +2452,22 @@ class DispatchTest(SetupCase):
         self.assertFalse(list(h.rglob("pwned")))
         self.assertEqual(err.getvalue(), "")
 
+    def test_start_sends_an_attachment_named_by_its_repo_relative_path(self):
+        """A feature naming `scrum/attachments/<name>` (no path before it) sends that file to the clone and leaves
+        the relative path as written; a path that merely ends in it is not matched."""
+        h, clone, att = self.attach_setup()
+        (att / "rows.json").write_bytes(b'{"rows": 1}')
+        (att / "other.json").write_bytes(b"not named")
+        prompt = ("/trevskills-scrum cloud-job 964-shop-x read `scrum/attachments/rows.json`, "
+                  "not /elsewhere/scrum/attachments/other.json")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual([p.name for p in there.iterdir()], ["rows.json"])
+        self.assertEqual((there / "rows.json").read_bytes(), b'{"rows": 1}')
+        self.assertEqual((h / "prompt").read_text(), prompt)
+
     def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
         """Job 2475: `../`, a sub-folder or a dot-led name is never read or sent, and its path stays as written."""
         h, clone, att = self.attach_setup()
