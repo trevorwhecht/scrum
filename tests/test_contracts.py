@@ -2670,6 +2670,9 @@ class ContractTest(unittest.TestCase):
         for phrase in ("--title SPEC_QUESTION", "Answer=resume $ID", "Remove this job=abort $ID --cascade",
                        "questions.log", "## Q&A", "Before the spec: ", "headless"):
             self.assertIn(phrase, bullet, phrase)
+        # Job 2505: the answer must belong to the question asked, so a second Ask Trevor line raises its own ask.
+        self.assertIn('a `"question"` equal to `Before the spec: <Q>` for this Q', bullet)
+        self.assertIn("only when that ask's text is this Q", bullet)
 
     def test_spec_writer_documents_followup_mode(self):
         text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
