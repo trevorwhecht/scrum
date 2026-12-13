@@ -5116,6 +5116,18 @@ class ServeTest(unittest.TestCase):
         self.serve.COMMIT_CACHE.clear()
         self.assertIsNone(self.serve.last_commit(str(wt) + "-nope", "scrum/x"))
 
+    def test_last_commit_ignores_packed_refs_when_loose_ref_exists(self):
+        self.serve.COMMIT_CACHE.clear()
+        wt = Path(self.tmp.name) / "wt-pr"
+        wt.mkdir()
+        self.git(wt, "init", "-q", "-b", "scrum/x")
+        self.git(wt, "commit", "-q", "--allow-empty", "-m", "one")
+        self.assertEqual(self.serve.last_commit(str(wt), "scrum/x")[1], "one")
+        (wt / ".git" / "packed-refs").write_text("# pack-refs with: peeled fully-peeled sorted\n")
+        with mock.patch.object(self.serve.subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(self.serve.last_commit(str(wt), "scrum/x")[1], "one")
+            self.assertEqual(run.call_count, 0)
+
     def test_last_commit_linked_worktree(self):
         self.serve.COMMIT_CACHE.clear()
         main, wt = Path(self.tmp.name) / "lc-main", Path(self.tmp.name) / "lc-linked"

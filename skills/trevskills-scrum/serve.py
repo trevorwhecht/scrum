@@ -11085,12 +11085,13 @@ def git_common_dir(wt):
 
 
 def last_commit(wt, branch):
-    """(ct, subject) of the branch's newest commit, or None. Reused while the branch's loose ref and packed-refs keep their stat."""
+    """(ct, subject) of the branch's newest commit, or None. Reused while the branch's loose ref keeps its stat (packed-refs counts only when the loose ref is missing)."""
     common = git_common_dir(wt)
     key = None
     if common:
         try:
-            key = (file_key(common / "refs" / "heads" / branch), file_key(common / "packed-refs"))
+            loose = file_key(common / "refs" / "heads" / branch)
+            key = (loose, None if loose else file_key(common / "packed-refs"))  # packed-refs churns on every other branch's pack
         except OSError:
             common = None
     hit = COMMIT_CACHE.get((wt, branch))
