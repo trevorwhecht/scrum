@@ -15870,6 +15870,27 @@ class PipelineFitTest(unittest.TestCase):
                                  (20, 5, 2, False, "standard"))
         self.assertEqual(self.snapshot(), before)
 
+    def test_fit_diff_of_a_merged_pr_calls_gh_once(self):
+        job = {"id": "1-a", "pr": "https://github.com/acme/app/pull/2510"}
+        answers = {"repos/acme/app/pulls/2510": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": True},
+                   "repos/acme/app/pulls/2510/files": [{"filename": "src/a.py", "additions": 20, "deletions": 5}]}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: answers[ep]) as gh:
+            first = board._fit_diff(self.root, job)
+            self.assertEqual(gh.call_count, 2)
+            second = board._fit_diff(self.root, dict(job, id="2-b"))
+        self.assertEqual(gh.call_count, 2)
+        want = (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))
+        self.assertEqual(first, want)
+        self.assertEqual(second, want)
+
+    def test_fit_diff_of_an_open_pr_reads_gh_again(self):
+        job = {"id": "1-a", "pr": "https://github.com/acme/app/pull/2511"}
+        answers = {"repos/acme/app/pulls/2511": {"additions": 900, "deletions": 5, "changed_files": 1, "merged": False}}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: answers[ep]) as gh:
+            board._fit_diff(self.root, job)
+            board._fit_diff(self.root, job)
+        self.assertEqual(gh.call_count, 2)
+
     def test_pipeline_fit_flags_mid_size_job_as_fast(self):
         job = self.small_standard(lines=60, files=2)
         board.cmd_set(self.root, job, ["lane=debug"])
@@ -16830,6 +16851,20 @@ class WindowReportTest(unittest.TestCase):
         # total: the three jobs plus the unattributed opus row (1000 output = 0.02)
         self.assertAlmostEqual(cost["total"], 0.023421, places=6)
 
+    def test_scorecards_of_one_closed_window_read_each_transcript_once(self):
+        R = self.R
+        self.transcript("p/a.jsonl", [prompt("JOB_DIR=/x/scrum/jobs/101-a"),
+                                      reply(R - 1000, "m1", cwd=str(self.repo), input_tokens=100)])
+        self.transcript("p/b.jsonl", [prompt("JOB_DIR=/x/scrum/jobs/201-b"),
+                                      reply(R - 900, "m2", cwd=str(self.other), input_tokens=30)])
+        e = {"window": "five_hour", "resets_at": R}
+        with mock.patch.object(board, "read_transcript", wraps=board.read_transcript) as rt:
+            mine = board._scorecard(self.root, e, R + 60, {"jobs": []}, [])
+            theirs = board._scorecard(self.other / "scrum", e, R + 60, {"jobs": []}, [])
+        self.assertEqual(sorted(Path(c.args[0]).name for c in rt.call_args_list), ["a.jsonl", "b.jsonl"])
+        self.assertEqual(mine["tokens"], {"total": 100, "by_job": {"101-a": 100}})
+        self.assertEqual(theirs["tokens"], {"total": 30, "by_job": {"201-b": 30}})
+
     def test_window_report_cost_usd_null_without_tokens(self):
         self.scoring_fixture()
         with mock.patch.dict(os.environ, {"SCRUM_TRANSCRIPTS": str(self.base / "missing")}):
@@ -17448,6 +17483,26 @@ class TranscriptTokensTest(unittest.TestCase):
         (self.dir / "alias").symlink_to(self.dir / "p", target_is_directory=True)
         self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
 
+    def test_transcript_tokens_closed_window_kept_only_after_a_full_read(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        self.write("p/b.jsonl", [reply(T0 + 1, "b", input_tokens=2)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        real_open, opened, fail = open, [], ["a.jsonl"]
+
+        def flaky(path, *a, **k):
+            opened.append(Path(path).name)
+            if Path(path).name in fail:
+                fail.remove(Path(path).name)
+                raise PermissionError(13, "busy", str(path))
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=flaky):
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [2])
+            self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+            self.assertEqual(sorted(opened), ["a.jsonl", "a.jsonl", "b.jsonl", "b.jsonl"])
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+        self.assertEqual(len(opened), 4)
+
     def test_transcript_tokens_malformed_lines(self):
         good = reply(T0, "ok", input_tokens=9, output_tokens="lots", cache_read_input_tokens=None,
                      cache_creation_input_tokens=True)
@@ -17466,6 +17521,7 @@ class TranscriptTokensTest(unittest.TestCase):
         got = self.rows()
         self.assertEqual([(r["input_tokens"], r["output_tokens"], r["cache_read_input_tokens"],
                            r["cache_creation_input_tokens"]) for r in got], [(9, 0, 0, 0)])
+        board.TRANSCRIPT_WINDOW[:] = None, None  # a file added to a closed window after it was read: forget that read
         self.write("q/odd.jsonl", ['{"type": "assistant", "timestamp": "%s", "cwd": "/a\\u0000b", "message": '
                                    '{"id": ["list"], "usage": {"input_tokens": Infinity, "output_tokens": NaN}}}'
                                    % iso(T0 + 1), reply(T0 + 2, "L", cwd=["a"])])  # unhashable id and cwd,
