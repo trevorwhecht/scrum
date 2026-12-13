@@ -1758,7 +1758,10 @@ async function answer(key, k, note) {
     delete answerState[key];
     delete actionError[key];
     await poll();
-    const now = $("viewer").open && $("viewer").dataset.key === key && jobs.find(j => j.key === key);
+    // A resume that failed puts the job back on a SPEC_QUESTION stop: keep the typed answer in its note box.
+    const back = jobs.find(j => j.key === key), again = back?.stage === "needs-human" && back.options?.find(o => specAnswer(back, o));
+    if (note && again) answerState[key] = {noteOpen: again.key, note};
+    const now = $("viewer").open && $("viewer").dataset.key === key && back;
     if (now) renderActions(now);
   } catch (err) { answerState[key] = keep; redrawAnswer(key, k); setActionError(key, job.stage, err.message); }
 }
