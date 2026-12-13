@@ -18368,6 +18368,16 @@ class E2eFullTest(unittest.TestCase):
         self.assertFalse(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + 1))
         self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + rec["secs"] + self.serve.E2E_FULL_LOADED_WAIT))
 
+    def test_chromium_launch_fault_is_loaded_and_retried(self):
+        """Onewitharts 2026-12-11: 96 specs died in `browserType.launch` on MachPortRendezvousServer and filed #h5x1."""
+        out = (E2E_LIST_OUTPUT + "browserType.launch: Target page, context or browser has been closed\n"
+               "bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer: Permission denied (1100)\n")
+        with mock.patch.object(self.serve.board, "cpu_load_pct", return_value=1.0):
+            rec = self.run_suite(out, 1, last_green=self.base)
+        self.assertEqual((rec["result"], rec["reason"], rec["loads"]), ("loaded", "Chromium launch", 1))
+        self.assertEqual(self.open_items(), [])
+        self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + rec["secs"] + self.serve.E2E_FULL_LOADED_WAIT))
+
     def test_loaded_wait_doubles_per_head_and_resets(self):
         """Job 1345: each loaded stop on a head doubles the wait from E2E_FULL_LOADED_WAIT, capped at E2E_FULL_EVERY;
         a finished run starts over; a moved HEAD keeps the count (job 1512)."""
