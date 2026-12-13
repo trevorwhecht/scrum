@@ -3769,7 +3769,7 @@ class ContractTest(unittest.TestCase):
 
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 15)
+        self.assertLessEqual(len(stops.splitlines()), 16)  # +Spec question bullet, job 2494
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",
