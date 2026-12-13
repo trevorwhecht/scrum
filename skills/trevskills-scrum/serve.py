@@ -3596,7 +3596,7 @@ def auto_resume(project, root, jobs):
             continue
         tries, due = AUTO_RESUME.get(key, [0, 0.0])
         if tries >= AUTO_RESUME_MAX:
-            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX, project)
+            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX, project=project)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # cool down over: resumes here
             if refused(job) is None and room(job):
@@ -3647,7 +3647,7 @@ def auto_resume(project, root, jobs):
             run_child = parent and parent.get("stage") == "running" and not parent.get("paused") \
                 and parent.get("lane") in ("runall", "bigboy")
             if m and (run_child or not job.get("parent")) and stall_spent(key, m):
-                park_spent(root, job, m, STALL_RESUMES.get(m, 1), project)  # never retried again, so never left holding resume_first
+                park_spent(root, job, m, STALL_RESUMES.get(m, 1), project=project)  # never retried again, so never left holding resume_first
             elif m and (run_child or not job.get("parent")) and refused(job) is None:
                 busy = True
                 if not room(job):
@@ -3790,7 +3790,7 @@ def resume_held(project, root, job, jobs, now):
         if other in (None, job.get("account") or board.accounts()[0].name):
             return False  # waits for its reset: holds no claim; the claim paths name a usage hold (job 1219)
     if tries >= AUTO_RESUME_MAX:
-        park_spent(root, job, job["stage"], AUTO_RESUME_MAX, project)
+        park_spent(root, job, job["stage"], AUTO_RESUME_MAX, project=project)
         return False
     if resume_refusal(project, root, job) or not take_room():
         return True  # a sibling or the tick's budget holds its slot: no try spent
