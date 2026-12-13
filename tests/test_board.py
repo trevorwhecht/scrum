@@ -16501,6 +16501,16 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])  # the stop is read, just not counted as resume/abort
 
+    def test_spent_retry_limit_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha")
+        self.lines("questions.log", [
+            {"job": "101-alpha", "kind": "ask", "question": "auto-resume spent in spec: its retries ran out.",
+             "options": [{"command": "resume 101-alpha"}, {"command": "abort 101-alpha"}]}])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
+
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
         ids = ("101-a", "102-b", "103-c")
