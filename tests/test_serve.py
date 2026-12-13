@@ -11398,6 +11398,27 @@ class BillingHoldTest(unittest.TestCase):
         self.assertNotIn("p/a", self.serve.AUTO_RESUME)
         self.assertEqual(self.serve.STALL_RESUMED, set())
 
+    def test_login_loss_holds_spent_spec_stall(self):
+        """Digest 064: 13 spec stalls signed out on 2026-12-11 were parked `auto-resume spent in spec`."""
+        s = self.serve
+        (self.root / "jobs" / "sp").mkdir()
+        (self.root / "jobs" / "sp" / "spec.md").write_text("# Spec\n")
+        (self.root / "runs" / "sp.log").write_text("Writing spec.md\n" + self.LOGIN)
+        self.write([{"id": "sp", "stage": "spec", "stalled": True, "runlog": "runs/sp.log",
+                     "reason": "stalled: no board update for 30 min and no live session"}])
+        self.addCleanup(s.STALL_RESUMED.clear)
+        s.stall_mark("p/sp", "spec"); s.stall_mark("p/sp", "spec")  # every spec retry already spent
+        self.assertTrue(s.stall_spent("p/sp", "spec"))
+        with mock.patch.object(s.board, "pulse_path", return_value=self.repo / "pulse.json"), \
+                mock.patch.object(s, "login_exit"), mock.patch.object(s, "park_spent") as park:
+            self.assertEqual(self.sweep(self.T0), [])
+        park.assert_not_called()
+        live = self.job("sp")
+        self.assertEqual((live["stage"], live["limitResetAt"], live["billingHold"]), ("spec", self.T0 + 600, True))
+        self.assertNotIn("stalled", live)
+        self.assertFalse(str(live.get("reason") or "").startswith("auto-resume spent"), live.get("reason"))
+        self.assertNotIn("p/sp", s.AUTO_RESUME)
+
     def test_login_phrase_mid_sentence_is_no_hold(self):
         b = self.serve.billing_in
         self.assertTrue(b("x\n" + self.LOGIN))
