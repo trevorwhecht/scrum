@@ -13675,7 +13675,12 @@ class AutoContinueTest(unittest.TestCase):
         self.project("good", n=2)
         with mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             self.assertEqual(self.tick(), self.started("good"))
-        self.assertTrue(e.getvalue().startswith("watchdog: bad: "), e.getvalue())
+            # Background watchdog threads (offload, cloud, prune) also print here, so the bad project's line is not
+            # always first: wait on it with a deadline and match any line, never the start of the text.
+            deadline = time.time() + 30
+            while time.time() < deadline and not any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()):
+                time.sleep(0.05)
+        self.assertTrue(any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()), e.getvalue())
 
 
 class WatchdogIdleClaimableTest(unittest.TestCase):
