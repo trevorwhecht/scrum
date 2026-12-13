@@ -3546,7 +3546,8 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 26)
+        self.assertEqual(len(board.STOP_TITLES), 27)
+        self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         stops = self.lane("stops")
@@ -3565,7 +3566,8 @@ class ContractTest(unittest.TestCase):
     def test_ask_lines_not_resume_abort_only(self):
         """`board.py ask` refuses an ask offering only resume/abort unless it is an automatic (exempt) ask."""
         import shlex
-        exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine")
+        exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
+                  "Before the spec: ")  # job 2494: Answer carries the answer as its note
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)
         seen_exempt = set()

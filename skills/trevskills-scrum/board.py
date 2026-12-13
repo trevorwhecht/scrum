@@ -311,6 +311,8 @@ STOP_TITLES = {
                    "and the one-cent proof) before it can send work to the API credit",
     "REGISTRATION_REJECTED": "an outside review (a Twilio campaign, toll-free or brand registration) rejected us; "
                              "the card gives the reason and the proposed fix",
+    "SPEC_QUESTION": "the request asks Trevor a question the spec writer must not guess, so the job waits for his answer "
+                     "before the spec",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
