@@ -1481,7 +1481,7 @@ def migrate_focus():
         return list(focused)
 
 
-AGENT_TAG_RE = re.compile(r"from \d{3,}-[a-z0-9-]+\)|\(gap of |\(Phase 2 of |\(merged: digest|^(?:Apply|Create) digest \d")
+AGENT_TAG_RE = re.compile(r"from \d{3,}-[a-z0-9-]+\)|\(gap of |\(Phase 2 of |\(Later of |\(merged: digest|^(?:Apply|Create) digest \d")
 
 
 def migrate_backlog_sources():
