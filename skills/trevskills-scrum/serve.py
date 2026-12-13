@@ -8171,12 +8171,12 @@ def window_tick_bg() -> bool:
 
 def window_tick():
     """board.cmd_window_report for every project, each in its own guard. Every tick, whether or not a scorecard was
-    written, when digest-due's reason is a bad window, start the digest through digest_now (DIGEST_LOCK; no spawn
+    written, when early_window names a window and digest-due's reason is a bad window, start the digest through digest_now (DIGEST_LOCK; no spawn
     while one runs), so a busy or failed start is retried next tick. Cool-down skips it: the scorecard is still
     written, the skipped digest waits for cool-down to end (the dashboard Digest button is not held). Each tick first
     runs note_run_limits, and no digest starts while board.pick_account finds no account with room, so the next one
     fails over to another account. Each call is timed (cmd_window_report, weekly_reset_play, note_run_limits,
-    cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
+    early_window, cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
     its call and project, as sweep_parents does (job 2383)."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
@@ -8190,7 +8190,7 @@ def window_tick():
                     timed("weekly_reset_play", weekly_reset_play, project, root, board.read_board(root)["jobs"])
                 timed("note_run_limits", note_run_limits, project, root)
                 now = time.time()
-                if not board.cooling_down() \
+                if not board.cooling_down() and timed("early_window", board.early_window, root) \
                         and str(timed("cmd_digest_due", board.cmd_digest_due, root)["reason"]).startswith("bad window") \
                         and board.pick_account(now)[0] is not None:
                     timed("digest_now", digest_now, project, root)
