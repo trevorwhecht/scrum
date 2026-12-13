@@ -5038,7 +5038,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 32470)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 32490)  # +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5378,7 +5378,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 32470)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 32490)  # +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""
