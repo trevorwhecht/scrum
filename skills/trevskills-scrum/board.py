@@ -311,6 +311,8 @@ STOP_TITLES = {
                    "and the one-cent proof) before it can send work to the API credit",
     "REGISTRATION_REJECTED": "an outside review (a Twilio campaign, toll-free or brand registration) rejected us; "
                              "the card gives the reason and the proposed fix",
+    "SPEC_QUESTION": "the request asks Trevor a question the spec writer must not guess, so the job waits for his answer "
+                     "before the spec",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
@@ -6267,6 +6269,8 @@ LILGUY_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya
 # A repo-relative .claude/ path (not ~/.claude, $HOME/.claude, an absolute path or a job worktree): Claude Code refuses
 # edits there in an unattended session, so such a job never takes the unattended Lilguy route.
 CLAUDE_DIR_RE = re.compile(r"(?<![\w~/.$}])\.claude/(?!worktrees/)")
+# A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
+ASK_TREVOR_RE = re.compile(r"(?:^|[.!?]\s+)Ask Trevor\b", re.M)
 
 
 def _request_text(feature_text: str) -> str:
@@ -6841,7 +6845,8 @@ def _job_points(root, job_id: str, items=None) -> int | None:
 
 def _lilguy_verdict(root, job_id: str) -> dict:
     """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
-    repo-relative `.claude/` path (CLAUDE_DIR_RE); then a feature.md header `Lane:` line decides (lilguy
+    repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
+    with no `## Q&A`; then a feature.md header `Lane:` line decides (lilguy
     fits, any other lane doesn't); then a LILGUY_HARD_STOP_RE word in feature.md, or a lilguy_estimate over
     LILGUY_MAX_LINES / LILGUY_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
     backlog points, or, naming no file, by a copy_from_literals literal that 1 to LILGUY_MAX_FILES repo files hold."""
@@ -6854,9 +6859,12 @@ def _lilguy_verdict(root, job_id: str) -> dict:
     for f in (feature, folder / "spec.md"):
         if f.is_file() and CLAUDE_DIR_RE.search(f.read_text(encoding="utf-8", errors="replace")):
             return {"fit": False, "why": "names a .claude/ path"}
+    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
+    text = _request_text(raw_feature)
+    if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Lilguy has no spec step to stop at
+        return {"fit": False, "why": "feature.md asks Trevor a question first"}
     if pinned := header_value(feature, "Lane", LANES):
         return {"fit": pinned == "lilguy", "why": f"feature.md Lane: {pinned}"}
-    text = _request_text(feature.read_text(encoding="utf-8", errors="replace")) if feature.is_file() else ""
     if m := LILGUY_HARD_STOP_RE.search(text):
         return {"fit": False, "why": f"hard-stop word {m[0]!r} in feature.md"}
     files, lines = lilguy_estimate(text, Path(root).parent)
@@ -12629,7 +12637,8 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT))
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) \
+            or a.title == "SPEC_QUESTION"  # job 2494: its Answer=resume carries Trevor's typed answer as the note
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')

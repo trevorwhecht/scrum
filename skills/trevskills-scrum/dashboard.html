@@ -1631,6 +1631,8 @@ function keepPreview(old, box) {
 }
 // The one renderer of a stop: the issue once, then one large button per option (A/B/C), the rework option with an
 // optional note. A session paused on a prompt gets the same box with its prompt.
+// A SPEC_QUESTION stop's resume option carries Trevor's answer to the spec question as its note (lanes/stops.md Spec question).
+const specAnswer = (job, opt) => job.stopTitle === "SPEC_QUESTION" && /^resume /.test(opt?.command || "");
 function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
@@ -1648,8 +1650,9 @@ function stopBox(job) {
   }).join(""));
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
   const fix = buttons ? "" : (job.reason || "").split(" Fix: ").slice(1).join(" Fix: ");
-  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="Anything the builder should know? (optional)" aria-label="Note for the builder"${dis}>${esc(st.note || "")}</textarea>
-    <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${dis}>${st.pending ? "Sending…" : "Send back"}</button></div>`;
+  const asks = specAnswer(job, job.options?.find(o => o.key === st.noteOpen)), hint = asks ? "Your answer" : "Anything the builder should know? (optional)";
+  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="${hint}" aria-label="${asks ? hint : "Note for the builder"}"${dis}>${esc(st.note || "")}</textarea>
+    <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${dis}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
     <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${esc(job.question || stopIssue(job.reason))}</p>${fix ? `<p>${esc(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
@@ -1741,12 +1744,12 @@ function redrawAnswer(key, k) {
   if (note && !note.disabled) note.focus();
   else if (refocus) [...box.querySelectorAll(".stop button[data-answer]")].find(b => b.dataset.answer === k)?.focus();
 }
-// An option click. A rework option opens its note first and posts {key, note} from Send back; an abort option arms
-// first and posts on the second click; any other option posts {key} at once.
+// An option click. A rework option, or Answer on a SPEC_QUESTION stop, opens its note first and posts {key, note} from
+// Send back or Send answer; an abort option arms first and posts on the second click; any other option posts {key} at once.
 async function answer(key, k, note) {
   const job = jobs.find(j => j.key === key), opt = job?.options?.find(o => o.key === k), st = answerState[key] || {};
   if (!opt || st.pending) return;
-  if (note === undefined && /^rework /.test(opt.command || "")) { answerState[key] = {noteOpen: k, note: st.note}; return redrawAnswer(key, k); }
+  if (note === undefined && (/^rework /.test(opt.command || "") || specAnswer(job, opt))) { answerState[key] = {noteOpen: k, note: st.note}; return redrawAnswer(key, k); }
   if (/^abort\b/.test(opt.command || "") && st.armed !== k) { answerState[key] = {armed: k}; return redrawAnswer(key, k); }
   const keep = note === undefined ? {} : {noteOpen: k, note};
   answerState[key] = {...keep, pending: k}; redrawAnswer(key, k);
