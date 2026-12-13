@@ -16865,6 +16865,15 @@ class WindowReportTest(unittest.TestCase):
         self.assertEqual(mine["tokens"], {"total": 100, "by_job": {"101-a": 100}})
         self.assertEqual(theirs["tokens"], {"total": 30, "by_job": {"201-b": 30}})
 
+    def test_window_report_two_projects_read_transcripts_once(self):
+        R = self.R
+        self.transcript("p/a.jsonl", [reply(R - 1000, "m1", cwd=str(self.repo), input_tokens=100)])
+        e = {"window": "five_hour", "resets_at": R}
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        with mock.patch.object(board, "transcript_tokens", wraps=board.transcript_tokens) as tt:
+            board._scorecard(self.root, e, R + 60, {"jobs": []}, [])
+        self.assertEqual([c.kwargs.get("keep") for c in tt.call_args_list], [True])
+
     def test_window_report_cost_usd_null_without_tokens(self):
         self.scoring_fixture()
         with mock.patch.dict(os.environ, {"SCRUM_TRANSCRIPTS": str(self.base / "missing")}):
@@ -17380,8 +17389,8 @@ class TranscriptTokensTest(unittest.TestCase):
         p.write_text("".join((x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
         return p
 
-    def rows(self, start=T0 - 100, end=T0 + 100):
-        return board.transcript_tokens(start, end, self.dir)
+    def rows(self, start=T0 - 100, end=T0 + 100, keep=False):
+        return board.transcript_tokens(start, end, self.dir, keep=keep)
 
     def test_transcript_tokens_rows_and_dedupe(self):
         path = self.write("p/s1.jsonl", [prompt("hi ROUND=3"),
@@ -17498,10 +17507,40 @@ class TranscriptTokensTest(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=flaky):
             self.assertEqual([r["input_tokens"] for r in self.rows()], [2])
             self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
-            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+            self.assertEqual([r["input_tokens"] for r in self.rows(keep=True)], [1, 2])
             self.assertEqual(sorted(opened), ["a.jsonl", "a.jsonl", "b.jsonl", "b.jsonl"])
-            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+            self.assertEqual([r["input_tokens"] for r in self.rows(keep=True)], [1, 2])
         self.assertEqual(len(opened), 4)
+
+    def test_transcript_tokens_not_kept_without_keep(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        sentinel = [("k",), [{"ts": 1}]]
+        board.TRANSCRIPT_WINDOW[:] = sentinel
+        real_open, opened = open, []
+
+        def spy(path, *a, **k):
+            opened.append(Path(path).name)
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=spy):
+            now = time.time()
+            board.transcript_tokens(T0 - 100, now, self.dir)
+            board.transcript_tokens(T0 - 100, now, self.dir)
+        self.assertEqual(opened, ["a.jsonl", "a.jsonl"])
+        self.assertEqual(board.TRANSCRIPT_WINDOW, sentinel)
+
+    def test_transcript_tokens_keep_other_window_reads_its_own_rows(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1), reply(T0 + 500, "b", input_tokens=2)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        a = self.rows(T0 - 100, T0 + 100, keep=True)
+        self.assertEqual([r["input_tokens"] for r in a], [1])
+        b = self.rows(T0 + 400, T0 + 600, keep=True)
+        self.assertEqual([r["input_tokens"] for r in b], [2])
+
+    def test_transcript_tokens_open_window_not_kept(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        self.rows(T0 - 100, time.time() + 3600, keep=True)
+        self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
 
     def test_transcript_tokens_malformed_lines(self):
         good = reply(T0, "ok", input_tokens=9, output_tokens="lots", cache_read_input_tokens=None,

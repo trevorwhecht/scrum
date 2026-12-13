@@ -4868,7 +4868,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
     me = root.resolve().parent
     name = next((n for n, p in projects().items() if p.resolve() == me), None)
     pdir = transcripts_dir() if acc.name == first.name else acc.dir / "projects"
-    rows = [r for r in transcript_tokens(start, end, pdir) if r["project"] == name] \
+    rows = [r for r in transcript_tokens(start, end, pdir, keep=True) if r["project"] == name] \
         if name is not None and pdir.is_dir() else None
     tok = lambda r: sum(r[k] for k in TOKEN_KEYS)
     tokens = model_mix = cost_usd = None
@@ -7565,21 +7565,24 @@ def read_transcript(path, failed=None):
 TRANSCRIPT_WINDOW = [None, None]  # [key, rows] of the last closed window transcript_tokens read (job 2510)
 
 
-def transcript_tokens(start, end, projects_dir=None):
+def transcript_tokens(start, end, projects_dir=None, keep=False):
     """One row per Claude Code assistant message stamped in [start, end) (epoch seconds), sorted by ts: token counts,
     model, the project, job, agent and skill it is attributed to, its `round` (prompt_round of that file's own first
     prompt; a subagent never inherits its parent's), `prompt_job` (the job that file's own first prompt names, else None,
     before a subagent falls back to its parent's job) and its `transcript` path as a str. Reads <dir>/*/*.jsonl (main sessions) and
-    <dir>/*/<session>/subagents/agent-*.jsonl; files last written before start are never opened. A closed window
-    (end <= now) can gain no rows, so its rows are kept in TRANSCRIPT_WINDOW keyed by (start, end, dir, projects) and a
-    second call for it (the next project's scorecard in one window_tick) opens no file; a read where any file failed
-    is never kept. Read-only."""
+    <dir>/*/<session>/subagents/agent-*.jsonl; files last written before start are never opened. With keep=True
+    (_scorecard only) a closed window (end <= now) can gain no rows, so its rows are kept in TRANSCRIPT_WINDOW keyed by
+    (start, end, dir, projects) and a second keep=True call for it (the next project's scorecard in one window_tick)
+    opens no file; a read where any file failed is never kept. Without keep the cache is neither read nor written, so
+    a job-cost or digest read ending at now never evicts it. Read-only."""
     root = Path(projects_dir) if projects_dir else transcripts_dir()
     repos = sorted(((n, p.resolve()) for n, p in projects().items()), key=lambda r: -len(r[1].parts))
     key = (start, end, str(root), tuple(repos))
-    closed = end <= time.time()
-    if closed and TRANSCRIPT_WINDOW[0] == key:
-        return [dict(r) for r in TRANSCRIPT_WINDOW[1]]
+    closed = keep and end <= time.time()
+    if closed:
+        kept_key, kept_rows = TRANSCRIPT_WINDOW  # one unpack: another thread cannot swap the rows between two reads
+        if kept_key == key:
+            return [dict(r) for r in kept_rows]
     tags, out, where = {}, [], {}
 
     def place(cwd):  # (project, worktree job) for a cwd; the longest (deepest) repo path wins
