@@ -12174,6 +12174,25 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(s.queue_ready_waiting("idle", self.root), ["004-ready"])
         self.assertEqual([self.job(i)["stage"] for i in ("002-wake", "003-open", "004-ready")], ["waiting", "waiting", "spec"])
 
+    def test_ready_waiting_queue_notes_gate_when_claim_refused(self):
+        """Job 2518: a refused claim (machine_ok or finish_first) or a heavy_cap leaves the waiting job's gate written, never unnamed."""
+        s = self.serve
+        self.queue_board({"id": "001-first", "stage": "done"},
+                         {"id": "002-ready", "stage": "waiting", "depends_on": ["001-first"]})
+        (self.root / "jobs" / "002-ready").mkdir(parents=True, exist_ok=True)
+        why = f"{self.board.FINISH_FIRST}: 1 queued launch"
+        with mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "finish_first", return_value=why):
+            self.assertEqual(s.queue_ready_waiting("idle", self.root), [])
+        gates = (self.root / "jobs" / "002-ready" / "queue-gates.txt").read_text().split()
+        self.assertEqual(gates, ["finish_first"])
+        self.assertEqual(self.job("002-ready")["stage"], "waiting")
+        with mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "finish_first", return_value=None), \
+                mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy cap: 2 heavy jobs"):
+            self.assertEqual(s.queue_ready_waiting("idle", self.root), [])
+        self.assertEqual((self.root / "jobs" / "002-ready" / "queue-gates.txt").read_text().split(), ["finish_first", "heavy_cap"])
+
     def test_watchdog_queues_ready_waiting_job_when_queue_holds_claim(self):
         self.queue_board({"id": "001-first", "stage": "done"},
                          {"id": "002-ready", "stage": "waiting", "depends_on": ["001-first"]})

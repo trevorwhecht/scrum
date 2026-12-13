@@ -891,21 +891,28 @@ def queue_ready_waiting(project, root):
     depends_on are all done: stage -> spec, play_queued = its last blocker's updatedAt, queued_launch start, never manual, so
     play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting.
     Returns the queued ids."""
-    if not any(map(board.parked_waiting, board.read_board(root)["jobs"])) or board.machine_ok(root, claim=True) \
-            or board.finish_first(root):
+    if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return []
-    queued = []
+    if why := board.machine_ok(root, claim=True) or board.finish_first(root):  # job 3070 (onewitharts): a refusal named no gate for 4h07m
+        note_held(root, held_gate(why), ready_waiting(root), why)
+        return []
+    queued, capped = [], {}
     with board.locked_board(root) as b:
         by_id = {j["id"]: j for j in b["jobs"]}
         for j in filter(board.parked_waiting, b["jobs"]):
             deps = [by_id.get(d) for d in j["depends_on"]]
-            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps) or board.heavy_cap_reason(root, j):
+            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps):
+                continue
+            if why_cap := board.heavy_cap_reason(root, j):
+                capped[j["id"]] = why_cap
                 continue
             j.update(stage="spec", reason=None, updatedAt=board.now(), started_by="wake",
                      play_queued=max(d.get("updatedAt") or board.now() for d in deps),
                      queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {j['id']}", "stage": "spec"})
             j.pop("play_queued_manual", None)
             queued.append(j["id"])
+    for job_id, text in capped.items():
+        note_held(root, "heavy_cap", [job_id], text)
     return queued
 
 
