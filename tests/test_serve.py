@@ -24238,7 +24238,8 @@ class AutoAnswerTest(unittest.TestCase):
 
     def test_refused_titles_never_answered(self):
         self.assertEqual(self.serve.AUTO_ANSWER_HUMAN_TITLES, {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS",
-                                                                "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP"})
+                                                                "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP",
+                                                                "SPEC_QUESTION"})
         for title in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES):
             with self.subTest(title=title):
                 jid = self.ask(title, age=7200)
