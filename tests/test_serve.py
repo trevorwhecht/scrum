@@ -4658,6 +4658,22 @@ class ServeTest(unittest.TestCase):
         at(wt / "src" / "a.py", 400)  # within 10 s the cached walk is reused
         self.assertEqual(self.serve.activity(self.root, job), {"text": "files changed", "at": now + 300})
 
+    def test_activity_walks_worktree_only_for_a_job_being_worked(self):
+        wt = Path(self.tmp.name) / "wt-walk"
+        wt.mkdir()
+        (wt / "a.py").write_text("x")
+        job_id = self.job("walk", "stage=build", f"worktree={wt}")
+        with mock.patch.object(self.serve, "worktree_mtime", return_value=time.time()) as walk:
+            self.serve.activity(self.root, self.stage_of(job_id))
+            self.assertEqual(walk.call_count, 1)  # an active job is walked
+            for fields in ({"stage": "needs-human"}, {"paused": True}, {"waiting": "Trevor"}, {"stage": "done"}):
+                walk.reset_mock()
+                self.serve.activity(self.root, {**self.stage_of(job_id), **fields})
+                self.assertEqual(walk.call_count, 0, fields)
+            walk.reset_mock()
+            self.serve.activity(self.root, {**self.stage_of(job_id), "stalled": True})
+            self.assertEqual(walk.call_count, 0)  # stalled: build is WATCHED, so board.stalled is true
+
     # --- runlog, activity line ---
     def job(self, title, *pairs):
         job_id = self.serve.board.cmd_new(self.root, title)
