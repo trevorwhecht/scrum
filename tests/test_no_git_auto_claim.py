@@ -37,6 +37,11 @@ class NoGitAutoClaimTest(unittest.TestCase):
         self.assertTrue(board.auto_claim_ok(none, EDIT + ". Go: Trevor 2026-12-05"))
         self.assertFalse(board.auto_claim_ok(none, EDIT + ". Go: Trevorish"))
 
+    def test_project_idle_false_for_only_edit_item(self):
+        self.assertFalse(board._project_idle(self.make(True, [EDIT]), {"jobs": []}))
+        self.assertTrue(board._project_idle(self.make(True, [EDIT, KNOW]), {"jobs": []}))
+        self.assertTrue(board._project_idle(self.make(False, [EDIT]), {"jobs": []}))
+
     def test_next_auto_skips_edit_and_takes_knowledge(self):
         root = self.make(True, [EDIT, PLAIN, KNOW])
         self.assertEqual(board.cmd_next(root)["feature"], KNOW)
