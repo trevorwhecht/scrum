@@ -18616,6 +18616,13 @@ class E2ePerfTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "e2e-full.json").read_text())["result"], rec["result"])
         self.assertEqual(rec["result"], "pass")
 
+    def test_perf_runs_keeps_only_dict_specs_lines(self):  # job 2511: read through board._json_lines
+        self.assertEqual(self.serve.e2e_full_perf_runs(self.root), [])
+        self.perf().write_text('{"at": 1, "specs": {"e2e/a.spec.ts": 2}}\n{not json\n[1]\n{"specs": 3}\n{"at": 2}\n'
+                               '{"at": 3, "specs": {}}\n')
+        self.assertEqual(self.serve.e2e_full_perf_runs(self.root),
+                         [{"at": 1, "specs": {"e2e/a.spec.ts": 2}}, {"at": 3, "specs": {}}])
+
 
 class E2ePageLoadTest(unittest.TestCase):
     """serve.py e2e_full_loads and the optional "loads" key of e2e_full_perf_log (job 2352)."""
