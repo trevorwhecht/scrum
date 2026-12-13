@@ -6138,6 +6138,26 @@ def auto_answer_candidate(job, now, project=None):
     return not (project is not None and running(project, job.get("id")))
 
 
+def auto_answer_blocked(root, job):
+    """True when the auto answer must leave `job` to Trevor (job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
+    the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
+    `by: auto-answer` picks in questions.log followed this same question text."""
+    parsed = option_command((auto_answer_option(job) or {}).get("command"))
+    decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
+    if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":
+        return True
+    asked, picked = None, []  # the ask text each of this job's auto-answer picks followed
+    for q in board._json_lines(Path(root) / "questions.log"):
+        if q.get("job") != job.get("id"):
+            continue
+        if "pick" in q:
+            if q.get("by") == "auto-answer":
+                picked.append(asked)
+        elif q.get("options") and isinstance(q.get("question"), str):
+            asked = q["question"]
+    return len(picked) >= 2 and picked[-2:] == [job.get("question")] * 2
+
+
 def auto_answer_gate(root, text):
     """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; an empty set on any error, timeout or bad output."""
     try:
@@ -6175,7 +6195,8 @@ def auto_answer_tick(project, root, jobs, now=None):
     last = board._health_file(path, dict).get("lastSweep")
     if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
-    cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_limited(root, j, now)]
+    cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_blocked(root, j)
+            and not auto_answer_limited(root, j, now)]
     if not cands:
         return
     board._write_json(path, {"lastSweep": now})
