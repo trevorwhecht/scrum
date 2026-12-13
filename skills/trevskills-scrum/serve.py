@@ -8097,7 +8097,7 @@ def window_tick():
     written, the skipped digest waits for cool-down to end (the dashboard Digest button is not held). Each tick first
     runs note_run_limits, and no digest starts while board.pick_account finds no account with room, so the next one
     fails over to another account. Each call is timed (cmd_window_report, weekly_reset_play, note_run_limits,
-    cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
+    early_window, cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
     its call and project, as sweep_parents does (job 2383)."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
@@ -8112,6 +8112,7 @@ def window_tick():
                 timed("note_run_limits", note_run_limits, project, root)
                 now = time.time()
                 if not board.cooling_down() \
+                        and timed("early_window", board.early_window, root) \
                         and str(timed("cmd_digest_due", board.cmd_digest_due, root)["reason"]).startswith("bad window") \
                         and board.pick_account(now)[0] is not None:
                     timed("digest_now", digest_now, project, root)
