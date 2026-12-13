@@ -271,7 +271,7 @@ class OffloadClaimTest(OffloadBase):
 
     def test_skip_honours_lane_pin(self):  # job 1971: a feature.md Lane: pin decides before points and estimate
         self.assert_home((("[1] Fix the gadget. Lane: fast.", "src/f.py", True),
-                          ("[2] Fix the sprocket. Lane: bigboy.", "src/f.py", True),
+                          ("[2] Fix the sprocket. Lane: bigboy.", "src/f.py", False),  # job 2486: cloud-claim leaves it home
                           ("[3] Fix the widget. Lane: lilguy.", "src/f.py", False),
                           ("Fix the gizmo. Lane: lilguy.", "src/f.py", False),
                           ("[1] Fix the gadget, quoting `Lane: fast`", "src/f.py", False),

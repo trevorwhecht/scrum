@@ -39,7 +39,8 @@
                                    guard (its last 3 claims were requeue aborts within 24 h, until Trevor edits it), as a
                                    new job, print {"id","feature"}
   board.py cloud-claim <N>         claim up to N open backlog items for the Cloud lane, skipping any that waits (as next
-                                   skips it: prerequisite, after, loop guard or Human setup), has no pre-written spec with Likely files, or shares a
+                                   skips it: prerequisite, after, loop guard or Human setup), pins Lane: bigboy in its text or
+                                   pre-written spec (left for the local planner), has no pre-written spec with Likely files, or shares a
                                    Likely file with an earlier pick or a cloud/build job; print {"claimed": [{"id","feature"}, ...]}
   board.py backlog-add [--setup "<step>; <step>"] [--priority N | --top] [--trevor | --back] [--critical] "<item>"...
                                    append "- [ ] <item>" lines to backlog.md
@@ -1045,7 +1046,9 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     """Claim up to n open backlog items for cloud sessions, in priority order (priority_key), under one lock and one backlog write.
     An item is skipped (left open) when it waits (waiting_on: a needs or after marker, or the requeue loop guard) or on Human
     setup, when skip(item) is true (serve.py offload_tick: a digest item, `Runs on: main`, a main-only term; no I/O
-    beyond reading its spec, it runs under the lock), has no pre-written spec with readable Likely files,
+    beyond reading its spec, it runs under the lock), pins `Lane: bigboy` (job 2486: header_in over feature_text(item
+    text), else over its pre-written spec, as job_lane reads feature.md then spec.md; left for the local planner, it
+    reserves no files and takes no cloudSpec slot), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
@@ -1080,7 +1083,10 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if skip is not None and skip(item):
                 continue
             spec = spec_path(root, item["text"])
-            files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
+            text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
+            if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) == "bigboy":
+                continue  # job 2486: no planner in the cloud; a local run claims it and splits it
+            files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
                      | bare_name_paths(item["text"], tracked)) if bare else set()

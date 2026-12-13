@@ -5225,7 +5225,8 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             "**Cloud-home tail** (`/trevskills-scrum cloud-home <id>`", "interactive Sync runs the same steps",
             "**Untrusted reason text**", "**Fast-forward main**",
             "never its number alone, another branch or the bare Merge summary title",
-            "an untagged title is matched by its head"):
+            "an untagged title is matched by its head",
+            "pins `Lane: bigboy`"):  # job 2486: cloud-claim leaves a BigBoy item for the local planner
             self.assertIn(phrase, cloud, phrase)
         tail = cloud[cloud.index("When the job is `done`"):]
         tail = tail[:tail.index("\n")]

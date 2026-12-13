@@ -3349,6 +3349,42 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n- [ ] Nospec\n- [ ] Empty\n- [x] Good → 001-good\n")
         self.assertTrue(self.spec_file("Empty").exists())
 
+    def test_cloud_claim_skips_pinned_bigboy_item(self):
+        # job 2486: a cloud session has no planner, so an item pinned Lane: bigboy stays open for a local run
+        self.cloud_backlog([("Rework the queue. Lane: bigboy", ["q.py"]), ("Free", ["f.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual(out, {"claimed": [{"id": "001-free", "feature": "Free"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Rework the queue. Lane: bigboy\n- [x] Free → 001-free\n")
+        self.assertTrue(self.spec_file("Rework the queue. Lane: bigboy").exists())
+        self.assertEqual([j["id"] for j in self.jobs()], ["001-free"])
+
+    def test_cloud_claim_skips_bigboy_spec_lane_unless_text_pins_another(self):
+        self.cloud_backlog([("Spec big", None), ("Pinned fast Lane: fast", None), ("Free", ["f.py"])])
+        self.spec_file("Spec big").write_text("# Spec big\nLane: bigboy\n\n## Likely files\n- `s.py`: edit\n")
+        self.spec_file("Pinned fast Lane: fast").write_text("# Pinned fast\nLane: bigboy\n\n## Likely files\n- `p.py`: edit\n")
+        out = board.cmd_cloud_claim(self.root, 3)
+        self.assertEqual(out, {"claimed": [{"id": "001-pinned-fast-lane-fast", "feature": "Pinned fast Lane: fast"},
+                                           {"id": "002-free", "feature": "Free"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Spec big\n- [x] Pinned fast Lane: fast → 001-pinned-fast-lane-fast\n"
+                         "- [x] Free → 002-free\n")
+        self.assertTrue(self.spec_file("Spec big").exists())
+
+    def test_cloud_claim_bigboy_skip_reserves_no_files(self):
+        self.cloud_backlog([("Big one Lane: bigboy", ["shared.py"]), ("Small one", ["shared.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual(out, {"claimed": [{"id": "001-small-one", "feature": "Small one"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Big one Lane: bigboy\n- [x] Small one → 001-small-one\n")
+
+    def test_cloud_claim_unpinned_bigboy_mention_is_claimed(self):
+        self.cloud_backlog([("Either Lane: standard or bigboy", ["a.py"]), ("Quoted `Lane: bigboy` here", ["b.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual([c["feature"] for c in out["claimed"]],
+                         ["Either Lane: standard or bigboy", "Quoted `Lane: bigboy` here"])
+        self.assertNotIn("- [ ]", (self.root / "backlog.md").read_text())
+
     def test_cloud_claim_respects_in_flight_jobs(self):
         self.cloud_backlog([("X item", ["x.py"]), ("Y item", ["y.py"])])
         self.in_flight("010-cloudy", "cloud", ["x.py"])
