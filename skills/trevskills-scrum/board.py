@@ -64,6 +64,8 @@
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
   board.py manual-add "<item>"...  append "- [ ] <item>" lines to manual-checks.md (human-only checks; open duplicates
                                    and empty items are skipped), print the added texts as JSON
+  board.py later-needs <parent>    BigBoy PASS: every open item whose {needs} names the BigBoy's own item also gets the id
+                                   of each open "(Later of <parent>)" item, print the changed ids as JSON
   board.py item-status <#id>       print a backlog item's state (open or claimed), its → job with that job's stage, PR and
                                    merged (stage done) state; an open item also gets pulse.log's latest `guard` line (read-only)
   board.py backlog-spec <id>       ingest jobs/<id>/followups/*.md: add or match backlog items, store each spec in
@@ -1542,6 +1544,28 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
                           unless_open=unless_open) is not None:
                 added.append(clean(item, ITEM_MAX))
     return added
+
+
+def cmd_later_needs(root, parent):
+    """BigBoy PASS: every open item whose {needs} names the BigBoy's own item (the claimed line with `→ <parent>`) also
+    waits on each open `(Later of <parent>)` item, so an exit check keeps waiting for the leftovers. Returns the ids
+    of the items changed; running it twice changes nothing."""
+    with locked_board(root):
+        lines, items = read_backlog(root)
+        own = next((i["id"] for i in items if i["job"] == parent and i["id"]), None)
+        later = [i["id"] for i in items if not i["done"] and i["id"] and i["text"].endswith(f"(Later of {parent})")]
+        changed = []
+        for item in items:
+            if not own or not later or item["done"] or own not in item["needs"] or item["id"] in later:
+                continue
+            add = [n for n in later if n not in item["needs"]]
+            if add:
+                item["needs"] += add
+                lines[item["line"]] = format_item(item)
+                changed.append(item["id"])
+        if changed:
+            write_backlog(root, lines)
+        return changed
 
 
 def on_worker() -> bool:
@@ -12487,6 +12511,7 @@ def main(argv=None):
     ba.add_argument("--project", metavar="FOLDER", help="with --job: the repo folder whose backlog files it at home")
     ba.add_argument("items", nargs="+")
     sub.add_parser("manual-add").add_argument("items", nargs="+")
+    sub.add_parser("later-needs").add_argument("parent")
     sub.add_parser("port-sweep").add_argument("--dry-run", action="store_true")
     sub.add_parser("rank-backlog").add_argument("--all", action="store_true", dest="all_items")
     sub.add_parser("roadmap-show")
@@ -12734,6 +12759,8 @@ def main(argv=None):
         print(json.dumps(cmd_rank_backlog(a.dir, a.all_items)))
     elif a.cmd == "item-status":
         print("\n".join(cmd_item_status(a.dir, a.id)))
+    elif a.cmd == "later-needs":
+        print(json.dumps(cmd_later_needs(a.dir, a.parent)))
     elif a.cmd == "manual-add":
         print(json.dumps(cmd_manual_add(a.dir, a.items)))
     elif a.cmd == "plan-apply":

@@ -295,6 +295,18 @@ class BacklogTest(unittest.TestCase):
         with mock.patch.object(board, "cooling_down", return_value=False):
             return board.cmd_next(self.root)["feature"]
 
+    def test_later_needs_adds_later_items_to_items_waiting_on_the_bigboy(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n"
+            "- [x] Big work {#03xl} → 230-big\n"
+            "- [ ] Exit check {#om2i} {needs #03xl}\n"
+            "- [ ] Unrelated {#zzzz}\n"
+            "- [ ] Leftovers (Later of 230-big) {#l8tr}\n")
+        self.assertEqual(board.cmd_later_needs(self.root, "230-big"), ["om2i"])
+        self.assertIn("- [ ] Exit check {#om2i} {needs #03xl #l8tr}", self.text())
+        self.assertIn("- [ ] Unrelated {#zzzz}\n", self.text())
+        self.assertEqual(board.cmd_later_needs(self.root, "230-big"), [])
+
     def test_backlog_add_refuses_flag_item(self):
         # job 1414: argparse keeps a quoted "--priority 3" as a positional; saved, it was claimed as a job four times
         before = (self.root / "backlog.md").read_bytes()
