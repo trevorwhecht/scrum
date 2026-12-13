@@ -9122,7 +9122,7 @@ class AutoResumeTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
-        serve.AUTO_RESUME.clear(); serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear(); serve.BUILD_CHECK_RETRIED.clear(); serve.GUARD_RETRIED.clear()
+        serve.AUTO_RESUME.clear(); serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear(); serve.BUILD_CHECK_RETRIED.clear(); serve.GUARD_RETRIED.clear()
         self.root = Path(tempfile.mkdtemp()); (self.root / "runs").mkdir()
         reg = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.root / "projects.json"))  # no real project's board
         reg.start(); self.addCleanup(reg.stop)
@@ -9172,7 +9172,7 @@ class AutoResumeTest(unittest.TestCase):
             for stage, reason in (("needs-human", "stalled in plan: no live session"),
                                   ("build", "stalled: no board update for 30 min and no live session")):
                 with self.subTest(lane=lane, stage=stage):
-                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
                     self.jobs = [{"id": "o", "stage": stage, "lane": lane, "stalled": stage == "build",
                                   "reason": reason, "runlog": "runs/o.log"}]
                     with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
@@ -9203,7 +9203,7 @@ class AutoResumeTest(unittest.TestCase):
             ("resumed", plain, {}, [], None))
         for name, reason, p, extra, want in cases:
             with self.subTest(name):
-                s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
                 jid = f"h-{name}"
                 (self.root / "jobs" / jid).mkdir(parents=True)
                 self.jobs = [{"id": jid, "stage": "build", "stalled": True, "reason": reason}, *extra]
@@ -10371,7 +10371,7 @@ class AutoResumeTest(unittest.TestCase):
     def test_stalled_run_child_resumed_once_without_limit(self):
         for lane in ("runall", "bigboy"):
             with self.subTest(lane=lane):
-                self.serve.STALL_RESUMED.clear()
+                self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear()
                 self.run_child(lane=lane)
                 with mock.patch.object(self.serve, "resume_refusal", return_value="can't resume yet: sib. Fix: x"):
                     self.assertEqual(self.sweep(), [], "a refusal spends nothing")
@@ -10407,7 +10407,7 @@ class QueueWaitResumeTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
-        serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear()
+        serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear()
         self.root = Path(tempfile.mkdtemp()); (self.root / "runs").mkdir()
         self.addCleanup(shutil.rmtree, self.root, True)
         reg = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.root / "projects.json"))  # no real project's board
@@ -11256,6 +11256,139 @@ class CloudPollTest(unittest.TestCase):
         self.assertEqual(tick(), ([(root,)], [("good", root, "digest", "digest", "/trevskills-scrum digest")]))
 
 
+class MassSpentTest(unittest.TestCase):
+    """Job 2523: when 3 or more jobs across projects reach park_spent within 15 min and their run logs end on the same
+    line, park_spent holds the job (stall-holds.txt `mass_spent`) for one more resume and texts that line once, instead
+    of parking each one (digest 064: about 45 jobs parked `auto-resume spent in spec` in 3 hours)."""
+    LINE = "API Error: 529 Overloaded"
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        for d in (serve.MASS_SPENT, serve.MASS_HELD, serve.MASS_TEXTED, serve.AUTO_RESUME):
+            d.clear(); self.addCleanup(d.clear)
+        serve.STALL_RESUMED.clear(); self.addCleanup(serve.STALL_RESUMED.clear)
+        self.base = Path(tempfile.mkdtemp())
+        self.sent = []
+        real = serve.alert_dispatch
+        for target, kw in (("alert_missing", {"return_value": None}),
+                           ("alert_argv", {"side_effect": lambda t: ["send", "h", t]}),
+                           ("alert_dispatch", {"side_effect": lambda *a, **k: real(*a[:5], send=self.send)})):
+            p = mock.patch.object(serve, target, **kw)
+            p.start(); self.addCleanup(p.stop)
+        play = mock.patch.object(serve.board, "play")
+        play.start(); self.addCleanup(play.stop)
+
+    def send(self, argv):
+        self.sent.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def arrive(self, project, jid, last=LINE):
+        """One spec stall in its own project's board, its run log ending on `last`, sent to park_spent."""
+        root = self.base / project / "scrum"
+        (root / "runs").mkdir(parents=True, exist_ok=True); (root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
+        (root / "runs" / f"{jid}.log").write_text(f"starting\n{last}\n\n" if last else "\n\n")  # "": a blank log
+        job = {"id": jid, "stage": "spec", "stalled": True, "reason": "stalled: no live session",
+               "updatedAt": "2026-01-01T00:00:00+00:00", "runlog": f"runs/{jid}.log"}
+        (root / "board.json").write_text(json.dumps({"jobs": [job]}))
+        parked = self.serve.park_spent(root, job, "spec", 2, project=project)
+        [live] = json.loads((root / "board.json").read_text())["jobs"]
+        return parked, live, root
+
+    def holds(self, root, jid):
+        f = root / "jobs" / jid / "stall-holds.txt"
+        return f.read_text() if f.exists() else ""
+
+    def test_two_arrivals_park_as_today(self):
+        for p in ("a", "b"):
+            parked, live, root = self.arrive(p, "j" + p)
+            self.assertTrue(parked)
+            self.assertEqual(live["stage"], "needs-human")
+            self.assertTrue((root / "jobs" / ("j" + p) / "stop.md").exists())
+            self.assertNotIn("mass_spent", self.holds(root, "j" + p))
+        self.assertEqual(self.sent, [])
+
+    def test_third_same_line_arrival_holds_and_texts_once(self):
+        self.arrive("a", "ja"); self.arrive("b", "jb")
+        parked, live, root = self.arrive("c", "jc")
+        self.assertFalse(parked)
+        self.assertEqual((live["stage"], live["stalled"]), ("spec", True), "held in its stage, not parked")
+        self.assertFalse((root / "jobs" / "jc" / "stop.md").exists())
+        self.assertIn("mass_spent", self.holds(root, "jc"))
+        parked, live, root = self.arrive("d", "jd")  # a 4th in the same window: held, no second text
+        self.assertFalse(parked)
+        self.assertEqual(live["stage"], "spec")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("API Error: 529 Overloaded", self.sent[0])
+        self.assertNotRegex(self.sent[0], r"^\w+: ", "messageManager reads `<word>: ` self-texts as commands")
+
+    def test_hold_allows_exactly_one_resume(self):
+        s = self.serve
+        s.AUTO_RESUME["c/jc"] = [s.AUTO_RESUME_MAX, 0.0]
+        s.stall_mark("c/jc", "spec"); s.stall_mark("c/jc", "spec")
+        self.arrive("a", "ja"); self.arrive("b", "jb"); self.arrive("c", "jc")
+        self.assertFalse(s.stall_spent("c/jc", "spec"), "one more stall resume")
+        self.assertEqual(s.AUTO_RESUME["c/jc"][0], s.AUTO_RESUME_MAX - 1, "one more limit-hold resume")
+        s.stall_mark("c/jc", "spec")  # the one resume
+        self.assertTrue(s.stall_spent("c/jc", "spec"), "and only one")
+
+    def test_different_lines_do_not_count_together(self):
+        self.arrive("a", "ja", "API Error: 529 Overloaded")
+        self.arrive("b", "jb", "Error: spawn ENOMEM")
+        parked, live, root = self.arrive("c", "jc", "Traceback: KeyError 'stage'")
+        self.assertTrue(parked)
+        self.assertEqual(live["stage"], "needs-human")
+        self.assertEqual(self.sent, [])
+
+    def test_empty_log_never_counts(self):
+        for p in ("a", "b", "c"):
+            parked, live, _ = self.arrive(p, "j" + p, "")
+            self.assertTrue(parked, p)
+        self.assertEqual(self.sent, [])
+
+    def test_old_arrivals_expire(self):
+        s = self.serve
+        s.MASS_SPENT["x/old1"] = (time.time() - 16 * 60, self.LINE)
+        s.MASS_SPENT["x/old2"] = (time.time() - 20 * 60, self.LINE)
+        parked, live, _ = self.arrive("c", "jc")
+        self.assertTrue(parked, "arrivals older than 15 min do not count")
+        self.assertEqual(live["stage"], "needs-human")
+        self.assertNotIn("x/old1", s.MASS_SPENT)
+
+    def test_held_job_that_stops_the_same_way_again_parks(self):
+        self.arrive("a", "ja"); self.arrive("b", "jb")
+        parked, _, _ = self.arrive("c", "jc")
+        self.assertFalse(parked)
+        self.serve.stall_mark("c/jc", "spec")  # its one resume, which stopped again on the same line
+        parked, live, root = self.arrive("c", "jc")
+        self.assertTrue(parked, "a job held once parks on its next arrival")
+        self.assertEqual(live["stage"], "needs-human")
+        self.assertTrue((root / "jobs" / "jc" / "stop.md").exists())
+        self.assertEqual(self.holds(root, "jc").count("mass_spent"), 1)
+
+    def test_auto_resume_holds_a_spent_spec_stall_in_a_mass_window(self):
+        s = self.serve
+        for k in ("a/ja", "b/jb"):
+            s.MASS_SPENT[k] = (time.time(), self.LINE)
+        root = self.base / "p" / "scrum"
+        (root / "runs").mkdir(parents=True); (root / "jobs" / "js").mkdir(parents=True)
+        (root / "jobs" / "js" / "spec.md").write_text("# spec\n")
+        (root / "runs" / "js.log").write_text(self.LINE + "\n")
+        jobs = [{"id": "js", "stage": "spec", "stalled": True, "reason": "stalled: no live session",
+                 "updatedAt": "2026-01-01T00:00:00+00:00", "runlog": "runs/js.log"}]
+        (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        s.stall_mark("p/js", "spec"); s.stall_mark("p/js", "spec")
+        with mock.patch.object(s, "resume_job", return_value=True) as resume, \
+                mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "resume_refusal", return_value=None):
+            s.auto_resume("p", root, jobs)
+            self.assertEqual(resume.call_count, 0, "this tick holds it")
+            [live] = json.loads((root / "board.json").read_text())["jobs"]
+            self.assertEqual(live["stage"], "spec")
+            s.auto_resume("p", root, [live])
+            self.assertEqual(resume.call_count, 1, "the next tick gives it its one resume")
+        self.assertEqual(len(self.sent), 1)
+
+
 class BillingHoldTest(unittest.TestCase):
     """Job 1541: Claude Code's subscription refusal holds every job in its stage, spending no retry, probes one job every
     10 min, texts Trevor once per episode and releases every billing-held job once a probe gets past the refusal."""
@@ -11266,7 +11399,7 @@ class BillingHoldTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.serve, self.board = serve, serve.board
-        serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear(); serve.BILLING.clear()
+        serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear(); serve.BILLING.clear()
         self.addCleanup(serve.BILLING.clear); self.addCleanup(serve.AUTO_RESUME.clear)
         self.repo = Path(tempfile.mkdtemp()); self.root = self.repo / "scrum"
         (self.root / "runs").mkdir(parents=True); (self.root / "jobs").mkdir()
@@ -11879,7 +12012,7 @@ class ExitedRunSweepTest(unittest.TestCase):
         self.repo = Path(tempfile.mkdtemp()); self.root = self.repo / "scrum"
         (self.root / "jobs").mkdir(parents=True)
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("p/")])
-        serve.STALL_RESUMED.clear(); self.addCleanup(serve.STALL_RESUMED.clear)  # another test's spent "p/kid/build" parks kid
+        serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear(); self.addCleanup(serve.STALL_RESUMED.clear)  # another test's spent "p/kid/build" parks kid
 
     def write(self, jobs):
         for j in jobs:
@@ -12068,7 +12201,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         (self.root / "jobs").mkdir(parents=True)
         env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.repo / "no-usage.json"))  # no usage pacing
         env.start(); self.addCleanup(env.stop)
-        serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear()
+        serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear()
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("idle/")])
         ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
@@ -12133,7 +12266,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         backlog line, plus `extra` jobs."""
         (self.root / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n")
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Open item\n")
-        self.serve.AUTO_RESUME.clear(); self.serve.STALL_RESUMED.clear()
+        self.serve.AUTO_RESUME.clear(); self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear()
         self.queue_board({"id": "001-par", "stage": "running", "lane": "runall", "children": ["002-kid", "003-wait"]},
                          {"id": "002-kid", "parent": "001-par", **kid},
                          {"id": "003-wait", "stage": "waiting", "parent": "001-par"}, *extra)
@@ -13053,7 +13186,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
             for cooling in (True, False):
                 with self.subTest(case=case, cooling=cooling):
                     (self.root / "backlog.md").write_text("# Backlog\n- [ ] Open item\n")
-                    self.serve.ORPHAN_RESPAWN.clear(); self.serve.STALL_RESUMED.clear(); self.serve.AUTO_RESUME.clear()
+                    self.serve.ORPHAN_RESPAWN.clear(); self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear(); self.serve.AUTO_RESUME.clear()
                     self.serve.SWEEP_SEEN.clear(); self.serve.SWEEP_HELD.clear()  # the cooling pass held it (job 1132)
                     self.queue_board(*(dict(j) for j in jobs))
                     if cooling:
@@ -13279,7 +13412,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual(self.spawned(), [("002-claimed", "start", "/trevskills-scrum start 002-claimed")])
 
     def test_orphan_blocked_by_resume_blocker_stays_eligible(self):
-        self.serve.ORPHAN_RESPAWN.clear(); self.serve.STALL_RESUMED.clear()
+        self.serve.ORPHAN_RESPAWN.clear(); self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear()
         for jid in ("002-claimed", "003-sib"):
             (self.root / "jobs" / jid).mkdir(exist_ok=True)
             (self.root / "jobs" / jid / "spec.md").write_text("# x\n## Likely files\n- `src/shared.py`: why\n")
@@ -14247,7 +14380,7 @@ class IdleClaimTest(unittest.TestCase):
         (other / "jobs").mkdir(parents=True)
         stall = {"id": "020-stuck", "stage": "build", "stalled": True, "updatedAt": self.board.now(),
                  "reason": "stalled: no board update for 30 min and no live session"}
-        s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+        s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
         self.addCleanup(s.STALL_RESUMED.clear)
         for jobs, want in (([stall], [("020-stuck", "resume")]), ([], [("003-small", "start")])):
             with self.subTest(stalled=bool(jobs)):

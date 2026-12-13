@@ -3596,7 +3596,7 @@ def auto_resume(project, root, jobs):
             continue
         tries, due = AUTO_RESUME.get(key, [0, 0.0])
         if tries >= AUTO_RESUME_MAX:
-            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX)
+            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX, project)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # cool down over: resumes here
             if refused(job) is None and room(job):
@@ -3647,7 +3647,7 @@ def auto_resume(project, root, jobs):
             run_child = parent and parent.get("stage") == "running" and not parent.get("paused") \
                 and parent.get("lane") in ("runall", "bigboy")
             if m and (run_child or not job.get("parent")) and stall_spent(key, m):
-                park_spent(root, job, m, STALL_RESUMES.get(m, 1))  # never retried again, so never left holding resume_first
+                park_spent(root, job, m, STALL_RESUMES.get(m, 1), project)  # never retried again, so never left holding resume_first
             elif m and (run_child or not job.get("parent")) and refused(job) is None:
                 busy = True
                 if not room(job):
@@ -3790,7 +3790,7 @@ def resume_held(project, root, job, jobs, now):
         if other in (None, job.get("account") or board.accounts()[0].name):
             return False  # waits for its reset: holds no claim; the claim paths name a usage hold (job 1219)
     if tries >= AUTO_RESUME_MAX:
-        park_spent(root, job, job["stage"], AUTO_RESUME_MAX)
+        park_spent(root, job, job["stage"], AUTO_RESUME_MAX, project)
         return False
     if resume_refusal(project, root, job) or not take_room():
         return True  # a sibling or the tick's budget holds its slot: no try spent
@@ -5056,15 +5056,64 @@ def flag_stalled(root, job, msg):
 
 
 SPENT = "auto-resume spent in "  # the needs-human question of a stall whose automatic retries ran out
+MASS_SPENT_SECS, MASS_SPENT_MIN = 15 * 60, 3  # job 2523: this many jobs spent on one last log line this recently is a machine-wide stall
+MASS_SPENT: dict[str, tuple[float, str]] = {}  # "<repo>/<job id>" -> (epoch, last run-log line) of each recent park_spent arrival
+MASS_HELD: set[str] = set()  # "project/job id" held once by mass_spent_hold: its next park_spent parks
+MASS_TEXTED: dict[str, float] = {}  # last run-log line -> epoch of its mass_spent text (one per line per window)
+MASS_LOCK = threading.Lock()
 
 
-def park_spent(root, job, stage, used):
+def mass_spent_hold(root, job, stage, project):
+    """Job 2523 (digest 064: about 45 jobs parked `auto-resume spent in spec` in 3 h of one outage): note this park_spent
+    arrival with its run log's last non-empty line, drop arrivals older than MASS_SPENT_SECS, and when MASS_SPENT_MIN or
+    more distinct jobs (any project, this one included) share that line, hold this job instead of parking it: a
+    stall-holds.txt `mass_spent` note and its retry state reset to exactly one more resume (AUTO_RESUME tries at
+    AUTO_RESUME_MAX - 1, STALL_RESUMES - 1 marks for its stage), plus one text naming the line per line per window
+    (alert_dispatch; a missing sender never raises). True when held. A job held before (MASS_HELD), an empty last line
+    or no project parks as before."""
+    lines = [ln.strip() for ln in run_log_tail(Path(root), job)[0].splitlines() if ln.strip()]
+    line, key, now = (lines[-1] if lines else ""), f"{project}/{job['id']}", time.time()
+    with MASS_LOCK:
+        for k in [k for k, (t, _) in MASS_SPENT.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_SPENT.pop(k, None)
+        for ln in [ln for ln, t in MASS_TEXTED.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_TEXTED.pop(ln, None)
+        if not line or not project:
+            return False
+        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, line)
+        n = sum(ln == line for _, ln in MASS_SPENT.values())
+        if n < MASS_SPENT_MIN or key in MASS_HELD:
+            MASS_HELD.discard(key)
+            return False
+        MASS_HELD.add(key)
+        text = line not in MASS_TEXTED
+        if text:
+            MASS_TEXTED[line] = now
+    note_stall_hold(root, job["id"], "mass_spent")
+    tries, due = AUTO_RESUME.get(key, [0, 0.0])
+    AUTO_RESUME[key] = [min(tries, AUTO_RESUME_MAX - 1), due]
+    for suffix in ("", "#2"):
+        STALL_RESUMED.discard(f"{key}/{stage}{suffix}")
+    for _ in range(STALL_RESUMES.get(stage, 1) - 1):
+        stall_mark(key, stage)
+    if text:
+        shown = line if len(line) <= 200 else line[:200] + "… (cut, full line in the run log)"
+        alert_dispatch(board.pulse_path().with_name("mass-spent-alert.json"), now, "mass spent stalls",
+                       f"{n} scrum jobs stopped on the same log line within 15 minutes, so they are held for one more "
+                       f"try instead of parked. Last line: {shown}", "sent")
+    return True
+
+
+def park_spent(root, job, stage, used, project=None):
     """A stalled (or limit-held) job whose automatic retries ran out: write jobs/<id>/stop.md (stage, retries used, last
     run log), then park it at needs-human under the board lock with a BUILDER_BLOCKED question (Try again / Remove this
     job), so Trevor sees it and board.resume_first stops holding the project. The live job is re-checked under the
     lock: False when it is gone, paused, moved on, no longer stalled or held, or has a queued launch (play_queue_tick
-    starts it once there is room; parking would drop it)."""
+    starts it once there is room; parking would drop it). With `project`, a machine-wide stall (mass_spent_hold) holds
+    the job for one more resume instead: False, nothing parked."""
     if job.get("queued_launch"):  # re-checked under the lock below; this only spares a stop.md for nothing
+        return False
+    if mass_spent_hold(root, job, stage, project):
         return False
     jid = job["id"]
     d = Path(root) / "jobs" / jid
