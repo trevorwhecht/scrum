@@ -65,6 +65,15 @@ class CloudClaimPlainTest(unittest.TestCase):
         self.assertFalse((self.root / "jobs" / "001-plain-thing" / "spec.md").exists())
         self.assertEqual(self.backlog(), "# Backlog\n- [x] Plain thing → 001-plain-thing\n- [x] Good → 002-good\n")
 
+    def test_plain_claim_skips_bigboy_item_without_taking_the_spec_slot(self):
+        # job 2486: a pinned BigBoy item is left for the local planner and never holds the one cloudSpec slot
+        self.items([("Huge rework Lane: bigboy", None), ("Small thing", None)])
+        out = board.cmd_cloud_claim(self.root, 3, plain=True)
+        self.assertEqual(out, {"claimed": [{"id": "001-small-thing", "feature": "Small thing"}]})
+        self.assertEqual(self.jobs()["001-small-thing"].get("cloudSpec"), True)
+        self.assertEqual(list(self.jobs()), ["001-small-thing"])
+        self.assertEqual(self.backlog(), "# Backlog\n- [ ] Huge rework Lane: bigboy\n- [x] Small thing → 001-small-thing\n")
+
     def test_one_spec_less_claim_at_a_time(self):
         self.items([("First", None), ("Second", None)])
         out = board.cmd_cloud_claim(self.root, 3, plain=True)
