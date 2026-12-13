@@ -2651,6 +2651,26 @@ class ContractTest(unittest.TestCase):
         self.assertRegex(text, r"## Q&A[^\n]*Trevor's decisions[^\n]*Assumptions")
         self.assertIn("Never ask questions", text)
 
+    def test_spec_writer_asks_trevor_line(self):
+        """Job 2494: an `Ask Trevor` sentence in feature.md stops the job before the spec, never guessed."""
+        text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        askme = next(line for line in text.splitlines() if line.startswith("- **Askme answers.**"))
+        for phrase in ("ASK TREVOR: ", "never guessed or put under Diverged", "at most 40 words", "not a quote"):
+            self.assertIn(phrase, askme, phrase)
+        newjob = self.lane("newjob")
+        ask = newjob.index("3b. **Ask Trevor:**")
+        self.assertLess(newjob.index("3b. **Obsolete:**"), ask)
+        self.assertLess(ask, newjob.index("3c. **Lane:**"))
+        line = newjob[ask:newjob.index("\n", ask)]
+        self.assertIn("ASK TREVOR:", line)
+        self.assertIn("**Spec question**", line)
+        stops = self.lane("stops")
+        start = stops.index("- **Spec question** (New job step 3b, stage `spec`):")
+        bullet = stops[start:stops.find("\n- ", start + 1)]
+        for phrase in ("--title SPEC_QUESTION", "Answer=resume $ID", "Remove this job=abort $ID --cascade",
+                       "questions.log", "## Q&A", "Before the spec: ", "headless"):
+            self.assertIn(phrase, bullet, phrase)
+
     def test_spec_writer_documents_followup_mode(self):
         text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
         for phrase in ("**Follow-up mode.**", "followups/", "Backlog: new", "Backlog: update", "Item:", "BACKLOG",
