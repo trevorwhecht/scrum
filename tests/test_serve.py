@@ -3930,6 +3930,7 @@ class ServeTest(unittest.TestCase):
             first = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
             parses = sum(1 for c in loads.call_args_list if c.args and c.args[0] == text)
             first[live]["title"] = "mutated by a caller"
+            self.serve.ACTIVITY_CACHE.clear()  # the decision below lands inside activity's 30 s reuse window
             decision = self.root / "jobs" / live / "decision.md"
             decision.write_text("APPROVE\n")
             later = time.time() + 60  # a coarse mtime can trail the job's updatedAt, so the newest event is set, not raced
@@ -3944,6 +3945,25 @@ class ServeTest(unittest.TestCase):
         self.edit_job(live, title="Cache renamed")
         self.assertEqual({j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}[live]["title"],
                          "Cache renamed")
+
+    def test_activity_reused_for_30s_while_updated_at_unchanged(self):
+        job = {"id": "act-reuse", "stage": "build", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
+        self.serve.ACTIVITY_CACHE.clear()
+        with mock.patch.object(self.serve, "last_commit", return_value=(1, "c")) as lc, \
+                mock.patch.object(self.serve, "worktree_mtime", return_value=2e9) as wm:
+            first = self.serve.activity(self.root, job)
+            first["text"] = "mutated by a caller"
+            lc.reset_mock(), wm.reset_mock()
+            second = self.serve.activity(self.root, job)
+            self.assertEqual((lc.call_count, wm.call_count), (0, 0))
+            self.assertEqual(second, {"text": "files changed", "at": 2e9})
+            self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
+            self.assertEqual((lc.call_count, wm.call_count), (1, 1), "a new updatedAt recomputes")
+            later = time.time() + self.serve.ACTIVITY_REUSE_SECS + 1
+            with mock.patch.object(self.serve.time, "time", return_value=later):
+                self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
+            self.assertEqual(lc.call_count, 2, "after 30 s it recomputes")
+        self.serve.ACTIVITY_CACHE.clear()
 
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
@@ -4642,7 +4662,7 @@ class ServeTest(unittest.TestCase):
             os.utime(path, (now + ahead, now + ahead))
 
         def act():
-            self.serve.WT_MTIME.clear()
+            self.serve.WT_MTIME.clear(); self.serve.ACTIVITY_CACHE.clear()
             return self.serve.activity(self.root, job)
 
         at(wt / "node_modules" / "skip.js", 900)  # skipped dir never counts
@@ -5010,6 +5030,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(len(argv), 12)
 
     def activity_of(self, job_id):
+        self.serve.ACTIVITY_CACHE.clear()  # these tests edit files between calls inside the 30 s reuse window
         code, data = self.req("GET", "/p/repo/board.json")
         self.assertEqual(code, 200)
         return next(j for j in data["jobs"] if j["id"] == job_id).get("activity")

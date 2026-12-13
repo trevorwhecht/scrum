@@ -11181,7 +11181,23 @@ def last_commit(wt, branch):
     return result
 
 
+ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
+ACTIVITY_REUSE_SECS = 30
+
+
 def activity(root, job):
+    """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
+    board.json build does no round glob, stat walk or git call for an unchanged job. Each call gets its own copy."""
+    key, now = (str(root), job.get("id")), time.time()
+    hit = ACTIVITY_CACHE.get(key)
+    if hit and now - hit[0] < ACTIVITY_REUSE_SECS and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
+        return dict(hit[3]) if hit[3] else hit[3]
+    result = activity_compute(root, job)
+    ACTIVITY_CACHE[key] = (now, job.get("updatedAt"), job.get("play_queued"), result)
+    return dict(result) if result else result
+
+
+def activity_compute(root, job):
     """{"text", "at"} for what happened last on an active job: the stage, the job folder's files, the branch's last
     commit, the run log, the worktree's files, the PR. The newest event wins; on a tie the more specific (earlier in the list) one does."""
     d, events = root / "jobs" / job["id"], []
