@@ -1986,7 +1986,7 @@ STALL_RESUMED: set[str] = set()  # "project/job id/stage": a Run-all/BigBoy chil
 BUILD_CHECK_STOP = "Build check could not"  # a needs-human stop the scrum answers with its resume option once
 BUILD_CHECK_RETRIED: set[str] = set()  # "project/job id" already retried this way
 CI_BILLING: dict[str, tuple[bool, float]] = {}  # "project/job id" -> (True, first retry at) | (False, last resumed at)
-STALL_RESUMES = {"check": 2}  # resumes allowed per stage (default 1); re-running the check gate costs no builder work
+STALL_RESUMES = {"check": 2, "spec": 2}  # resumes allowed per stage (default 1); a check or spec re-run costs no builder work (job 2488: 44 spec stalls parked after one try)
 def stall_spent(key, stage):
     return sum(f"{key}/{stage}{n}" in STALL_RESUMED for n in ("", "#2")) >= STALL_RESUMES.get(stage, 1)
 def stall_mark(key, stage):
