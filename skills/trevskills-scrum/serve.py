@@ -6106,6 +6106,22 @@ def auto_answer_gate(root, text):
     return set(r.stdout.split()) if r.returncode == 0 else set()
 
 
+def auto_answer_limited(root, job, now):
+    """True when the job's last run died on a usage limit whose reset (none named: the run log's mtime plus
+    AUTO_RESUME_EVERY) is still ahead of `now`. answer_job's manual pick skips pick_account, so answering such a job
+    would only bounce it back to needs-human. Marks the job's account limited until that time, as the runs tick does."""
+    hit, reset, _ = limit_reset(root, job)
+    if not hit:
+        return False
+    if not reset:
+        mtime = run_log_tail(root, job)[1]
+        reset = mtime.timestamp() + AUTO_RESUME_EVERY if mtime else None
+    if not reset or reset <= now:
+        return False
+    board.note_limit(job.get("account") or board.accounts()[0].name, reset)
+    return True
+
+
 def auto_answer_tick(project, root, jobs, now=None):
     """Every AUTO_ANSWER_EVERY seconds per project (auto-answer.json lastSweep, written when Jev is asked): offer each auto_answer_candidate
     to Jev's safe-pick in one batch (the money, pricing or words question), then answer every job Jev named (a no) through answer_job(auto=True, by="auto-answer")
@@ -6117,7 +6133,7 @@ def auto_answer_tick(project, root, jobs, now=None):
     last = board._health_file(path, dict).get("lastSweep")
     if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
-    cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
+    cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_limited(root, j, now)]
     if not cands:
         return
     board._write_json(path, {"lastSweep": now})

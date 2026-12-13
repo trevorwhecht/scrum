@@ -24327,6 +24327,33 @@ class AutoAnswerTest(unittest.TestCase):
         self.log.assert_not_called()
         self.assertFalse((self.root / "questions.log").exists() and "pick" in (self.root / "questions.log").read_text())
 
+    def test_weekly_limit_run_log_is_not_answered(self):
+        """A job whose run log ends in a weekly limit line is left out (and its account marked limited) until the reset;
+        a log with no limit line, or a reset already past, is still offered."""
+        jid, other, past, nameless = self.ask(), self.ask(), self.ask(), self.ask()
+        data = json.loads((self.root / "board.json").read_text())
+        for j in data["jobs"]:
+            j["runlog"] = f"run-{j['id']}.log"
+        (self.root / "board.json").write_text(json.dumps(data))
+        (self.root / f"run-{jid}.log").write_text(f"working\nYou've hit your weekly limit · resets_at={int(self.NOW) + 3600}\n")
+        (self.root / f"run-{nameless}.log").write_text("You've hit your weekly limit\n")
+        (self.root / f"run-{other}.log").write_text("working\nall fine\n")
+        (self.root / f"run-{past}.log").write_text(f"You've hit your weekly limit · resets_at={int(self.NOW) - 3600}\n")
+        for n in (jid, nameless):
+            os.utime(self.root / f"run-{n}.log", (self.NOW - 60, self.NOW - 60))
+        long_ago = self.NOW - 3 * 86400
+        os.utime(self.root / f"run-{past}.log", (long_ago, long_ago))
+        with mock.patch.object(self.serve.board, "note_limit") as note:
+            gate, ans = self.tick(yes={jid, other, past, nameless})
+        offered = gate.call_args.args[1]
+        self.assertNotIn(jid, offered.split())
+        self.assertNotIn(nameless, offered.split())
+        self.assertIn(other, offered.split())
+        self.assertIn(past, offered.split())
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {other, past})
+        self.assertEqual(note.call_count, 2)
+        self.assertTrue(all(c.args[1] > self.NOW for c in note.call_args_list))
+
     def test_jev_error_answers_nothing(self):
         self.ask()
         err = subprocess.CompletedProcess([], 1, "", "boom")
