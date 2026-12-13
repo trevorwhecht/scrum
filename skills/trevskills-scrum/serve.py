@@ -11129,7 +11129,8 @@ def activity(root, job):
             events.append((last[0], f"builder committed: {last[1]}"))
     if job.get("runlog") and (t := board._mtime(root / job["runlog"])):
         events.append((t, "run log updated"))
-    if wt and (t := worktree_mtime(wt)):
+    if wt and job["stage"] in board.ACTIVE and not (job.get("paused") or job.get("waiting") or board.stalled(job)) \
+            and (t := worktree_mtime(wt)):  # the walk is only for a job a session is editing now
         events.append((t, "files changed"))
     text = STAGE_TEXT.get(job["stage"], job["stage"])
     if job.get("lane") == "edit" and job["stage"] == "spec":  # no spec writer in lanes/edit.md: stage spec is its storyboard
