@@ -4828,12 +4828,22 @@ def _json_lines(path):
     return out
 
 
+def claimable_lines(root, state=None):
+    """Each open backlog item an automatic claim may take now: not done, no Human setup, no open prerequisite, no open
+    origin job, and auto_claim_ok (a `- Git: none` project only takes knowledge items). `state` is the board (read when None)."""
+    state = read_board(root) if state is None else state
+    _, items = read_backlog(root)
+    for i in items:
+        if not i["done"] and not i["setup"] and not waiting_on(i, items, state) and not origin_open(i, state) \
+                and auto_claim_ok(root, i["text"]):
+            yield i
+
+
 def _project_idle(root, board) -> bool:
     """True when no board job is in an ACTIVE stage and some open backlog item could be claimed now (cmd_next's test)."""
     if any(j.get("stage") in ACTIVE for j in board["jobs"]):
         return False
-    _, items = read_backlog(root)
-    return any(not i["done"] and not i["setup"] and not waiting_on(i, items, board) and not origin_open(i, board) for i in items)
+    return any(claimable_lines(root, board))
 
 
 def _scorecard(root, e, t, board, questions, acc=None):
