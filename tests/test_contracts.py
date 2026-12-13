@@ -2050,6 +2050,15 @@ class ContractTest(unittest.TestCase):
         weekly = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
         self.assertIn("**Pulse**, **Escapes**, **Backlog fallback**", weekly)
 
+    def test_digest_lane_names_drift(self):
+        """Job 2483: step 1 names $D/drift.md and the Plan drift audit item, before the processes.md sentence."""
+        step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
+        last = step1[step1.rindex(". ", 0, len(step1) - 1) + 2:]
+        for phrase in ("`$D/drift.md`", "`Plan drift audit:`"):
+            self.assertIn(phrase, step1, phrase)
+            self.assertNotIn(phrase, last, phrase)
+        self.assertLess(step1.index("`$D/drift.md`"), step1.index("`B digest-start` also writes `$D/processes.md`"))
+
     def test_digest_reads_processes(self):
         """Job 976: the digest audits every process in board.PROCESSES through $D/processes.md."""
         lane = self.lane("digest")

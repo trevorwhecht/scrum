@@ -2331,12 +2331,63 @@ def cmd_digest_start(root):
         write_tokens(root, digest_id)
     except (SystemExit, OSError, ValueError, TypeError, subprocess.TimeoutExpired) as e:
         print(f"digest-start: tokens: {e}", file=sys.stderr)
+    try:
+        write_drift(root, digest_id)
+    except (SystemExit, OSError, ValueError, TypeError) as e:
+        print(f"digest-start: drift: {e}", file=sys.stderr)
     try:  # the TTD meter's rate, refreshed by every digest of any project
         ttd_rate()
     except (SystemExit, OSError, ValueError, TypeError) as e:
         print(f"digest-start: ttd: {e}", file=sys.stderr)
     return out
 
+
+
+PLAN_DRIFT_MARK = "Plan drift audit:"  # write_drift's backlog item, deduped by unless_open
+DRIFT_WINDOW, DRIFT_MIN, DRIFT_RATIO = 100, 10, 2  # write_drift: jobs per window, least diverged in the last, times the one before
+DRIFT_FILED_RE = re.compile(r"^Audit: filed \(newest job (\d+)\)$", re.M)
+
+
+def write_drift(root, digest_id) -> str | None:
+    """digests/<NNN>/drift.md: the diverged share (board.json `diverged`, missing = false) of the project's last
+    DRIFT_WINDOW claimed jobs (digested_ids, on the board, numeric id prefix, by number) and of the DRIFT_WINDOW before,
+    then an Audit line. With 2 * DRIFT_WINDOW claimed jobs, a last count of at least DRIFT_MIN and DRIFT_RATIO times the
+    one before files one PLAN_DRIFT_MARK item ({p:3}, agent) through cmd_backlog_add(unless_open=PLAN_DRIFT_MARK),
+    unless another digest's drift.md filed one for a newest job at or after this window's first. Returns the filed
+    item text, else None."""
+    claimed, num = digested_ids(root), lambda i: int(m[1]) if (m := re.match(r"(\d+)(?:-|$)", str(i))) else None
+    jobs = sorted((num(j.get("id")), j.get("diverged") is True) for j in read_board(root).get("jobs") or []
+                  if isinstance(j, dict) and j.get("id") in claimed and num(j.get("id")) is not None)
+    last, prev = jobs[-DRIFT_WINDOW:], jobs[-2 * DRIFT_WINDOW:-DRIFT_WINDOW]
+    count = lambda w: sum(d for _, d in w)
+    span = lambda w: f"{w[0][0]}-{w[-1][0]}" if w else "none"
+    share = lambda w: f"{count(w)} diverged ({round(100 * count(w) / len(w)) if w else 0}%)"
+    digests = Path(root) / "digests"
+    earlier = [(int(m[1]), p.name) for p in digests.iterdir() if DIGEST_RE.fullmatch(p.name) and p.name != digest_id
+               and (p / "drift.md").is_file() for m in DRIFT_FILED_RE.finditer((p / "drift.md").read_text())]
+    filed, item = max(earlier, default=None), None
+    if len(jobs) < 2 * DRIFT_WINDOW:
+        audit = f"too few jobs ({len(jobs)} claimed)"
+    elif count(last) < DRIFT_MIN or count(last) < DRIFT_RATIO * count(prev):
+        audit = "not due"
+    elif filed and last[0][0] <= filed[0]:
+        audit = f"filed in digest {filed[1]}, inside this window"
+    else:
+        project = Path(root).resolve().parent.name
+        text = (f"{PLAN_DRIFT_MARK} {project}'s diverged share jumped: {share(last)} of the last {DRIFT_WINDOW} claimed "
+                f"jobs ({span(last)}) against {share(prev)} of the {DRIFT_WINDOW} before ({span(prev)}), found by digest "
+                f"{digest_id}. (a) Sort the `## Diverged` bullets of the done jobs since the last Plan drift audit into "
+                "planning gaps and strays. (b) When the project has a master plan, check that every phase bullet has a "
+                "backlog item, every phase exit check item has `{needs}` on the open items of its phase, and each item "
+                "has `{needs}` on the items of its phase it builds on. (c) Fix those links and file the missing items "
+                "with `board.py` backlog commands, which take the board lock. (d) File a backlog item for each stray "
+                "that a scrum rule should have stopped.")
+        item = next(iter(cmd_backlog_add(root, [text], priority=3, unless_open=PLAN_DRIFT_MARK)), None)
+        audit = f"filed (newest job {last[-1][0]})" if item else "open item"
+    (digests / digest_id / "drift.md").write_text(f"# Plan drift\nLast {DRIFT_WINDOW} claimed jobs ({span(last)}): "
+                                                  f"{share(last)}\nThe {DRIFT_WINDOW} before ({span(prev)}): "
+                                                  f"{share(prev)}\nAudit: {audit}\n")
+    return item
 
 HISTORY_DIGESTS, HISTORY_DAYS = 5, 14  # write_history: how many earlier digests and how many days of closed backlog items
 
