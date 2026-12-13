@@ -13975,6 +13975,31 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIs(out["fit"], False)
         self.assertFalse(self.jd.exists())
 
+    def test_lilguy_fit_refuses_ask_trevor_line(self):
+        """Job 2494: a request that asks Trevor a question first needs the spec step, which Lilguy has not got."""
+        self.points(1)
+        (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
+        (self.jd / "feature.md").write_text("Ask Trevor which TTL to use, then add a cache.\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
+        (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n\n## Q&A\n- Q: which TTL\n  A: 5 minutes\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+        (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_spec_question_ask_parks_needs_human(self):
+        board.cmd_set(self.root, self.job, ["stage=spec"])
+        with mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, self.job, "Before the spec: which TTL should the cache use?",
+                          [f"Answer=resume {self.job}", f"Remove this job=abort {self.job} --cascade"],
+                          recommend=("a", "only Trevor knows the TTL"), title="SPEC_QUESTION")
+        job = board.find(board.read_board(self.root), self.job)
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertEqual(job["stopTitle"], "SPEC_QUESTION")
+        self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
+        row = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual(row["stopTitle"], "SPEC_QUESTION")
+
     def test_lilguy_fit_points_1_passes(self):
         self.points(1)
         out = io.StringIO()
