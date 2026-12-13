@@ -19416,3 +19416,154 @@ class DropDeadDepsTest(unittest.TestCase):
         self.assertEqual(self.deps("J"), ["A", "B"])
         self.assertNotIn("depends_on", json.loads((self.root / "board.json").read_text())["jobs"][3])
         self.assertEqual(json.loads(before)["jobs"][3], {"id": "K", "stage": "needs-human"})
+
+
+class PlanDriftTest(unittest.TestCase):
+    """Job 2483: digest-start's write_drift writes drift.md and files one Plan drift audit item when the last 100
+    claimed jobs' diverged share is at least 10% and at least double the 100 before."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "proj" / "scrum"
+        self.root.mkdir(parents=True)
+        self.board_jobs = []
+        no_claude_pid(self)
+        guard = mock.patch.object(board, "merge_refusal", return_value=None)
+        guard.start()
+        self.addCleanup(guard.stop)
+        usage = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")})
+        usage.start()
+        self.addCleanup(usage.stop)
+
+    def add(self, first, last, diverged=(), stage="done"):
+        """Board jobs <first>..<last> (ids NNN-j), diverged True for the numbers in `diverged`; returns their ids."""
+        ids = []
+        for n in range(first, last + 1):
+            job = {"id": f"{n:03d}-j", "title": f"j {n}", "branch": f"scrum/{n:03d}-j", "stage": stage, "round": 0,
+                   "limit": 2, "reviews": {}, "rounds": [], "files": [], "pr": None, "reason": None, "worktree": None,
+                   "builder": None, "base": None, "updatedAt": "2026-12-01T00:00:00+00:00", "started_by": "hand"}
+            if n in diverged:
+                job["diverged"] = True
+            self.board_jobs.append(job)
+            ids.append(job["id"])
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.board_jobs}))
+        return ids
+
+    def claim(self, digest_id, ids):
+        d = self.root / "digests" / digest_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "jobs.txt").write_text("".join(f"{i}\n" for i in ids))
+
+    def drift(self, digest_id):
+        return (self.root / "digests" / digest_id / "drift.md").read_text()
+
+    def backlog(self):
+        p = self.root / "backlog.md"
+        return p.read_text() if p.exists() else ""
+
+    def test_writes_shares(self):
+        old = self.add(1, 200, diverged={10, 60, 70, 160, 170, 180})
+        self.add(201, 250)
+        self.board_jobs[199]["diverged"] = False  # job 200: stored false
+        self.board_jobs.append(dict(self.board_jobs[0], id="x-nonum", diverged=True))  # no numeric prefix: left out
+        self.add(251, 251, diverged={251}, stage="review")  # never claimed
+        self.claim("001", old)
+        out = board.cmd_digest_start(self.root)
+        self.assertEqual(out["id"], "002")
+        self.assertIn("x-nonum", out["jobs"])
+        self.assertEqual(self.drift("002"), "# Plan drift\n"
+                         "Last 100 claimed jobs (151-250): 3 diverged (3%)\n"
+                         "The 100 before (51-150): 2 diverged (2%)\n"
+                         "Audit: not due\n")
+        self.assertEqual(self.backlog(), "")
+
+    def jump(self, last, prev):
+        """200 claimed jobs in digest 001: `prev` diverged in 1-100 and `last` in 101-200; write_drift for digest 002."""
+        ids = self.add(1, 200, diverged=set(range(1, prev + 1)) | set(range(101, 101 + last)))
+        self.claim("001", ids)
+        self.claim("002", [])
+        return board.write_drift(self.root, "002")
+
+    def test_files_on_jump(self):
+        item = self.jump(12, 5)
+        self.assertTrue(item.startswith("Plan drift audit:"), item)
+        for phrase in ("proj", "12%", "5%", "101-200", "1-100", "digest 002", "planning gaps and strays", "master plan",
+                       "exit check", "{needs}", "scrum rule", "board.py"):
+            self.assertIn(phrase, item, phrase)
+        lines = [l for l in self.backlog().splitlines() if l.startswith("- [")]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("- [ ] Plan drift audit:"), lines[0])
+        self.assertIn(" {p:3}", lines[0])
+        self.assertNotIn("{by:", lines[0])
+        self.assertEqual(self.drift("002").splitlines()[1:], ["Last 100 claimed jobs (101-200): 12 diverged (12%)",
+                                                              "The 100 before (1-100): 5 diverged (5%)",
+                                                              "Audit: filed (newest job 200)"])
+
+    def test_files_on_ten_against_zero(self):
+        self.assertIsNotNone(self.jump(10, 0))
+        self.assertTrue(self.drift("002").endswith("\nAudit: filed (newest job 200)\n"))
+        self.assertIn("- [ ] Plan drift audit:", self.backlog())
+
+    def test_no_file_below_threshold(self):
+        for last, prev in ((12, 7), (9, 0)):
+            with self.subTest(last=last, prev=prev):
+                self.board_jobs = []
+                shutil.rmtree(self.root / "digests", ignore_errors=True)
+                self.assertIsNone(self.jump(last, prev))
+                self.assertTrue(self.drift("002").endswith("\nAudit: not due\n"), self.drift("002"))
+                self.assertEqual(self.backlog(), "")
+
+    def test_skips_while_open(self):
+        for line in ("- [ ] Plan drift audit: earlier one {#ab12} → 300-plan-drift-audit",
+                     "- [ ] Plan drift audit: earlier one {#ab12}"):
+            with self.subTest(line=line):
+                self.board_jobs = []
+                shutil.rmtree(self.root / "digests", ignore_errors=True)
+                (self.root / "backlog.md").write_text(f"# Backlog\n{line}\n")
+                self.assertIsNone(self.jump(12, 5))
+                self.assertEqual(self.backlog(), f"# Backlog\n{line}\n")
+                self.assertTrue(self.drift("002").endswith("\nAudit: open item\n"), self.drift("002"))
+
+    def test_no_refile_inside_window(self):
+        first = self.add(1, 200, diverged={10, 20, 30, 40, 50} | set(range(151, 163)))
+        self.claim("001", first)
+        self.claim("002", [])
+        self.assertIsNotNone(board.write_drift(self.root, "002"))
+        self.assertTrue(self.drift("002").endswith("\nAudit: filed (newest job 200)\n"))
+        (self.root / "backlog.md").write_text(self.backlog().replace("- [ ] Plan drift audit:", "- [x] Plan drift audit:"))
+        done = self.backlog()
+        self.claim("003", self.add(201, 250))  # window 151-250: 12 against 0, still due, but starts at 151 <= 200
+        self.assertIsNone(board.write_drift(self.root, "003"))
+        self.assertTrue(self.drift("003").endswith("\nAudit: filed in digest 002, inside this window\n"), self.drift("003"))
+        self.assertEqual(self.backlog(), done)
+        self.claim("004", self.add(251, 350, diverged=set(range(300, 325))))  # window 251-350: 25 against 12, fresh
+        self.assertIsNotNone(board.write_drift(self.root, "004"))
+        self.assertTrue(self.drift("004").endswith("\nAudit: filed (newest job 350)\n"), self.drift("004"))
+        self.assertEqual(self.backlog().count("- [ ] Plan drift audit:"), 1)
+
+    def test_too_few_jobs(self):
+        self.claim("001", [])
+        self.assertIsNone(board.write_drift(self.root, "001"))
+        self.assertEqual(self.drift("001"), "# Plan drift\n"
+                         "Last 100 claimed jobs (none): 0 diverged (0%)\n"
+                         "The 100 before (none): 0 diverged (0%)\n"
+                         "Audit: too few jobs (0 claimed)\n")
+        self.claim("002", self.add(1, 199, diverged=set(range(100, 150))))
+        self.assertIsNone(board.write_drift(self.root, "002"))
+        self.assertEqual(self.drift("002"), "# Plan drift\n"
+                         "Last 100 claimed jobs (100-199): 50 diverged (50%)\n"
+                         "The 100 before (1-99): 0 diverged (0%)\n"
+                         "Audit: too few jobs (199 claimed)\n")
+        self.assertEqual(self.backlog(), "")
+
+    def test_failure_never_stops_digest_start(self):
+        job_id = board.cmd_new(self.root, "done 0")
+        board.cmd_set(self.root, job_id, ["stage=done"], internal=True)
+        err = io.StringIO()
+        with mock.patch.object(board, "write_drift", side_effect=OSError("boom")), redirect_stderr(err):
+            out = board.cmd_digest_start(self.root)
+        self.assertEqual(out, {"id": "001", "jobs": [job_id], "windows": []})
+        self.assertIn("digest-start: drift: boom\n", err.getvalue())
+        self.assertTrue((self.root / "digests" / "001" / "processes.md").exists())
+        self.assertTrue((self.root / "digests" / "001" / "tokens.md").exists())
+        self.assertFalse((self.root / "digests" / "001" / "drift.md").exists())
