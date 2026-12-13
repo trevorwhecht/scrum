@@ -3182,9 +3182,14 @@ def _real_review(p):
     return not stub and not ORCH_REVIEW_RE.fullmatch(text) and FAST_STUB not in text
 
 
+FIT_PR_CACHE = {}  # PR url -> _fit_diff result of a merged PR, which never changes (job 2510)
+
+
 def _fit_diff(root, job):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
-    _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable."""
+    _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
+    full read is kept in FIT_PR_CACHE by url, so a later scorecard or tick makes no gh call for it; a failed or partial
+    read, or an open PR, is never kept."""
     if job.get("worktree") and Path(job["worktree"]).is_dir():
         diff = _route_diff(job)
         if diff is None or any(a is None for a, _, _ in diff[0]):
@@ -3194,14 +3199,21 @@ def _fit_diff(root, job):
     m = PR_URL_RE.fullmatch(job.get("pr") or "")
     if not m:
         return None, None, None, None
+    url = m[0]
+    if url in FIT_PR_CACHE:
+        added, deleted, files, paths = FIT_PR_CACHE[url]
+        return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
     try:
         pr = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}")
         out = tuple(pr[k] for k in ("additions", "deletions", "changed_files"))
-    except (GhError, TypeError, KeyError):
+        merged = pr.get("merged") is True
+    except (GhError, TypeError, KeyError, AttributeError):
         return None, None, None, None
     if not all(type(v) is int for v in out):
         return None, None, None, None
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
+        if merged:
+            FIT_PR_CACHE[url] = (*out, None)
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -3211,6 +3223,8 @@ def _fit_diff(root, job):
         return *out, None
     ok = all(type(a) is int and type(d) is int and type(p) is str for a, d, p in rows) \
         and all(type(n) is str for n in names)
+    if ok and merged:
+        FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
     return *out, ((rows, names) if ok else None)
 
 
@@ -7546,14 +7560,23 @@ def read_transcript(path):
     return rows, first or ""
 
 
+TRANSCRIPT_WINDOW = [None, None]  # [key, rows] of the last closed window transcript_tokens read (job 2510)
+
+
 def transcript_tokens(start, end, projects_dir=None):
     """One row per Claude Code assistant message stamped in [start, end) (epoch seconds), sorted by ts: token counts,
     model, the project, job, agent and skill it is attributed to, its `round` (prompt_round of that file's own first
     prompt; a subagent never inherits its parent's), `prompt_job` (the job that file's own first prompt names, else None,
     before a subagent falls back to its parent's job) and its `transcript` path as a str. Reads <dir>/*/*.jsonl (main sessions) and
-    <dir>/*/<session>/subagents/agent-*.jsonl; files last written before start are never opened. Read-only."""
+    <dir>/*/<session>/subagents/agent-*.jsonl; files last written before start are never opened. A closed window
+    (end <= now) can gain no rows, so its rows are kept in TRANSCRIPT_WINDOW keyed by (start, end, dir, projects) and a
+    second call for it (the next project's scorecard in one window_tick) opens no file. Read-only."""
     root = Path(projects_dir) if projects_dir else transcripts_dir()
     repos = sorted(((n, p.resolve()) for n, p in projects().items()), key=lambda r: -len(r[1].parts))
+    key = (start, end, str(root), tuple(repos))
+    closed = end <= time.time()
+    if closed and TRANSCRIPT_WINDOW[0] == key:
+        return [dict(r) for r in TRANSCRIPT_WINDOW[1]]
     tags, out, where = {}, [], {}
 
     def place(cwd):  # (project, worktree job) for a cwd; the longest (deepest) repo path wins
@@ -7608,7 +7631,10 @@ def transcript_tokens(start, end, projects_dir=None):
                 project, wt = place(row.pop("cwd"))
                 out.append({**row, "project": project, "job": None if digest else wt or job, "agent": agent, "skill": skill,
                             "round": rnd, "prompt_job": prompt_job, "transcript": str(path)})
-    return sorted(out, key=lambda r: r["ts"])
+    out.sort(key=lambda r: r["ts"])
+    if closed:
+        TRANSCRIPT_WINDOW[:] = key, [dict(r) for r in out]
+    return out
 
 
 FAST_E2E_SINCE = 1796800938  # job 2334 (#1578) merge: fast jobs replay scoped E2E
