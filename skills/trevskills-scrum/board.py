@@ -12637,7 +12637,8 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT))
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) \
+            or a.title == "SPEC_QUESTION"  # job 2494: its Answer=resume carries Trevor's typed answer as the note
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')

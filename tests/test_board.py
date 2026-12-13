@@ -13989,10 +13989,10 @@ class LilguyFitTest(unittest.TestCase):
 
     def test_spec_question_ask_parks_needs_human(self):
         board.cmd_set(self.root, self.job, ["stage=spec"])
-        with mock.patch.object(board, "play"):
-            board.cmd_ask(self.root, self.job, "Before the spec: which TTL should the cache use?",
-                          [f"Answer=resume {self.job}", f"Remove this job=abort {self.job} --cascade"],
-                          recommend=("a", "only Trevor knows the TTL"), title="SPEC_QUESTION")
+        with mock.patch.object(board, "play"):  # the B ask command line, as lanes/stops.md Spec question runs it
+            board.main(["--dir", str(self.root), "ask", self.job, "Before the spec: which TTL should the cache use?",
+                        "--a", f"Answer=resume {self.job}", "--b", f"Remove this job=abort {self.job} --cascade",
+                        "--title", "SPEC_QUESTION", "--recommend", "a", "only Trevor knows the TTL"])
         job = board.find(board.read_board(self.root), self.job)
         self.assertEqual(job["stage"], "needs-human")
         self.assertEqual(job["stopTitle"], "SPEC_QUESTION")
