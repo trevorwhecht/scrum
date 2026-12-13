@@ -7180,6 +7180,7 @@ class DigestTest(unittest.TestCase):
         with mock.patch.dict(os.environ, SCRUM_USAGE=str(main / "usage.json"), SCRUM_ACCOUNTS=accounts), \
                 mock.patch.object(self.board, "cmd_window_report", return_value=[]), \
                 mock.patch.object(self.board, "cmd_digest_due", return_value=due), \
+                mock.patch.object(self.board, "early_window", return_value="five_hour-1.json"), \
                 mock.patch.object(self.board, "spawn", side_effect=fake_board_spawn) as bspawn, \
                 mock.patch.object(s, "spawn", wraps=s.spawn) as spawn:
             calls = []
@@ -11221,6 +11222,7 @@ class CloudPollTest(unittest.TestCase):
             with mock.patch.object(s.board, "projects", return_value=projects), \
                     mock.patch.object(s.board, "cmd_window_report", return_value=written), \
                     mock.patch.object(s.board, "cmd_digest_due", return_value=due), \
+                    mock.patch.object(s.board, "early_window", return_value="five_hour-1.json"), \
                     mock.patch.object(s, "running", side_effect=lambda p, j: busy and j == "digest"), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
@@ -11245,6 +11247,7 @@ class CloudPollTest(unittest.TestCase):
             with mock.patch.object(s.board, "projects", return_value=projects), \
                     mock.patch.object(s.board, "cmd_window_report", return_value=[]), \
                     mock.patch.object(s.board, "cmd_digest_due", return_value=due), \
+                    mock.patch.object(s.board, "early_window", return_value="five_hour-1.json"), \
                     mock.patch.object(s, "running", side_effect=lambda p, j: busy and j == "digest"), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
@@ -11266,6 +11269,7 @@ class CloudPollTest(unittest.TestCase):
                     mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
                     mock.patch.object(s.board, "cmd_window_report", return_value=[{"window": "five_hour"}]) as wr, \
                     mock.patch.object(s.board, "cmd_digest_due", return_value=due), \
+                    mock.patch.object(s.board, "early_window", return_value="five_hour-1.json"), \
                     mock.patch.object(s, "running", return_value=False), \
                     mock.patch.object(s, "spawn", return_value="runs/d.log") as sp:
                 s.watchdog_tick()
@@ -14837,6 +14841,7 @@ class WindowTickSlowStepTest(SweepParentsHeldTest):
                 mock.patch.object(s, "weekly_reset_play", costs("weekly_reset_play", None)), \
                 mock.patch.object(s, "note_run_limits", costs("note_run_limits", None)), \
                 mock.patch.object(b, "cmd_digest_due", costs("cmd_digest_due", {"reason": "bad window five_hour-1.json"})), \
+                mock.patch.object(b, "early_window", return_value="five_hour-1.json"), \
                 mock.patch.object(b, "cooling_down", return_value=False), \
                 mock.patch.object(b, "pick_account", return_value=("main", None)), \
                 mock.patch.object(s, "digest_now", costs("digest_now", None)), \
@@ -14852,6 +14857,22 @@ class WindowTickSlowStepTest(SweepParentsHeldTest):
 
     def test_fast_tick_logs_nothing(self):
         self.assertEqual(self.tick_slow(), [])
+
+    def test_no_early_window_never_reads_digest_due(self):
+        """Job 2528: a tick whose early_window is None never calls cmd_digest_due (the full digest-due read took
+        36 to 40 s a tick); it only runs when a window is named."""
+        s, b = self.serve, self.board
+        with mock.patch.object(b, "projects", return_value={"p": self.root.parent}), \
+                mock.patch.object(b, "cmd_window_report", return_value=[]), \
+                mock.patch.object(s, "note_run_limits"), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "early_window", return_value=None) as early, \
+                mock.patch.object(b, "cmd_digest_due") as due, \
+                mock.patch.object(s, "digest_now") as now:
+            s.window_tick()
+        early.assert_called_once()
+        due.assert_not_called()
+        now.assert_not_called()
 
 
 class CloudTickSlowStepTest(unittest.TestCase):
