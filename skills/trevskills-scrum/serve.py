@@ -2251,20 +2251,9 @@ def e2e_full_perf_log(root, head, at, durations, loads=None) -> None:
 
 
 def e2e_full_perf_runs(root) -> list[dict]:
-    """The valid lines of root/e2e-perf.jsonl, oldest first; a missing file or a malformed line is skipped."""
-    try:
-        lines = (Path(root) / "e2e-perf.jsonl").read_text(errors="replace").splitlines()
-    except OSError:
-        return []
-    runs = []
-    for line in lines:
-        try:
-            run = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(run, dict) and isinstance(run.get("specs"), dict):
-            runs.append(run)
-    return runs
+    """The lines of root/e2e-perf.jsonl whose "specs" is a dict, oldest first, read by board._json_lines (a missing
+    file, a malformed line or a non-dict line is skipped)."""
+    return [r for r in board._json_lines(Path(root) / "e2e-perf.jsonl") if isinstance(r.get("specs"), dict)]
 
 
 def e2e_full_regressed(root, key, min_base) -> list[dict]:
