@@ -13231,7 +13231,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         for jid in ("002-claimed", "003-sib"):
             (self.root / "jobs" / jid).mkdir(exist_ok=True)
             (self.root / "jobs" / jid / "spec.md").write_text("# x\n## Likely files\n- `src/shared.py`: why\n")
-        self.write("running", {"002-claimed": "spec", "003-sib": "build"})
+        self.write("running", {"002-claimed": "build", "003-sib": "build"})
         data = json.loads((self.root / "board.json").read_text())
         old = (datetime.now().astimezone() - timedelta(minutes=4)).isoformat()
         data["jobs"][1].update(updatedAt=old, parallel=True, worktree="/tmp/wt-002")
@@ -13239,9 +13239,9 @@ class WatchdogIdleParentTest(unittest.TestCase):
         (self.root / "board.json").write_text(json.dumps(data))
         self.assertEqual(self.spawned(alive=lambda job: job["id"] == "003-sib"), [], "003-sib is in progress: 002-claimed must wait")
         kid = self.job("002-claimed")
-        self.assertEqual((kid["stage"], kid["reason"]), ("spec", None))
+        self.assertEqual((kid["stage"], kid["reason"]), ("build", None))
         self.assertNotIn("idle/002-claimed", self.serve.ORPHAN_RESPAWN)
-        self.assertNotIn("idle/002-claimed/spec", self.serve.STALL_RESUMED)
+        self.assertNotIn("idle/002-claimed/build", self.serve.STALL_RESUMED)
         data["jobs"][2]["stage"] = "done"  # the sibling leaves its in-progress stage
         (self.root / "board.json").write_text(json.dumps(data))
         self.assertEqual(self.spawned(), [("002-claimed", "resume", "/trevskills-scrum resume 002-claimed")])
