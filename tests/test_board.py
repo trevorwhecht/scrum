@@ -17483,6 +17483,26 @@ class TranscriptTokensTest(unittest.TestCase):
         (self.dir / "alias").symlink_to(self.dir / "p", target_is_directory=True)
         self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
 
+    def test_transcript_tokens_closed_window_kept_only_after_a_full_read(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        self.write("p/b.jsonl", [reply(T0 + 1, "b", input_tokens=2)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        real_open, opened, fail = open, [], ["a.jsonl"]
+
+        def flaky(path, *a, **k):
+            opened.append(Path(path).name)
+            if Path(path).name in fail:
+                fail.remove(Path(path).name)
+                raise PermissionError(13, "busy", str(path))
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=flaky):
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [2])
+            self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+            self.assertEqual(sorted(opened), ["a.jsonl", "a.jsonl", "b.jsonl", "b.jsonl"])
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
+        self.assertEqual(len(opened), 4)
+
     def test_transcript_tokens_malformed_lines(self):
         good = reply(T0, "ok", input_tokens=9, output_tokens="lots", cache_read_input_tokens=None,
                      cache_creation_input_tokens=True)

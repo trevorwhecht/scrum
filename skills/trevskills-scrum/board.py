@@ -7524,9 +7524,9 @@ def prompt_round(text):
     return int(m.group(1)) if m else None
 
 
-def read_transcript(path):
+def read_transcript(path, failed=None):
     """({message.id: row} for the file's assistant messages, last line per id winning, first prompt text). Bad
-    lines are skipped; an unreadable file gives ({}, "")."""
+    lines are skipped; an unreadable file gives ({}, "") and, when `failed` is a list, adds path to it."""
     rows, first = {}, None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -7556,6 +7556,8 @@ def read_transcript(path):
                 mid = msg.get("id")
                 rows[mid if isinstance(mid, str) and mid else object()] = row  # no id: a key of its own
     except OSError:
+        if failed is not None:
+            failed.append(path)
         return {}, ""
     return rows, first or ""
 
@@ -7570,7 +7572,8 @@ def transcript_tokens(start, end, projects_dir=None):
     before a subagent falls back to its parent's job) and its `transcript` path as a str. Reads <dir>/*/*.jsonl (main sessions) and
     <dir>/*/<session>/subagents/agent-*.jsonl; files last written before start are never opened. A closed window
     (end <= now) can gain no rows, so its rows are kept in TRANSCRIPT_WINDOW keyed by (start, end, dir, projects) and a
-    second call for it (the next project's scorecard in one window_tick) opens no file. Read-only."""
+    second call for it (the next project's scorecard in one window_tick) opens no file; a read where any file failed
+    is never kept. Read-only."""
     root = Path(projects_dir) if projects_dir else transcripts_dir()
     repos = sorted(((n, p.resolve()) for n, p in projects().items()), key=lambda r: -len(r[1].parts))
     key = (start, end, str(root), tuple(repos))
@@ -7597,18 +7600,19 @@ def transcript_tokens(start, end, projects_dir=None):
         return where[cwd]
 
     files = sorted(root.glob("*/*.jsonl")) + sorted(root.glob("*/*/subagents/agent-*.jsonl"))
-    seen = set()
+    seen, failed = set(), []  # failed: files that could not be read, so this read is not kept
     for path in files:  # main sessions first, so a subagent finds its parent's tags
         try:
             if path.stat().st_mtime < start:
                 continue
             real = path.resolve()
         except OSError:
+            failed.append(path)
             continue
         if real in seen:  # a symlinked project dir lists the same transcript again
             continue
         seen.add(real)
-        rows, first = read_transcript(path)
+        rows, first = read_transcript(path, failed)
         job, skill = first_prompt_tags(first)
         prompt_job = job or None
         rnd = prompt_round(first)
@@ -7632,7 +7636,7 @@ def transcript_tokens(start, end, projects_dir=None):
                 out.append({**row, "project": project, "job": None if digest else wt or job, "agent": agent, "skill": skill,
                             "round": rnd, "prompt_job": prompt_job, "transcript": str(path)})
     out.sort(key=lambda r: r["ts"])
-    if closed:
+    if closed and not failed:
         TRANSCRIPT_WINDOW[:] = key, [dict(r) for r in out]
     return out
 
