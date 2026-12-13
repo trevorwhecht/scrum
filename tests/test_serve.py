@@ -24466,6 +24466,32 @@ class AutoAnswerTest(unittest.TestCase):
         gate.assert_not_called()
         ans.assert_not_called()
 
+    def test_abort_on_approved_job_never_answered(self):
+        """Job 2525: a recommended abort on a job whose decision.md says APPROVE waits for Trevor; REWORK or a non-abort does not."""
+        approved, reworked, resumed = (self.ask(command=c) for c in ("abort {id} --cascade", "abort {id} --cascade", "resume {id}"))
+        for jid, word in ((approved, "APPROVE"), (reworked, "REWORK"), (resumed, "APPROVE")):
+            (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / jid / "decision.md").write_text(f"{word}\n")
+        gate, ans = self.tick(yes={approved, reworked, resumed})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
+        self.assertNotIn(approved, gate.call_args.args[1])
+
+    def log_picks(self, jid, question, n, by="auto-answer"):
+        for _ in range(n):
+            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}]})
+            self.board.questions_log(self.root, {"job": jid, "pick": "Remove this job", "by": by})
+
+    def test_third_identical_stop_waits_for_trevor(self):
+        """Job 2525: after 2 auto-answer picks on the same question text the third identical stop is not offered."""
+        twice, once, other, trevor = (self.ask() for _ in range(4))
+        q = self.job(twice)["question"]
+        self.log_picks(twice, q, 2)
+        self.log_picks(once, q, 1)
+        self.log_picks(other, "an older question", 2)
+        self.log_picks(trevor, q, 2, by=None)
+        gate, ans = self.tick(yes={twice, once, other, trevor})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {once, other, trevor})
+
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
 
