@@ -3163,7 +3163,7 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         board.log_process("Full E2E on main", result, repo=str(repo), head=head, exit=code, failed=len(failed),
                           secs=int(time.time() - at), **({"pid": named[0], "port": named[1]} if named else {}))
         if failed and not loaded:
-            owned = e2e_full_owned(root, {f["spec"] for f in failed})
+            owned = e2e_full_owned(root, {f["spec"] for f in failed}, failed)
             mine = [f for f in failed if f["spec"] not in owned]
             again, output = e2e_full_rerun(wt, root, cmd, env, mine, test_dir) if mine else (None, "")
             if again is None and E2E_FULL.get("hot_stop"):  # stopped during the re-run: loaded, nothing filed
@@ -3193,9 +3193,10 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         E2E_FULL.pop("loads", None)
 
 
-def e2e_full_owned(root, specs) -> set:
-    """The specs of specs named in the title or feature.md of a board job not yet done or aborted: a live job
-    already works on them (job 1283)."""
+def e2e_full_owned(root, specs, failed=None) -> set:
+    """The specs of specs a board job not yet done or aborted names in its title or feature.md: a live job already
+    works on them (job 1283). With failed (the failure dicts), a spec counts only when the text names one of its
+    failing tests (board.e2e_full_names_test), never the spec path alone."""
     text = []
     for job in board.read_board(root).get("jobs") or []:
         if not isinstance(job, dict) or job.get("stage") in ("done", "aborted"):
@@ -3205,6 +3206,9 @@ def e2e_full_owned(root, specs) -> set:
             text.append((Path(root) / "jobs" / str(job.get("id")) / "feature.md").read_text(errors="replace"))
         except OSError:
             pass
+    if failed is not None:
+        return {spec for spec in specs if any(board.e2e_full_names_test(t, spec, f["line"], f["title"])
+                                              for t in text for f in failed if f["spec"] == spec)}
     return {spec for spec in specs if any(spec in t for t in text)}
 
 
@@ -3245,11 +3249,12 @@ def e2e_full_backlog(repo, root, failed, last_green, head, timeouts_only=False):
     else:
         merged = "no green run recorded"
     open_text = [i["text"] for i in board.read_backlog(root)[1] if not i["done"]]
-    owned = e2e_full_owned(root, {f["spec"] for f in failed})
+    owned = e2e_full_owned(root, {f["spec"] for f in failed}, failed)
     named = [f"{spec} — " + "; ".join(f"{Path(spec).name}:{f['line']} {f['title']}"
                                       for f in failed if f["spec"] == spec)
              for spec in dict.fromkeys(f["spec"] for f in failed)
-             if spec not in owned and not any(spec in t for t in open_text)]
+             if spec not in owned and not any(board.e2e_full_names_test(t, spec, f["line"], f["title"])
+                                              for t in open_text for f in failed if f["spec"] == spec)]
     if timeouts_only and named:
         texts = [f"E2E full suite on main times out: {'; '.join(named)}; {merged}"]
     elif len(named) >= 3:

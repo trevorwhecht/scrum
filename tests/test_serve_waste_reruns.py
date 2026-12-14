@@ -537,7 +537,7 @@ class E2eFullFilingTest(unittest.TestCase):
         return [i["text"] for i in board.read_backlog(self.root)[1] if not i["done"]]
 
     def test_spec_owned_by_live_job_not_filed(self):
-        self.jobs(("1", "Fix the a spec", "build", "Make e2e/a.spec.ts pass"),
+        self.jobs(("1", "Fix the a spec", "build", "Make a.spec.ts:3 pass"),
                   ("2", "Old", "done", "e2e/b.spec.ts was broken"))
         self.run_full(e2e_out(self.A, self.B), e2e_out(self.B))
         items = self.items()
@@ -546,7 +546,7 @@ class E2eFullFilingTest(unittest.TestCase):
         self.assertEqual(self.cmds[1], "npm run test:e2e -- --workers=1 e2e/b.spec.ts")
 
     def test_spec_in_live_job_title_not_filed(self):
-        self.jobs(("1", "Fix e2e/a.spec.ts", "check", None))
+        self.jobs(("1", "Fix e2e/a.spec.ts:3", "check", None))
         self.run_full(e2e_out(self.A), "")
         self.assertEqual(self.items(), [])
         self.assertEqual(len(self.cmds), 1, "nothing left to re-run")

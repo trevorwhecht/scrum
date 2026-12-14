@@ -12054,7 +12054,7 @@ class E2eDuplicateTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         no_claude_pid(self)
 
-    def owner(self, stage="build", text="Fix e2e/a.spec.ts flake"):
+    def owner(self, stage="build", text="Fix e2e/a.spec.ts:174 flake"):
         job = board.cmd_new(self.root, "Other work")
         board.cmd_set(self.root, job, [f"stage={stage}"])
         self.write(f"{job}/feature.md", text)
@@ -12108,6 +12108,15 @@ class E2eDuplicateTest(unittest.TestCase):
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "001-x"))
         self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "002-y"), "001-x")
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", "Fix e2e/a.spec.ts", "002-y"))
+
+    def test_spec_path_alone_is_no_duplicate(self):
+        item = "E2E full suite on main fails: e2e/smoke.spec.ts \u2014 smoke.spec.ts:470 checkout; merges"
+        for feature, twin in (("Fix e2e/smoke.spec.ts", None), ("Fix smoke.spec.ts:47", None),
+                              ("Fix smoke.spec.ts:470", "001-x"), ("Fix e2e/smoke.spec.ts:470", "001-x")):
+            with self.subTest(feature=feature):
+                self.write("001-x/feature.md", feature)
+                data = {"jobs": [{"id": "001-x", "title": "t", "stage": "spec"}]}
+                self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", item, "002-y"), twin)
 
 
 class E2eSpecsTest(unittest.TestCase):
