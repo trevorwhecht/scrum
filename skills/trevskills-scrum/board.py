@@ -11672,15 +11672,26 @@ def finish_first(root=None, jobs=None) -> str | None:
     return None
 
 
-def resume_gate(root, job: dict, manual=False) -> str | None:
+def resume_gate(root, job: dict, manual=False, memo: dict | None = None) -> str | None:
     """machine_ok for resuming `job`. A stalled job whose own session is still alive and idle (cmd_watchdog's LIVE_IDLE
     stall, and session_alive_fn still sees it) skips the CPU load gate: that session is already counted in the load.
     So does a stalled job at review or later whose decision.md says APPROVE (approved_stall): only its light merge is
-    left, so it never waits behind new work's CPU hold (job 2480). RAM and disk still hold it."""
-    why = machine_ok(root, manual=manual)
+    left, so it never waits behind new work's CPU hold (job 2480). RAM and disk still hold it.
+    `memo`, one dict per board build, keeps each machine_ok result by its (manual, own_load) arguments, so a board of
+    many resumable jobs reads the machine once, not once per job."""
+    def gate(**kw):
+        key = (manual, bool(kw))
+        if memo is not None and key in memo:
+            return memo[key]
+        why = machine_ok(root, manual=manual, **kw)
+        if memo is not None:
+            memo[key] = why
+        return why
+
+    why = gate()
     if why and why.startswith("CPU load") and stalled(job) and (
             LIVE_IDLE in str(job.get("reason") or "") and session_alive_fn()(job) or approved_stall(root, job)):
-        why = machine_ok(root, manual=manual, own_load=True)
+        why = gate(own_load=True)
     return why
 
 

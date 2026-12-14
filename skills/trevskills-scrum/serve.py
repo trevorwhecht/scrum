@@ -1602,7 +1602,7 @@ LILGUY_RESUME = ("lilguy job: there is no pipeline to resume. Fix: finish the ch
                  "/trevskills-commitpush, or discard it, then click Abort.")
 
 
-def resume_refusal(project, root, job, manual=False):
+def resume_refusal(project, root, job, manual=False, memo=None):
     """Why the Resume button / auto-resume must not restart this stalled job, or None. A lilguy job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
@@ -1614,7 +1614,7 @@ def resume_refusal(project, root, job, manual=False):
     if board.no_pr_job(job):
         return OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
-    machine = board.resume_gate(root, job, manual=manual)  # its own live idle session skips the CPU load gate
+    machine = board.resume_gate(root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
         RESUME_ROOM = 0  # inside watchdog_tick's resume pass: no later project resumes this tick
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
@@ -11904,6 +11904,7 @@ def board_with_activity(root, project):
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
     costs = timed("job_costs", job_costs, project)
+    gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
@@ -11922,11 +11923,10 @@ def board_with_activity(root, project):
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
         if resumable(job) and not running(project, job.get("id")):
-            # ponytail: machine_ok runs per resumable job each poll; compute it once per board if many sit paused
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
             refusal = timed("resume_refusal", resume_refusal, project, root, job,
-                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")))
+                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo)
             job["resumeRefusal"] = str(refusal) if refusal else None
             job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset

@@ -4074,7 +4074,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(busy, stage="build", paused=True)
         seen = []
         real_running = self.serve.running
-        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False: seen.append(j["id"]) or "nope"), \
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None: seen.append(j["id"]) or "nope"), \
                 mock.patch.object(self.serve, "running", side_effect=lambda p, i: i == busy or real_running(p, i)):
             def attempt():
                 nonlocal jobs
@@ -4095,6 +4095,19 @@ class ServeTest(unittest.TestCase):
         for i in (plain, busy):
             self.assertNotIn("resumeRefusal", jobs[i])
             self.assertNotIn("waitingOn", jobs[i])
+
+    def test_board_with_activity_reads_the_machine_once_for_every_resumable_job(self):
+        """job 2529: one board build calls board.machine_ok once, not once per resumable job, and each job still gets its refusal."""
+        b = self.serve.board
+        ids = [b.cmd_new(self.root, f"Paused {n}") for n in range(3)]
+        for i in ids:
+            self.edit_job(i, stage="build", paused=True)
+        with mock.patch.object(self.serve.board, "machine_ok", return_value="free RAM 5%") as ok:
+            data = self.serve.board_with_activity(self.root, "repo")
+        jobs = {j["id"]: j for j in data["jobs"]}
+        self.assertEqual(ok.call_count, 1)
+        for i in ids:
+            self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
 
     @mock.patch("board.session_alive_fn", new=lambda: (lambda job: True))  # the in-progress sibling has a live session
     def test_board_json_waiting_on_sibling(self):
