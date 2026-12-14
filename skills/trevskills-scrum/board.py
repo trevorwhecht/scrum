@@ -8245,6 +8245,11 @@ def account_env(acc, env=None):
     return env
 
 
+# Headless helper calls load no MCP servers and run no hooks. A --tools list leaves out ToolSearch, so every connector's
+# tools load in full: an estimate call sent 521k tokens on turn 1 (25k with these), 11% of all spend 2026-12-13/14.
+SLIM_FLAGS = ("--strict-mcp-config", "--settings", '{"disableAllHooks": true}')
+
+
 def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
     """Headless usage refresh: one tiny haiku turn under the account's CLAUDE_CONFIG_DIR, its rate_limit_event windows
     saved to the account's usage.json through save_limits whatever the exit code. True when it wrote, False when nothing parsed or on any failure (never raises).
@@ -8253,7 +8258,7 @@ def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
         return False
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku"],
+            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS],
                     cwd=cwd, env=account_env(acc), capture_output=True, text=True, timeout=90)
         # job 2088: the stream holds the rate_limit_event even when the probe exits nonzero, so the exit code is not checked
         limits = usage_from_stream(r.stdout)

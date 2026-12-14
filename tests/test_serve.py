@@ -4915,7 +4915,7 @@ class ServeTest(unittest.TestCase):
         chat.assert_not_called()
         self.assertEqual((scrum / "backlog.md").read_text(), "# Backlog\n- [ ] [5] Cloud item <!-- several files -->\n")
         [argv] = self.stub_calls_for("Cloud item")
-        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob"])
+        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob", *self.serve.board.SLIM_FLAGS])
         self.assertEqual(self.routing_lines(scrum), [{"role": "estimator", "runner": "cloud", "model": "-", "outcome": "ok"}])
 
     def test_estimate_makes_only_read_tools_available(self):
@@ -4923,8 +4923,16 @@ class ServeTest(unittest.TestCase):
         scrum = self.estimate_scrum("est-tools", "Tools item")
         self.serve.estimate(scrum, "Tools item")
         [argv] = self.stub_calls_for("Tools item")
-        self.assertEqual(argv[argv.index("--tools") + 1:], ["Read,Grep,Glob"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertNotIn("--allowedTools", argv)
+
+    def test_estimate_loads_no_mcp_tools(self):
+        """A --tools list leaves out ToolSearch, so without --strict-mcp-config every connector's tools load (521k tokens a call)."""
+        scrum = self.estimate_scrum("est-mcp", "Mcp item")
+        self.serve.estimate(scrum, "Mcp item")
+        [argv] = self.stub_calls_for("Mcp item")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"disableAllHooks": true}')
 
     def test_estimate_failed_cloud_is_not_retried(self):
         scrum = self.estimate_scrum("est-fail", "Fail item")
