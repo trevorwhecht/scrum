@@ -10367,7 +10367,7 @@ def run_estimate(argv, root, env):
 def estimate(root, text):
     """One cloud Sonnet attempt, logged to root/routing.log. On any failure the item just stays unestimated (no retry).
     Returns True when points landed."""
-    argv = [CLAUDE, "-p", ESTIMATE_PROMPT.format(text=text), "--model", "sonnet", "--tools", "Read,Grep,Glob"]  # --tools removes Edit/Write/Bash; --allowedTools only skips their prompt (job 1644)
+    argv = [CLAUDE, "-p", ESTIMATE_PROMPT.format(text=text), "--model", "sonnet", "--tools", "Read,Grep,Glob", *board.SLIM_FLAGS]  # --tools removes Edit/Write/Bash; --allowedTools only skips their prompt (job 1644)
     start = time.monotonic()
     data = run_estimate(argv, root, dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1"))
     try:
@@ -12925,7 +12925,7 @@ def ai_toggle(item_id, enable):
 
 # --strict-mcp-config with no --mcp-config loads zero MCP servers; disableAllHooks skips user and project hooks.
 RESEARCH_FLAGS = ("--allowedTools", "WebSearch,WebFetch,Skill,Task", "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
-                  "--strict-mcp-config", "--settings", '{"disableAllHooks": true}')
+                  *board.SLIM_FLAGS)
 RESEARCH_CAP = 60_000
 RESEARCH_LOCK = threading.Lock()
 RESEARCH_PROMPT = """Use /trevskills-research to compare one Claude Code {category} item against Anthropic's current Claude Code
