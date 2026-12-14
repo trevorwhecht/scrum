@@ -18574,6 +18574,25 @@ class E2eFullTest(unittest.TestCase):
         self.run_suite(E2E_LIST_OUTPUT, 1, last_green=self.base)
         self.assertEqual(len(self.open_items()), 2, "no duplicate on a second run")
 
+    def test_spec_path_alone_never_owns_a_failure(self):  # a live job or open line must name a failing test
+        failed = [{"spec": "e2e/smoke.spec.ts", "line": 470, "title": "smoke › checkout"}]
+        job = self.root / "jobs" / "7-x"
+        job.mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "7-x", "stage": "build", "title": "t"}]}))
+        for text, owned in (("Fix e2e/smoke.spec.ts", False), ("Fix smoke.spec.ts:47", False),
+                            ("Fix smoke.spec.ts:470", True), ("Fix e2e/smoke.spec.ts:470 now", True),
+                            ("Fix smoke › checkout", True)):
+            with self.subTest(text=text):
+                (job / "feature.md").write_text(text)
+                self.assertEqual(self.serve.e2e_full_owned(self.root, {"e2e/smoke.spec.ts"}, failed),
+                                 {"e2e/smoke.spec.ts"} if owned else set())
+        (job / "feature.md").write_text("Fix e2e/smoke.spec.ts")
+        for line, filed in (("Fix e2e/smoke.spec.ts", True), ("Fix smoke.spec.ts:470", False)):
+            with self.subTest(line=line):
+                (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] {line}\n")
+                self.serve.e2e_full_backlog(self.wt, self.root, failed, None, "h")
+                self.assertEqual(any(t.startswith("E2E full suite on main fails") for t in self.open_items()), filed)
+
     def test_no_green_run_recorded(self):
         self.run_suite(E2E_LIST_OUTPUT, 1)
         self.assertTrue(self.open_items()[0].endswith("; no green run recorded"), self.open_items())

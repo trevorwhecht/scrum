@@ -970,15 +970,24 @@ def take_spec(root, text, job_id):
 E2E_FULL_MAIN = "E2E full suite on main"
 
 
+def e2e_full_names_test(seen, spec, line=None, title=None):
+    """True when seen names a failing test of spec: `<file>:<line>` (the line not followed by a digit, so :47 never
+    matches :470) or, when title is given, the test title. The spec path alone never counts."""
+    base = re.escape(Path(spec).name)
+    if line is not None and re.search(rf"(?<![\w.-]){base}:{int(line)}(?!\d)", seen):
+        return True
+    return bool(title) and str(title) in seen
+
+
 def e2e_full_duplicate(board, jobs_dir, text, job_id):
     """The id of another live board job (not job_id, nor job_id's parent; stage not done or aborted) whose title or
-    feature.md names a spec path in text, when text starts with E2E_FULL_MAIN (a trailing `:<line>` ignored); else
-    None. The same test as serve.py e2e_full_owned, run at claim time (job 1301). Caller holds the lock."""
+    feature.md names a failing test of text (`<spec file>:<line>`, never the spec path alone), when text starts with
+    E2E_FULL_MAIN; else None. The same test as serve.py e2e_full_owned, run at claim time (job 1301). Caller holds the lock."""
     text = str(text or "").lstrip()
     if not text.startswith(E2E_FULL_MAIN):
         return None
-    specs = set(re.findall(r"e2e/\S+?\.spec\.ts", text))
-    if not specs:
+    tests = [(m[1], int(m[2])) for m in re.finditer(r"([\w.-]+\.spec\.ts):(\d+)", text)]
+    if not tests:
         return None
     jobs = [j for j in board.get("jobs") or [] if isinstance(j, dict)]
     parent = next((j.get("parent") for j in jobs if j.get("id") == job_id), None)
@@ -990,7 +999,7 @@ def e2e_full_duplicate(board, jobs_dir, text, job_id):
             seen += "\n" + (Path(jobs_dir) / str(job.get("id")) / "feature.md").read_text(errors="replace")
         except OSError:
             pass
-        if any(spec in seen for spec in specs):
+        if any(e2e_full_names_test(seen, spec, line) for spec, line in tests):
             return job.get("id")
     return None
 
