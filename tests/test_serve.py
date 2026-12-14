@@ -24564,21 +24564,31 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
         self.assertNotIn(approved, gate.call_args.args[1])
 
-    def log_picks(self, jid, question, n, by="auto-answer"):
+    def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):
-            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}]})
+            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}], "stopTitle": title})
             self.board.questions_log(self.root, {"job": jid, "pick": "Remove this job", "by": by})
 
     def test_third_identical_stop_waits_for_trevor(self):
-        """Job 2525: after 2 auto-answer picks on the same question text the third identical stop is not offered."""
+        """Job 2525: after 2 auto-answer picks on the same stop the third identical stop is not offered."""
         twice, once, other, trevor = (self.ask() for _ in range(4))
         q = self.job(twice)["question"]
         self.log_picks(twice, q, 2)
         self.log_picks(once, q, 1)
-        self.log_picks(other, "an older question", 2)
+        self.log_picks(other, "an older question", 2, title="DATABASE_CHANGE")
         self.log_picks(trevor, q, 2, by=None)
         gate, ans = self.tick(yes={twice, once, other, trevor})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {once, other, trevor})
+
+    def test_reworded_stop_on_one_cause_waits_for_trevor(self):
+        """Billmeez job 806: 2 picks after 2 differently worded DATABASE_CHANGE asks block the third; one other cause does not."""
+        reworded, mixed = self.ask("DATABASE_CHANGE"), self.ask("DATABASE_CHANGE")
+        for n in range(2):
+            self.log_picks(reworded, f"worded {n}", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 0", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 1", 1, title="CHECKS_FAILING")
+        gate, ans = self.tick(yes={reworded, mixed})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {mixed})
 
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
