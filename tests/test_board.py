@@ -19074,6 +19074,25 @@ class HeavyCapReasonTest(HeavyCapBase):
             self.assertEqual(board.heavy_count(self.root), 3)
             self.assertEqual(board.heavy_count(self.root, skip="002-b"), 2)
 
+    def test_one_board_read_per_board_with_interactive_job(self):
+        """Job 2544: one heavy_counted call reads each registered board.json once, a tty job's board included."""
+        other = Path(self.tmp.name) / "other" / "scrum"
+        self.live.return_value = 0
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"})
+        self.jobs({"id": "001-z", "stage": "check", "lane": "standard"}, root=other)
+        reads = []
+        real = board.read_board
+
+        def counted(root, *a, **kw):
+            reads.append(Path(root).resolve())
+            return real(root, *a, **kw)
+
+        with mock.patch.object(board, "projects", return_value={"o": other.parent}), \
+                mock.patch.object(board, "read_board", side_effect=counted), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
+            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 1))
+        self.assertEqual(sorted(map(str, reads)), sorted([str(self.root.resolve()), str(other.resolve())]))
+
     def test_queued_launch_not_counted(self):
         self.jobs({"id": "001-a", "stage": "spec", "lane": "standard", "queued_launch": {"action": "start"}},
                   {"id": "002-b", "stage": "build", "lane": "standard"})
