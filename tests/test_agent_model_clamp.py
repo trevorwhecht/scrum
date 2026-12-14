@@ -97,9 +97,15 @@ class AgentModelClampTest(unittest.TestCase):
     def test_builder_complex_no_from_spec_when_feature_has_no_header(self):
         self.assertEqual(self.builder(self.job(spec="Complex: no\n## AC\n")), "sonnet")
 
-    def test_builder_untouched_without_no_header_or_with_yes(self):
-        for feature in ("Plain\n## Goal\n", "Complex: yes\n## Goal\n"):
-            self.assertIsNone(self.builder(self.job(feature=feature)))
+    def test_builder_untouched_when_gate_says_opus(self):
+        self.assertIsNone(self.builder(self.job(feature="")))  # an empty feature.md gives opus without a Jev call
+
+    # Job 2542: a run-all child with a pre-written spec.md and no jev.log still gets the Model decision.
+    def test_builder_runs_the_model_gate_without_a_line_even_for_complex_yes(self):
+        d = self.job(feature="Complex: yes\nx\n", spec="Complex: yes\n## AC\n")
+        self.builder(d)  # sonnet or opus is Jev's call; the gate must have run and logged
+        steps = [l.split("\t")[1] for l in (d / "jev.log").read_text().splitlines()]
+        self.assertEqual(steps, ["model"])
 
     def test_builder_with_model_or_bad_job_dir_is_untouched(self):
         d = self.job(feature="Complex: no\n")
