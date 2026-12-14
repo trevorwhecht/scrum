@@ -11187,10 +11187,12 @@ ACTIVITY_REUSE_SECS = 30
 
 def activity(root, job):
     """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
-    board.json build does no round glob, stat walk or git call for an unchanged job. Each call gets its own copy."""
+    board.json build does no round glob, stat walk or git call for an unchanged job. A `waiting` or `needs-human` job
+    reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s). Each call gets its own copy."""
     key, now = (str(root), job.get("id")), time.time()
     hit = ACTIVITY_CACHE.get(key)
-    if hit and now - hit[0] < ACTIVITY_REUSE_SECS and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
+    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    if hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
         return dict(hit[3]) if hit[3] else hit[3]
     result = activity_compute(root, job)
     ACTIVITY_CACHE[key] = (now, job.get("updatedAt"), job.get("play_queued"), result)

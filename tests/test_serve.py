@@ -3965,6 +3965,20 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(lc.call_count, 2, "after 30 s it recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
+    def test_activity_of_waiting_job_reused_past_30s(self):
+        job = {"id": "act-wait", "stage": "waiting", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
+        self.serve.ACTIVITY_CACHE.clear()
+        with mock.patch.object(self.serve, "activity_compute", return_value={"text": "w", "at": 1}) as ac:
+            self.serve.activity(self.root, job)
+            with mock.patch.object(self.serve.time, "time", return_value=time.time() + 600):
+                self.serve.activity(self.root, job)
+                self.assertEqual(ac.call_count, 1, "10 minutes later, unchanged waiting job: no recompute")
+                self.serve.activity(self.root, {**job, "stage": "needs-human"})
+                self.assertEqual(ac.call_count, 1)
+                self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:05:00+00:00"})
+                self.assertEqual(ac.call_count, 2, "a new updatedAt recomputes")
+        self.serve.ACTIVITY_CACHE.clear()
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
