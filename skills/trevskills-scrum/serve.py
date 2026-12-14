@@ -11908,7 +11908,7 @@ def board_with_activity(root, project):
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
     (request_timer; job 2477)."""
     timed = request_timer(project)
-    cached = cached_board(root)
+    cached = timed("cached_board", cached_board, root)
     stage = {j.get("id"): j.get("stage") for j in cached.get("jobs", [])}
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
@@ -11923,9 +11923,9 @@ def board_with_activity(root, project):
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
-            if "fable" in (board.orchestrator_model(root, job.get("id")) or "").lower():
+            if "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                 job["fable"] = True  # the card's Fable chip
-            job["runsOn"] = board.stored_runs_on(root, job)  # the card's Runs on chip
+            job["runsOn"] = timed("stored_runs_on", board.stored_runs_on, root, job)  # the card's Runs on chip
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
@@ -11945,7 +11945,7 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if (gates := held_by(root, job, stage)) and not job.get("waitingOn"):
+        if (gates := timed("held_by", held_by, root, job, stage)) and not job.get("waitingOn"):
             job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
@@ -11955,14 +11955,14 @@ def board_with_activity(root, project):
             job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
         if job.get("stage") == "check" and job.get("worktree") and (wait := e2e_wait_info(job, time.time())):
             job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
-        if not job.get("ram_hold") and cpu_held(root, job):  # the dashboard's "Waiting for CPU 2h 10m" line
+        if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job):  # the dashboard's "Waiting for CPU 2h 10m" line
             try:
                 job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
             except ValueError:
                 pass
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := edit_preview(root, job)):
+        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := timed("edit_preview", edit_preview, root, job)):
             job["preview"] = preview  # the stop box's clip and pictures (job 1398)
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and view_target(root, job)[0]:
+        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and timed("view_target", view_target, root, job)[0]:
             job["view"] = True  # the stop box's View button (job 1363)
         if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
             job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
