@@ -7582,6 +7582,13 @@ class DigestTest(unittest.TestCase):
         f.write_text(text)
         return f
 
+    def dirty_tracked(self):
+        """Job 2545: an uncommitted change is a modified tracked file; an untracked file no longer holds a digest edit."""
+        self.repo_file("tests/test_contracts.py", "import unittest\n# stray\n")
+
+    def clean_tracked(self):
+        self.repo_file("tests/test_contracts.py", "import unittest\n")
+
     def test_digest_auto_approves_only_repo_agents_and_skills(self):
         agent, skill = self.repo_file("agents/scrum-x.md"), self.repo_file("skills/s/SKILL.md")
         (self.user / "agents").mkdir()
@@ -7937,7 +7944,7 @@ class DigestTest(unittest.TestCase):
     def held_dirty(self):
         self.git_repo()
         runs = self.contract_tests()
-        self.repo_file("notes.txt", "stray\n")
+        self.dirty_tracked()
         self.digest([self.prop("p1", self.reg / "agents" / "scrum-x.md")])
         return runs
 
@@ -7952,7 +7959,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_once_clean(self):
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)
         self.assertEqual(self.statuses(), ["applied"])
         self.assert_landed(2)
@@ -7966,7 +7973,7 @@ class DigestTest(unittest.TestCase):
         """A retry whose push fails opens one board job and DIGEST question, then stops retrying that proposal."""
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         hook = self.origin / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\necho 'origin says no' >&2\nexit 1\n")
         hook.chmod(0o755)
@@ -8167,7 +8174,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_from_another_root(self):
         """A digest in another project's scrum/ holding an edit to reg is retried against reg, not the tick's own repo."""
         self.held_dirty()
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, True)
         d = other / "scrum" / "digests" / "001"
@@ -8184,7 +8191,7 @@ class DigestTest(unittest.TestCase):
         self.serve.digest_auto(self.scrum, "001")
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)  # still dirty
         self.assertEqual((self.statuses(), self.jobs(), self.head_count()), (["queued"], [], 1))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         path = self.scrum / "digests" / "001" / "proposals.json"
         real = self.serve.digest_apply
 
@@ -8215,7 +8222,7 @@ class DigestTest(unittest.TestCase):
     def test_digest_auto_queues_when_checkout_unsafe(self):
         agent = self.reg / "agents" / "scrum-x.md"
         cases = {"detached HEAD": lambda: self.git("checkout", "-q", "--detach"),
-                 "uncommitted changes": lambda: self.repo_file("notes.txt", "stray\n"),
+                 "uncommitted changes": lambda: self.dirty_tracked(),
                  "no contract tests": lambda: (self.git("rm", "-q", "tests/test_contracts.py"), self.git("commit", "-q", "-m", "rm"))}
         self.repo_file("agents/scrum-x.md", "keep A\nold line\nkeep B\n")
         checks = [("not a git checkout", "000", None)]
@@ -8226,7 +8233,7 @@ class DigestTest(unittest.TestCase):
             with self.subTest(why):
                 if setup:
                     shutil.rmtree(self.reg / ".git", ignore_errors=True)
-                    (self.reg / "notes.txt").unlink(missing_ok=True)
+                    self.clean_tracked()
                     self.git_repo()
                     setup()
                     heads = self.head_count()
@@ -8547,9 +8554,9 @@ class DigestTest(unittest.TestCase):
         for pid, contract_ok, why in cases:
             with self.subTest(pid), mock.patch.object(self.serve, "digest_contract_ok", return_value=contract_ok):
                 self.assertEqual(self.serve.digest_revert(self.scrum, "001", pid), (409, {"error": why}))
-        (self.reg / "notes.txt").write_text("stray\n")
+        self.dirty_tracked()
         self.assertEqual(self.serve.digest_revert(self.scrum, "001", "p4"), (409, {"error": "uncommitted changes"}))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.assertEqual(snap(), before)
         self.assertEqual(self.head_count(), heads)
         self.assertEqual(self.jobs(), [])
