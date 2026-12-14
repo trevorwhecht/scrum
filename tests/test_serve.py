@@ -7517,6 +7517,25 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.backups(), [])
         self.assertEqual(self.statuses(), ["skipped"] * 7)
 
+    def test_digest_auto_queues_growth_of_agent_file_over_cap(self):
+        agent = self.reg / "agents" / "scrum-big.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        agent.write_text("old line\n" + "x" * 25000)
+        small = self.reg / "agents" / "scrum-small.md"
+        small.write_text("old line\n")
+        self.digest([self.prop("p1", agent, new="old line plus more"), self.prop("p2", agent, new="old"),
+                     self.prop("p3", agent, new="new line"), self.prop("p4", small, new="old line plus more")])
+        applied = lambda props: ([{"id": q["id"], "target": q["target"], "why": q["why"]} for q in props], [], None)
+        with mock.patch.object(self.serve, "digest_apply", side_effect=lambda r, d, props: applied(props)) as apply:
+            out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([[q["id"] for q in c.args[2]] for c in apply.call_args_list], [["p2", "p3", "p4"]])
+        why = "agent file over 25,000 bytes: merge into an existing line"
+        self.assertEqual([(e["id"], e["reason"]) for e in out["queued"]], [("p1", why)])
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(self.statuses()[0], "queued")  # the mocked digest_apply sets no status for the rest
+        self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
+                         ["Apply digest 001 p1 to agents/scrum-big.md"])
+
     def test_revert_route_unknown_proposal_is_404(self):
         rule = self.rule("keep A\nnew line\nkeep B\n")
         self.digest([self.prop("p1", rule, status="applied")])

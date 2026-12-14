@@ -13193,6 +13193,21 @@ def digest_queue_skill(root: Path, digest_id: str, prop: dict, edits: Sequence[d
     return None
 
 
+AGENT_FILE_CAP = 25000  # bytes: an agents/*.md file over this may not grow by digest (each byte loads every turn of that agent)
+
+
+def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
+    """True when prop edits agents/<name>.md in a repo, the file is over AGENT_FILE_CAP bytes and the edit makes it longer."""
+    repo, rel = where
+    if not (rel.startswith("agents/") and rel.endswith(".md") and rel.count("/") == 1):
+        return False
+    try:
+        size = (repo / rel).stat().st_size
+    except OSError:
+        return False
+    return size > AGENT_FILE_CAP and len(prop["new"].encode()) > len(prop["old"].encode())
+
+
 def digest_queue_repo_edit(digest_id: str, prop: dict, where: tuple[Path, str] | None = None, reason: str | None = None) -> None:
     """Queue an edit to a registered repo's file as a backlog item in that repo's scrum/, with its pre-written spec.
     where: its (repo, rel) as resolved before digest_apply, whose fast-forward may have re-pointed the target.
@@ -13609,6 +13624,10 @@ def digest_auto(root, digest_id):
             else:
                 out["applied"].append({"id": p["id"], "target": p["target"], "why": p["why"]})
                 updates[p["id"]] = ("applied", None)
+        elif (repo := repo_of(p["target"])) and digest_grows_agent_file(p, repo):
+            why = f"agent file over {AGENT_FILE_CAP:,} bytes: merge into an existing line"
+            digest_queue_repo_edit(digest_id, p, repo, why)
+            queue(p, why)
         elif repo := repo_of(p["target"]):
             by_repo.setdefault(repo[0], []).append(p)
             where[p["id"]] = repo
