@@ -7590,6 +7590,13 @@ class DigestTest(unittest.TestCase):
         f.write_text(text)
         return f
 
+    def dirty_tracked(self):
+        """Job 2545: an uncommitted change is a modified tracked file; an untracked file no longer holds a digest edit."""
+        self.repo_file("tests/test_contracts.py", "import unittest\n# stray\n")
+
+    def clean_tracked(self):
+        self.repo_file("tests/test_contracts.py", "import unittest\n")
+
     def test_digest_auto_approves_only_repo_agents_and_skills(self):
         agent, skill = self.repo_file("agents/scrum-x.md"), self.repo_file("skills/s/SKILL.md")
         (self.user / "agents").mkdir()
@@ -7945,7 +7952,7 @@ class DigestTest(unittest.TestCase):
     def held_dirty(self):
         self.git_repo()
         runs = self.contract_tests()
-        self.repo_file("notes.txt", "stray\n")
+        self.dirty_tracked()
         self.digest([self.prop("p1", self.reg / "agents" / "scrum-x.md")])
         return runs
 
@@ -7960,7 +7967,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_once_clean(self):
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)
         self.assertEqual(self.statuses(), ["applied"])
         self.assert_landed(2)
@@ -7974,7 +7981,7 @@ class DigestTest(unittest.TestCase):
         """A retry whose push fails opens one board job and DIGEST question, then stops retrying that proposal."""
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         hook = self.origin / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\necho 'origin says no' >&2\nexit 1\n")
         hook.chmod(0o755)
@@ -8175,7 +8182,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_from_another_root(self):
         """A digest in another project's scrum/ holding an edit to reg is retried against reg, not the tick's own repo."""
         self.held_dirty()
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, True)
         d = other / "scrum" / "digests" / "001"
@@ -8192,7 +8199,7 @@ class DigestTest(unittest.TestCase):
         self.serve.digest_auto(self.scrum, "001")
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)  # still dirty
         self.assertEqual((self.statuses(), self.jobs(), self.head_count()), (["queued"], [], 1))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         path = self.scrum / "digests" / "001" / "proposals.json"
         real = self.serve.digest_apply
 
@@ -8223,7 +8230,7 @@ class DigestTest(unittest.TestCase):
     def test_digest_auto_queues_when_checkout_unsafe(self):
         agent = self.reg / "agents" / "scrum-x.md"
         cases = {"detached HEAD": lambda: self.git("checkout", "-q", "--detach"),
-                 "uncommitted changes": lambda: self.repo_file("notes.txt", "stray\n"),
+                 "uncommitted changes": lambda: self.dirty_tracked(),
                  "no contract tests": lambda: (self.git("rm", "-q", "tests/test_contracts.py"), self.git("commit", "-q", "-m", "rm"))}
         self.repo_file("agents/scrum-x.md", "keep A\nold line\nkeep B\n")
         checks = [("not a git checkout", "000", None)]
@@ -8234,7 +8241,7 @@ class DigestTest(unittest.TestCase):
             with self.subTest(why):
                 if setup:
                     shutil.rmtree(self.reg / ".git", ignore_errors=True)
-                    (self.reg / "notes.txt").unlink(missing_ok=True)
+                    self.clean_tracked()
                     self.git_repo()
                     setup()
                     heads = self.head_count()
@@ -8555,9 +8562,9 @@ class DigestTest(unittest.TestCase):
         for pid, contract_ok, why in cases:
             with self.subTest(pid), mock.patch.object(self.serve, "digest_contract_ok", return_value=contract_ok):
                 self.assertEqual(self.serve.digest_revert(self.scrum, "001", pid), (409, {"error": why}))
-        (self.reg / "notes.txt").write_text("stray\n")
+        self.dirty_tracked()
         self.assertEqual(self.serve.digest_revert(self.scrum, "001", "p4"), (409, {"error": "uncommitted changes"}))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.assertEqual(snap(), before)
         self.assertEqual(self.head_count(), heads)
         self.assertEqual(self.jobs(), [])
@@ -15050,6 +15057,30 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         ready = self.costs(0.1, "uncommitted changes")
         self.tick(ready=ready)
         self.assertEqual(ready.call_count, 1)
+
+
+class DigestApplyReadyUntrackedTest(unittest.TestCase):
+    """Job 2545: an untracked file at a repo root (a stray .board.lock, runs/) is not an uncommitted change, so
+    digest_apply_ready returns None; a modified tracked file still holds it."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 1\n")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def test_untracked_file_outside_scrum_is_ready(self):
+        (self.repo / ".board.lock").write_text("")
+        self.assertIsNone(self.serve.digest_apply_ready(self.repo))
+
+    def test_modified_tracked_file_still_holds(self):
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 2\n")
+        self.assertEqual(self.serve.digest_apply_ready(self.repo), "uncommitted changes")
 
 
 class QueuedLaunchHoldTest(unittest.TestCase):
