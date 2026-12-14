@@ -976,10 +976,12 @@ def e2e_full_names_test(seen, spec, line=None, title=None):
     base = re.escape(Path(spec).name)
     spec_dirs = [d for d in Path(spec).parent.parts if d not in (".", "/")]
     if line is not None:
-        for m in re.finditer(rf"(?<![\w./-])((?:[\w.-]+/)*){base}:{int(line)}(?!\d)", seen):
+        for m in re.finditer(rf"(?<![\w.-])((?:/?[\w.-]+/)*){base}:{int(line)}(?!\d)", seen):
             seen_dirs = [d for d in m.group(1).split("/") if d and d != "."]
             # a directory prefix in seen must be a path suffix of spec's directory (a bare spec has none to compare)
-            if not seen_dirs or not spec_dirs or spec_dirs[-len(seen_dirs):] == seen_dirs:
+            # (an absolute path in seen is longer than spec's directory: spec's directory then ends it)
+            n = min(len(seen_dirs), len(spec_dirs))
+            if n == 0 or spec_dirs[len(spec_dirs) - n:] == seen_dirs[len(seen_dirs) - n:]:
                 return True
     return bool(title) and str(title) in seen
 

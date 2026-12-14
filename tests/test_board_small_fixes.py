@@ -135,10 +135,6 @@ class SmallFixesTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in repo.iterdir()), [".git"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class E2eFullNamesTestDirTest(unittest.TestCase):
     def test_same_name_specs_in_two_folders(self):
         seen = "failing e2e/customer/smoke.spec.ts:470"
@@ -154,3 +150,12 @@ class E2eFullNamesTestDirTest(unittest.TestCase):
     def test_line_47_never_matches_470(self):
         self.assertFalse(board.e2e_full_names_test("e2e/admin/smoke.spec.ts:47", "e2e/admin/smoke.spec.ts", 470))
         self.assertFalse(board.e2e_full_names_test("smoke.spec.ts:470", "e2e/admin/smoke.spec.ts", 47))
+
+    def test_absolute_path_in_seen(self):
+        seen = "failed /repo/e2e/admin/smoke.spec.ts:470"
+        self.assertTrue(board.e2e_full_names_test(seen, "e2e/admin/smoke.spec.ts", 470))
+        self.assertFalse(board.e2e_full_names_test(seen, "e2e/customer/smoke.spec.ts", 470))
+
+
+if __name__ == "__main__":
+    unittest.main()
