@@ -25062,6 +25062,36 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(seen, [("/p/repo/board.json", [("repo", "activity", 6.0)], 0.5)] * 2)
         self.assertIsNone(s.SLOW_CALLS.calls)  # cleared after the request: a later caller on this thread times into nothing
 
+    def test_slow_held_by_shows_as_call_on_the_line(self):
+        """Job 2543: board_with_activity times held_by, so a slow one is the call the slow request line names."""
+        s = self.serve
+        job = {"id": "1", "stage": "build", "title": "T"}
+        clock = [0.0]
+
+        def slow_held_by(root, j, stage):
+            clock[0] += 18.0
+            return None
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s, "held_by", slow_held_by), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s.board, "orchestrator_model", return_value=None), \
+                mock.patch.object(s.board, "stored_runs_on", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 20.0, calls, 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=20, call="held_by", n=1, total=18, wait=0)])
+
     def _fake_lock(self, clock, secs):
         class Lock:  # entering it moves the fake clock on by secs, as a wait on another poll's compute would
             def __enter__(self):
@@ -25127,7 +25157,8 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         names = [n for _, n, _ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "digest_alerts",
-            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text"]))
+            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
+            "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):
