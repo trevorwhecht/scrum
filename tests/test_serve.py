@@ -15044,6 +15044,30 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         self.assertEqual(ready.call_count, 1)
 
 
+class DigestApplyReadyUntrackedTest(unittest.TestCase):
+    """Job 2545: an untracked file at a repo root (a stray .board.lock, runs/) is not an uncommitted change, so
+    digest_apply_ready returns None; a modified tracked file still holds it."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 1\n")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def test_untracked_file_outside_scrum_is_ready(self):
+        (self.repo / ".board.lock").write_text("")
+        self.assertIsNone(self.serve.digest_apply_ready(self.repo))
+
+    def test_modified_tracked_file_still_holds(self):
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 2\n")
+        self.assertEqual(self.serve.digest_apply_ready(self.repo), "uncommitted changes")
+
+
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)
     allows (spawn idle=True, as idle_claim does), and a launch spawn still holds is named in the pulse as
