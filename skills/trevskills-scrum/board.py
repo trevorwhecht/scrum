@@ -10681,13 +10681,22 @@ def cloud_worktree(repo: Path, job_id: str, ref: str | None = None) -> str | Non
     add failed."""
     repo = Path(repo).resolve()
     path = repo / ".claude" / "worktrees" / f"scrum-{check_id(job_id)}"  # an id starts with a digit, never "-"
+    git = ["git", "-C", str(repo)]
     try:
-        subprocess.run(["git", "-C", str(repo), "fetch", "origin"], capture_output=True, timeout=120)
-        r = subprocess.run(["git", "-C", str(repo), "worktree", "add", str(path), ref or f"scrum/{job_id}"],
-                           capture_output=True, timeout=60)
+        subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
+        add = git + ["worktree", "add", str(path), ref or f"scrum/{job_id}"]
+        r = subprocess.run(add, capture_output=True, timeout=60)
+        if r.returncode != 0:  # a stale worktree record or an old fetch: prune, fetch, add once more
+            subprocess.run(git + ["worktree", "prune"], capture_output=True, timeout=60)
+            subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
+            r = subprocess.run(add, capture_output=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    return str(path) if r.returncode == 0 else None
+    if r.returncode != 0:
+        lines = r.stderr.decode(errors="replace").strip().splitlines()
+        log_process("Cloud jobs", "worktree failed", job=job_id, error=lines[0] if lines else f"git exited {r.returncode}")
+        return None
+    return str(path)
 
 
 def cloud_worktree_remove(repo: Path, path: str) -> None:

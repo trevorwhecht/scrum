@@ -11307,6 +11307,33 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"moved": [], "arrived": [], "error": "gh: auth required"})
 
 
+class CloudWorktreeTest(unittest.TestCase):
+    def run_with(self, results):
+        """cloud_worktree with git calls answered in order: (returncode, stderr) per call; returns (path, calls, logs)."""
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            code, err = results[len(calls) - 1]
+            return subprocess.CompletedProcess(cmd, code, b"", err)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(board.subprocess, "run", side_effect=fake), \
+                mock.patch.object(board, "log_process") as log:
+            return board.cloud_worktree(Path(d), "700-x"), calls, log.call_args_list
+
+    def test_failed_add_then_good_one_returns_path(self):
+        path, calls, logs = self.run_with([(0, b""), (128, b"fatal: boom"), (0, b""), (0, b""), (0, b"")])
+        self.assertTrue(path.endswith("scrum-700-x"))
+        self.assertEqual([c[3] for c in calls], ["fetch", "worktree", "worktree", "fetch", "worktree"])
+        self.assertEqual(calls[2][4], "prune")
+        self.assertEqual(logs, [])
+
+    def test_two_failed_adds_log_git_error_line(self):
+        path, _, logs = self.run_with([(0, b""), (128, b"fatal: first\nmore"), (0, b""), (0, b""), (128, b"fatal: already exists\nx")])
+        self.assertIsNone(path)
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="fatal: already exists")])
+
+
 class ReviewPlanTest(unittest.TestCase):
     """board.py review-plan: SKILL.md Review step 2 (incremental vs full, carried-forward files, UI/UX and security skips)."""
 
