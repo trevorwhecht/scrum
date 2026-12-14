@@ -13289,7 +13289,7 @@ def digest_apply_ready(repo: Path) -> str | None:
         return "not a git checkout"
     if git_run(repo, "symbolic-ref", "-q", "HEAD").returncode:
         return "detached HEAD"
-    status = git_run(repo, "status", "--porcelain", "--", ".", ":(exclude)scrum")
+    status = git_run(repo, "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)scrum")
     if status.returncode or status.stdout.strip():
         return "uncommitted changes"
     if not (Path(repo) / "tests" / "test_contracts.py").is_file():
