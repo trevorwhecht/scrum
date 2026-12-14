@@ -2775,7 +2775,8 @@ def write_pulse(root, digest_id):
                     if known and name not in known:
                         continue  # an unregistered project's rise is no claim
                     digest = (job or {}).get("started_by") == "digest"  # digest_apply's bookkeeping job: no claim, not Trevor's
-                    if job is not None and b.get("cooldown") is True and not shop and not digest:
+                    if (job is not None and b.get("cooldown") is True and not shop and not digest
+                            and (job or {}).get("started_by") != "runall"):  # a run-all job creation is no claim, as for the CPU check above
                         (handed if hand else claimed).setdefault(name, []).append(str(n))
                     if hand:
                         continue
