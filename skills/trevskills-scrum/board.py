@@ -9184,15 +9184,15 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     return lane not in LIGHT_LANES
 
 
-def heavy_ids(root, skip=None) -> list[str]:
-    """The ids of the heavy_job jobs on this Mac's boards (job 1314): jobs on any registered board (and root's, first)
-    in a WATCHED stage with no `shop` field, no queued launch and not paused by Trevor (a paused job runs no session),
-    except the job id `skip` on root's board."""
+def heavy_jobs(root, skip=None) -> list[dict]:
+    """The heavy_job jobs on this Mac's boards (job 1314), as their board dicts: jobs on any registered board (and
+    root's, first) in a WATCHED stage with no `shop` field, no queued launch and not paused by Trevor (a paused job runs
+    no session), except the job id `skip` on root's board. Reads each board.json once (job 2544)."""
     here = Path(root).resolve()
     roots = {here: Path(root)}
     for repo in projects().values():
         roots.setdefault((repo / "scrum").resolve(), repo / "scrum")
-    ids = []
+    out = []
     for key, r in roots.items():
         try:
             jobs = read_board(r)["jobs"]
@@ -9205,26 +9205,20 @@ def heavy_ids(root, skip=None) -> list[str]:
                 continue
             pl = job_lane(r, by_id[j["parent"]]) if j.get("parent") in by_id else None
             if heavy_job(r, j, parent_lane=pl):
-                ids.append(j["id"])
-    return ids
+                out.append(j)
+    return out
 
 
-def heavy_interactive(root, ids) -> int:
-    """How many of the heavy job `ids` run in an interactive session (job 1392): the job has a non-empty `tty` (a
-    headless spawn clears it) and session_alive_fn() says its session is alive. live_sessions() counts headless only."""
-    want = set(ids)
-    if not want:
-        return 0
-    roots = {Path(root).resolve(): Path(root)}
-    for repo in projects().values():
-        roots.setdefault((repo / "scrum").resolve(), repo / "scrum")
-    cands = {}
-    for r in roots.values():
-        try:
-            jobs = read_board(r)["jobs"]
-        except (SystemExit, OSError):
-            continue
-        cands.update({j["id"]: j for j in jobs if j["id"] in want and j.get("tty")})
+def heavy_ids(root, skip=None) -> list[str]:
+    """The ids of heavy_jobs(root, skip)."""
+    return [j["id"] for j in heavy_jobs(root, skip)]
+
+
+def heavy_interactive(jobs) -> int:
+    """How many of the heavy job dicts `jobs` (heavy_jobs' own, so no board.json is read again; job 2544) run in an
+    interactive session (job 1392): the job has a non-empty `tty` (a headless spawn clears it) and session_alive_fn()
+    says its session is alive. live_sessions() counts headless only."""
+    cands = {j["id"]: j for j in jobs if j.get("tty")}
     if not cands:  # no interactive job: no ps scan (the watchdog tests count scans)
         return 0
     alive = session_alive_fn()
@@ -9233,11 +9227,13 @@ def heavy_interactive(root, ids) -> int:
 
 def heavy_counted(root, skip=None) -> tuple[list[str], int]:
     """(heavy_ids(root, skip), how many of them count): at most live_sessions() headless sessions plus the alive
-    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot)."""
-    ids = heavy_ids(root, skip)
+    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot).
+    One heavy_jobs read feeds both, so each board.json is parsed once per call (job 2544)."""
+    jobs = heavy_jobs(root, skip)
+    ids = [j["id"] for j in jobs]
     if not ids:
         return ids, 0
-    return ids, min(len(ids), live_sessions() + heavy_interactive(root, ids))
+    return ids, min(len(ids), live_sessions() + heavy_interactive(jobs))
 
 
 def heavy_count(root, skip=None) -> int:
