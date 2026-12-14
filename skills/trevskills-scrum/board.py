@@ -972,10 +972,15 @@ E2E_FULL_MAIN = "E2E full suite on main"
 
 def e2e_full_names_test(seen, spec, line=None, title=None):
     """True when seen names a failing test of spec: `<file>:<line>` (the line not followed by a digit, so :47 never
-    matches :470) or, when title is given, the test title. The spec path alone never counts."""
+    matches :470; a directory prefix must be a path suffix of spec's directory) or, when title is given, the test title. The spec path alone never counts."""
     base = re.escape(Path(spec).name)
-    if line is not None and re.search(rf"(?<![\w.-]){base}:{int(line)}(?!\d)", seen):
-        return True
+    spec_dirs = [d for d in Path(spec).parent.parts if d not in (".", "/")]
+    if line is not None:
+        for m in re.finditer(rf"(?<![\w./-])((?:[\w.-]+/)*){base}:{int(line)}(?!\d)", seen):
+            seen_dirs = [d for d in m.group(1).split("/") if d and d != "."]
+            # a directory prefix in seen must be a path suffix of spec's directory (a bare spec has none to compare)
+            if not seen_dirs or not spec_dirs or spec_dirs[-len(seen_dirs):] == seen_dirs:
+                return True
     return bool(title) and str(title) in seen
 
 

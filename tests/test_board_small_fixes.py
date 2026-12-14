@@ -137,3 +137,20 @@ class SmallFixesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class E2eFullNamesTestDirTest(unittest.TestCase):
+    def test_same_name_specs_in_two_folders(self):
+        seen = "failing e2e/customer/smoke.spec.ts:470"
+        self.assertFalse(board.e2e_full_names_test(seen, "e2e/admin/smoke.spec.ts", 470))
+        self.assertTrue(board.e2e_full_names_test(seen, "e2e/customer/smoke.spec.ts", 470))
+
+    def test_full_path_match_with_longer_spec_dir(self):
+        self.assertTrue(board.e2e_full_names_test("customer/smoke.spec.ts:470", "e2e/customer/smoke.spec.ts", 470))
+
+    def test_bare_name_matches_any_folder(self):
+        self.assertTrue(board.e2e_full_names_test("smoke.spec.ts:470", "e2e/admin/smoke.spec.ts", 470))
+
+    def test_line_47_never_matches_470(self):
+        self.assertFalse(board.e2e_full_names_test("e2e/admin/smoke.spec.ts:47", "e2e/admin/smoke.spec.ts", 470))
+        self.assertFalse(board.e2e_full_names_test("smoke.spec.ts:470", "e2e/admin/smoke.spec.ts", 47))
