@@ -6146,12 +6146,14 @@ def auto_answer_candidate(job, now, project=None):
 def auto_answer_blocked(root, job):
     """True when the auto answer must leave `job` to Trevor (job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
     the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
-    `by: auto-answer` picks in questions.log followed this same question text."""
+    `by: auto-answer` picks in questions.log followed the job's current `stopTitle` (billmeez job 806: 5 picks on a
+    reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`."""
     parsed = option_command((auto_answer_option(job) or {}).get("command"))
     decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
     if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":
         return True
-    asked, picked = None, []  # the ask text each of this job's auto-answer picks followed
+    title = job.get("stopTitle")
+    asked, picked = None, []  # the stopTitle (else question text) of the ask each of this job's auto-answer picks followed
     for q in board._json_lines(Path(root) / "questions.log"):
         if q.get("job") != job.get("id"):
             continue
@@ -6159,8 +6161,8 @@ def auto_answer_blocked(root, job):
             if q.get("by") == "auto-answer":
                 picked.append(asked)
         elif q.get("options") and isinstance(q.get("question"), str):
-            asked = q["question"]
-    return len(picked) >= 2 and picked[-2:] == [job.get("question")] * 2
+            asked = q.get("stopTitle") or q["question"] if title else q["question"]
+    return len(picked) >= 2 and picked[-2:] == [title or job.get("question")] * 2
 
 
 def auto_answer_gate(root, text):
