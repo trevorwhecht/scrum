@@ -19518,6 +19518,15 @@ class ReplyMarkerTest(unittest.TestCase):
         self.assertIsNone(board.reply_marker("x {reply: -rf 2026-11-10}"))
         self.assertIsNone(board.reply_marker("x {reply: sanmar.com 2026-13-40}"))
         self.assertIsNone(board.reply_marker("x {reply: sanmar.com} and more"))
+        self.assertEqual(board.reply_marker("x {reply: thread:1a0b4e88fb910000 2026-12-14}"),
+                         ("thread:1a0b4e88fb910000", "2026-12-14"))
+        self.assertEqual(board.reply_marker("x {reply: thread:1a0b}"), ("thread:1a0b", None))
+        self.assertEqual(board.reply_strip("x {reply: thread:1a0b 2026-12-14}"), "x")
+        self.assertIsNone(board.reply_marker("x {reply: thread:xyz 2026-12-14}"))
+        self.assertIsNone(board.reply_marker("x {reply: thread:1a0b 2026-13-40}"))
+
+    def test_manual_add_stamps_thread_marker(self):
+        self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: thread:1a0b}"]), ["x {reply: thread:1a0b 2026-12-04}"])
 
     def test_manual_add_stamps_today(self):
         self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: a.com}", "plain", "y {reply: b.com 2026-11-01}"]),

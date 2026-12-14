@@ -1596,12 +1596,12 @@ MANUAL_HEADER = "# Manual checks"
 MANUAL_RE = re.compile(r"^- \[( |x)\] (.*?)\s*$")
 # job 1922: a manual check's trailing {reply: <sender domain> [<YYYY-MM-DD>]} marker; serve.py reply_tick watches Gmail for it
 REPLY_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
-REPLY_RE = re.compile(r"\s*\{reply:\s*(" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
+REPLY_RE = re.compile(r"\s*\{reply:\s*(thread:[0-9a-f]+|" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
 
 
 def reply_marker(text):
     """(domain, date) of text's trailing {reply: <domain>} or {reply: <domain> <YYYY-MM-DD>} marker (date None when it
-    has none; domain lower-cased), else None, also for a bad domain or a date that is no calendar day."""
+    has none; domain lower-cased); {reply: thread:<hex Gmail thread id> [<date>]} gives ("thread:<id>", date), else None, also for a bad domain or a date that is no calendar day."""
     m = REPLY_RE.search(text or "")
     if not m:
         return None
