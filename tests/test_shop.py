@@ -1025,7 +1025,8 @@ class PermissionsMergeTest(unittest.TestCase):
                 "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}],
             "Stop": [{"hooks": [{"type": "command", "timeout": 60, "command":
                 'if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
-                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}]},
+                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}],
+            "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": shop.CLAMP_CMD}]}]},
             "permissions": {
             "allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch", "Skill",
                       f"Read(/{h}/**)", "Read(//tmp/**)", "Read(//private/tmp/**)", f"Edit(/{h}/.claude/**/*.md)",
@@ -1075,6 +1076,13 @@ class PermissionsMergeTest(unittest.TestCase):
         self.file.write_text(json.dumps({"hooks": {"PostToolUse": [other, mine]}}))
         self.merge()
         self.assertEqual(json.loads(self.file.read_text())["hooks"]["PostToolUse"], [other, mine])
+
+    def test_merge_adds_clamp_hook_once(self):
+        self.merge()
+        self.merge()
+        pre = json.loads(self.file.read_text())["hooks"]["PreToolUse"]
+        mine = [e for e in pre if "agent-model-clamp" in json.dumps(e)]
+        self.assertEqual(mine, [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": shop.CLAMP_CMD}]}])
 
     def test_edit_check_cmd_noop_without_script(self):
         r = REAL_RUN(["sh", "-c", shop.EDIT_CHECK_CMD], cwd=self.home, capture_output=True, text=True)
