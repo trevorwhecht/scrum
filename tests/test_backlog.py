@@ -345,13 +345,12 @@ class BacklogTest(unittest.TestCase):
         item = next(i for i in board.read_backlog(self.root)[1] if i["id"] == "om2i")
         self.assertEqual(item["needs"], ["03xl", self.new_id()])
 
-    def test_later_of_with_job_refused(self):
+    def test_later_of_with_job_writes_followup(self):
         (self.root / "backlog.md").write_text(self.BIG)
         code, msg = self.add_cli("--later-of", "230-x", "--job", "230-x", "Phase 2 (Later of 230-x)")
-        self.assertNotEqual(code, 0)
-        self.assertIn("--later-of", msg)
+        self.assertEqual((code, msg), (0, ""))
         self.assertEqual(self.text(), self.BIG)
-        self.assertFalse(list(self.root.glob("jobs/230-x/followups/*")))
+        self.assertEqual([p.name for p in self.root.glob("jobs/230-x/followups/*")], ["add-1.md"])
 
     def test_backlog_add_refuses_flag_item(self):
         # job 1414: argparse keeps a quoted "--priority 3" as a positional; saved, it was claimed as a job four times
@@ -1956,12 +1955,61 @@ class WorkerBacklogTest(unittest.TestCase):
                 lines = (self.followups() / f"add-{n}.md").read_text().splitlines()
                 for line in want:
                     self.assertIn(line, lines)
+                self.assertFalse([l for l in lines if l.startswith("Later-of:")])
         for flags in (("--top", "--priority", "3"), ("--back", "--top"), ("--critical", "--trevor"),
                       ("--priority", "9")):
             with self.subTest(bad=flags):
                 code, err = self.cli("--job", "042-x", *flags, "--", "Bad combo")
                 self.assertNotEqual(code, 0)
                 self.assertEqual(len(list(self.followups().iterdir())), 4)
+
+    def test_worker_add_writes_later_of(self):
+        before = self.backlog(self.home)
+        code, err = self.cli("--job", "230-x", "--later-of", "230-x", "--", "Phase 2")
+        self.assertEqual(code, 0, err)
+        lines = (self.root / "jobs" / "230-x" / "followups" / "add-1.md").read_text().splitlines()
+        self.assertEqual(lines, ["Backlog: add", "Item: Phase 2", "Later-of: 230-x"])
+        self.assertEqual(self.backlog(self.home), before)
+
+    def test_worker_add_bad_later_of_writes_nothing(self):
+        code, err = self.cli("--job", "230-x", "--later-of", "../x", "--", "Phase 2")
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.root / "jobs" / "230-x").exists())
+
+    def test_parse_followup_bad_later_of(self):
+        ok = board.parse_followup("Backlog: add\nItem: A\nLater-of: 230-x\n")
+        self.assertEqual(ok[2]["later_of"], "230-x")
+        self.assertIsNone(board.parse_followup("Backlog: add\nItem: A\n")[2]["later_of"])
+        for bad in ("../x", "", "a b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                board.parse_followup(f"Backlog: add\nItem: A\nLater-of: {bad}\n")
+        self.write_add("add-1.md", "Backlog: add\nItem: A\nLater-of: ../x\n")
+        self.write_add("add-2.md", "Backlog: add\nItem: B\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual((out["skipped"], out["added"]), (["add-1.md"], ["B"]))
+
+    BIG = "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n- [ ] Free {#ffff}\n"
+
+    def test_backlog_spec_add_later_of_repoints_dependents(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.write_add("add-1.md", "Backlog: add\nItem: Phase 2\nLater-of: 230-x\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], ["Phase 2"])
+        items = {i["text"]: i for i in board.read_backlog(self.root)[1]}
+        nid = items["Phase 2"]["id"]
+        self.assertTrue(nid)
+        self.assertEqual(items["Exit check"]["needs"], ["03xl", nid])
+        self.assertEqual(items["Free"]["needs"], [])
+        self.assertEqual(items["Big"]["needs"], [])
+
+    def test_backlog_spec_add_later_of_rerun_no_copy(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.write_add("add-1.md", "Backlog: add\nItem: Phase 2\nLater-of: 230-x\n")
+        board.cmd_backlog_spec(self.root, self.JOB)
+        once = (self.root / "backlog.md").read_bytes()
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], [])
+        self.assertEqual((self.root / "backlog.md").read_bytes(), once)
 
     def test_project_needs_job(self):
         for worker in ("SCRUM_SHOP", None):

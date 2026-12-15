@@ -53,7 +53,7 @@
                                    estimate each in the background
   board.py backlog-add --later-of <job id> ...
                                    BigBoy PASS: also append the new item's {#id} to the {needs} of every open item that needs
-                                   the item claimed by that job (its "→ <job id>" line); not with --job
+                                   the item claimed by that job (its "→ <job id>" line); with --job it is written as a Later-of: line the home backlog-spec files
   board.py backlog-add --job <id> [--project <folder>] [flags] "<item>"...
                                    write each item, with its flags and target project folder, as a "Backlog: add" file
                                    jobs/<id>/followups/add-<n>.md instead (the job folder syncs home; the home backlog-spec
@@ -1590,13 +1590,16 @@ def on_worker() -> bool:
 FOLDER_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # a repo folder name a worker add may name (--project)
 
 
-def worker_add(root, job_id, items, project=None, setup=None, priority=None, top=False, by=None, critical=False) -> list[str]:
+def worker_add(root, job_id, items, project=None, setup=None, priority=None, top=False, by=None, critical=False,
+               later_of=None) -> list[str]:
     """Write each non-empty item as its own "Backlog: add" file jobs/<id>/followups/add-<n>.md (n the first free number,
     never overwriting a file), with Project / Top / By / Priority / Critical / Setup lines for the flags given; the
-    home backlog-spec files it (job 1504). The same flag checks as cmd_backlog_add run before anything is written.
+    home backlog-spec files it (job 1504). later_of (a job id, checked by check_id) adds a Later-of: line. The same flag checks as cmd_backlog_add run before anything is written.
     project is a repo folder name, not checked against projects.json (a worker's registry is not the home one).
     Returns the item texts written."""
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
+    if later_of is not None:
+        check_id(later_of)
     check_source(by, priority, top, critical)
     steps = setup_steps(setup) if setup is not None else None
     check_priority(priority)
@@ -1606,7 +1609,7 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
     extra = [f"Project: {project}" if project else None, "Top: yes" if top else None, f"By: {by}" if by else None,
              f"Priority: {priority}" if priority is not None else None, "Critical: yes" if critical else None,
-             f"Setup: {'; '.join(steps)}" if steps else None]
+             f"Setup: {'; '.join(steps)}" if steps else None, f"Later-of: {later_of}" if later_of else None]
     written = []
     for item in items:
         text = clean(item, ITEM_MAX)
@@ -1717,12 +1720,12 @@ def manual_tick(root, index):
     return manual_items(root)
 
 
-ADD_KEYS = ("Project", "Top", "By", "Priority", "Critical", "Setup")  # worker_add's lines after Item:
+ADD_KEYS = ("Project", "Top", "By", "Priority", "Critical", "Setup", "Later-of")  # worker_add's lines after Item:
 
 
 def parse_followup(text):
     """(kind, item text, body) for one followups/*.md file; raises ValueError with the reason when malformed.
-    A "Backlog: add" file (worker_add) gives ("add", item, {"project", "top", "by", "priority", "critical", "setup"})
+    A "Backlog: add" file (worker_add) gives ("add", item, {"project", "top", "by", "priority", "critical", "setup", "later_of"})
     once its flags pass the same checks as backlog-add."""
     lines = text.splitlines()
     head = lines[0].strip() if lines else ""
@@ -1746,8 +1749,10 @@ def parse_followup(text):
             raise ValueError(f"By must be t or back, got {by!r}")
         opts = {"project": fields.get("Project") or None, "top": fields.get("Top") == "yes", "by": by,
                 "priority": int(priority) if priority else None, "critical": fields.get("Critical") == "yes",
-                "setup": fields.get("Setup") or None}
+                "setup": fields.get("Setup") or None, "later_of": fields.get("Later-of")}
         try:
+            if opts["later_of"] is not None and not ID_RE.match(opts["later_of"]):
+                raise ValueError(f"Later-of must be a job id, got {opts['later_of'][:60]!r}")
             check_source(opts["by"], opts["priority"], opts["top"], opts["critical"])
             if opts["setup"] is not None:
                 setup_steps(opts["setup"])
@@ -2061,7 +2066,8 @@ def cmd_backlog_spec(root, job_id):
             target, text = Path(root), f"{text} (for {opts['project']}: not a registered project)"
         text = clean(text, ITEM_MAX)
         filed = cmd_backlog_add(target, [text], opts["setup"], opts["priority"], opts["top"], opts["by"],
-                                opts["critical"], unless_open=E2E_SLOW_ITEM if text.startswith(E2E_SLOW_ITEM) else text)
+                                opts["critical"], unless_open=E2E_SLOW_ITEM if text.startswith(E2E_SLOW_ITEM) else text,
+                                later_of=opts["later_of"])
         if target == Path(root):
             out["added"] += filed
         elif filed:
@@ -12772,7 +12778,8 @@ def main(argv=None):
     src.add_argument("--back", action="store_true", help="Trevor's item for the back of the backlog: {by:back}, p:1")
     ba.add_argument("--critical", action="store_true", help="agent item jev-gate.py critical confirmed: p:5")
     ba.add_argument("--later-of", metavar="JOB", dest="later_of",
-                    help="BigBoy PASS: open items that need the item claimed by JOB also wait on the new item")
+                    help="BigBoy PASS: open items that need the item claimed by JOB also wait on the new item (with --job, "
+                         "filed that way at home)")
     ba.add_argument("--job", metavar="ID", help="write each item as jobs/<id>/followups/add-<n>.md, not backlog.md")
     ba.add_argument("--project", metavar="FOLDER", help="with --job: the repo folder whose backlog files it at home")
     ba.add_argument("items", nargs="+")
@@ -13123,10 +13130,9 @@ def main(argv=None):
         by = "back" if a.back else "t" if a.trevor else None
         if a.project is not None and a.job is None:
             raise SystemExit("backlog-add --project needs --job <id>: it names the project a worker's add is filed in")
-        if a.later_of is not None and a.job is not None:
-            raise SystemExit("backlog-add --later-of cannot be combined with --job; nothing added")
         if a.job is not None:
-            worker_add(a.dir, a.job, a.items, a.project, a.setup, a.priority, a.top, by, a.critical)
+            worker_add(a.dir, a.job, a.items, a.project, a.setup, a.priority, a.top, by, a.critical,
+                       a.later_of)
         elif on_worker():
             raise SystemExit("backlog-add on a shop or cloud worker needs --job <id>: this machine's backlog.md never "
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
