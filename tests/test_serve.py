@@ -21015,6 +21015,23 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(self.alert(1750), self.LEFTOVER, "a success ends the failures")
         self.assertEqual(self.serve.STUCK_FAILS, {})
 
+    def test_failed_send_keyed_across_a_moving_reading(self):
+        """Job 2472: `why` changes its digits each pulse while the same send error repeats: one note, a send per 10 min."""
+        calls = []
+
+        def send(argv):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="syntax error (-2741)")
+        path = Path(tempfile.mkdtemp()) / "stuck-alert.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for i, t in enumerate((0, 150, 300, 450, 740)):
+                self.serve.stuck_deliver(path, self.NOW + t, f"free RAM {5 + i}%", ["x", "text"], send=send)
+            self.assertEqual(len(calls), 2, "the third pulse waits though the reading moved")
+            self.serve.stuck_deliver(path, self.NOW + 901, "free RAM 9%", ["x", "text"], send=send)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1)
+
     def test_timeout_never_notifies_or_waits(self):
         """Job 2472: a timeout (job 1458) retries on the next pulse and sends no notification."""
         def timed_out(argv):

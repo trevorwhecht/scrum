@@ -8652,7 +8652,7 @@ def stuck_process(why: str) -> str:
 
 
 STUCK_FAIL_RETRY_S = 600  # job 2472: a text that keeps failing with the same error is tried again at most this often
-STUCK_FAILS: dict = {}  # job 2472: why -> {"error", "n" (same-error failures in a row), "at", "notified"}, per serve.py run
+STUCK_FAILS: dict = {}  # job 2472: why (digits stripped) -> {"error", "n" (same-error failures in a row), "at", "notified"}, per serve.py run
 STUCK_ALERT_SEND_S = 120  # stuck_alert: imsg-send.sh timeout (job 1458: 30 s timed out 3 of 3 under memory pressure)
 STUCK_LOCK = threading.Lock()  # stuck_alert: guards stuck-alert.json's read-modify-write and STUCK_SEND
 STUCK_SEND: threading.Thread | None = None  # the one send in flight, else None or a finished thread
@@ -8694,8 +8694,10 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
     writes `sent` to stuck-alert.json (when its episode is still live: fewer than STUCK_ALERT_CLEAR clear pulses), so a timed-out or failed text is tried again
     on the next held pulse (job 1458). Returns the text on success, else None; never raises."""
     fields = fields or {}
-    prev = STUCK_FAILS.get(why)
+    fk = "".join(c for c in why if not c.isdigit())  # job 2472: a moving reading (free RAM 5%, then 6%) is the same hold
+    prev = STUCK_FAILS.get(fk)
     if prev and prev["n"] >= 2 and now - prev["at"] < STUCK_FAIL_RETRY_S:  # job 2472: the same error twice: wait 10 min
+        print(f"watchdog: stuck alert: send skipped, {prev['error']} twice, waiting 10 min", file=sys.stderr, flush=True)
         return None
     try:
         result = send(argv) if send else subprocess.run(argv, capture_output=True, text=True, errors="replace",
@@ -8703,7 +8705,7 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
     except (OSError, subprocess.SubprocessError) as e:
         print(f"watchdog: stuck alert: {e}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "failed", reason=why, **fields, error=str(e))
-        STUCK_FAILS.pop(why, None)  # a timeout or exec error retries on the next pulse (job 1458)
+        STUCK_FAILS.pop(fk, None)  # a timeout or exec error retries on the next pulse (job 1458)
         return None
     if isinstance(result, subprocess.CompletedProcess) and result.returncode != 0:
         lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()] or \
@@ -8712,13 +8714,13 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
         print(f"watchdog: stuck alert: imsg-send.sh exit {result.returncode}: {last}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "failed", reason=why, **fields, error=last, exit=result.returncode)
         same = bool(prev) and prev["error"] == last
-        STUCK_FAILS[why] = {"error": last, "n": prev["n"] + 1 if same else 1, "at": now,
+        STUCK_FAILS[fk] = {"error": last, "n": prev["n"] + 1 if same else 1, "at": now,
                             "notified": prev["notified"] if prev else set()}
-        if last not in STUCK_FAILS[why]["notified"]:  # job 2472: the text path is broken: show it on this Mac, once per error
-            STUCK_FAILS[why]["notified"].add(last)
+        if last not in STUCK_FAILS[fk]["notified"]:  # job 2472: the text path is broken: show it on this Mac, once per error
+            STUCK_FAILS[fk]["notified"].add(last)
             restart_notify(f"{argv[-1]} (text not sent: {last})")
         return None
-    STUCK_FAILS.pop(why, None)
+    STUCK_FAILS.pop(fk, None)
     stuck_mark(path, now, key)
     board.log_process("Stuck alert", "sent", reason=why, **fields)
     return argv[-1]
