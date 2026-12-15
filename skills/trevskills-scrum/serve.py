@@ -563,6 +563,50 @@ def slim_prompt(root, job, action, prompt):
     return board.lilguy_prompt(root, job)
 
 
+REINSTALL_LOCK = threading.Lock()  # job 2552: guards REINSTALLING; prune_worktrees holds it while it checks and deletes
+REINSTALLING: set[Path] = set()  # resolved worktrees a launch is reinstalling or starting in; prune_worktrees skips them
+
+
+@contextlib.contextmanager
+def reinstalling(job):
+    """Job 2552: hold job's worktree in REINSTALLING for the block (reinstall_pruned through board.spawn), so the
+    watchdog's prune thread never deletes node_modules under a launch. A job with no worktree holds nothing."""
+    wt = Path(job["worktree"]).resolve() if job.get("worktree") else None
+    with REINSTALL_LOCK:
+        held = wt is not None and wt not in REINSTALLING
+        if held:
+            REINSTALLING.add(wt)
+    try:
+        yield
+    finally:
+        if held:
+            with REINSTALL_LOCK:
+                REINSTALLING.discard(wt)
+
+
+def reinstall_pruned(root, job):
+    """Job 2552: run board.cmd_install(root, <worktree>) when job's worktree (under <repo>/.claude/worktrees/) has a
+    package.json but no node_modules (prune_worktrees dropped it) and project.md's Install is `npm ci`/`npm install`.
+    A failure prints one `reinstall:` stderr line and the session starts anyway. The exit code, or None when skipped."""
+    wt = Path(job.get("worktree") or "").resolve() if job.get("worktree") else None
+    if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
+            or not (wt / "package.json").is_file() or (wt / "node_modules").exists():
+        return None
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
+        return None
+    try:
+        rc = board.cmd_install(root, wt)
+    except (OSError, SystemExit) as e:
+        rc = e
+    if rc:
+        print(f"reinstall: {wt}: install exited {rc}", file=sys.stderr, flush=True)
+    return rc
+
+
 def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "acceptEdits"), manual=False, idle=False,
           account=None, nice=None, timed=None):
     """board.spawn (detached `claude -p`, runs/ log, runlog=, outcome cleared), plus the RUNS entry the dashboard
@@ -584,7 +628,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
-    A `resume` past the gates first stops a live-idle session (stop_live_idle).
+    A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch past them first runs reinstall_pruned.
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
@@ -627,7 +671,9 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
                 try:
-                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    with reinstalling(job):  # job 2552: a parked or waiting job's node_modules was pruned
+                        reinstall_pruned(root, job)
+                        proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
@@ -891,21 +937,28 @@ def queue_ready_waiting(project, root):
     depends_on are all done: stage -> spec, play_queued = its last blocker's updatedAt, queued_launch start, never manual, so
     play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting.
     Returns the queued ids."""
-    if not any(map(board.parked_waiting, board.read_board(root)["jobs"])) or board.machine_ok(root, claim=True) \
-            or board.finish_first(root):
+    if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return []
-    queued = []
+    if why := board.machine_ok(root, claim=True) or board.finish_first(root):  # job 3070 (onewitharts): a refusal named no gate for 4h07m
+        note_held(root, held_gate(why), ready_waiting(root), why)
+        return []
+    queued, capped = [], {}
     with board.locked_board(root) as b:
         by_id = {j["id"]: j for j in b["jobs"]}
         for j in filter(board.parked_waiting, b["jobs"]):
             deps = [by_id.get(d) for d in j["depends_on"]]
-            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps) or board.heavy_cap_reason(root, j):
+            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps):
+                continue
+            if why_cap := board.heavy_cap_reason(root, j):
+                capped[j["id"]] = why_cap
                 continue
             j.update(stage="spec", reason=None, updatedAt=board.now(), started_by="wake",
                      play_queued=max(d.get("updatedAt") or board.now() for d in deps),
                      queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {j['id']}", "stage": "spec"})
             j.pop("play_queued_manual", None)
             queued.append(j["id"])
+    for job_id, text in capped.items():
+        note_held(root, "heavy_cap", [job_id], text)
     return queued
 
 
@@ -1595,7 +1648,7 @@ LILGUY_RESUME = ("lilguy job: there is no pipeline to resume. Fix: finish the ch
                  "/trevskills-commitpush, or discard it, then click Abort.")
 
 
-def resume_refusal(project, root, job, manual=False):
+def resume_refusal(project, root, job, manual=False, memo=None):
     """Why the Resume button / auto-resume must not restart this stalled job, or None. A lilguy job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
@@ -1607,7 +1660,7 @@ def resume_refusal(project, root, job, manual=False):
     if board.no_pr_job(job):
         return OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
-    machine = board.resume_gate(root, job, manual=manual)  # its own live idle session skips the CPU load gate
+    machine = board.resume_gate(root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
         RESUME_ROOM = 0  # inside watchdog_tick's resume pass: no later project resumes this tick
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
@@ -2251,20 +2304,9 @@ def e2e_full_perf_log(root, head, at, durations, loads=None) -> None:
 
 
 def e2e_full_perf_runs(root) -> list[dict]:
-    """The valid lines of root/e2e-perf.jsonl, oldest first; a missing file or a malformed line is skipped."""
-    try:
-        lines = (Path(root) / "e2e-perf.jsonl").read_text(errors="replace").splitlines()
-    except OSError:
-        return []
-    runs = []
-    for line in lines:
-        try:
-            run = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(run, dict) and isinstance(run.get("specs"), dict):
-            runs.append(run)
-    return runs
+    """The lines of root/e2e-perf.jsonl whose "specs" is a dict, oldest first, read by board._json_lines (a missing
+    file, a malformed line or a non-dict line is skipped)."""
+    return [r for r in board._json_lines(Path(root) / "e2e-perf.jsonl") if isinstance(r.get("specs"), dict)]
 
 
 def e2e_full_regressed(root, key, min_base) -> list[dict]:
@@ -3167,7 +3209,7 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         board.log_process("Full E2E on main", result, repo=str(repo), head=head, exit=code, failed=len(failed),
                           secs=int(time.time() - at), **({"pid": named[0], "port": named[1]} if named else {}))
         if failed and not loaded:
-            owned = e2e_full_owned(root, {f["spec"] for f in failed})
+            owned = e2e_full_owned(root, {f["spec"] for f in failed}, failed)
             mine = [f for f in failed if f["spec"] not in owned]
             again, output = e2e_full_rerun(wt, root, cmd, env, mine, test_dir) if mine else (None, "")
             if again is None and E2E_FULL.get("hot_stop"):  # stopped during the re-run: loaded, nothing filed
@@ -3197,9 +3239,10 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         E2E_FULL.pop("loads", None)
 
 
-def e2e_full_owned(root, specs) -> set:
-    """The specs of specs named in the title or feature.md of a board job not yet done or aborted: a live job
-    already works on them (job 1283)."""
+def e2e_full_owned(root, specs, failed=None) -> set:
+    """The specs of specs a board job not yet done or aborted names in its title or feature.md: a live job already
+    works on them (job 1283). With failed (the failure dicts), a spec counts only when the text names one of its
+    failing tests (board.e2e_full_names_test), never the spec path alone."""
     text = []
     for job in board.read_board(root).get("jobs") or []:
         if not isinstance(job, dict) or job.get("stage") in ("done", "aborted"):
@@ -3209,6 +3252,9 @@ def e2e_full_owned(root, specs) -> set:
             text.append((Path(root) / "jobs" / str(job.get("id")) / "feature.md").read_text(errors="replace"))
         except OSError:
             pass
+    if failed is not None:
+        return {spec for spec in specs if any(board.e2e_full_names_test(t, spec, f["line"], f["title"])
+                                              for t in text for f in failed if f["spec"] == spec)}
     return {spec for spec in specs if any(spec in t for t in text)}
 
 
@@ -3249,11 +3295,12 @@ def e2e_full_backlog(repo, root, failed, last_green, head, timeouts_only=False):
     else:
         merged = "no green run recorded"
     open_text = [i["text"] for i in board.read_backlog(root)[1] if not i["done"]]
-    owned = e2e_full_owned(root, {f["spec"] for f in failed})
+    owned = e2e_full_owned(root, {f["spec"] for f in failed}, failed)
     named = [f"{spec} — " + "; ".join(f"{Path(spec).name}:{f['line']} {f['title']}"
                                       for f in failed if f["spec"] == spec)
              for spec in dict.fromkeys(f["spec"] for f in failed)
-             if spec not in owned and not any(spec in t for t in open_text)]
+             if spec not in owned and not any(board.e2e_full_names_test(t, spec, f["line"], f["title"])
+                                              for t in open_text for f in failed if f["spec"] == spec)]
     if timeouts_only and named:
         texts = [f"E2E full suite on main times out: {'; '.join(named)}; {merged}"]
     elif len(named) >= 3:
@@ -3600,7 +3647,7 @@ def auto_resume(project, root, jobs):
             continue
         tries, due = AUTO_RESUME.get(key, [0, 0.0])
         if tries >= AUTO_RESUME_MAX:
-            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX)
+            park_spent(root, job, board.stall_stage(job), AUTO_RESUME_MAX, project=project)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # cool down over: resumes here
             if refused(job) is None and room(job):
@@ -3651,7 +3698,7 @@ def auto_resume(project, root, jobs):
             run_child = parent and parent.get("stage") == "running" and not parent.get("paused") \
                 and parent.get("lane") in ("runall", "bigboy")
             if m and (run_child or not job.get("parent")) and stall_spent(key, m):
-                park_spent(root, job, m, STALL_RESUMES.get(m, 1))  # never retried again, so never left holding resume_first
+                park_spent(root, job, m, STALL_RESUMES.get(m, 1), project=project)  # never retried again, so never left holding resume_first
             elif m and (run_child or not job.get("parent")) and refused(job) is None:
                 busy = True
                 if not room(job):
@@ -3794,7 +3841,7 @@ def resume_held(project, root, job, jobs, now):
         if other in (None, job.get("account") or board.accounts()[0].name):
             return False  # waits for its reset: holds no claim; the claim paths name a usage hold (job 1219)
     if tries >= AUTO_RESUME_MAX:
-        park_spent(root, job, job["stage"], AUTO_RESUME_MAX)
+        park_spent(root, job, job["stage"], AUTO_RESUME_MAX, project=project)
         return False
     if resume_refusal(project, root, job) or not take_room():
         return True  # a sibling or the tick's budget holds its slot: no try spent
@@ -5060,15 +5107,64 @@ def flag_stalled(root, job, msg):
 
 
 SPENT = "auto-resume spent in "  # the needs-human question of a stall whose automatic retries ran out
+MASS_SPENT_SECS, MASS_SPENT_MIN = 15 * 60, 3  # job 2523: this many jobs spent on one last log line this recently is a machine-wide stall
+MASS_SPENT: dict[str, tuple[float, str]] = {}  # "<repo>/<job id>" -> (epoch, last run-log line) of each recent park_spent arrival
+MASS_HELD: set[str] = set()  # "project/job id" held once by mass_spent_hold: its next park_spent parks
+MASS_TEXTED: dict[str, float] = {}  # last run-log line -> epoch of its mass_spent text (one per line per window)
+MASS_LOCK = threading.Lock()
 
 
-def park_spent(root, job, stage, used):
+def mass_spent_hold(root, job, stage, project):
+    """Job 2523 (digest 064: about 45 jobs parked `auto-resume spent in spec` in 3 h of one outage): note this park_spent
+    arrival with its run log's last non-empty line, drop arrivals older than MASS_SPENT_SECS, and when MASS_SPENT_MIN or
+    more distinct jobs (any project, this one included) share that line, hold this job instead of parking it: a
+    stall-holds.txt `mass_spent` note and its retry state reset to exactly one more resume (AUTO_RESUME tries at
+    AUTO_RESUME_MAX - 1, STALL_RESUMES - 1 marks for its stage), plus one text naming the line per line per window
+    (alert_dispatch; a missing sender never raises). True when held. A job held before (MASS_HELD), an empty last line
+    or no project parks as before."""
+    lines = [ln.strip() for ln in run_log_tail(Path(root), job)[0].splitlines() if ln.strip()]
+    line, key, now = (lines[-1] if lines else ""), f"{project}/{job['id']}", time.time()
+    with MASS_LOCK:
+        for k in [k for k, (t, _) in MASS_SPENT.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_SPENT.pop(k, None)
+        for ln in [ln for ln, t in MASS_TEXTED.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_TEXTED.pop(ln, None)
+        if not line or not project:
+            return False
+        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, line)
+        n = sum(ln == line for _, ln in MASS_SPENT.values())
+        if n < MASS_SPENT_MIN or key in MASS_HELD:
+            MASS_HELD.discard(key)
+            return False
+        MASS_HELD.add(key)
+        text = line not in MASS_TEXTED
+        if text:
+            MASS_TEXTED[line] = now
+    note_stall_hold(root, job["id"], "mass_spent")
+    tries, due = AUTO_RESUME.get(key, [0, 0.0])
+    AUTO_RESUME[key] = [min(tries, AUTO_RESUME_MAX - 1), due]
+    for suffix in ("", "#2"):
+        STALL_RESUMED.discard(f"{key}/{stage}{suffix}")
+    for _ in range(STALL_RESUMES.get(stage, 1) - 1):
+        stall_mark(key, stage)
+    if text:
+        shown = line if len(line) <= 200 else line[:200] + "… (cut, full line in the run log)"
+        alert_dispatch(board.pulse_path().with_name("mass-spent-alert.json"), now, "mass spent stalls",
+                       f"{n} scrum jobs stopped on the same log line within 15 minutes, so they are held for one more "
+                       f"try instead of parked. Last line: {shown}", "sent")
+    return True
+
+
+def park_spent(root, job, stage, used, project=None):
     """A stalled (or limit-held) job whose automatic retries ran out: write jobs/<id>/stop.md (stage, retries used, last
     run log), then park it at needs-human under the board lock with a BUILDER_BLOCKED question (Try again / Remove this
     job), so Trevor sees it and board.resume_first stops holding the project. The live job is re-checked under the
     lock: False when it is gone, paused, moved on, no longer stalled or held, or has a queued launch (play_queue_tick
-    starts it once there is room; parking would drop it)."""
+    starts it once there is room; parking would drop it). With `project`, a machine-wide stall (mass_spent_hold) holds
+    the job for one more resume instead: False, nothing parked."""
     if job.get("queued_launch"):  # re-checked under the lock below; this only spares a stop.md for nothing
+        return False
+    if mass_spent_hold(root, job, stage, project):
         return False
     jid = job["id"]
     d = Path(root) / "jobs" / jid
@@ -5721,10 +5817,7 @@ def project_notes_tick(project, root, jobs) -> None:
 def claimable_count(root: Path) -> int:
     """Backlog lines `next` could claim: open, no Human setup, no open prerequisite, no open origin job;
     in a Git: none project only a `Kind: knowledge` item (board.auto_claim_ok)."""
-    state = board.read_board(root)
-    return sum(not i["done"] and not i["setup"] and not i["waits"] and not board.origin_open(i, state)
-               and board.auto_claim_ok(root, i["text"])
-               for i in board.backlog_items(root))
+    return sum(1 for _ in board.claimable_lines(root))
 
 
 def claimable(root: Path) -> bool:
@@ -5839,9 +5932,10 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
 
 
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
-    """Delete node_modules and .next in the worktree of every done or aborted job, and only .next (node_modules stays
-    so a resume is fast) for a parked job (needs-human, paused or stalled) with no live session (dashboard-spawned or
-    any other, per the `once` handle `alive`, scanned lazily). Only under
+    """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
+    paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
+    `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
+    REINSTALLING (a launch in flight) is skipped. Only under
     repo/.claude/worktrees/ (never a lilguy job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
@@ -5852,18 +5946,20 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
             continue
         if job.get("stage") in ("done", "aborted"):
             names = ("node_modules", ".next")
-        elif ((job.get("stage") == "needs-human" or job.get("paused") or board.stalled(job))
+        elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
               and not (project and running(project, job["id"])) and not alive()(job)):
-            names = (".next",)
+            names = ("node_modules", ".next")
         else:
             continue
         wt = Path(job["worktree"]).resolve()
-        if base in wt.parents and wt.is_dir():
+        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+            if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
+                continue
             for name in names:
                 shutil.rmtree(wt / name, ignore_errors=True)
-            for d in wt.glob(".next-e2e-*"):
-                if d.is_dir() and not d.is_symlink():
-                    shutil.rmtree(d, ignore_errors=True)
+        for d in wt.glob(".next-e2e-*"):
+            if d.is_dir() and not d.is_symlink():
+                shutil.rmtree(d, ignore_errors=True)
 
 
 PRUNE_WORKTREES_LOCK = threading.Lock()  # job 2115: held while prune_worktrees_bg's thread runs; one at a time
@@ -6096,6 +6192,28 @@ def auto_answer_candidate(job, now, project=None):
     return not (project is not None and running(project, job.get("id")))
 
 
+def auto_answer_blocked(root, job):
+    """True when the auto answer must leave `job` to Trevor (job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
+    the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
+    `by: auto-answer` picks in questions.log followed the job's current `stopTitle` (billmeez job 806: 5 picks on a
+    reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`."""
+    parsed = option_command((auto_answer_option(job) or {}).get("command"))
+    decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
+    if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":
+        return True
+    title = job.get("stopTitle")
+    asked, picked = None, []  # the stopTitle (else question text) of the ask each of this job's auto-answer picks followed
+    for q in board._json_lines(Path(root) / "questions.log"):
+        if q.get("job") != job.get("id"):
+            continue
+        if "pick" in q:
+            if q.get("by") == "auto-answer":
+                picked.append(asked)
+        elif q.get("options") and isinstance(q.get("question"), str):
+            asked = q.get("stopTitle") or q["question"] if title else q["question"]
+    return len(picked) >= 2 and picked[-2:] == [title or job.get("question")] * 2
+
+
 def auto_answer_gate(root, text):
     """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; an empty set on any error, timeout or bad output."""
     try:
@@ -6104,6 +6222,22 @@ def auto_answer_gate(root, text):
     except (OSError, subprocess.SubprocessError):
         return set()
     return set(r.stdout.split()) if r.returncode == 0 else set()
+
+
+def auto_answer_limited(root, job, now):
+    """True when the job's last run died on a usage limit whose reset (none named: the run log's mtime plus
+    AUTO_RESUME_EVERY) is still ahead of `now`. answer_job's manual pick skips pick_account, so answering such a job
+    would only bounce it back to needs-human. Marks the job's account limited until that time, as the runs tick does."""
+    hit, reset, _ = limit_reset(root, job)
+    if not hit:
+        return False
+    if not reset:
+        mtime = run_log_tail(root, job)[1]
+        reset = mtime.timestamp() + AUTO_RESUME_EVERY if mtime else None
+    if not reset or reset <= now:
+        return False
+    board.note_limit(job.get("account") or board.accounts()[0].name, reset)
+    return True
 
 
 def auto_answer_tick(project, root, jobs, now=None):
@@ -6117,7 +6251,8 @@ def auto_answer_tick(project, root, jobs, now=None):
     last = board._health_file(path, dict).get("lastSweep")
     if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
-    cands = [j for j in jobs if auto_answer_candidate(j, now, project)]
+    cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_blocked(root, j)
+            and not auto_answer_limited(root, j, now)]
     if not cands:
         return
     board._write_json(path, {"lastSweep": now})
@@ -7738,7 +7873,9 @@ def api_merge_tick(project, root):
             board.note_queue_gate(root, job["id"], getattr(clash, "gate", None) or "spec_not_home", clash)
             continue
         try:
-            board.spawn(root, job["id"], "approve", model="sonnet")
+            with reinstalling(job):  # job 2552: a parked job's node_modules was pruned
+                reinstall_pruned(root, job)
+                board.spawn(root, job["id"], "approve", model="sonnet")
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)
 
@@ -8092,12 +8229,12 @@ def window_tick_bg() -> bool:
 
 def window_tick():
     """board.cmd_window_report for every project, each in its own guard. Every tick, whether or not a scorecard was
-    written, when digest-due's reason is a bad window, start the digest through digest_now (DIGEST_LOCK; no spawn
+    written, when early_window names a window and digest-due's reason is a bad window, start the digest through digest_now (DIGEST_LOCK; no spawn
     while one runs), so a busy or failed start is retried next tick. Cool-down skips it: the scorecard is still
     written, the skipped digest waits for cool-down to end (the dashboard Digest button is not held). Each tick first
     runs note_run_limits, and no digest starts while board.pick_account finds no account with room, so the next one
     fails over to another account. Each call is timed (cmd_window_report, weekly_reset_play, note_run_limits,
-    cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
+    early_window, cmd_digest_due, digest_now); past SLOW_STEP_S the slowest is logged as a Watchdog `slow step` with step=window_tick,
     its call and project, as sweep_parents does (job 2383)."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
@@ -8111,7 +8248,7 @@ def window_tick():
                     timed("weekly_reset_play", weekly_reset_play, project, root, board.read_board(root)["jobs"])
                 timed("note_run_limits", note_run_limits, project, root)
                 now = time.time()
-                if not board.cooling_down() \
+                if not board.cooling_down() and timed("early_window", board.early_window, root) \
                         and str(timed("cmd_digest_due", board.cmd_digest_due, root)["reason"]).startswith("bad window") \
                         and board.pick_account(now)[0] is not None:
                     timed("digest_now", digest_now, project, root)
@@ -8565,6 +8702,8 @@ def stuck_process(why: str) -> str:
     return f"{lead}, {keep}." if keep else f"{lead}. Fix: kill {pid}"
 
 
+STUCK_FAIL_RETRY_S = 600  # job 2472: a text that keeps failing with the same error is tried again at most this often
+STUCK_FAILS: dict = {}  # job 2472: why (digits stripped) -> {"error", "n" (same-error failures in a row), "at", "notified"}, per serve.py run
 STUCK_ALERT_SEND_S = 120  # stuck_alert: imsg-send.sh timeout (job 1458: 30 s timed out 3 of 3 under memory pressure)
 STUCK_LOCK = threading.Lock()  # stuck_alert: guards stuck-alert.json's read-modify-write and STUCK_SEND
 STUCK_SEND: threading.Thread | None = None  # the one send in flight, else None or a finished thread
@@ -8606,12 +8745,18 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
     writes `sent` to stuck-alert.json (when its episode is still live: fewer than STUCK_ALERT_CLEAR clear pulses), so a timed-out or failed text is tried again
     on the next held pulse (job 1458). Returns the text on success, else None; never raises."""
     fields = fields or {}
+    fk = "".join(c for c in why if not c.isdigit())  # job 2472: a moving reading (free RAM 5%, then 6%) is the same hold
+    prev = STUCK_FAILS.get(fk)
+    if prev and prev["n"] >= 2 and now - prev["at"] < STUCK_FAIL_RETRY_S:  # job 2472: the same error twice: wait 10 min
+        print(f"watchdog: stuck alert: send skipped, {prev['error']} twice, waiting 10 min", file=sys.stderr, flush=True)
+        return None
     try:
         result = send(argv) if send else subprocess.run(argv, capture_output=True, text=True, errors="replace",
                                                         timeout=STUCK_ALERT_SEND_S, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         print(f"watchdog: stuck alert: {e}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "failed", reason=why, **fields, error=str(e))
+        STUCK_FAILS.pop(fk, None)  # a timeout or exec error retries on the next pulse (job 1458)
         return None
     if isinstance(result, subprocess.CompletedProcess) and result.returncode != 0:
         lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()] or \
@@ -8619,7 +8764,14 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
         last = lines[-1] if lines else f"exit {result.returncode}"
         print(f"watchdog: stuck alert: imsg-send.sh exit {result.returncode}: {last}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "failed", reason=why, **fields, error=last, exit=result.returncode)
+        same = bool(prev) and prev["error"] == last
+        STUCK_FAILS[fk] = {"error": last, "n": prev["n"] + 1 if same else 1, "at": now,
+                            "notified": prev["notified"] if prev else set()}
+        if last not in STUCK_FAILS[fk]["notified"]:  # job 2472: the text path is broken: show it on this Mac, once per error
+            STUCK_FAILS[fk]["notified"].add(last)
+            restart_notify(f"{argv[-1]} (text not sent: {last})")
         return None
+    STUCK_FAILS.pop(fk, None)
     stuck_mark(path, now, key)
     board.log_process("Stuck alert", "sent", reason=why, **fields)
     return argv[-1]
@@ -10281,7 +10433,7 @@ def run_estimate(argv, root, env):
 def estimate(root, text):
     """One cloud Sonnet attempt, logged to root/routing.log. On any failure the item just stays unestimated (no retry).
     Returns True when points landed."""
-    argv = [CLAUDE, "-p", ESTIMATE_PROMPT.format(text=text), "--model", "sonnet", "--tools", "Read,Grep,Glob"]  # --tools removes Edit/Write/Bash; --allowedTools only skips their prompt (job 1644)
+    argv = [CLAUDE, "-p", ESTIMATE_PROMPT.format(text=text), "--model", "sonnet", "--tools", "Read,Grep,Glob", *board.SLIM_FLAGS]  # --tools removes Edit/Write/Bash; --allowedTools only skips their prompt (job 1644)
     start = time.monotonic()
     data = run_estimate(argv, root, dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1"))
     try:
@@ -11076,12 +11228,13 @@ def git_common_dir(wt):
 
 
 def last_commit(wt, branch):
-    """(ct, subject) of the branch's newest commit, or None. Reused while the branch's loose ref and packed-refs keep their stat."""
+    """(ct, subject) of the branch's newest commit, or None. Reused while the branch's loose ref keeps its stat (packed-refs counts only when the loose ref is missing)."""
     common = git_common_dir(wt)
     key = None
     if common:
         try:
-            key = (file_key(common / "refs" / "heads" / branch), file_key(common / "packed-refs"))
+            loose = file_key(common / "refs" / "heads" / branch)
+            key = (loose, None if loose else file_key(common / "packed-refs"))  # packed-refs churns on every other branch's pack
         except OSError:
             common = None
     hit = COMMIT_CACHE.get((wt, branch))
@@ -11101,7 +11254,28 @@ def last_commit(wt, branch):
     return result
 
 
-def activity(root, job):
+ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
+ACTIVITY_REUSE_SECS = 30
+ACTIVITY_BUDGET_SECS = 5  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553)
+
+
+def activity(root, job, stale_ok=False):
+    """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
+    board.json build does no round glob, stat walk or git call for an unchanged job. A `waiting` or `needs-human` job
+    reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s), and so does any job when
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS); a job with no cached result still
+    computes. Each call gets its own copy."""
+    key, now = (str(root), job.get("id")), time.time()
+    hit = ACTIVITY_CACHE.get(key)
+    parked = stale_ok or job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    if hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
+        return dict(hit[3]) if hit[3] else hit[3]
+    result = activity_compute(root, job)
+    ACTIVITY_CACHE[key] = (now, job.get("updatedAt"), job.get("play_queued"), result)
+    return dict(result) if result else result
+
+
+def activity_compute(root, job):
     """{"text", "at"} for what happened last on an active job: the stage, the job folder's files, the branch's last
     commit, the run log, the worktree's files, the PR. The newest event wins; on a tie the more specific (earlier in the list) one does."""
     d, events = root / "jobs" / job["id"], []
@@ -11803,34 +11977,37 @@ def board_with_activity(root, project):
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
     (request_timer; job 2477)."""
     timed = request_timer(project)
-    cached = cached_board(root)
+    cached = timed("cached_board", cached_board, root)
     stage = {j.get("id"): j.get("stage") for j in cached.get("jobs", [])}
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
     costs = timed("job_costs", job_costs, project)
+    gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
+    activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
             job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
-            job["activity"] = act = timed("activity", activity, root, job)
+            began = time.monotonic()
+            job["activity"] = act = timed("activity", activity, root, job, stale_ok=activity_secs >= ACTIVITY_BUDGET_SECS)
+            activity_secs += time.monotonic() - began
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
-            if "fable" in (board.orchestrator_model(root, job.get("id")) or "").lower():
+            if "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                 job["fable"] = True  # the card's Fable chip
-            job["runsOn"] = board.stored_runs_on(root, job)  # the card's Runs on chip
+            job["runsOn"] = timed("stored_runs_on", board.stored_runs_on, root, job)  # the card's Runs on chip
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
         if resumable(job) and not running(project, job.get("id")):
-            # ponytail: machine_ok runs per resumable job each poll; compute it once per board if many sit paused
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
             refusal = timed("resume_refusal", resume_refusal, project, root, job,
-                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")))
+                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo)
             job["resumeRefusal"] = str(refusal) if refusal else None
             job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
@@ -11840,7 +12017,7 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if (gates := held_by(root, job, stage)) and not job.get("waitingOn"):
+        if (gates := timed("held_by", held_by, root, job, stage)) and not job.get("waitingOn"):
             job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
@@ -11850,14 +12027,14 @@ def board_with_activity(root, project):
             job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
         if job.get("stage") == "check" and job.get("worktree") and (wait := e2e_wait_info(job, time.time())):
             job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
-        if not job.get("ram_hold") and cpu_held(root, job):  # the dashboard's "Waiting for CPU 2h 10m" line
+        if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job):  # the dashboard's "Waiting for CPU 2h 10m" line
             try:
                 job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
             except ValueError:
                 pass
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := edit_preview(root, job)):
+        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := timed("edit_preview", edit_preview, root, job)):
             job["preview"] = preview  # the stop box's clip and pictures (job 1398)
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and view_target(root, job)[0]:
+        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and timed("view_target", view_target, root, job)[0]:
             job["view"] = True  # the stop box's View button (job 1363)
         if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
             job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
@@ -12820,7 +12997,7 @@ def ai_toggle(item_id, enable):
 
 # --strict-mcp-config with no --mcp-config loads zero MCP servers; disableAllHooks skips user and project hooks.
 RESEARCH_FLAGS = ("--allowedTools", "WebSearch,WebFetch,Skill,Task", "--disallowedTools", "Edit,Write,NotebookEdit,Bash",
-                  "--strict-mcp-config", "--settings", '{"disableAllHooks": true}')
+                  *board.SLIM_FLAGS)
 RESEARCH_CAP = 60_000
 RESEARCH_LOCK = threading.Lock()
 RESEARCH_PROMPT = """Use /trevskills-research to compare one Claude Code {category} item against Anthropic's current Claude Code
@@ -13088,6 +13265,21 @@ def digest_queue_skill(root: Path, digest_id: str, prop: dict, edits: Sequence[d
     return None
 
 
+AGENT_FILE_CAP = 25000  # bytes: an agents/*.md file over this may not grow by digest (each byte loads every turn of that agent)
+
+
+def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
+    """True when prop edits agents/<name>.md in a repo, the file is over AGENT_FILE_CAP bytes and the edit makes it longer."""
+    repo, rel = where
+    if not (rel.startswith("agents/") and rel.endswith(".md") and rel.count("/") == 1):
+        return False
+    try:
+        size = (repo / rel).stat().st_size
+    except OSError:
+        return False
+    return size > AGENT_FILE_CAP and len(prop["new"].encode()) > len(prop["old"].encode())
+
+
 def digest_queue_repo_edit(digest_id: str, prop: dict, where: tuple[Path, str] | None = None, reason: str | None = None) -> None:
     """Queue an edit to a registered repo's file as a backlog item in that repo's scrum/, with its pre-written spec.
     where: its (repo, rel) as resolved before digest_apply, whose fast-forward may have re-pointed the target.
@@ -13184,7 +13376,7 @@ def digest_apply_ready(repo: Path) -> str | None:
         return "not a git checkout"
     if git_run(repo, "symbolic-ref", "-q", "HEAD").returncode:
         return "detached HEAD"
-    status = git_run(repo, "status", "--porcelain", "--", ".", ":(exclude)scrum")
+    status = git_run(repo, "status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude)scrum")
     if status.returncode or status.stdout.strip():
         return "uncommitted changes"
     if not (Path(repo) / "tests" / "test_contracts.py").is_file():
@@ -13504,6 +13696,10 @@ def digest_auto(root, digest_id):
             else:
                 out["applied"].append({"id": p["id"], "target": p["target"], "why": p["why"]})
                 updates[p["id"]] = ("applied", None)
+        elif (repo := repo_of(p["target"])) and digest_grows_agent_file(p, repo):
+            why = f"agent file over {AGENT_FILE_CAP:,} bytes: merge into an existing line"
+            digest_queue_repo_edit(digest_id, p, repo, why)
+            queue(p, why)
         elif repo := repo_of(p["target"]):
             by_repo.setdefault(repo[0], []).append(p)
             where[p["id"]] = repo

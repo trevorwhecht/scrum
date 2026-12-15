@@ -802,6 +802,7 @@ class RefreshUsageTest(AccountEnv):
         self.assertGreaterEqual(got["written_at"], now)
         self.assertEqual(run.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(self.owa))
         self.assertEqual(run.call_args.args[0][:2], ["claude", "-p"])
+        self.assertEqual(run.call_args.args[0][-3:], list(board.SLIM_FLAGS), "the probe loads no MCP tools and runs no hooks")
         self.assertEqual(run.call_args.kwargs["timeout"], 90)
 
     def test_main_account_runs_without_config_dir(self):
