@@ -87,6 +87,11 @@
                                    database (brew postgres* service, else docker compose up -d) and re-probe every 5 s for
                                    up to 120 s; print {"up","started"} (exit 1 when still down), or {"up": null,"skipped"}
                                    for a missing file or URL or a non-local host (Check gate step 2)
+  board.py install <dir> [--home <dir>]
+                                   run project.md Install in <dir>; `npm ci`/`npm install` with a package-lock.json
+                                   APFS-clones a shared install filled once per lockfile sha (job 2549); exit = its code
+  board.py install-report <project>
+                                   0 when the project's newest install.log row is a good clone or fill, 75 with none, else 1
   board.py dev-clear <id>          stop every server listening from inside the job worktree, its -base sibling or
                                    /tmp/scrum-base-<id>, even once the worktree is removed (TERM, up to 5 s, then
                                    KILL), print {"killed": [pids]}
@@ -12487,9 +12492,9 @@ def prune_node_cache(project_dir: Path, keep: int = NODE_CACHE_KEEP) -> None:
 def _install_log(project, target, mode, rc) -> None:
     """One tab-separated row (time, project, target, mode, rc) in `<cache root>/install.log`; `install-report` reads it."""
     try:
-        root = node_cache_root()
-        root.mkdir(parents=True, exist_ok=True)
-        with open(root / "install.log", "a", encoding="utf-8") as fh:
+        cache = node_cache_root()
+        cache.mkdir(parents=True, exist_ok=True)
+        with open(cache / "install.log", "a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')}\t{project}\t{target}\t{mode}\t{rc}\n")
     except OSError as e:
         print(f"install: log not written: {e}", file=sys.stderr)
