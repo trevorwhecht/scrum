@@ -187,6 +187,37 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
+    def test_second_launch_waits_while_first_install_is_midway(self):
+        """Job 2562: cmd_install creates node_modules before its postinstall finishes; a second launch must still wait."""
+        job_id = self.job("check", stalled=True)
+        job = board.find(board.read_board(self.root), job_id)
+        entered, release, calls, done = threading.Event(), threading.Event(), [], threading.Event()
+
+        def midway_install(root, target, home=None):
+            calls.append(target)
+            (Path(target) / "node_modules").mkdir()
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return 0
+
+        def second():
+            with serve.reinstalling(job):
+                serve.reinstall_pruned(self.root, job)
+            done.set()
+
+        with mock.patch.object(board, "cmd_install", side_effect=midway_install):
+            t1 = threading.Thread(target=lambda: serve.reinstall_pruned(self.root, job))
+            t1.start()
+            self.assertTrue(entered.wait(30))
+            t2 = threading.Thread(target=second)
+            t2.start()
+            self.assertFalse(done.wait(1), "second launch returned while the first install was still running")
+            release.set()
+            t1.join(30)
+            t2.join(30)
+        self.assertTrue(done.is_set())
+        self.assertEqual(len(calls), 1)
+
     def test_hold_survives_first_release(self):
         job = {"worktree": str(self.wt)}
         with serve.reinstalling(job):

@@ -595,7 +595,7 @@ def reinstall_pruned(root, job):
     A failure prints one `reinstall:` stderr line and the session starts anyway. The exit code, or None when skipped."""
     wt = Path(job.get("worktree") or "").resolve() if job.get("worktree") else None
     if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
-            or not (wt / "package.json").is_file() or (wt / "node_modules").exists():
+            or not (wt / "package.json").is_file():
         return None
     try:
         text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
@@ -605,7 +605,7 @@ def reinstall_pruned(root, job):
         return None
     with REINSTALL_LOCK:
         wt_lock = REINSTALL_WT_LOCKS.setdefault(wt, threading.Lock())
-    with wt_lock:  # job 2562: a second launch of this job waits, then finds node_modules and skips
+    with wt_lock:  # job 2562: a second launch waits for a running install (node_modules exists mid-install), then skips
         if (wt / "node_modules").exists():
             return None
         try:
