@@ -75,6 +75,24 @@ class EditView(unittest.TestCase):
         self.assertRegex(text, r'closest\("button\[data-answer\], button\[data-send\], button\[data-view\]"\)')
         self.assertIn('if (b && "view" in b.dataset) view(key);', text)
 
+    def test_page_link_shows_with_url_target_rel(self):
+        job = {**ASK, "page": "Desktop/ArtFiles/p/my%20page.html"}
+        box, none = run(f"out(stopBox({json.dumps(job)})); out(stopBox({json.dumps(ASK)}));")
+        link = '<a class="btn tall" data-page href="api/p/edit/jobs/020-cut/page/Desktop/ArtFiles/p/my%20page.html" target="_blank" rel="noopener">Open the page ↗</a>'
+        self.assertEqual(box.count(link), 1, box)
+        self.assertLess(box.index("data-page"), box.index('data-answer="a"'))
+        self.assertNotIn("data-page", none)
+
+    def test_question_url_is_one_link_and_script_stays_escaped(self):
+        job = {**ASK, "question": "See https://example.com/a?x=1&y=2, and <script>alert(1)</script> (https://b.example/c).",
+               "waiting": "x"}
+        box, paused = run(f"out(stopBox({json.dumps(job)})); out(stopBox({json.dumps({**job, 'stage': 'build', 'pausedBy': 1, 'waiting': 'go to https://w.example/p.'})}));")
+        self.assertEqual(box.count('<a href="https://example.com/a?x=1&amp;y=2" target="_blank" rel="noopener">'), 1, box)
+        self.assertIn('rel="noopener">https://example.com/a?x=1&amp;y=2</a>,', box)
+        self.assertIn('<a href="https://b.example/c" target="_blank" rel="noopener">https://b.example/c</a>).', box)
+        self.assertNotIn("<script>", box)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", box)
+
 
 if __name__ == "__main__":
     unittest.main()

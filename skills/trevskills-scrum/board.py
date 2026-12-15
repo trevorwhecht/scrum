@@ -10340,6 +10340,14 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                          "rework.md, merge origin/<default> per Conflicts sub-steps 1-4, go to the Check gate (no `B ask`)")
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
+        if title == "EDIT_APPROVE" and job.get("lane") == "edit":  # job 2581: Trevor needs a page, a View app or a picture to judge from
+            import serve  # here, not at the top: serve imports board
+            after = {**job, "stage": "needs-human", "stopTitle": "EDIT_APPROVE"}
+            r = Path(root)
+            tries = [serve.view_target(r, after, True), serve.view_target(r, after)]
+            if not any(t[0] for t in tries) and not serve.preview_files(r, after):
+                raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
+                                 + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \
