@@ -4029,7 +4029,7 @@ def cloud_tick(project, root, jobs, now=None):
 
 
 
-OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM and CPU gates
+OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM, disk and CPU gates
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
 OFFLOAD_SETUP_AT: dict[str, float] = {}  # account -> time.time() of offload_tick's last cloud_runner.setup run for it
 SETUP_ACCOUNT_RE = re.compile(r"use the (\w+) API credit")  # the account a CLOUD_SETUP stop's question names
@@ -4204,7 +4204,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
     2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
-    RAM or CPU (its held_gate in OFFLOAD_GATES): a disk or session-cap refusal never offloads. A RAM or
+    RAM, disk or CPU (its held_gate in OFFLOAD_GATES): a session-cap refusal never offloads. A RAM, disk or
     CPU hold, or a passing machine_ok while cpu_hot, is an overload claim; a passing machine_ok with the CPU not hot is
     a worker claim (job 1917: the API runner takes work whenever a slot is free), made only with cloud-runner.env
     complete and proven for the account pick_route gives on the api route, else it returns with nothing claimed or
