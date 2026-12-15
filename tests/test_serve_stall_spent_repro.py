@@ -69,7 +69,7 @@ class StallSpentReproTest(unittest.TestCase):
         board = json.loads((self.root / "board.json").read_text())
         board["jobs"][0]["stage"] = "spec"
         (self.root / "board.json").write_text(json.dumps(board))
-        self.serve.STALL_RESUMED.clear()
+        self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear()
         self.serve.STALL_RESUMED.add("owa/911-x/spec")  # the first resume
         self.tick()
         job = json.loads((self.root / "board.json").read_text())["jobs"][0]
