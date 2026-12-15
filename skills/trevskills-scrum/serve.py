@@ -6389,11 +6389,12 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         domain, since = item["reply"]["domain"], item["reply"]["since"]
         after = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
         try:
-            if domain.startswith("thread:"):  # job 2535: one thread, the first non-SENT message on or after the marker's day
-                th = fetch(f"{GMAIL_API[:-len('/messages')]}/threads/{quote(domain[7:], safe='')}?" + urlencode(
+            if domain.startswith("thread:"):  # job 2535: one thread, the first message on or after the marker's day that is
+                th = fetch(f"{GMAIL_API[:-len('/messages')]}/threads/{quote(domain[7:], safe='')}?" + urlencode(  # not ours:
                     [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]), token=token)
-                msg = next((m for m in (th.get("messages") or []) if isinstance(m, dict)
-                            and "SENT" not in (m.get("labelIds") or []) and int(m.get("internalDate")) >= after * 1000), None)
+                msg = next((m for m in (th.get("messages") or []) if isinstance(m, dict)  # no SENT, no unsent DRAFT
+                            and not {"SENT", "DRAFT"} & set(m.get("labelIds") or [])
+                            and int(m.get("internalDate")) >= after * 1000), None)
             else:
                 found = fetch(f"{GMAIL_API}?" + urlencode({"q": f"from:{domain} after:{after}", "includeSpamTrash": "true",
                                                             "maxResults": 1}), token=token).get("messages") or []

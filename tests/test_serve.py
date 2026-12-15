@@ -24101,6 +24101,14 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
         self.assertFalse((self.root / "reply-hits.json").exists())
 
+    def test_thread_draft_no_hit(self):  # job 2535 round 1: our own unsent draft (DRAFT, no SENT) is not the vendor's reply
+        self.thread_setup()
+        draft = dict(self.MSG, internalDate="1795000000000", labelIds=["DRAFT"])
+        self.assertEqual(self.tick(self.thread_fake([draft])), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
     def test_thread_call_failure(self):
         self.thread_setup()
         def fetch(url, data=None, token=None):
