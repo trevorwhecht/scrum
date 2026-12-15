@@ -4016,6 +4016,28 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(got[job_id]["activity"], want, job_id)
         self.assertTrue(any(i not in computed for i in ids))
 
+    def test_activity_budget_cold_cache(self):
+        """job 2572: with a cold ACTIVITY_CACHE, jobs past the budget get no activity and no compute, so one board
+        build stays under 7 s and the next poll fills the rest."""
+        ids = [self.serve.board.cmd_new(self.root, f"Cold {n}") for n in range(10)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+
+        def slow(root, job):
+            if job.get("id") in ids:
+                time.sleep(1)
+                return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            start = time.monotonic()
+            self.serve.board_with_activity(self.root, "repo")
+            spent = time.monotonic() - start
+        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()

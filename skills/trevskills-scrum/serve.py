@@ -11290,11 +11290,14 @@ def activity(root, job, stale_ok=False):
     """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
     board.json build does no round glob, stat walk or git call for an unchanged job. A `waiting` or `needs-human` job
     reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s), and so does any job when
-    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS); a job with no cached result still
-    computes. Each call gets its own copy."""
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS): then the cached result of any age or
+    `updatedAt` is returned, and a job with none returns None without computing, so the next poll fills it within its
+    own budget (job 2572). Each call gets its own copy."""
     key, now = (str(root), job.get("id")), time.time()
     hit = ACTIVITY_CACHE.get(key)
-    parked = stale_ok or job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    if stale_ok:
+        return (dict(hit[3]) if hit[3] else hit[3]) if hit else None
+    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
     if hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
         return dict(hit[3]) if hit[3] else hit[3]
     result = activity_compute(root, job)
