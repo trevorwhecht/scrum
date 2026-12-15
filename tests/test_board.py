@@ -123,6 +123,18 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(board.backlog_op(self.root, "add", text=item))
         self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 1)
 
+    def test_add_skips_split_item_for_file_held_by_in_flight_job(self):
+        item = "Split src/components/garmentDesigner.tsx, check:file-size fails over 1500 lines (from 3144-split)"
+        self.backlog("# Backlog\n- [x] Split garmentDesigner.tsx to pass check:file-size \u2192 3155-split-garment\n")
+        (self.root / "board.json").write_text('{"jobs": [{"id": "3155-split-garment", "stage": "build"}]}')
+        self.assertIsNone(board.backlog_op(self.root, "add", text=item))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("garmentDesigner.tsx"), 1)
+        # a different file, a test file, or a held job that is done still files
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Split other.tsx check:file-size (from 3144-split)"))
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix garmentDesigner.test.tsx check:file-size (from 3144-split)"))
+        (self.root / "board.json").write_text('{"jobs": [{"id": "3155-split-garment", "stage": "done"}]}')
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text=item))
+
     def test_add_keeps_item_with_other_job_or_no_from(self):
         self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n")
         self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv (from 2410-xyz)"))

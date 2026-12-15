@@ -750,6 +750,39 @@ def held_from_prefix(items, text):
     return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
 
 
+LINT_CHECK_RE = re.compile(r"check:file-size|\b1500[- ]lines?\b|\b1500-line\b")
+FROM_END_RE = re.compile(r"\(from \d+-[\w-]+\)\s*$")
+
+
+def source_names(text):
+    """Base names of the non-test repo files a backlog text names (a test file is never the held work)."""
+    out = set()
+    for p in LILGUY_PATH_RE.findall(text):
+        base = p.rsplit("/", 1)[-1]
+        if not (p.startswith("tests/") or "/tests/" in p or base.startswith("test_") or re.search(r"[._](?:test|spec)\.", base)
+                or re.search(r"_test\.\w+$", base)):
+            out.add(base)
+    return out
+
+
+def held_same_work(items, text, board):
+    """True when text ends `(from <job id>)` and an open item, or one claimed by a job not done or aborted, names a
+    source file this text names and the same lint check (job 2575: cloud follow-ups re-filing held split work)."""
+    t = clean(text or "", ITEM_MAX)
+    if not FROM_END_RE.search(t):
+        return False
+    files, lint = source_names(t), set(LINT_CHECK_RE.findall(t))
+    if not files or not lint:
+        return False
+    stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+    for i in items:
+        if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
+            continue
+        if files & source_names(i["text"]) and lint & set(LINT_CHECK_RE.findall(i["text"])):
+            return True
+    return False
+
+
 def check_item_length(text):
     """Refuse item text over ITEM_MAX: clean() would cut the end, which is where the inline Lane: and Complex: clauses sit."""
     n = len(clean(text, None))
@@ -770,7 +803,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one.
     add's later_of (a job id) also appends the new {#id} to the {needs} of every open item that needs the id of the item
     whose `→ <job id>` suffix is that job (open or closed), in the same write; nothing changes when no such item exists."""
-    with locked_board(root):
+    with locked_board(root) as board:
         lines, items = read_backlog(root)
         if op == "add":
             if not clean(text or ""):
@@ -778,7 +811,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             check_item_length(text)
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
-            if held_from_prefix(items, text):
+            if held_from_prefix(items, text) or held_same_work(items, text, board):
                 return None
             if points is not KEEP:
                 check_points(points)
