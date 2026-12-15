@@ -12328,6 +12328,9 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("idle/")])
         ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
+        # job 2567: a needs-human fixture starts auto_answer_bg's thread, whose real Jev gate outlived the test and then
+        # called the NEXT test's mocked serve.spawn (a stray `resume` in test_orphan_respawn_skips); join it before the next setUp
+        self.addCleanup(lambda: [t.join(30) for t in list(serve.AUTO_ANSWER_THREADS)])
 
     calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
 
@@ -23338,6 +23341,22 @@ class ParkedResumeTickTest(unittest.TestCase):
         self.assertEqual(s.RESUME_ROOM, 0)
         self.assertEqual(s.CLAIM_OFF_BY, ["2967-parked"])
         self.assertEqual(s.AUTO_RESUME["onewitharts/2967-parked"][0], 1)
+
+    def test_shop_homed_spec_stall_resumes_before_other_projects_queued_start(self):
+        s = self.serve
+        homed = dict(self.parked, id="2479-homed", stage="spec",
+                     reason="stalled: shop session ended leaving PR #9; its branch scrum/2479-homed is home for the local pipeline")
+        self.put("onewitharts", homed)
+        s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume, \
+                mock.patch.object(s, "spawn", return_value="log") as spawn:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+            first = s.board.read_board(self.roots["billmeez"])["jobs"]
+            self.assertEqual(s.launch_queued("billmeez", self.roots["billmeez"], first[0], first), "stop")
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["2479-homed"])
+        spawn.assert_not_called()
 
     def test_oldest_park_first_across_projects(self):
         s = self.serve

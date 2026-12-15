@@ -1291,10 +1291,14 @@ def note_hand_queued_behind(later, why):
             board.note_queue_gate(root, job_id, held_gate(why) if why else budget_gate(root, job), reason=why)
 
 
+# A cool-down park, or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
+PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + "shop session ended leaving PR")
+
+
 def parked_resume_tick() -> set[str]:
     """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
-    project's stalled board.COOLDOWN_PARK job, oldest updatedAt first across projects (ties: project, then id), so the
+    project's stalled board.COOLDOWN_PARK job or shop-homed job with an open PR (PARKED_RESUME_REASONS), oldest updatedAt first across projects (ties: project, then id), so the
     first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
     gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held and
     spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
@@ -1313,7 +1317,7 @@ def parked_resume_tick() -> set[str]:
         except (SystemExit, OSError, ValueError, KeyError):
             continue
         found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
-                  if str(j.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.stalled(j)
+                  if str(j.get("reason") or "").startswith(PARKED_RESUME_REASONS) and board.stalled(j)
                   and not j.get("paused") and not board.no_pr_job(j) and not board.lilguy_in_checkout(j)
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
