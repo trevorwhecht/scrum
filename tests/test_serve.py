@@ -3979,6 +3979,41 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(ac.call_count, 2, "a new updatedAt recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
+    def test_activity_budget_reuses_expired_cache(self):
+        """job 2553: once one board build has spent ACTIVITY_BUDGET_SECS in activity, later jobs keep their cached
+        activity whatever its age, so 10 slow recomputes never hold board.json for 10 s."""
+        ids = [self.serve.board.cmd_new(self.root, f"Budget {n}") for n in range(10)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        jobs = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+        old = time.time() - 3600  # an hour past the 30 s reuse window
+        for job_id in ids:
+            j = jobs[job_id]
+            self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (
+                old, j.get("updatedAt"), j.get("play_queued"), {"text": f"cached {job_id}", "at": 1})
+        computed = []
+
+        def slow(root, job):
+            if job.get("id") in ids:
+                computed.append(job["id"])
+                time.sleep(1)
+                return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            start = time.monotonic()
+            got = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            spent = time.monotonic() - start
+        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
+        self.assertLess(len(computed), 10, "every expired job recomputed")
+        for job_id in ids:
+            want = {"text": "fresh", "at": 2} if job_id in computed else {"text": f"cached {job_id}", "at": 1}
+            self.assertEqual(got[job_id]["activity"], want, job_id)
+        self.assertTrue(any(i not in computed for i in ids))
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
