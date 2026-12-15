@@ -13698,6 +13698,27 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Edit merge.md wording\n")
         self.assertEqual(self.route()["promote"], "rules file skills/trevskills-scrum/lanes/merge.md not in feature.md")
 
+    def lilguy_lint(self, project_lint, check_lint):
+        (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n- Lint: {project_lint}\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
+        return self.lilguy({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
+
+    def test_route_check_lilguy_narrowed_npm_run_lint_promotes(self):
+        self.assertEqual(self.lilguy_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
+
+    def test_route_check_lilguy_whole_npm_run_lint_stays(self):
+        self.assertIsNone(self.lilguy_lint("npm run lint", "pass (npm run lint)"))
+
+    def test_route_check_lilguy_lint_read_from_latest_round(self):
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
+        self.assertEqual(self.lilguy_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
+
+    def test_route_check_lilguy_narrowed_eslint_dot_stays(self):
+        self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
+        self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
+
     def test_route_check_lilguy_check_fails_3(self):
         self.round(1, check="FAIL")
         self.assertIsNone(self.lilguy({"src/a.py": "x\n"}, check_fails=2))

@@ -12328,6 +12328,9 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("idle/")])
         ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
+        # job 2567: a needs-human fixture starts auto_answer_bg's thread, whose real Jev gate outlived the test and then
+        # called the NEXT test's mocked serve.spawn (a stray `resume` in test_orphan_respawn_skips); join it before the next setUp
+        self.addCleanup(lambda: [t.join(30) for t in list(serve.AUTO_ANSWER_THREADS)])
 
     calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
 
