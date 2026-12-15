@@ -24242,6 +24242,63 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual(q["includeSpamTrash"], ["true"])
         self.assertEqual(list_call[2], "atoken-SECRET")
 
+    def thread_fake(self, messages):
+        def fetch(url, data=None, token=None):
+            self.calls.append((url, data, token))
+            if url == "https://oauth2.googleapis.com/token":
+                return {"access_token": "atoken-SECRET"}
+            parts = urllib.parse.urlsplit(url)
+            if parts.path == "/gmail/v1/users/me/threads/1a0b":
+                return {"id": "1a0b", "messages": messages}
+            raise AssertionError(f"unexpected url {url}")
+        return fetch
+
+    def thread_setup(self):
+        self.manual = self.MANUAL.replace("sanmar.com 2026-11-10", "thread:1a0b 2026-11-10")
+        (self.root / "manual-checks.md").write_text(self.manual)
+
+    def test_thread_hit_skips_sent_and_old(self):
+        self.thread_setup()
+        old = {"id": "a", "internalDate": "1794000000000", "labelIds": ["INBOX"]}  # 2026-11-07, before the marker day
+        sent = {"id": "b", "internalDate": "1794931200000", "labelIds": ["SENT"]}
+        reply = dict(self.MSG, internalDate="1795000000000", labelIds=["INBOX", "UNREAD"])
+        self.assertEqual(self.tick(self.thread_fake([old, sent, reply])), "")
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+        self.assertRegex((self.root / "backlog.md").read_text(), rf"- \[ \] {self.ITEM} \{{#[a-z0-9]{{4}}\}}")
+        hit = json.loads((self.root / "reply-hits.json").read_text())[0]
+        self.assertEqual((hit["domain"], hit["subject"], hit["at"]), ("thread:1a0b", "Ready for test order", "2026-11-18T11:06:40Z"))
+        url = urllib.parse.urlsplit(self.calls[1][0])
+        self.assertEqual(url.path, "/gmail/v1/users/me/threads/1a0b")
+        self.assertEqual(urllib.parse.parse_qs(url.query)["format"], ["metadata"])
+
+    def test_thread_no_hit(self):
+        self.thread_setup()
+        old = {"id": "a", "internalDate": "1794000000000", "labelIds": ["INBOX"]}
+        sent = {"id": "b", "internalDate": "1794931200000", "labelIds": ["SENT"]}
+        self.assertEqual(self.tick(self.thread_fake([old, sent])), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_thread_draft_no_hit(self):  # job 2535 round 1: our own unsent draft (DRAFT, no SENT) is not the vendor's reply
+        self.thread_setup()
+        draft = dict(self.MSG, internalDate="1795000000000", labelIds=["DRAFT"])
+        self.assertEqual(self.tick(self.thread_fake([draft])), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_thread_call_failure(self):
+        self.thread_setup()
+        def fetch(url, data=None, token=None):
+            if "threads" in url:
+                raise OSError("down")
+            return {"access_token": "t"}
+        err = self.tick(fetch)
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+        self.assertIn("watchdog: reply: owa:", err)
+
     def test_no_mail_changes_nothing(self):
         self.assertEqual(self.tick(self.fake(messages=False)), "")
         self.assertEqual((self.root / "manual-checks.md").read_text(), self.MANUAL)

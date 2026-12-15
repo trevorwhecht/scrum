@@ -6445,11 +6445,18 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         domain, since = item["reply"]["domain"], item["reply"]["since"]
         after = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
         try:
-            found = fetch(f"{GMAIL_API}?" + urlencode({"q": f"from:{domain} after:{after}", "includeSpamTrash": "true",
-                                                        "maxResults": 1}), token=token).get("messages") or []
-            msg = fetch(f"{GMAIL_API}/{quote(str(found[0].get('id') or ''), safe='')}?" + urlencode(
-                [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]),
-                token=token) if found and isinstance(found[0], dict) else None
+            if domain.startswith("thread:"):  # job 2535: one thread, the first message on or after the marker's day that is
+                th = fetch(f"{GMAIL_API[:-len('/messages')]}/threads/{quote(domain[7:], safe='')}?" + urlencode(  # not ours:
+                    [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]), token=token)
+                msg = next((m for m in (th.get("messages") or []) if isinstance(m, dict)  # no SENT, no unsent DRAFT
+                            and not {"SENT", "DRAFT"} & set(m.get("labelIds") or [])
+                            and int(m.get("internalDate")) >= after * 1000), None)
+            else:
+                found = fetch(f"{GMAIL_API}?" + urlencode({"q": f"from:{domain} after:{after}", "includeSpamTrash": "true",
+                                                            "maxResults": 1}), token=token).get("messages") or []
+                msg = fetch(f"{GMAIL_API}/{quote(str(found[0].get('id') or ''), safe='')}?" + urlencode(
+                    [("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From")]),
+                    token=token) if found and isinstance(found[0], dict) else None
         except Exception as e:
             return fail(f"gmail search failed ({_reply_why(e)})")
         if not msg:
