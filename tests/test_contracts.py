@@ -4060,7 +4060,7 @@ class ContractTest(unittest.TestCase):
         text = DASHBOARD.read_text()
         self.assertNotIn("nextStep", text)
         box = text[text.index("function stopBox(job)"):text.index("function renderActions")]
-        self.assertIn("esc(job.question || stopIssue(job.reason))", box)
+        self.assertIn("linkify(job.question || stopIssue(job.reason))", box)
         self.assertIn("the agent's question in full", box)
         status = text[text.index("const statusLine = "):text.index("function stopBox(job)")]
         self.assertIn("`Waiting on you: ${stopIssue(job.question || job.reason)}`", status)
@@ -4644,8 +4644,11 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "contact_sheet.py", "review/v<V>.html", "Archivve/<project>-archive.zip", "~/Desktop/videos/",
                        "ElevenLabs", "Suno", "only when Trevor asks", "vid-img-editing/motion/video/",
                        "never reuses a version number", "`edit-builder`", "`edit-reviewer`",
-                       "`View: QuickTime Player <the master's absolute path>`"):
+                       "`View: QuickTime Player <the master's absolute path>`",
+                       "`View: Google Chrome <the page's absolute path>`", "opens from the link in this box"):
             self.assertIn(phrase, animation, phrase)
+        self.assertNotIn("is open on this Mac", animation)
+        self.assertIn("`View: Google Chrome <absolute path of the .html>`", approval)
         # Trevor 2026-11-24: one storyboard per film (a new version of a film he has watched gets none), notes on it start the build, captures are reused, and the reviewer watches
         # the rendered master, never stills of the page.
         for step, end, phrases in (

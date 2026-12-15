@@ -11885,13 +11885,15 @@ def refresh_job_costs():
 PREVIEW_TYPES = {".mp4": ("video", "video/mp4"), ".m4v": ("video", "video/mp4"), ".mov": ("video", "video/quicktime"),
                  ".png": ("image", "image/png"), ".jpg": ("image", "image/jpeg"), ".jpeg": ("image", "image/jpeg"),
                  ".webp": ("image", "image/webp"), ".gif": ("image", "image/gif")}  # suffix -> (kind, MIME type)
+PAGE_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+              ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}  # extra suffixes send_page serves
 PREVIEW_CHUNK = 1 << 20  # bytes per write when send_preview streams a preview file
 
 
 def preview_files(root, job):
     """[(realpath, kind, MIME type, rev)] for an edit job's jobs/<id>/preview.md (job 1398): one `- <absolute path>` line per
     file the dashboard's stop box shows, `~` expanded. Any line that is relative, not a file, outside the project folder
-    (root.parent, realpath; a `..` or a symlink out counts) or of a suffix not in PREVIEW_TYPES refuses the whole list,
+    (root.parent, realpath; a `..` or a symlink out counts) and not under a VIEW_FOLDERS base, or of a suffix not in PREVIEW_TYPES refuses the whole list,
     so a half-moved cut never shows; so do a job not in lane `edit` and a missing or unreadable preview.md: []. rev is
     "<mtime_ns>-<size>", so a new cut written under the same name reads as a new file."""
     if job.get("lane") != "edit":
@@ -11900,7 +11902,7 @@ def preview_files(root, job):
         lines = (root / "jobs" / str(job.get("id")) / "preview.md").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return []
-    base = os.path.realpath(root.parent) + os.sep
+    bases = [os.path.realpath(root.parent) + os.sep, *view_bases()]  # the project folder or a VIEW_FOLDERS base
     out = []
     for line in lines:
         if not (m := re.fullmatch(r"- (.+)", line.rstrip())):
@@ -11908,7 +11910,7 @@ def preview_files(root, job):
         path = os.path.expanduser(m.group(1).strip())
         real = os.path.realpath(path)
         kind = PREVIEW_TYPES.get(Path(real).suffix.lower())
-        if not os.path.isabs(path) or not real.startswith(base) or not kind or not os.path.isfile(real):
+        if not os.path.isabs(path) or not any(real.startswith(b) for b in bases) or not kind or not os.path.isfile(real):
             return []
         try:
             st = os.stat(real)
@@ -11959,12 +11961,20 @@ def render_shots(root, job_id):
 
 
 VIEW_APPS = ("QuickTime Player", "Edits", "VectorCraft", "PhotoCraft", "Preview")  # the apps an edit job's View button may open
-VIEW_FOLDERS = ("~/Developer/vid-img-editing", "~/Desktop/Mockups")  # a View file must sit under one of these
+PAGE_APPS = ("Safari", "Google Chrome")  # the apps a view.md page line (an .html file) may name
+VIEW_FOLDERS = ("~/Developer/vid-img-editing", "~/Desktop/Mockups", "~/Desktop/ArtFiles")  # a View file must sit under one of these
 
 
-def view_target(root, job):
-    """(app, path or None, "") for an edit job's jobs/<id>/view.md (job 1363), else (None, None, why it is refused). The
-    file's first non-empty line is `View: <app> <absolute path>`: the app is one of VIEW_APPS, and `Edits` takes no path.
+def view_bases():
+    """The realpath of each VIEW_FOLDERS folder with a trailing separator, so `vid-img-editing-x` never matches."""
+    return [os.path.realpath(os.path.expanduser(f)) + os.sep for f in VIEW_FOLDERS]
+
+
+def view_target(root, job, page=False):
+    """(app, path or None, "") for an edit job's jobs/<id>/view.md (job 1363), else (None, None, why it is refused). view.md
+    holds `View: <app> <absolute path>` lines. page=False (the View button) reads the first non-empty line whose path
+    does not end in `.html`: the app is one of VIEW_APPS, and `Edits` takes no path. page=True reads the first line whose
+    path ends in `.html`, with an app in PAGE_APPS (the page the dashboard serves, job 2581).
     The path is absolute, a file, and its realpath is under VIEW_FOLDERS (compared with a trailing separator, so a `..`,
     a symlink out or `vid-img-editing-x` is refused). Only a needs-human job in lane `edit` with stopTitle
     EDIT_APPROVE has a View."""
@@ -11974,11 +11984,13 @@ def view_target(root, job):
         lines = (root / "jobs" / str(job.get("id")) / "view.md").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return None, None, "this job has no view.md"
-    line = next((l.strip() for l in lines if l.strip()), "")
+    cands = [l.strip() for l in lines if l.strip() and l.strip().lower().endswith(".html") == page]
+    line = cands[0] if cands else ""
     if not line.startswith("View: "):
-        return None, None, "view.md has no `View: <app> <path>` line"
+        return None, None, "view.md has no page line" if page else "view.md has no `View: <app> <path>` line"
     rest = line[len("View: "):]
-    app = next((a for a in VIEW_APPS if rest == a or rest.startswith(a + " ")), None)
+    apps = PAGE_APPS if page else VIEW_APPS
+    app = next((a for a in apps if rest == a or rest.startswith(a + " ")), None)
     if not app:
         return None, None, "view.md names an app that is not allowed"
     path = rest[len(app):].strip()
@@ -11987,8 +11999,7 @@ def view_target(root, job):
     if not path or not os.path.isabs(path):
         return None, None, "view.md needs an absolute file path"
     real = os.path.realpath(path)
-    bases = [os.path.realpath(os.path.expanduser(f)) + os.sep for f in VIEW_FOLDERS]
-    if not any(real.startswith(b) for b in bases):
+    if not any(real.startswith(b) for b in view_bases()):
         return None, None, "the file is not inside an allowed folder"
     if not os.path.isfile(real):
         return None, None, "the file does not exist"
@@ -12090,6 +12101,8 @@ def board_with_activity(root, project):
             job["preview"] = preview  # the stop box's clip and pictures (job 1398)
         if job.get("stage") == "needs-human" and job.get("lane") == "edit" and timed("view_target", view_target, root, job)[0]:
             job["view"] = True  # the stop box's View button (job 1363)
+        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (pg := timed("view_page", view_target, root, job, True))[1]:
+            job["page"] = quote(os.path.relpath(pg[1], os.path.realpath(Path.home())), safe="/")  # the stop box's "Open the page" link (job 2581)
         if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
             job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
         if job.get("liveCheck") and (info := live_check_info(root, job)):
@@ -14306,6 +14319,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_render(unquote(m.group(1)), unquote(m.group(2)), unquote(m.group(3)) if m.group(3) else None)
         if m := re.fullmatch(r"/api/p/(.+)/jobs/([^/]+)/preview/([^/]+)", path):
             return self.send_preview(unquote(m.group(1)), unquote(m.group(2)), m.group(3))
+        if m := re.fullmatch(r"/api/p/(.+)/jobs/([^/]+)/page/(.+)", path):
+            return self.send_page(unquote(m.group(1)), unquote(m.group(2)), unquote(m.group(3)))
         if m := re.fullmatch(r"/api/p/(.+)/backlog", path):
             root = scrum_dir(unquote(m.group(1)))
             return self.send_json(200, cached_backlog_items(root)) if root else self.send_json(404, {"error": "no such project"})
@@ -14356,6 +14371,33 @@ class Handler(BaseHTTPRequestHandler):
         if not n.isdigit() or int(n) >= len(files):
             return self.send_json(404, {"error": "not found"})
         path, _, ctype, _ = files[int(n)]
+        self.send_file(path, ctype)
+
+    def send_page(self, project, job_id, rel):
+        """GET .../jobs/<id>/page/<path relative to home> (job 2581): the page view_target(page=True) names for a job
+        waiting on EDIT_APPROVE, and any file beside or above it that is under a VIEW_FOLDERS base, with no dot part below
+        that base and a suffix in PREVIEW_TYPES or PAGE_TYPES. A CSP sandbox keeps the page's script off the dashboard's
+        API. Anything else is a 404."""
+        root = scrum_dir(project)
+        try:
+            job = next((j for j in cached_board(root).get("jobs", []) if j.get("id") == job_id), None) if root else None
+        except (OSError, ValueError):
+            job = None
+        if not job or not view_target(root, job, True)[1]:
+            return self.send_json(404, {"error": "not found"})
+        real = os.path.realpath(os.path.join(os.path.realpath(Path.home()), rel))
+        base = next((b for b in view_bases() if real.startswith(b)), None)
+        suffix = Path(real).suffix.lower()
+        if (not base or any(p.startswith(".") for p in real[len(base):].split(os.sep)) or not os.path.isfile(real)
+                or not (suffix in PREVIEW_TYPES or suffix in PAGE_TYPES)):
+            return self.send_json(404, {"error": "not found"})
+        ctype = PAGE_TYPES.get(suffix) or PREVIEW_TYPES[suffix][1]
+        self.send_file(real, ctype, {"Content-Security-Policy": "sandbox allow-scripts allow-popups",
+                                     "X-Content-Type-Options": "nosniff"})
+
+    def send_file(self, path, ctype, headers=None):
+        """Stream path in PREVIEW_CHUNK writes, never read whole, with `Range` support (send_preview and send_page share
+        it). A 404 when it cannot be opened; headers are extra response headers."""
         try:
             f = open(path, "rb")
         except OSError:
@@ -14379,6 +14421,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(end - start + 1))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             if code == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()

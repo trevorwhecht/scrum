@@ -21900,6 +21900,101 @@ class ViewRouteTest(unittest.TestCase):
         self.serve.BOARD_ACTIVITY_CACHE.clear()
         self.assertNotIn("view", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
 
+    # --- job 2581: the page line, the ArtFiles folder, cmd_ask ---
+    def art(self):
+        art = self.home / "Desktop" / "ArtFiles"
+        (art / "real" / "boards").mkdir(parents=True)
+        (art / "real" / "boards" / "index.html").write_text("<p>boards</p>")
+        (art / "real" / "boards" / "a.png").write_bytes(b"PNG")
+        (self.vid / "still").mkdir(exist_ok=True)
+        (self.vid / "still" / "link").symlink_to(art / "real")
+        return art
+
+    def test_page_line_gives_page_and_no_view(self):
+        art = self.art()
+        for app in ("Safari", "Google Chrome"):
+            with self.subTest(app=app):
+                self.put(line=f"View: {app} {art}/real/boards/index.html\n")
+                self.assertEqual(self.serve.view_target(self.root, self.job)[0], None)
+                got = self.serve.view_target(self.root, self.job, True)
+                self.assertEqual(got, (app, os.path.realpath(art / "real" / "boards" / "index.html"), ""))
+
+    def test_app_line_plus_page_line_gives_both(self):
+        art = self.art()
+        self.put(line=f"View: QuickTime Player {self.clip}\nView: Google Chrome {art}/real/boards/index.html\n")
+        self.assertEqual(self.serve.view_target(self.root, self.job)[:2], ("QuickTime Player", os.path.realpath(self.clip)))
+        self.assertEqual(self.serve.view_target(self.root, self.job, True)[0], "Google Chrome")
+
+    def test_page_through_symlink_into_artfiles_is_accepted(self):
+        art = self.art()
+        self.put(line=f"View: Safari {self.vid}/still/link/boards/index.html\n")
+        self.assertEqual(self.serve.view_target(self.root, self.job, True)[1], os.path.realpath(art / "real" / "boards" / "index.html"))
+
+    def test_page_refusals(self):
+        self.art()
+        (self.base / "outside" / "p.html").write_text("<p>")
+        (self.vid / "motion" / "p.html").write_text("<p>")
+        for why, line in (("outside", f"View: Safari {self.base}/outside/p.html\n"),
+                          ("browser on mp4", f"View: Safari {self.clip}\n"),
+                          ("quicktime on html", f"View: QuickTime Player {self.vid}/motion/p.html\n"),
+                          ("relative", "View: Safari motion/p.html\n"),
+                          ("missing", f"View: Safari {self.vid}/motion/none.html\n")):
+            with self.subTest(why=why):
+                self.put(line=line)
+                self.assertIsNone(self.serve.view_target(self.root, self.job, True)[0])
+        self.put(line=f"View: Safari {self.clip}\n")
+        self.assertIsNone(self.serve.view_target(self.root, self.job)[0], "Safari is no View app")
+
+    def test_preview_files_accept_artfiles_symlink(self):
+        art = self.art()
+        (self.root / "jobs" / "010-cut" / "preview.md").write_text(f"- {self.vid}/still/link/boards/a.png\n")
+        got = self.serve.preview_files(self.root, self.job)
+        self.assertEqual([g[0] for g in got], [os.path.realpath(art / "real" / "boards" / "a.png")])
+
+    def test_board_sets_page_quoted_relative_to_home(self):
+        for name in ("checkout_alert", "hog_alert"):
+            p = mock.patch.object(self.serve, name, return_value=None)
+            p.start(); self.addCleanup(p.stop)
+        art = self.art()
+        (art / "real" / "boards" / "my page.html").write_text("<p>")
+        self.put(line=f"View: Google Chrome {art}/real/boards/my page.html\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.BOARD_ACTIVITY_CACHE.clear)
+        job = self.serve.board_with_activity(self.root, "edit")["jobs"][0]
+        self.assertEqual(job["page"], "Desktop/ArtFiles/real/boards/my%20page.html")
+        self.assertNotIn("view", job)
+        self.put(line=f"View: QuickTime Player {self.clip}\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        self.assertNotIn("page", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
+
+    def ask(self, line=None, preview=None):
+        import board
+        d = self.root / "jobs" / "010-cut"
+        for name, text in (("view.md", line), ("preview.md", preview)):
+            if text is None:
+                (d / name).unlink(missing_ok=True)
+            else:
+                (d / name).write_text(text)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "010-cut", "title": "Cut", "stage": "build", "lane": "edit"}]}))
+        before = (self.root / "board.json").read_text()
+        opts = ["Approve=approve 010-cut", "Back=rework 010-cut \"x\"", "Remove=abort 010-cut"]
+        try:
+            board.cmd_ask(self.root, "010-cut", "Approve this?", opts, title="EDIT_APPROVE")
+        except SystemExit as e:
+            self.assertEqual((self.root / "board.json").read_text(), before, "nothing written on a refusal")
+            return str(e)
+        return None
+
+    def test_ask_refused_with_nothing_to_open_accepted_with_page(self):
+        art = self.art()
+        err = self.ask(None, None)
+        self.assertIn("view.md", err)
+        self.assertIn("preview.md", err)
+        self.assertIsNone(self.ask(f"View: Google Chrome {art}/real/boards/index.html\n"))
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["stage"], "needs-human")
+        self.assertIsNotNone(self.ask(f"View: Safari {self.base}/outside/nope.html\n"))
+        self.assertIsNone(self.ask(None, f"- {art}/real/boards/a.png\n"), "a valid preview file is enough")
+
 
 class RestartWhenSafeTest(unittest.TestCase):
     """serve.py restart_when_safe_tick / set_restart_when_safe (job 2018): restart_mac, the notification, cool down and
@@ -22969,6 +23064,47 @@ class EditPreviewTest(_OwnServer, unittest.TestCase):
             code, h, body = self.get("/api/p/repo/jobs/010-cut/preview/0", {"Range": "bytes=2-12"})
         self.assertEqual((code, body), (206, self.CLIP[2:13]))
         self.assertNotIn("read_bytes", inspect.getsource(self.serve.Handler.send_preview))
+
+    def test_page_route_serves_page_and_sibling_with_csp(self):
+        home = Path(self.tmp.name) / "home"
+        art = home / "Desktop" / "ArtFiles" / "proj"
+        (art / "review").mkdir(parents=True)
+        (art / "out").mkdir()
+        (art / "review" / "v2.html").write_text("<script>1</script>")
+        (art / "out" / "master.mp4").write_bytes(self.CLIP)
+        (art / "out" / "x.css").write_text("a{}")
+        (art / "out" / "run.py").write_text("x")
+        (art / ".hidden").mkdir()
+        (art / ".hidden" / "s.png").write_bytes(b"x")
+        (home / "Desktop" / "secret.png").write_bytes(b"x")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "010-cut", "stage": "needs-human", "lane": "edit", "stopTitle": "EDIT_APPROVE"},
+            {"id": "012-built", "stage": "needs-human", "lane": "edit", "stopTitle": "VIDEO_REVIEW"}]}))
+        for j in ("010-cut", "012-built"):
+            (self.root / "jobs" / j).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / j / "view.md").write_text(f"View: Google Chrome {art}/review/v2.html\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        url = "/api/p/repo/jobs/010-cut/page/Desktop/ArtFiles/proj/"
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            code, h, body = self.get(url + "review/v2.html")
+            self.assertEqual((code, body), (200, b"<script>1</script>"))
+            self.assertEqual(h["Content-Security-Policy"], "sandbox allow-scripts allow-popups")
+            self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+            self.assertTrue(h["Content-Type"].startswith("text/html"))
+            code, h, body = self.get(url + "review/../out/master.mp4", {"Range": "bytes=0-1"})
+            self.assertEqual((code, body, h["Content-Security-Policy"]), (206, b"01", "sandbox allow-scripts allow-popups"))
+            self.assertEqual(self.get(url + "out/x.css")[0], 200)
+            for bad in (url + "out/run.py", url + ".hidden/s.png", "/api/p/repo/jobs/010-cut/page/Desktop/secret.png",
+                        url + "out/none.png", "/api/p/repo/jobs/010-cut/page/etc/hosts",
+                        "/api/p/repo/jobs/012-built/page/Desktop/ArtFiles/proj/review/v2.html",
+                        "/api/p/repo/jobs/099-none/page/Desktop/ArtFiles/proj/review/v2.html"):
+                self.assertEqual(self.get(bad)[0], 404, bad)
+            self.assertEqual(self.get(url + "review/v2.html", {"Host": "evil.example"})[0], 403)
+
+    def test_both_routes_share_send_file(self):
+        self.assertIn("self.send_file(", inspect.getsource(self.serve.Handler.send_preview))
+        self.assertIn("self.send_file(", inspect.getsource(self.serve.Handler.send_page))
+        self.assertNotIn("Content-Range", inspect.getsource(self.serve.Handler.send_page))
 
 
 class AgentLinksTest(unittest.TestCase):
