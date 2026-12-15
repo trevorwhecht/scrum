@@ -136,6 +136,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 
 Rules for each proposal:
 - **at most 8** proposals, ids `p1`, `p2`, … in order of impact.
+- A proposal on a file of `agents/` that is over 25,000 bytes (`wc -c`) must not make it longer: merge the new rule into the line it overlaps and cut what it supersedes, so `new` is no longer than `old`.
 - `target` is the absolute path of a file you read above, exactly as you read it (expand `~` to the home folder). Only existing files: never a new file, except a `"kind": "skill"` proposal; never a deletion. A `"kind": "backlog"` proposal has no `target`, `old` or `new`, so the rules on them skip it.
 - `old` appears **exactly once** in `target` (a skill's `old` is `""`), character for character, including whitespace. Copy it from the file; include enough surrounding text to make it unique. Keep it short, a line or a paragraph, never the whole file.
 - `new` is the whole replacement for `old`. No no-ops: `old == new` is never allowed.

@@ -2460,6 +2460,75 @@ class DispatchTest(SetupCase):
         self.assertFalse(list(h.rglob("pwned")))
         self.assertEqual(err.getvalue(), "")
 
+    def test_start_sends_a_repo_relative_attachment_name(self):
+        """A feature naming `scrum/attachments/<name>` (no path before it) sends that file to the clone and leaves
+        the relative path as written; a path that merely ends in it is not matched."""
+        h, clone, att = self.attach_setup()
+        (att / "rows.json").write_bytes(b'{"rows": 1}')
+        (att / "other.json").write_bytes(b"not named")
+        prompt = ("/trevskills-scrum cloud-job 964-shop-x read `scrum/attachments/rows.json`, "
+                  "not /elsewhere/scrum/attachments/other.json")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual([p.name for p in there.iterdir()], ["rows.json"])
+        self.assertEqual((there / "rows.json").read_bytes(), b'{"rows": 1}')
+        self.assertEqual((h / "prompt").read_text(), prompt)
+
+    def test_start_sends_a_relative_name_once_and_keeps_the_absolute_rewrite(self):
+        """A relative name after a space, line start, backtick or bracket is sent 0600 once, even named twice or also
+        by its absolute path; the absolute form is still rewritten and the relative one left as written."""
+        h, clone, att = self.attach_setup()
+        for n in ("a.json", "b.json", "c.json", "d.json"):
+            (att / n).write_bytes(n.encode())
+        text = ("x scrum/attachments/a.json\n`scrum/attachments/b.json` [scrum/attachments/c.json] "
+                "scrum/attachments/a.json ")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", text + f"{att}/a.json {att}/d.json", "owa",
+                                            attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual(sorted(p.name for p in there.iterdir()), ["a.json", "b.json", "c.json", "d.json"])
+        self.assertEqual(stat.S_IMODE((there / "b.json").stat().st_mode), 0o600)
+        self.assertEqual(len([c for c in self.calls if "scrum/attachments" in c[0]]), 4)
+        w = f"{h}/scrum-work/onewitharts/scrum/attachments"
+        self.assertEqual((h / "prompt").read_text(), text + f"{w}/a.json {w}/d.json")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_start_refuses_or_skips_bad_relative_names(self):
+        h, clone, att = self.attach_setup()
+        (att.parent / "secret.txt").write_bytes(b"secret-2495")
+        (att / "sub").mkdir()
+        (att / "sub" / "x.png").write_bytes(b"secret-2495")
+        (att / ".hidden").write_bytes(b"secret-2495")
+        prompt = ("/trevskills-scrum cloud-job 964-shop-x read scrum/attachments/../secret.txt "
+                  "scrum/attachments/sub/x.png scrum/attachments/.hidden scrum/attachments/gone.png")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        self.assertEqual([c[0] for c in self.calls if "scrum/attachments" in c[0]], [])
+        self.assertFalse([c for c in self.calls if c[2] and b"secret-2495" in c[2]])
+        self.assertEqual((h / "prompt").read_text(), prompt)
+        self.assertEqual(err.getvalue().splitlines(), [
+            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a plain file name)",
+            "shop: onewitharts: 964-shop-x: attachment 'sub/x.png' refused (not a plain file name)",
+            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a plain file name)",
+            "shop: onewitharts: 964-shop-x: attachment 'gone.png' not found here"])
+
+    def test_start_fails_with_no_session_when_a_relative_attachment_copy_fails(self):
+        h, clone, att = self.attach_setup()
+        (att / "a.png").write_bytes(b"a")
+        prompt = "/trevskills-scrum cloud-job 964-shop-x scrum/attachments/a.png"
+        self.shop(("scrum/attachments", 1, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual([c[2] for c in self.calls], [b"a"])
+        self.assertFalse([c for c in self.calls if "nohup claude" in c[0]])
+
     def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
         """Job 2475: `../`, a sub-folder or a dot-led name is never read or sent, and its path stays as written."""
         h, clone, att = self.attach_setup()
