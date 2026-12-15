@@ -15,7 +15,7 @@ FAKE_NPM = """#!/bin/sh
 echo "$PWD|$HOME|$CLAUDE_HOME|$CODEX_HOME|$*" >> "$FAKE_LOG"
 if [ "${FAKE_NPM_FAIL:-}" = "$1" ]; then exit 3; fi
 case "$1" in
-  ci|install) mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; cp package.json node_modules/seen-package.json ;;
+  ci|install) mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
   run) if [ "${FAKE_RUN_FAIL:-}" = "$2" ]; then exit 4; fi ;;
 esac
 exit 0

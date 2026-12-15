@@ -242,7 +242,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, functools, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, fcntl, functools, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -12463,6 +12463,151 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
     return term_kill(pids, wait)
 
 
+NPM_INSTALL_RE = re.compile(r"^npm (ci|install)( |$)")
+NODE_CACHE_KEEP = 2
+
+
+def node_cache_root() -> Path:
+    """Job 2549: where `install` keeps one shared npm install per project and lockfile sha. `$SCRUM_NODE_CACHE` when set,
+    else under the real user's home from `pwd` (never `$HOME`), so review.md's isolated `HOME="$T"` still finds it."""
+    if env := os.environ.get("SCRUM_NODE_CACHE"):
+        return Path(env)
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "trevskills-scrum" / "node_modules"
+
+
+def prune_node_cache(project_dir: Path, keep: int = NODE_CACHE_KEEP) -> None:
+    """Keep only the `keep` most recently used `<sha>` keys under one project's cache dir (a hit refreshes its key's
+    mtime). Dot entries (`.lock`, a `.fill-*` temp dir) are never keys. The caller holds the project lock."""
+    keys = sorted((p for p in Path(project_dir).iterdir() if p.is_dir() and not p.name.startswith(".")),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in keys[keep:]:
+        shutil.rmtree(old)
+
+
+def _install_log(project, target, mode, rc) -> None:
+    """One tab-separated row (time, project, target, mode, rc) in `<cache root>/install.log`; `install-report` reads it."""
+    try:
+        root = node_cache_root()
+        root.mkdir(parents=True, exist_ok=True)
+        with open(root / "install.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')}\t{project}\t{target}\t{mode}\t{rc}\n")
+    except OSError as e:
+        print(f"install: log not written: {e}", file=sys.stderr)
+
+
+def _remove_node_modules(nm: Path) -> None:
+    if nm.is_symlink() or nm.is_file():
+        nm.unlink()
+    elif nm.exists():
+        shutil.rmtree(nm)
+
+
+def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> int:
+    """Under the project lock: fill `key` once from target's package.json (root `scripts` removed), package-lock.json
+    and .npmrc in a `.fill-*` temp dir (Install with --ignore-scripts, then `npm rebuild` for dependency install
+    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the failing code."""
+    if (key / "node_modules").is_dir() and not (key / "node_modules").is_symlink():
+        os.utime(key)
+        return 0
+    tmp = Path(tempfile.mkdtemp(prefix=".fill-", dir=proj))
+    try:
+        pkg = json.loads((target / "package.json").read_text(encoding="utf-8"))
+        if isinstance(pkg, dict):
+            pkg.pop("scripts", None)
+        (tmp / "package.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(target / "package-lock.json", tmp / "package-lock.json")
+        if (target / ".npmrc").is_file():
+            shutil.copyfile(target / ".npmrc", tmp / ".npmrc")
+        for cmd, shell in ((f"{install} --ignore-scripts", True), (["npm", "rebuild"], False)):
+            rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
+            if rc != 0:
+                return rc
+        if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
+            shutil.rmtree(key)
+        os.rename(tmp, key)
+        prune_node_cache(proj)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_install(root: Path, target: Path, home: str | None = None) -> int:
+    """Job 2549: run project.md `Install` in `target`. An `npm ci`/`npm install` with a package-lock.json fills (once per
+    lockfile sha, under `<cache root>/<project>/.lock`) a shared install and APFS-clones it (`cp -cR`) into
+    `target/node_modules`, replacing any there, then runs the root postinstall and prepare scripts in `target`. A failed
+    clone or cache step falls back to the Install in `target`. Any other Install runs in `target` unchanged; `none` or
+    empty runs nothing. `home` sets HOME, CLAUDE_HOME and CODEX_HOME for the npm subprocesses only. Returns the exit code."""
+    target = Path(target).resolve()
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    install = project_value(text, "Install").strip().strip("`").strip()
+    install = re.sub(r"\s+\([^()]*\)$", "", install)  # a trailing `(note)` is a comment, never part of the command
+    if not install or install == "none":
+        return 0
+    env = None
+    if home:
+        env = {**os.environ, "HOME": home, "CLAUDE_HOME": str(Path(home) / ".claude"),
+               "CODEX_HOME": str(Path(home) / ".codex")}
+    lock_file = target / "package-lock.json"
+    if not NPM_INSTALL_RE.match(install) or not lock_file.is_file():
+        return subprocess.run(install, shell=True, cwd=target, env=env).returncode
+    project = Path(root).resolve().parent.name
+    nm = target / "node_modules"
+    mode = "fill"
+    try:
+        proj = node_cache_root() / project
+        proj.mkdir(parents=True, exist_ok=True)
+        key = proj / hashlib.sha256(lock_file.read_bytes()).hexdigest()
+        with open(proj / ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if (key / "node_modules").is_dir():
+                mode = "clone"
+            rc = _fill_node_cache(proj, key, target, install, env)
+        if rc != 0:
+            _install_log(project, target, mode, rc)
+            return rc
+        _remove_node_modules(nm)
+        cp = subprocess.run(["cp", "-cR", "--", str(key / "node_modules"), str(nm)])
+        if cp.returncode != 0:
+            raise OSError(f"cp -c exited {cp.returncode}")
+    except OSError as e:
+        print(f"install: fallback, {e}")
+        try:
+            _remove_node_modules(nm)
+        except OSError as e2:
+            print(f"install: could not remove {nm}: {e2}", file=sys.stderr)
+        rc = subprocess.run(install, shell=True, cwd=target, env=env).returncode
+        _install_log(project, target, "fallback", rc)
+        return rc
+    rc = 0
+    for script in ("postinstall", "prepare"):
+        r = subprocess.run(["npm", "run", script, "--if-present"], cwd=target, env=env).returncode
+        rc = rc or r
+    _install_log(project, target, mode, rc)
+    return rc
+
+
+def cmd_install_report(project: str) -> int:
+    """Job 2549's live check: 75 when `install.log` has no row for `project` yet; 0 when its newest row is a `clone` or
+    `fill` with rc 0 whose target's node_modules is a real directory (or the target is gone); else 1."""
+    try:
+        lines = (node_cache_root() / "install.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    rows = [r for r in (line.split("\t") for line in lines) if len(r) == 5 and r[1] == project]
+    if not rows:
+        print(f"install-report: no install logged for {project} yet")
+        return 75
+    _, _, target, mode, rc = rows[-1]
+    t = Path(target)
+    nm = t / "node_modules"
+    ok = mode in ("clone", "fill") and rc == "0" and (not t.exists() or (nm.is_dir() and not nm.is_symlink()))
+    print(f"install-report: {project} {mode} rc={rc} {target}: {'ok' if ok else 'not ok'}")
+    return 0 if ok else 1
+
+
 def require_scrum_dir(d: Path) -> Path:
     """Refuse a git checkout root: .board.lock and runs/ would land in the repo (a worktree has a .git file)."""
     if (d / ".git").exists():
@@ -12667,6 +12812,10 @@ def main(argv=None):
     cu = sub.add_parser("chain-unlock")
     cu.add_argument("id")
     cu.add_argument("holder")
+    ins = sub.add_parser("install")
+    ins.add_argument("target", metavar="dir", type=Path)
+    ins.add_argument("--home")
+    sub.add_parser("install-report").add_argument("project")
     sp = sub.add_parser("spawn")
     sp.add_argument("id")
     sp.add_argument("action")
@@ -12698,11 +12847,15 @@ def main(argv=None):
         out = db_up(a.env)
         print(json.dumps(out))
         return 1 if out["up"] is False else 0
+    if a.cmd == "install-report":  # reads the shared node cache's install.log, not --dir
+        return cmd_install_report(a.project)
     if a.cmd == "e2e-weekly":  # reads every registered project, not --dir
         out = cmd_e2e_weekly()
         print(json.dumps(out))
         return 75 if a.live and not out["ready"] else 0
     require_scrum_dir(a.dir)
+    if a.cmd == "install":
+        return cmd_install(a.dir, a.target, a.home)
     if a.cmd == "new":
         print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
     elif a.cmd == "set":
