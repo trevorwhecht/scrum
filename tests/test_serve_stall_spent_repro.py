@@ -65,6 +65,17 @@ class StallSpentReproTest(unittest.TestCase):
         self.assertNotIn("911-x", spawned, "no third auto-resume")
         self.assertIn("run-all", spawned, "with the stall handed to Trevor, auto continue claims new work")
 
+    def test_spec_stall_gets_a_second_resume_before_parking(self):
+        board = json.loads((self.root / "board.json").read_text())
+        board["jobs"][0]["stage"] = "spec"
+        (self.root / "board.json").write_text(json.dumps(board))
+        self.serve.STALL_RESUMED.clear(); self.serve.MASS_SPENT.clear()
+        self.serve.STALL_RESUMED.add("owa/911-x/spec")  # the first resume
+        self.tick()
+        job = json.loads((self.root / "board.json").read_text())["jobs"][0]
+        self.assertNotEqual(job["stage"], "needs-human", "auto-resume spent in spec after its first resume")
+        self.assertFalse(self.serve.stall_spent("owa/911-x", "spec"))
+
 
 if __name__ == "__main__":
     unittest.main()

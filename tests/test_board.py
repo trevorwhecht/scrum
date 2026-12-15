@@ -3349,6 +3349,42 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n- [ ] Nospec\n- [ ] Empty\n- [x] Good → 001-good\n")
         self.assertTrue(self.spec_file("Empty").exists())
 
+    def test_cloud_claim_skips_pinned_bigboy_item(self):
+        # job 2486: a cloud session has no planner, so an item pinned Lane: bigboy stays open for a local run
+        self.cloud_backlog([("Rework the queue. Lane: bigboy", ["q.py"]), ("Free", ["f.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual(out, {"claimed": [{"id": "001-free", "feature": "Free"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Rework the queue. Lane: bigboy\n- [x] Free → 001-free\n")
+        self.assertTrue(self.spec_file("Rework the queue. Lane: bigboy").exists())
+        self.assertEqual([j["id"] for j in self.jobs()], ["001-free"])
+
+    def test_cloud_claim_skips_bigboy_spec_lane_unless_text_pins_another(self):
+        self.cloud_backlog([("Spec big", None), ("Pinned fast Lane: fast", None), ("Free", ["f.py"])])
+        self.spec_file("Spec big").write_text("# Spec big\nLane: bigboy\n\n## Likely files\n- `s.py`: edit\n")
+        self.spec_file("Pinned fast Lane: fast").write_text("# Pinned fast\nLane: bigboy\n\n## Likely files\n- `p.py`: edit\n")
+        out = board.cmd_cloud_claim(self.root, 3)
+        self.assertEqual(out, {"claimed": [{"id": "001-pinned-fast-lane-fast", "feature": "Pinned fast Lane: fast"},
+                                           {"id": "002-free", "feature": "Free"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Spec big\n- [x] Pinned fast Lane: fast → 001-pinned-fast-lane-fast\n"
+                         "- [x] Free → 002-free\n")
+        self.assertTrue(self.spec_file("Spec big").exists())
+
+    def test_cloud_claim_bigboy_skip_reserves_no_files(self):
+        self.cloud_backlog([("Big one Lane: bigboy", ["shared.py"]), ("Small one", ["shared.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual(out, {"claimed": [{"id": "001-small-one", "feature": "Small one"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n- [ ] Big one Lane: bigboy\n- [x] Small one → 001-small-one\n")
+
+    def test_cloud_claim_unpinned_bigboy_mention_is_claimed(self):
+        self.cloud_backlog([("Either Lane: standard or bigboy", ["a.py"]), ("Quoted `Lane: bigboy` here", ["b.py"])])
+        out = board.cmd_cloud_claim(self.root, 2)
+        self.assertEqual([c["feature"] for c in out["claimed"]],
+                         ["Either Lane: standard or bigboy", "Quoted `Lane: bigboy` here"])
+        self.assertNotIn("- [ ]", (self.root / "backlog.md").read_text())
+
     def test_cloud_claim_respects_in_flight_jobs(self):
         self.cloud_backlog([("X item", ["x.py"]), ("Y item", ["y.py"])])
         self.in_flight("010-cloudy", "cloud", ["x.py"])
@@ -11271,6 +11307,33 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"moved": [], "arrived": [], "error": "gh: auth required"})
 
 
+class CloudWorktreeTest(unittest.TestCase):
+    def run_with(self, results):
+        """cloud_worktree with git calls answered in order: (returncode, stderr) per call; returns (path, calls, logs)."""
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            code, err = results[len(calls) - 1]
+            return subprocess.CompletedProcess(cmd, code, b"", err)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(board.subprocess, "run", side_effect=fake), \
+                mock.patch.object(board, "log_process") as log:
+            return board.cloud_worktree(Path(d), "700-x"), calls, log.call_args_list
+
+    def test_failed_add_then_good_one_returns_path(self):
+        path, calls, logs = self.run_with([(0, b""), (128, b"fatal: boom"), (0, b""), (0, b""), (0, b"")])
+        self.assertTrue(path.endswith("scrum-700-x"))
+        self.assertEqual([c[3] for c in calls], ["fetch", "worktree", "worktree", "fetch", "worktree"])
+        self.assertEqual(calls[2][4], "prune")
+        self.assertEqual(logs, [])
+
+    def test_two_failed_adds_log_git_error_line(self):
+        path, _, logs = self.run_with([(0, b""), (128, b"fatal: first\nmore"), (0, b""), (0, b""), (128, b"fatal: already exists\nx")])
+        self.assertIsNone(path)
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="fatal: already exists")])
+
+
 class ReviewPlanTest(unittest.TestCase):
     """board.py review-plan: SKILL.md Review step 2 (incremental vs full, carried-forward files, UI/UX and security skips)."""
 
@@ -12026,7 +12089,7 @@ class E2eDuplicateTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         no_claude_pid(self)
 
-    def owner(self, stage="build", text="Fix e2e/a.spec.ts flake"):
+    def owner(self, stage="build", text="Fix e2e/a.spec.ts:174 flake"):
         job = board.cmd_new(self.root, "Other work")
         board.cmd_set(self.root, job, [f"stage={stage}"])
         self.write(f"{job}/feature.md", text)
@@ -12080,6 +12143,15 @@ class E2eDuplicateTest(unittest.TestCase):
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "001-x"))
         self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "002-y"), "001-x")
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", "Fix e2e/a.spec.ts", "002-y"))
+
+    def test_spec_path_alone_is_no_duplicate(self):
+        item = "E2E full suite on main fails: e2e/smoke.spec.ts \u2014 smoke.spec.ts:470 checkout; merges"
+        for feature, twin in (("Fix e2e/smoke.spec.ts", None), ("Fix smoke.spec.ts:47", None),
+                              ("Fix smoke.spec.ts:470", "001-x"), ("Fix e2e/smoke.spec.ts:470", "001-x")):
+            with self.subTest(feature=feature):
+                self.write("001-x/feature.md", feature)
+                data = {"jobs": [{"id": "001-x", "title": "t", "stage": "spec"}]}
+                self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", item, "002-y"), twin)
 
 
 class E2eSpecsTest(unittest.TestCase):
@@ -13946,6 +14018,34 @@ class LilguyFitTest(unittest.TestCase):
         out = self.fit()
         self.assertIs(out["fit"], False)
         self.assertFalse(self.jd.exists())
+
+    def test_lilguy_fit_refuses_ask_trevor_line(self):
+        """Job 2494: a request that asks Trevor a question first needs the spec step, which Lilguy has not got."""
+        self.points(1)
+        (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
+        (self.jd / "feature.md").write_text("Ask Trevor which TTL to use, then add a cache.\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
+        for line in ("- Ask Trevor: which TTL?", "  * Ask Trevor which TTL?", "   Ask Trevor: which TTL?"):
+            (self.jd / "feature.md").write_text(f"Add a cache.\n{line}\n")
+            self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"}, line)
+        (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n\n## Q&A\n- Q: which TTL\n  A: 5 minutes\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+        (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_spec_question_ask_parks_needs_human(self):
+        board.cmd_set(self.root, self.job, ["stage=spec"])
+        with mock.patch.object(board, "play"):  # the B ask command line, as lanes/stops.md Spec question runs it
+            board.main(["--dir", str(self.root), "ask", self.job, "Before the spec: which TTL should the cache use?",
+                        "--a", f"Answer=resume {self.job}", "--b", f"Remove this job=abort {self.job} --cascade",
+                        "--title", "SPEC_QUESTION", "--recommend", "a", "only Trevor knows the TTL"])
+        job = board.find(board.read_board(self.root), self.job)
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertEqual(job["stopTitle"], "SPEC_QUESTION")
+        self.assertEqual([o["command"] for o in job["options"]], [f"resume {self.job}", f"abort {self.job} --cascade"])
+        row = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual(row["stopTitle"], "SPEC_QUESTION")
 
     def test_lilguy_fit_points_1_passes(self):
         self.points(1)
@@ -15814,6 +15914,27 @@ class PipelineFitTest(unittest.TestCase):
                                  (20, 5, 2, False, "standard"))
         self.assertEqual(self.snapshot(), before)
 
+    def test_fit_diff_of_a_merged_pr_calls_gh_once(self):
+        job = {"id": "1-a", "pr": "https://github.com/acme/app/pull/2510"}
+        answers = {"repos/acme/app/pulls/2510": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": True},
+                   "repos/acme/app/pulls/2510/files": [{"filename": "src/a.py", "additions": 20, "deletions": 5}]}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: answers[ep]) as gh:
+            first = board._fit_diff(self.root, job)
+            self.assertEqual(gh.call_count, 2)
+            second = board._fit_diff(self.root, dict(job, id="2-b"))
+        self.assertEqual(gh.call_count, 2)
+        want = (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))
+        self.assertEqual(first, want)
+        self.assertEqual(second, want)
+
+    def test_fit_diff_of_an_open_pr_reads_gh_again(self):
+        job = {"id": "1-a", "pr": "https://github.com/acme/app/pull/2511"}
+        answers = {"repos/acme/app/pulls/2511": {"additions": 900, "deletions": 5, "changed_files": 1, "merged": False}}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: answers[ep]) as gh:
+            board._fit_diff(self.root, job)
+            board._fit_diff(self.root, job)
+        self.assertEqual(gh.call_count, 2)
+
     def test_pipeline_fit_flags_mid_size_job_as_fast(self):
         job = self.small_standard(lines=60, files=2)
         board.cmd_set(self.root, job, ["lane=debug"])
@@ -16774,6 +16895,29 @@ class WindowReportTest(unittest.TestCase):
         # total: the three jobs plus the unattributed opus row (1000 output = 0.02)
         self.assertAlmostEqual(cost["total"], 0.023421, places=6)
 
+    def test_scorecards_of_one_closed_window_read_each_transcript_once(self):
+        R = self.R
+        self.transcript("p/a.jsonl", [prompt("JOB_DIR=/x/scrum/jobs/101-a"),
+                                      reply(R - 1000, "m1", cwd=str(self.repo), input_tokens=100)])
+        self.transcript("p/b.jsonl", [prompt("JOB_DIR=/x/scrum/jobs/201-b"),
+                                      reply(R - 900, "m2", cwd=str(self.other), input_tokens=30)])
+        e = {"window": "five_hour", "resets_at": R}
+        with mock.patch.object(board, "read_transcript", wraps=board.read_transcript) as rt:
+            mine = board._scorecard(self.root, e, R + 60, {"jobs": []}, [])
+            theirs = board._scorecard(self.other / "scrum", e, R + 60, {"jobs": []}, [])
+        self.assertEqual(sorted(Path(c.args[0]).name for c in rt.call_args_list), ["a.jsonl", "b.jsonl"])
+        self.assertEqual(mine["tokens"], {"total": 100, "by_job": {"101-a": 100}})
+        self.assertEqual(theirs["tokens"], {"total": 30, "by_job": {"201-b": 30}})
+
+    def test_window_report_two_projects_read_transcripts_once(self):
+        R = self.R
+        self.transcript("p/a.jsonl", [reply(R - 1000, "m1", cwd=str(self.repo), input_tokens=100)])
+        e = {"window": "five_hour", "resets_at": R}
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        with mock.patch.object(board, "transcript_tokens", wraps=board.transcript_tokens) as tt:
+            board._scorecard(self.root, e, R + 60, {"jobs": []}, [])
+        self.assertEqual([c.kwargs.get("keep") for c in tt.call_args_list], [True])
+
     def test_window_report_cost_usd_null_without_tokens(self):
         self.scoring_fixture()
         with mock.patch.dict(os.environ, {"SCRUM_TRANSCRIPTS": str(self.base / "missing")}):
@@ -17289,8 +17433,8 @@ class TranscriptTokensTest(unittest.TestCase):
         p.write_text("".join((x if isinstance(x, str) else json.dumps(x)) + "\n" for x in lines))
         return p
 
-    def rows(self, start=T0 - 100, end=T0 + 100):
-        return board.transcript_tokens(start, end, self.dir)
+    def rows(self, start=T0 - 100, end=T0 + 100, keep=False):
+        return board.transcript_tokens(start, end, self.dir, keep=keep)
 
     def test_transcript_tokens_rows_and_dedupe(self):
         path = self.write("p/s1.jsonl", [prompt("hi ROUND=3"),
@@ -17392,6 +17536,56 @@ class TranscriptTokensTest(unittest.TestCase):
         (self.dir / "alias").symlink_to(self.dir / "p", target_is_directory=True)
         self.assertEqual([r["input_tokens"] for r in self.rows()], [1, 2])
 
+    def test_transcript_tokens_closed_window_kept_only_after_a_full_read(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        self.write("p/b.jsonl", [reply(T0 + 1, "b", input_tokens=2)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        real_open, opened, fail = open, [], ["a.jsonl"]
+
+        def flaky(path, *a, **k):
+            opened.append(Path(path).name)
+            if Path(path).name in fail:
+                fail.remove(Path(path).name)
+                raise PermissionError(13, "busy", str(path))
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=flaky):
+            self.assertEqual([r["input_tokens"] for r in self.rows()], [2])
+            self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
+            self.assertEqual([r["input_tokens"] for r in self.rows(keep=True)], [1, 2])
+            self.assertEqual(sorted(opened), ["a.jsonl", "a.jsonl", "b.jsonl", "b.jsonl"])
+            self.assertEqual([r["input_tokens"] for r in self.rows(keep=True)], [1, 2])
+        self.assertEqual(len(opened), 4)
+
+    def test_transcript_tokens_not_kept_without_keep(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        sentinel = [("k",), [{"ts": 1}]]
+        board.TRANSCRIPT_WINDOW[:] = sentinel
+        real_open, opened = open, []
+
+        def spy(path, *a, **k):
+            opened.append(Path(path).name)
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=spy):
+            now = time.time()
+            board.transcript_tokens(T0 - 100, now, self.dir)
+            board.transcript_tokens(T0 - 100, now, self.dir)
+        self.assertEqual(opened, ["a.jsonl", "a.jsonl"])
+        self.assertEqual(board.TRANSCRIPT_WINDOW, sentinel)
+
+    def test_transcript_tokens_keep_other_window_reads_its_own_rows(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1), reply(T0 + 500, "b", input_tokens=2)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        a = self.rows(T0 - 100, T0 + 100, keep=True)
+        self.assertEqual([r["input_tokens"] for r in a], [1])
+        b = self.rows(T0 + 400, T0 + 600, keep=True)
+        self.assertEqual([r["input_tokens"] for r in b], [2])
+
+    def test_transcript_tokens_open_window_not_kept(self):
+        self.write("p/a.jsonl", [reply(T0, "a", input_tokens=1)])
+        board.TRANSCRIPT_WINDOW[:] = None, None
+        self.rows(T0 - 100, time.time() + 3600, keep=True)
+        self.assertIsNone(board.TRANSCRIPT_WINDOW[0])
+
     def test_transcript_tokens_malformed_lines(self):
         good = reply(T0, "ok", input_tokens=9, output_tokens="lots", cache_read_input_tokens=None,
                      cache_creation_input_tokens=True)
@@ -17410,6 +17604,7 @@ class TranscriptTokensTest(unittest.TestCase):
         got = self.rows()
         self.assertEqual([(r["input_tokens"], r["output_tokens"], r["cache_read_input_tokens"],
                            r["cache_creation_input_tokens"]) for r in got], [(9, 0, 0, 0)])
+        board.TRANSCRIPT_WINDOW[:] = None, None  # a file added to a closed window after it was read: forget that read
         self.write("q/odd.jsonl", ['{"type": "assistant", "timestamp": "%s", "cwd": "/a\\u0000b", "message": '
                                    '{"id": ["list"], "usage": {"input_tokens": Infinity, "output_tokens": NaN}}}'
                                    % iso(T0 + 1), reply(T0 + 2, "L", cwd=["a"])])  # unhashable id and cwd,
@@ -18887,6 +19082,25 @@ class HeavyCapReasonTest(HeavyCapBase):
             self.assertEqual(board.heavy_count(self.root), 3)
             self.assertEqual(board.heavy_count(self.root, skip="002-b"), 2)
 
+    def test_one_board_read_per_board_with_interactive_job(self):
+        """Job 2544: one heavy_counted call reads each registered board.json once, a tty job's board included."""
+        other = Path(self.tmp.name) / "other" / "scrum"
+        self.live.return_value = 0
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"})
+        self.jobs({"id": "001-z", "stage": "check", "lane": "standard"}, root=other)
+        reads = []
+        real = board.read_board
+
+        def counted(root, *a, **kw):
+            reads.append(Path(root).resolve())
+            return real(root, *a, **kw)
+
+        with mock.patch.object(board, "projects", return_value={"o": other.parent}), \
+                mock.patch.object(board, "read_board", side_effect=counted), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
+            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 1))
+        self.assertEqual(sorted(map(str, reads)), sorted([str(self.root.resolve()), str(other.resolve())]))
+
     def test_queued_launch_not_counted(self):
         self.jobs({"id": "001-a", "stage": "spec", "lane": "standard", "queued_launch": {"action": "start"}},
                   {"id": "002-b", "stage": "build", "lane": "standard"})
@@ -19424,3 +19638,154 @@ class DropDeadDepsTest(unittest.TestCase):
         self.assertEqual(self.deps("J"), ["A", "B"])
         self.assertNotIn("depends_on", json.loads((self.root / "board.json").read_text())["jobs"][3])
         self.assertEqual(json.loads(before)["jobs"][3], {"id": "K", "stage": "needs-human"})
+
+
+class PlanDriftTest(unittest.TestCase):
+    """Job 2483: digest-start's write_drift writes drift.md and files one Plan drift audit item when the last 100
+    claimed jobs' diverged share is at least 10% and at least double the 100 before."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "proj" / "scrum"
+        self.root.mkdir(parents=True)
+        self.board_jobs = []
+        no_claude_pid(self)
+        guard = mock.patch.object(board, "merge_refusal", return_value=None)
+        guard.start()
+        self.addCleanup(guard.stop)
+        usage = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")})
+        usage.start()
+        self.addCleanup(usage.stop)
+
+    def add(self, first, last, diverged=(), stage="done"):
+        """Board jobs <first>..<last> (ids NNN-j), diverged True for the numbers in `diverged`; returns their ids."""
+        ids = []
+        for n in range(first, last + 1):
+            job = {"id": f"{n:03d}-j", "title": f"j {n}", "branch": f"scrum/{n:03d}-j", "stage": stage, "round": 0,
+                   "limit": 2, "reviews": {}, "rounds": [], "files": [], "pr": None, "reason": None, "worktree": None,
+                   "builder": None, "base": None, "updatedAt": "2026-12-01T00:00:00+00:00", "started_by": "hand"}
+            if n in diverged:
+                job["diverged"] = True
+            self.board_jobs.append(job)
+            ids.append(job["id"])
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.board_jobs}))
+        return ids
+
+    def claim(self, digest_id, ids):
+        d = self.root / "digests" / digest_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "jobs.txt").write_text("".join(f"{i}\n" for i in ids))
+
+    def drift(self, digest_id):
+        return (self.root / "digests" / digest_id / "drift.md").read_text()
+
+    def backlog(self):
+        p = self.root / "backlog.md"
+        return p.read_text() if p.exists() else ""
+
+    def test_writes_shares(self):
+        old = self.add(1, 200, diverged={10, 60, 70, 160, 170, 180})
+        self.add(201, 250)
+        self.board_jobs[199]["diverged"] = False  # job 200: stored false
+        self.board_jobs.append(dict(self.board_jobs[0], id="x-nonum", diverged=True))  # no numeric prefix: left out
+        self.add(251, 251, diverged={251}, stage="review")  # never claimed
+        self.claim("001", old)
+        out = board.cmd_digest_start(self.root)
+        self.assertEqual(out["id"], "002")
+        self.assertIn("x-nonum", out["jobs"])
+        self.assertEqual(self.drift("002"), "# Plan drift\n"
+                         "Last 100 claimed jobs (151-250): 3 diverged (3%)\n"
+                         "The 100 before (51-150): 2 diverged (2%)\n"
+                         "Audit: not due\n")
+        self.assertEqual(self.backlog(), "")
+
+    def jump(self, last, prev):
+        """200 claimed jobs in digest 001: `prev` diverged in 1-100 and `last` in 101-200; write_drift for digest 002."""
+        ids = self.add(1, 200, diverged=set(range(1, prev + 1)) | set(range(101, 101 + last)))
+        self.claim("001", ids)
+        self.claim("002", [])
+        return board.write_drift(self.root, "002")
+
+    def test_files_on_jump(self):
+        item = self.jump(12, 5)
+        self.assertTrue(item.startswith("Plan drift audit:"), item)
+        for phrase in ("proj", "12%", "5%", "101-200", "1-100", "digest 002", "planning gaps and strays", "master plan",
+                       "exit check", "{needs}", "scrum rule", "board.py"):
+            self.assertIn(phrase, item, phrase)
+        lines = [l for l in self.backlog().splitlines() if l.startswith("- [")]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("- [ ] Plan drift audit:"), lines[0])
+        self.assertIn(" {p:3}", lines[0])
+        self.assertNotIn("{by:", lines[0])
+        self.assertEqual(self.drift("002").splitlines()[1:], ["Last 100 claimed jobs (101-200): 12 diverged (12%)",
+                                                              "The 100 before (1-100): 5 diverged (5%)",
+                                                              "Audit: filed (newest job 200)"])
+
+    def test_files_on_ten_against_zero(self):
+        self.assertIsNotNone(self.jump(10, 0))
+        self.assertTrue(self.drift("002").endswith("\nAudit: filed (newest job 200)\n"))
+        self.assertIn("- [ ] Plan drift audit:", self.backlog())
+
+    def test_no_file_below_threshold(self):
+        for last, prev in ((12, 7), (9, 0)):
+            with self.subTest(last=last, prev=prev):
+                self.board_jobs = []
+                shutil.rmtree(self.root / "digests", ignore_errors=True)
+                self.assertIsNone(self.jump(last, prev))
+                self.assertTrue(self.drift("002").endswith("\nAudit: not due\n"), self.drift("002"))
+                self.assertEqual(self.backlog(), "")
+
+    def test_skips_while_open(self):
+        for line in ("- [ ] Plan drift audit: earlier one {#ab12} → 300-plan-drift-audit",
+                     "- [ ] Plan drift audit: earlier one {#ab12}"):
+            with self.subTest(line=line):
+                self.board_jobs = []
+                shutil.rmtree(self.root / "digests", ignore_errors=True)
+                (self.root / "backlog.md").write_text(f"# Backlog\n{line}\n")
+                self.assertIsNone(self.jump(12, 5))
+                self.assertEqual(self.backlog(), f"# Backlog\n{line}\n")
+                self.assertTrue(self.drift("002").endswith("\nAudit: open item\n"), self.drift("002"))
+
+    def test_no_refile_inside_window(self):
+        first = self.add(1, 200, diverged={10, 20, 30, 40, 50} | set(range(151, 163)))
+        self.claim("001", first)
+        self.claim("002", [])
+        self.assertIsNotNone(board.write_drift(self.root, "002"))
+        self.assertTrue(self.drift("002").endswith("\nAudit: filed (newest job 200)\n"))
+        (self.root / "backlog.md").write_text(self.backlog().replace("- [ ] Plan drift audit:", "- [x] Plan drift audit:"))
+        done = self.backlog()
+        self.claim("003", self.add(201, 250))  # window 151-250: 12 against 0, still due, but starts at 151 <= 200
+        self.assertIsNone(board.write_drift(self.root, "003"))
+        self.assertTrue(self.drift("003").endswith("\nAudit: filed in digest 002, inside this window\n"), self.drift("003"))
+        self.assertEqual(self.backlog(), done)
+        self.claim("004", self.add(251, 350, diverged=set(range(300, 325))))  # window 251-350: 25 against 12, fresh
+        self.assertIsNotNone(board.write_drift(self.root, "004"))
+        self.assertTrue(self.drift("004").endswith("\nAudit: filed (newest job 350)\n"), self.drift("004"))
+        self.assertEqual(self.backlog().count("- [ ] Plan drift audit:"), 1)
+
+    def test_too_few_jobs(self):
+        self.claim("001", [])
+        self.assertIsNone(board.write_drift(self.root, "001"))
+        self.assertEqual(self.drift("001"), "# Plan drift\n"
+                         "Last 100 claimed jobs (none): 0 diverged (0%)\n"
+                         "The 100 before (none): 0 diverged (0%)\n"
+                         "Audit: too few jobs (0 claimed)\n")
+        self.claim("002", self.add(1, 199, diverged=set(range(100, 150))))
+        self.assertIsNone(board.write_drift(self.root, "002"))
+        self.assertEqual(self.drift("002"), "# Plan drift\n"
+                         "Last 100 claimed jobs (100-199): 50 diverged (50%)\n"
+                         "The 100 before (1-99): 0 diverged (0%)\n"
+                         "Audit: too few jobs (199 claimed)\n")
+        self.assertEqual(self.backlog(), "")
+
+    def test_failure_never_stops_digest_start(self):
+        job_id = board.cmd_new(self.root, "done 0")
+        board.cmd_set(self.root, job_id, ["stage=done"], internal=True)
+        err = io.StringIO()
+        with mock.patch.object(board, "write_drift", side_effect=OSError("boom")), redirect_stderr(err):
+            out = board.cmd_digest_start(self.root)
+        self.assertEqual(out, {"id": "001", "jobs": [job_id], "windows": []})
+        self.assertIn("digest-start: drift: boom\n", err.getvalue())
+        self.assertTrue((self.root / "digests" / "001" / "processes.md").exists())
+        self.assertTrue((self.root / "digests" / "001" / "tokens.md").exists())
+        self.assertFalse((self.root / "digests" / "001" / "drift.md").exists())
