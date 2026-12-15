@@ -51,6 +51,9 @@
                                    " {by:back}" at p:1; with neither it is an agent item, capped at p:3 unless --critical,
                                    passed after jev-gate.py critical confirmed, makes it p:5), then
                                    estimate each in the background
+  board.py backlog-add --later-of <job id> ...
+                                   BigBoy PASS: also append the new item's {#id} to the {needs} of every open item that needs
+                                   the item claimed by that job (its "→ <job id>" line); not with --job
   board.py backlog-add --job <id> [--project <folder>] [flags] "<item>"...
                                    write each item, with its flags and target project folder, as a "Backlog: add" file
                                    jobs/<id>/followups/add-<n>.md instead (the job folder syncs home; the home backlog-spec
@@ -87,6 +90,11 @@
                                    database (brew postgres* service, else docker compose up -d) and re-probe every 5 s for
                                    up to 120 s; print {"up","started"} (exit 1 when still down), or {"up": null,"skipped"}
                                    for a missing file or URL or a non-local host (Check gate step 2)
+  board.py install <dir> [--home <dir>]
+                                   run project.md Install in <dir>; `npm ci`/`npm install` with a package-lock.json
+                                   APFS-clones a shared install filled once per lockfile sha (job 2549); exit = its code
+  board.py install-report <project>
+                                   0 when the project's newest install.log row is a good clone or fill, 75 with none, else 1
   board.py dev-clear <id>          stop every server listening from inside the job worktree, its -base sibling or
                                    /tmp/scrum-base-<id>, even once the worktree is removed (TERM, up to 5 s, then
                                    KILL), print {"killed": [pids]}
@@ -242,7 +250,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, functools, hashlib, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, fcntl, functools, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -749,7 +757,7 @@ def check_item_length(text):
 
 
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
-               by=None, critical=False, unless_open=None, id=None):
+               by=None, critical=False, unless_open=None, id=None, later_of=None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
@@ -758,7 +766,9 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
     priority finds the open item by its {#id} on the freshly read file and only raises: it writes {p:priority} when that is
     above the current priority (unmarked counts as 2.5, as priority_key does), else changes nothing.
-    add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one."""
+    add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one.
+    add's later_of (a job id) also appends the new {#id} to the {needs} of every open item that needs the id of the item
+    whose `→ <job id>` suffix is that job (open or closed), in the same write; nothing changes when no such item exists."""
     with locked_board(root):
         lines, items = read_backlog(root)
         if op == "add":
@@ -774,10 +784,16 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             check_priority(priority)
             check_source(by, priority, top, critical)
             by = "t" if top else by
+            new_id = id or new_item_id(items)
             line = format_item({"done": False, "points": None if points is KEEP else points,
                                 "priority": source_priority(by, 5 if top else priority, critical),
                                 "text": clean(text, ITEM_MAX), "job": None, "why": None,
-                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": id or new_item_id(items)})
+                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": new_id})
+            own = next((i["id"] for i in items if later_of and i["job"] == later_of and i["id"]), None)
+            for dep in items:
+                if own and not dep["done"] and own in dep["needs"] and new_id not in dep["needs"]:
+                    dep["needs"] = dep["needs"] + [new_id]
+                    lines[dep["line"]] = format_item(dep)
             if top and items:
                 lines.insert(items[0]["line"], line)
             else:
@@ -1539,12 +1555,14 @@ def migrate_backlog_sources():
     return done
 
 
-def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None):
+def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None,
+                    later_of=None):
     """Append each non-empty item, each with the Human setup checklist `setup` ("step; step") when given; returns the
     texts as stored. An empty checklist adds nothing. top puts each item first with {p:5}; by and critical set the
     source and priority (see backlog_op). unless_open skips an item while an open item's text contains it (checked
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
-    the whole call before any write."""
+    the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
+    need that job's own item (see backlog_op)."""
     check_source(by, priority, top, critical)
     if setup is not None:
         setup_steps(setup)
@@ -1555,7 +1573,7 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     for item in items:
         if clean(item):
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
-                          unless_open=unless_open) is not None:
+                          unless_open=unless_open, later_of=later_of) is not None:
                 added.append(clean(item, ITEM_MAX))
     return added
 
@@ -1612,12 +1630,12 @@ MANUAL_HEADER = "# Manual checks"
 MANUAL_RE = re.compile(r"^- \[( |x)\] (.*?)\s*$")
 # job 1922: a manual check's trailing {reply: <sender domain> [<YYYY-MM-DD>]} marker; serve.py reply_tick watches Gmail for it
 REPLY_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
-REPLY_RE = re.compile(r"\s*\{reply:\s*(" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
+REPLY_RE = re.compile(r"\s*\{reply:\s*(thread:[0-9a-f]+|" + REPLY_DOMAIN + r")(?:\s+(\d{4}-\d{2}-\d{2}))?\s*\}\s*$")
 
 
 def reply_marker(text):
     """(domain, date) of text's trailing {reply: <domain>} or {reply: <domain> <YYYY-MM-DD>} marker (date None when it
-    has none; domain lower-cased), else None, also for a bad domain or a date that is no calendar day."""
+    has none; domain lower-cased); {reply: thread:<hex Gmail thread id> [<date>]} gives ("thread:<id>", date), else None, also for a bad domain or a date that is no calendar day."""
     m = REPLY_RE.search(text or "")
     if not m:
         return None
@@ -3959,9 +3977,10 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if kind not in (None, "ask"):
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
-        if resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
-            hits["resume_abort_stops"].append(job)
         question = str(q.get("question") or "")
+        if not question.startswith("auto-resume spent in ") and \
+                resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
+            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one
         if unreadable_question(question):
             hits["unreadable_asks"].append(job)
     for e in _health_file(d / "pipeline-fit.json", dict).get("jobs") or []:
@@ -4267,7 +4286,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     to the next run log, lines before the same run log counted once from the earliest, its span subtracted from the
     round like `waits`, then ` (held: <tokens>)` from stall-holds.txt (serve.py note_stall_hold: what auto_resume passed it over for).
     Each `queued` epoch (a questions.log queue-wait line) runs to the job's next run log, else the round's end, is
-    subtracted like `waits` and adds one to E2E lock waits. An autoPlayed job's Round times start `paused `, and a job
+    subtracted like `waits` and adds one to E2E lock waits. An autoPlayed job's Round times start `paused `, a job with a Cloud span's `cloud `, and a job
     whose board entry lists depends_on gets each `depends_on:<id>` added to queue-gates.txt's gates (job 1587). Every
     gate prints its held minutes, longest first, ties in file order (job 1558): its head's "held" seconds in
     current-gates.json (note_current_gate), 0m with none, e.g. `vm_pressure 6h10m, cpu_queue 0m`; a depends_on:<id>
@@ -4446,6 +4465,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     resume = max(_union_secs(stall_spans) - _asleep_secs(asleep, stall_spans), 0)  # overlapping stalls count once, the Mac asleep not at all
     stall_cell += [f"limit {_mins(nxt - w) if nxt else 'open'}" for nxt, w in sorted(limits.items(), key=lambda x: x[1])]
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
+    if cloud and done and done >= cloud and times:
+        paused += "cloud "  # a shop job's whole cloud run is its round 1: the digest reader must not read it as a time sink
     if not rounds and (human or term) and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
         spent = _union_secs([(max(a, created), min(b, done)) for a, b in human] + (term_spans if term else []))
         if spent:
@@ -6040,6 +6061,10 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
+        incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
+    except OSError:
+        pass
     inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base) if incremental and n >= 2 \
         and not base.startswith("-") else None
     if inc:
@@ -8245,6 +8270,11 @@ def account_env(acc, env=None):
     return env
 
 
+# Headless helper calls load no MCP servers and run no hooks. A --tools list leaves out ToolSearch, so every connector's
+# tools load in full: an estimate call sent 521k tokens on turn 1 (25k with these), 11% of all spend 2026-12-13/14.
+SLIM_FLAGS = ("--strict-mcp-config", "--settings", '{"disableAllHooks": true}')
+
+
 def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
     """Headless usage refresh: one tiny haiku turn under the account's CLAUDE_CONFIG_DIR, its rate_limit_event windows
     saved to the account's usage.json through save_limits whatever the exit code. True when it wrote, False when nothing parsed or on any failure (never raises).
@@ -8253,7 +8283,7 @@ def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
         return False
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku"],
+            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS],
                     cwd=cwd, env=account_env(acc), capture_output=True, text=True, timeout=90)
         # job 2088: the stream holds the rate_limit_event even when the probe exits nonzero, so the exit code is not checked
         limits = usage_from_stream(r.stdout)
@@ -9184,15 +9214,15 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     return lane not in LIGHT_LANES
 
 
-def heavy_ids(root, skip=None) -> list[str]:
-    """The ids of the heavy_job jobs on this Mac's boards (job 1314): jobs on any registered board (and root's, first)
-    in a WATCHED stage with no `shop` field, no queued launch and not paused by Trevor (a paused job runs no session),
-    except the job id `skip` on root's board."""
+def heavy_jobs(root, skip=None) -> list[dict]:
+    """The heavy_job jobs on this Mac's boards (job 1314), as their board dicts: jobs on any registered board (and
+    root's, first) in a WATCHED stage with no `shop` field, no queued launch and not paused by Trevor (a paused job runs
+    no session), except the job id `skip` on root's board. Reads each board.json once (job 2544)."""
     here = Path(root).resolve()
     roots = {here: Path(root)}
     for repo in projects().values():
         roots.setdefault((repo / "scrum").resolve(), repo / "scrum")
-    ids = []
+    out = []
     for key, r in roots.items():
         try:
             jobs = read_board(r)["jobs"]
@@ -9205,26 +9235,20 @@ def heavy_ids(root, skip=None) -> list[str]:
                 continue
             pl = job_lane(r, by_id[j["parent"]]) if j.get("parent") in by_id else None
             if heavy_job(r, j, parent_lane=pl):
-                ids.append(j["id"])
-    return ids
+                out.append(j)
+    return out
 
 
-def heavy_interactive(root, ids) -> int:
-    """How many of the heavy job `ids` run in an interactive session (job 1392): the job has a non-empty `tty` (a
-    headless spawn clears it) and session_alive_fn() says its session is alive. live_sessions() counts headless only."""
-    want = set(ids)
-    if not want:
-        return 0
-    roots = {Path(root).resolve(): Path(root)}
-    for repo in projects().values():
-        roots.setdefault((repo / "scrum").resolve(), repo / "scrum")
-    cands = {}
-    for r in roots.values():
-        try:
-            jobs = read_board(r)["jobs"]
-        except (SystemExit, OSError):
-            continue
-        cands.update({j["id"]: j for j in jobs if j["id"] in want and j.get("tty")})
+def heavy_ids(root, skip=None) -> list[str]:
+    """The ids of heavy_jobs(root, skip)."""
+    return [j["id"] for j in heavy_jobs(root, skip)]
+
+
+def heavy_interactive(jobs) -> int:
+    """How many of the heavy job dicts `jobs` (heavy_jobs' own, so no board.json is read again; job 2544) run in an
+    interactive session (job 1392): the job has a non-empty `tty` (a headless spawn clears it) and session_alive_fn()
+    says its session is alive. live_sessions() counts headless only."""
+    cands = {j["id"]: j for j in jobs if j.get("tty")}
     if not cands:  # no interactive job: no ps scan (the watchdog tests count scans)
         return 0
     alive = session_alive_fn()
@@ -9233,11 +9257,13 @@ def heavy_interactive(root, ids) -> int:
 
 def heavy_counted(root, skip=None) -> tuple[list[str], int]:
     """(heavy_ids(root, skip), how many of them count): at most live_sessions() headless sessions plus the alive
-    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot)."""
-    ids = heavy_ids(root, skip)
+    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot).
+    One heavy_jobs read feeds both, so each board.json is parsed once per call (job 2544)."""
+    jobs = heavy_jobs(root, skip)
+    ids = [j["id"] for j in jobs]
     if not ids:
         return ids, 0
-    return ids, min(len(ids), live_sessions() + heavy_interactive(root, ids))
+    return ids, min(len(ids), live_sessions() + heavy_interactive(jobs))
 
 
 def heavy_count(root, skip=None) -> int:
@@ -10681,13 +10707,22 @@ def cloud_worktree(repo: Path, job_id: str, ref: str | None = None) -> str | Non
     add failed."""
     repo = Path(repo).resolve()
     path = repo / ".claude" / "worktrees" / f"scrum-{check_id(job_id)}"  # an id starts with a digit, never "-"
+    git = ["git", "-C", str(repo)]
     try:
-        subprocess.run(["git", "-C", str(repo), "fetch", "origin"], capture_output=True, timeout=120)
-        r = subprocess.run(["git", "-C", str(repo), "worktree", "add", str(path), ref or f"scrum/{job_id}"],
-                           capture_output=True, timeout=60)
+        subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
+        add = git + ["worktree", "add", str(path), ref or f"scrum/{job_id}"]
+        r = subprocess.run(add, capture_output=True, timeout=60)
+        if r.returncode != 0:  # a stale worktree record or an old fetch: prune, fetch, add once more
+            subprocess.run(git + ["worktree", "prune"], capture_output=True, timeout=60)
+            subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
+            r = subprocess.run(add, capture_output=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    return str(path) if r.returncode == 0 else None
+    if r.returncode != 0:
+        lines = r.stderr.decode(errors="replace").strip().splitlines()
+        log_process("Cloud jobs", "worktree failed", job=job_id, error=lines[0] if lines else f"git exited {r.returncode}")
+        return None
+    return str(path)
 
 
 def cloud_worktree_remove(repo: Path, path: str) -> None:
@@ -12453,6 +12488,152 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
     return term_kill(pids, wait)
 
 
+NPM_INSTALL_RE = re.compile(r"^npm (ci|install)( |$)")
+NODE_CACHE_KEEP = 2
+
+
+def node_cache_root() -> Path:
+    """Job 2549: where `install` keeps one shared npm install per project and lockfile sha. `$SCRUM_NODE_CACHE` when set,
+    else under the real user's home from `pwd` (never `$HOME`), so review.md's isolated `HOME="$T"` still finds it."""
+    if env := os.environ.get("SCRUM_NODE_CACHE"):
+        return Path(env)
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "trevskills-scrum" / "node_modules"
+
+
+def prune_node_cache(project_dir: Path, keep: int = NODE_CACHE_KEEP) -> None:
+    """Keep only the `keep` most recently used `<sha>` keys under one project's cache dir (a hit refreshes its key's
+    mtime). Dot entries (`.lock`, a `.fill-*` temp dir) are never keys. The caller holds the project lock."""
+    keys = sorted((p for p in Path(project_dir).iterdir() if p.is_dir() and not p.name.startswith(".")),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in keys[keep:]:
+        shutil.rmtree(old)
+
+
+def _install_log(project, target, mode, rc) -> None:
+    """One tab-separated row (time, project, target, mode, rc) in `<cache root>/install.log`; `install-report` reads it."""
+    try:
+        cache = node_cache_root()
+        cache.mkdir(parents=True, exist_ok=True)
+        with open(cache / "install.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')}\t{project}\t{target}\t{mode}\t{rc}\n")
+    except OSError as e:
+        print(f"install: log not written: {e}", file=sys.stderr)
+
+
+def _remove_node_modules(nm: Path) -> None:
+    if nm.is_symlink() or nm.is_file():
+        nm.unlink()
+    elif nm.exists():
+        shutil.rmtree(nm)
+
+
+def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> int:
+    """Under the project lock: fill `key` once from target's package.json (root `scripts` removed), package-lock.json
+    and .npmrc in a `.fill-*` temp dir (Install with --ignore-scripts, then `npm rebuild` for dependency install
+    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the failing code."""
+    if (key / "node_modules").is_dir() and not (key / "node_modules").is_symlink():
+        os.utime(key)
+        return 0
+    tmp = Path(tempfile.mkdtemp(prefix=".fill-", dir=proj))
+    try:
+        pkg = json.loads((target / "package.json").read_text(encoding="utf-8"))
+        if isinstance(pkg, dict):
+            pkg.pop("scripts", None)
+        (tmp / "package.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(target / "package-lock.json", tmp / "package-lock.json")
+        if (target / ".npmrc").is_file():
+            shutil.copyfile(target / ".npmrc", tmp / ".npmrc")
+        for cmd, shell in ((f"{install} --ignore-scripts", True), (["npm", "rebuild"], False)):
+            rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
+            if rc != 0:
+                return rc
+        (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill
+        if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
+            shutil.rmtree(key)
+        os.rename(tmp, key)
+        prune_node_cache(proj)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_install(root: Path, target: Path, home: str | None = None) -> int:
+    """Job 2549: run project.md `Install` in `target`. An `npm ci`/`npm install` with a package-lock.json fills (once per
+    lockfile sha, under `<cache root>/<project>/.lock`) a shared install and APFS-clones it (`cp -cR`) into
+    `target/node_modules`, replacing any there, then runs the root postinstall and prepare scripts in `target`. A failed
+    clone or cache step falls back to the Install in `target`. Any other Install runs in `target` unchanged; `none` or
+    empty runs nothing. `home` sets HOME, CLAUDE_HOME and CODEX_HOME for the npm subprocesses only. Returns the exit code."""
+    target = Path(target).resolve()
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    install = project_value(text, "Install").strip().strip("`").strip()
+    install = re.sub(r"\s+\([^()]*\)$", "", install)  # a trailing `(note)` is a comment, never part of the command
+    if not install or install == "none":
+        return 0
+    env = None
+    if home:
+        env = {**os.environ, "HOME": home, "CLAUDE_HOME": str(Path(home) / ".claude"),
+               "CODEX_HOME": str(Path(home) / ".codex")}
+    lock_file = target / "package-lock.json"
+    if not NPM_INSTALL_RE.match(install) or not lock_file.is_file():
+        return subprocess.run(install, shell=True, cwd=target, env=env).returncode
+    project = Path(root).resolve().parent.name
+    nm = target / "node_modules"
+    mode = "fill"
+    try:
+        proj = node_cache_root() / project
+        proj.mkdir(parents=True, exist_ok=True)
+        key = proj / hashlib.sha256(lock_file.read_bytes()).hexdigest()
+        with open(proj / ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if (key / "node_modules").is_dir():
+                mode = "clone"
+            rc = _fill_node_cache(proj, key, target, install, env)
+        if rc != 0:
+            _install_log(project, target, mode, rc)
+            return rc
+        _remove_node_modules(nm)
+        cp = subprocess.run(["cp", "-cR", "--", str(key / "node_modules"), str(nm)])
+        if cp.returncode != 0:
+            raise OSError(f"cp -c exited {cp.returncode}")
+    except OSError as e:
+        print(f"install: fallback, {e}")
+        try:
+            _remove_node_modules(nm)
+        except OSError as e2:
+            print(f"install: could not remove {nm}: {e2}", file=sys.stderr)
+        rc = subprocess.run(install, shell=True, cwd=target, env=env).returncode
+        _install_log(project, target, "fallback", rc)
+        return rc
+    rc = 0
+    for script in ("postinstall", "prepare"):
+        r = subprocess.run(["npm", "run", script, "--if-present"], cwd=target, env=env).returncode
+        rc = rc or r
+    _install_log(project, target, mode, rc)
+    return rc
+
+
+def cmd_install_report(project: str) -> int:
+    """Job 2549's live check: 75 when `install.log` has no row for `project` yet; 0 when its newest row is a `clone` or
+    `fill` with rc 0 whose target's node_modules is a real directory (or the target is gone); else 1."""
+    try:
+        lines = (node_cache_root() / "install.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    rows = [r for r in (line.split("\t") for line in lines) if len(r) == 5 and r[1] == project]
+    if not rows:
+        print(f"install-report: no install logged for {project} yet")
+        return 75
+    _, _, target, mode, rc = rows[-1]
+    t = Path(target)
+    nm = t / "node_modules"
+    ok = mode in ("clone", "fill") and rc == "0" and (not t.exists() or (nm.is_dir() and not nm.is_symlink()))
+    print(f"install-report: {project} {mode} rc={rc} {target}: {'ok' if ok else 'not ok'}")
+    return 0 if ok else 1
+
+
 def require_scrum_dir(d: Path) -> Path:
     """Refuse a git checkout root: .board.lock and runs/ would land in the repo (a worktree has a .git file)."""
     if (d / ".git").exists():
@@ -12553,6 +12734,8 @@ def main(argv=None):
     src.add_argument("--trevor", action="store_true", help="Trevor's item: {by:t}, p:4 (p:5 with --priority 5)")
     src.add_argument("--back", action="store_true", help="Trevor's item for the back of the backlog: {by:back}, p:1")
     ba.add_argument("--critical", action="store_true", help="agent item jev-gate.py critical confirmed: p:5")
+    ba.add_argument("--later-of", metavar="JOB", dest="later_of",
+                    help="BigBoy PASS: open items that need the item claimed by JOB also wait on the new item")
     ba.add_argument("--job", metavar="ID", help="write each item as jobs/<id>/followups/add-<n>.md, not backlog.md")
     ba.add_argument("--project", metavar="FOLDER", help="with --job: the repo folder whose backlog files it at home")
     ba.add_argument("items", nargs="+")
@@ -12657,6 +12840,10 @@ def main(argv=None):
     cu = sub.add_parser("chain-unlock")
     cu.add_argument("id")
     cu.add_argument("holder")
+    ins = sub.add_parser("install")
+    ins.add_argument("target", metavar="dir", type=Path)
+    ins.add_argument("--home")
+    sub.add_parser("install-report").add_argument("project")
     sp = sub.add_parser("spawn")
     sp.add_argument("id")
     sp.add_argument("action")
@@ -12688,11 +12875,15 @@ def main(argv=None):
         out = db_up(a.env)
         print(json.dumps(out))
         return 1 if out["up"] is False else 0
+    if a.cmd == "install-report":  # reads the shared node cache's install.log, not --dir
+        return cmd_install_report(a.project)
     if a.cmd == "e2e-weekly":  # reads every registered project, not --dir
         out = cmd_e2e_weekly()
         print(json.dumps(out))
         return 75 if a.live and not out["ready"] else 0
     require_scrum_dir(a.dir)
+    if a.cmd == "install":
+        return cmd_install(a.dir, a.target, a.home)
     if a.cmd == "new":
         print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
     elif a.cmd == "set":
@@ -12893,13 +13084,16 @@ def main(argv=None):
         by = "back" if a.back else "t" if a.trevor else None
         if a.project is not None and a.job is None:
             raise SystemExit("backlog-add --project needs --job <id>: it names the project a worker's add is filed in")
+        if a.later_of is not None and a.job is not None:
+            raise SystemExit("backlog-add --later-of cannot be combined with --job; nothing added")
         if a.job is not None:
             worker_add(a.dir, a.job, a.items, a.project, a.setup, a.priority, a.top, by, a.critical)
         elif on_worker():
             raise SystemExit("backlog-add on a shop or cloud worker needs --job <id>: this machine's backlog.md never "
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
         else:
-            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical))
+            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
+                                            later_of=a.later_of))
 
 
 def spawn_estimates(root, texts):

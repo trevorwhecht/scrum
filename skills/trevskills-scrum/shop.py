@@ -127,7 +127,11 @@ EDIT_CHECK_CMD = "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 
 # edits. Silent outside shop sessions and until md_sync has pulled the script; otherwise the script's own exit code.
 STOP_CHECK_CMD = ('if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
                   'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi')
-# Runs on the shop's python3 after PERMS = ..., EDIT_CHECK_CMD = ... and STOP_CHECK_CMD = ... lines: union, never
+# The agent-model-clamp PreToolUse hook (job 2533): the clamp board.NO_CACHE_TAX gives local spawns, so a `Complex: no`
+# builder stays off Opus on shop runs. Silent until md_sync has pulled the script.
+CLAMP_CMD = ('if [ -f "$HOME/.claude/skills/trevskills-scrum/agent-model-clamp.py" ]; then '
+             'python3 "$HOME/.claude/skills/trevskills-scrum/agent-model-clamp.py"; fi')
+# Runs on the shop's python3 after PERMS = ..., EDIT_CHECK_CMD = ..., STOP_CHECK_CMD = ... and CLAMP_CMD = ... lines: union, never
 # remove; write only on a change, atomically.
 MERGE_SCRIPT = r'''
 home = os.path.expanduser("~")
@@ -166,6 +170,12 @@ if not isinstance(stop, list):
     sys.exit("settings.json: hooks.Stop is not a list")
 if "shop-stop" not in json.dumps(stop):
     stop.append({"hooks": [{"type": "command", "command": STOP_CHECK_CMD, "timeout": 60}]})
+    changed = True
+pre = hooks.setdefault("PreToolUse", [])
+if not isinstance(pre, list):
+    sys.exit("settings.json: hooks.PreToolUse is not a list")
+if "agent-model-clamp" not in json.dumps(pre):
+    pre.append({"matcher": "Agent|Task", "hooks": [{"type": "command", "command": CLAMP_CMD}]})
     changed = True
 if changed:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -406,7 +416,7 @@ def _permissions_script() -> str:
     """The Python the shop runs from stdin to merge SHOP_PERMISSIONS into its ~/.claude/settings.json; prints
     `changed` or `same`, and exits non-zero without writing on malformed JSON."""
     return (f"import json, os, sys, tempfile\nPERMS = json.loads({json.dumps(SHOP_PERMISSIONS)!r})\nEDIT_CHECK_CMD = {EDIT_CHECK_CMD!r}\n"
-            f"STOP_CHECK_CMD = {STOP_CHECK_CMD!r}\n{MERGE_SCRIPT}")
+            f"STOP_CHECK_CMD = {STOP_CHECK_CMD!r}\nCLAMP_CMD = {CLAMP_CMD!r}\n{MERGE_SCRIPT}")
 
 
 def _done(r: subprocess.CompletedProcess) -> tuple[str, str]:
@@ -696,8 +706,11 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
     with no file here is skipped: neither is read or sent, its path stays as written, and each prints one stderr line."""
     prefixes = sorted({folder.rstrip("/"), os.path.realpath(folder)}, key=len, reverse=True)
     found = re.findall("(?:" + "|".join(map(re.escape, prefixes)) + r")/(\S+)", prompt)
+    # a repo-relative `scrum/attachments/<name>` (no path character before it) resolves in the clone: copy only
+    rel = re.findall(r"(?<![\w./~-])scrum/attachments/(\S+)", prompt)
     names, home = [], None
-    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found):
+    absolute = {n.rstrip(ATTACH_TRAIL) for n in found}
+    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found + rel):
         if not ATTACH_NAME_RE.fullmatch(raw):
             print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a plain file name)", file=sys.stderr)
             continue
@@ -710,8 +723,9 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
         marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
         if r.returncode or not marks:
             return None
-        names.append(raw)
         home = marks[-1].rstrip()
+        if raw in absolute:
+            names.append(raw)
     if not names:
         return prompt
     there = f"{home}/scrum-work/{project}/scrum/attachments/"
