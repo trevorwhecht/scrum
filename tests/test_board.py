@@ -13710,6 +13710,11 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_lilguy_whole_npm_run_lint_stays(self):
         self.assertIsNone(self.lilguy_lint("npm run lint", "pass (npm run lint)"))
 
+    def test_route_check_lilguy_lint_read_from_latest_round(self):
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
+        self.assertEqual(self.lilguy_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
+
     def test_route_check_lilguy_narrowed_eslint_dot_stays(self):
         self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
         self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
