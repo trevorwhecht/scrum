@@ -8303,6 +8303,7 @@ class DigestTest(unittest.TestCase):
             (self.scrum / "board.json").write_text('{"jobs": []}')
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # job 2574: digest_retry_tick's thread
         self.assertIn("watchdog: reg: digest retry: boom", err.getvalue())
 
     def test_digest_auto_queues_when_checkout_unsafe(self):
@@ -16317,6 +16318,7 @@ class ActionsAlertTest(unittest.TestCase):
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             for t in list(self.serve.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # job 2574: actions_alert's thread
 
     def test_watchdog_throttles(self):
         with mock.patch.object(self.serve, "actions_alert", return_value="onewitharts: x") as gh:
@@ -23257,12 +23259,14 @@ class ProjectNotesTickTest(unittest.TestCase):
             "project-notes: p: 001-a: project-note: scrum/project.md is missing",
             "project-notes: p: 002-b: disk full"])
 
-    def test_watchdog_runs_it_guarded_between_cloud_and_shop(self):
+    def test_watchdog_runs_it_guarded_on_the_slow_thread(self):
+        """Job 2574: watchdog_tick only queues the project for slow_ticks_bg; the thread runs project_notes_tick in its own guard."""
         src = inspect.getsource(self.serve.watchdog_tick)
-        at = src.index("project_notes_tick(project, root, jobs)")
-        self.assertLess(src.index("clouds.append((project, root, jobs))"), at)
-        self.assertLess(at, src.index("shop_tick(project, repo, root)"))
-        self.assertTrue(src[:at].rstrip().endswith("try:  # its own guard: a project note failure must not skip shop_tick"))
+        self.assertNotIn("project_notes_tick(", src)
+        self.assertIn("slows.append((project, repo, root))", src)
+        bg = inspect.getsource(self.serve.slow_ticks_bg)
+        self.assertIn("project_notes_tick(project, root,", bg)
+        self.assertIn('("project notes"', bg)
 
 
 class ProjectLineTickTest(unittest.TestCase):
@@ -25038,10 +25042,46 @@ class AutoAnswerTest(unittest.TestCase):
             for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
             self.assertTrue(started.wait(30), "auto_answer_tick started on its thread")
             self.assertFalse(release.is_set(), "the tick returned while auto_answer_tick still blocks")
-            digest.assert_called_once()
             release.set()
             self.join_auto_answers()
+            for t in list(s.SLOW_TICKS_THREADS): t.join(30)
+            digest.assert_called_once()
         self.assertEqual(runs, [("reg", self.root)])
+
+    def test_watchdog_tick_returns_while_port_sweep_sleeps_and_starts_one_slow_thread(self):
+        """Job 2574: a stubbed port_sweep_tick that blocks leaves watchdog_tick returning at once; a second tick starts
+        no second `slow-ticks` thread; the digest retry after it still runs on that thread."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def sweep(project, repo, root):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+
+        def slow_threads():
+            return [t for t in threading.enumerate() if t.name == "slow-ticks"]
+
+        with mock.patch.object(s.board, "projects", return_value={"reg": self.root.parent}), \
+                mock.patch.object(s, "port_sweep_tick", side_effect=sweep), mock.patch.object(s, "auto_answer_tick"), \
+                mock.patch.object(s, "idle_cleanup"), mock.patch.object(s, "spawn"), \
+                mock.patch.object(s, "project_notes_tick"), mock.patch.object(s, "actions_alert", return_value=None), \
+                mock.patch.object(s, "digest_retry_tick") as digest, mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30), "port_sweep_tick started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while port_sweep_tick still blocks")
+            self.assertEqual(len(slow_threads()), 1)
+            digest.assert_not_called()
+            s.watchdog_tick()
+            self.assertEqual(len(slow_threads()), 1, "a second tick starts no second thread")
+            self.assertEqual(runs, ["reg"])
+            release.set()
+            for t in list(s.SLOW_TICKS_THREADS): t.join(30)
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
+            self.join_auto_answers()
+        digest.assert_called_once()
 
     def test_auto_answer_bg_one_at_a_time_and_failure_does_not_skip_next(self):
         """auto_answer_bg returns False while its last thread runs; a project whose tick fails prints
