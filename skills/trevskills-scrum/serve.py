@@ -563,6 +563,27 @@ def slim_prompt(root, job, action, prompt):
     return board.lilguy_prompt(root, job)
 
 
+REINSTALL_LOCK = threading.Lock()  # job 2552: guards REINSTALLING; prune_worktrees holds it while it checks and deletes
+REINSTALLING: set[Path] = set()  # resolved worktrees a launch is reinstalling or starting in; prune_worktrees skips them
+
+
+@contextlib.contextmanager
+def reinstalling(job):
+    """Job 2552: hold job's worktree in REINSTALLING for the block (reinstall_pruned through board.spawn), so the
+    watchdog's prune thread never deletes node_modules under a launch. A job with no worktree holds nothing."""
+    wt = Path(job["worktree"]).resolve() if job.get("worktree") else None
+    with REINSTALL_LOCK:
+        held = wt is not None and wt not in REINSTALLING
+        if held:
+            REINSTALLING.add(wt)
+    try:
+        yield
+    finally:
+        if held:
+            with REINSTALL_LOCK:
+                REINSTALLING.discard(wt)
+
+
 def reinstall_pruned(root, job):
     """Job 2552: run board.cmd_install(root, <worktree>) when job's worktree (under <repo>/.claude/worktrees/) has a
     package.json but no node_modules (prune_worktrees dropped it) and project.md's Install is `npm ci`/`npm install`.
@@ -649,9 +670,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
-                reinstall_pruned(root, job)  # job 2552: a parked or waiting job's node_modules was pruned
                 try:
-                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    with reinstalling(job):  # job 2552: a parked or waiting job's node_modules was pruned
+                        reinstall_pruned(root, job)
+                        proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
@@ -5912,7 +5934,8 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
     """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
     paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
-    `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone). Only under
+    `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
+    REINSTALLING (a launch in flight) is skipped. Only under
     repo/.claude/worktrees/ (never a lilguy job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
@@ -5929,12 +5952,14 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
         else:
             continue
         wt = Path(job["worktree"]).resolve()
-        if base in wt.parents and wt.is_dir():
+        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+            if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
+                continue
             for name in names:
                 shutil.rmtree(wt / name, ignore_errors=True)
-            for d in wt.glob(".next-e2e-*"):
-                if d.is_dir() and not d.is_symlink():
-                    shutil.rmtree(d, ignore_errors=True)
+        for d in wt.glob(".next-e2e-*"):
+            if d.is_dir() and not d.is_symlink():
+                shutil.rmtree(d, ignore_errors=True)
 
 
 PRUNE_WORKTREES_LOCK = threading.Lock()  # job 2115: held while prune_worktrees_bg's thread runs; one at a time
@@ -7848,8 +7873,9 @@ def api_merge_tick(project, root):
             board.note_queue_gate(root, job["id"], getattr(clash, "gate", None) or "spec_not_home", clash)
             continue
         try:
-            reinstall_pruned(root, job)  # job 2552: a parked job's node_modules was pruned
-            board.spawn(root, job["id"], "approve", model="sonnet")
+            with reinstalling(job):  # job 2552: a parked job's node_modules was pruned
+                reinstall_pruned(root, job)
+                board.spawn(root, job["id"], "approve", model="sonnet")
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)
 

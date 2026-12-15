@@ -1,6 +1,6 @@
 """Job 2552: prune_worktrees drops node_modules of parked jobs and of waiting jobs with no live session; a launch that
 re-enters a job's worktree (resume, rework, approve, start) runs board.cmd_install first when node_modules is gone."""
-import io, json, os, tempfile, unittest
+import io, json, os, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -134,6 +134,41 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.assertEqual(out, f"runs/{job_id}-resume.log")
         self.assertEqual(self.order, [("install", self.root, self.wt), ("spawn", "resume", False)])
         self.assertIn(f"reinstall: {self.wt}: install exited 3", err)
+
+    def prune_now(self, job_id):
+        """prune_worktrees on its own thread, as prune_worktrees_bg runs it, joined within 30 s."""
+        jobs = board.read_board(self.root)["jobs"]
+        t = threading.Thread(target=serve.prune_worktrees,
+                             args=(self.repo, jobs, "repo"), kwargs={"alive": lambda: (lambda job: False)})
+        t.start()
+        t.join(30)
+        self.assertFalse(t.is_alive(), "prune finished")
+        self.order.append(("pruned", job_id, (self.wt / "node_modules" / "dep").is_dir()))
+
+    def test_prune_skips_worktree_under_reinstall(self):
+        """Review round 1: the watchdog's prune thread runs while a resume clones node_modules and before the session
+        starts; it must leave that worktree alone, then prune it again once the launch is over."""
+        job_id = self.job("check", stalled=True)
+        install = self.install()
+
+        def install_then_prune(root, target, home=None):
+            rc = install(root, target, home)
+            self.prune_now(job_id)
+            return rc
+
+        def spawn_after_prune(*a, **kw):
+            self.prune_now(job_id)
+            return self.bspawn(*a, **kw)
+
+        with mock.patch.object(board, "cmd_install", side_effect=install_then_prune), \
+                mock.patch.object(board, "spawn", side_effect=spawn_after_prune), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            out = serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+        self.assertEqual(out, f"runs/{job_id}-resume.log")
+        self.assertEqual(self.order, [("install", self.root, self.wt), ("pruned", job_id, True), ("pruned", job_id, True),
+                                      ("spawn", "resume", True)])
+        self.prune_now(job_id)  # the launch is over: the worktree is no longer held
+        self.assertEqual(self.order[-1], ("pruned", job_id, False))
 
     def test_api_merge_approve_reinstalls(self):
         job_id = self.job("needs-human", reason=board.API_READY, pr=12)
