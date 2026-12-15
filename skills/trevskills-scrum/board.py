@@ -78,7 +78,8 @@
   board.py roadmap-link <P> <S> <id>  write the job id into step P/S and mark it [~] (also resumes a [!] step)
   board.py roadmap-next <id>       mark the step holding <id> [x], print the next [ ] step {"p","s","kind","request"}
                                    or null; a job in no step (or no roadmap.md) changes nothing
-  board.py roadmap-insert <P> <afterS> <bigboy|standard> <request>  add a [ ] step after S, renumber the rest of P
+  board.py roadmap-insert <P> <afterS> <bigboy|standard> <request> [--later-of <job id>]  add a [ ] step after S, renumber
+                                   the rest of P; --later-of also adds a gate item the open dependents of that job's item wait on
   board.py roadmap-stop <id> <reason>  mark the step holding <id> [!] and log the reason
   board.py register <repo>         add a repo to the all-projects dashboard (idempotent)
   board.py abort <id> [--requeue] [--cascade] [--reason TEXT]  mark a job aborted (terminal); --requeue puts it back on
@@ -12209,6 +12210,21 @@ def cmd_roadmap_link(root, p, s, job_id):
         write_roadmap(root, lines)
 
 
+ROADMAP_GATE_FMT = "Wait for roadmap step: {} (Later of {})"
+
+
+def close_step_gate(root, request):
+    """Under the caller's board lock: close (`- [x]`) the first open gate item `roadmap-insert --later-of` filed for the
+    step with this request, so its dependents release. Nothing changes when there is none."""
+    lines, items = read_backlog(root)
+    head = ROADMAP_GATE_FMT.format(request, "").removesuffix(")")
+    gate = next((i for i in items if not i["done"] and i["text"].startswith(head)), None)
+    if gate:
+        gate["done"] = True
+        lines[gate["line"]] = format_item(gate)
+        write_backlog(root, lines)
+
+
 def cmd_roadmap_next(root, job_id):
     """Mark job_id's step done and return the next todo step. A job in no step (or no roadmap.md) changes nothing.
     Cool-down holds the next step: the step stays running and None is returned; Roadmap resume marks it done later."""
@@ -12224,11 +12240,15 @@ def cmd_roadmap_next(root, job_id):
         lines[st["line"]] = format_step(st)
         roadmap_log(lines, ph["n"], st["n"], f"done: {job_id}")
         write_roadmap(root, lines)
+        close_step_gate(root, st["request"])
         return roadmap_next_step(parse_roadmap(lines))
 
 
-def cmd_roadmap_insert(root, p, after, kind, request):
-    """Add a todo step S<after+1> to phase P and renumber the later steps of that phase by position."""
+def cmd_roadmap_insert(root, p, after, kind, request, later_of=None):
+    """Add a todo step S<after+1> to phase P and renumber the later steps of that phase by position.
+    later_of (a job id): when the backlog item claimed by that job has open dependents, the same lock also files a gate
+    item `Wait for roadmap step: <request> (Later of <job id>)` and adds its {#id} to their {needs}; cmd_roadmap_next
+    closes it when the step is done. Every check runs before any write."""
     request = clean(request, ITEM_MAX)
     if kind not in ROADMAP_KINDS:
         raise SystemExit(f"bad kind {kind!r}; allowed: {', '.join(ROADMAP_KINDS)}")
@@ -12247,9 +12267,26 @@ def cmd_roadmap_insert(root, p, after, kind, request):
             lines[st["line"]] = format_step(st)
         at = steps[after - 1]["line"] + 1 if after else steps[0]["line"] if steps else ph["line"] + 1
         new = {"n": after + 1, "kind": kind, "job": None, "status": "todo", "request": request}
+        gate = None
+        if later_of:
+            b_lines, b_items = read_backlog(root)
+            own = next((i["id"] for i in b_items if i["job"] == later_of and i["id"]), None)
+            deps = [d for d in b_items if own and not d["done"] and own in d["needs"]]
+            if deps:
+                gate_text = ROADMAP_GATE_FMT.format(request, later_of) + " - close it by hand"
+                check_item_length(gate_text)
+                gate_id = new_item_id(b_items)
+                gate = {"done": False, "points": None, "priority": None, "text": gate_text, "job": None, "why": None,
+                        "setup": ["roadmap step done"], "by": None, "id": gate_id}
         lines.insert(at, format_step(new))
         roadmap_log(lines, p, after + 1, f"inserted: {request}")
         write_roadmap(root, lines)
+        if gate:
+            for d in deps:
+                d["needs"] = d["needs"] + [gate_id]
+                b_lines[d["line"]] = format_item(d)
+            b_lines.append(format_item(gate))
+            write_backlog(root, b_lines)
     return {"p": p, "s": after + 1, "kind": kind, "request": request}
 
 
@@ -12753,6 +12790,8 @@ def main(argv=None):
     ri.add_argument("after", type=int)
     ri.add_argument("kind")
     ri.add_argument("request", nargs="+")
+    ri.add_argument("--later-of", metavar="JOB", dest="later_of",
+                    help="BigBoy PASS: open items that need the item claimed by JOB also wait on this step")
     rs = sub.add_parser("roadmap-stop")
     rs.add_argument("id")
     rs.add_argument("reason", nargs="+")
@@ -12937,7 +12976,7 @@ def main(argv=None):
     elif a.cmd == "roadmap-next":
         print(json.dumps(cmd_roadmap_next(a.dir, a.id)))
     elif a.cmd == "roadmap-insert":
-        print(json.dumps(cmd_roadmap_insert(a.dir, a.p, a.after, a.kind, " ".join(a.request))))
+        print(json.dumps(cmd_roadmap_insert(a.dir, a.p, a.after, a.kind, " ".join(a.request), a.later_of)))
     elif a.cmd == "roadmap-stop":
         cmd_roadmap_stop(a.dir, a.id, " ".join(a.reason))
     elif a.cmd == "register":
