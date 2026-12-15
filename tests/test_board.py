@@ -18718,7 +18718,7 @@ class NewSameTitleTest(unittest.TestCase):
 
 
 class FastSizedStandardRefusalTest(unittest.TestCase):
-    """Digests 060, 061 (job 949): lane=standard is refused on an unlaned job whose spec.md is fast-sized."""
+    """Digests 060, 061 (job 949, job 2502): lane=standard becomes lane=fast on an unlaned job whose spec.md is fast-sized."""
     MSG = "set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)"
 
     def setUp(self):
@@ -18737,11 +18737,9 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
 
     def test_job_949_spec_is_refused(self):
         self.spec()
-        with self.assertRaises(SystemExit) as e:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             board.cmd_set(self.root, self.id, ["lane=standard"])
-        self.assertEqual(str(e.exception), self.MSG)
-        self.assertIsNone(self.lane())
-        board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertEqual(out.getvalue().strip(), self.MSG)
         self.assertEqual(self.lane(), "fast")
 
     def test_other_cases_still_set_standard(self):
