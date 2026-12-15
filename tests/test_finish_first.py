@@ -234,7 +234,7 @@ class FinishFirst(unittest.TestCase):
         with mock.patch.object(serve, "resume_job") as resume, mock.patch.object(serve, "running", return_value=False), \
                 mock.patch.object(serve, "resume_refusal", return_value=None), \
                 mock.patch.object(serve, "take_room", side_effect=[True, False]):
-            serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear()
+            serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear()
             serve.auto_resume("repo", self.root, jobs)
         self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["095-approved"])
         self.assertEqual((self.root / "jobs" / "094-heavy" / "stall-holds.txt").read_text(), "resume_room\n")
