@@ -6168,6 +6168,22 @@ def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
+def _lilguy_lint_narrowed(root, job_dir) -> str | None:
+    """`lint narrowed` when a passed lilguy check.md's `Lint:` line lacks project.md's Lint command and that command is
+    not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128)."""
+    try:
+        lint = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Lint")
+        check = Path(job_dir) / "check.md"
+        text = check.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lint = lint.strip("`").strip()
+    if not lint or lint.lower() == "none" or lint in ("eslint .", "npx eslint .") or first_word(check, ("PASS", "FAIL")) != "PASS":
+        return None
+    line = next((ln for ln in text.splitlines() if re.match(r"^\s*Lint:", ln)), None)
+    return "lint narrowed" if line is not None and lint not in line else None
+
+
 def reviewer_specs(job_dir) -> set[str]:
     """Repo paths named on the `Specs added: <n> — <files>|none` line of any round-*/review-e2e.md in the job folder."""
     out = set()
@@ -6242,6 +6258,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
             _lilguy_trigger(*diff, feature) if diff else "diff unreadable"
+        promote = promote or _lilguy_lint_narrowed(root, d)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
     try:
         not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),
