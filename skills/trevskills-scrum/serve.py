@@ -628,7 +628,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
-    A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch past them first runs reinstall_pruned.
+    A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
@@ -642,9 +642,16 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             on_board = True
         except (SystemExit, OSError, ValueError):
             pass
+    reinstall_hold = contextlib.ExitStack()  # job 2562: the REINSTALLING hold spans the reinstall and the locked launch
     if on_board:
-        net_short = not manual and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
-        timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
+        reinstall_hold.enter_context(reinstalling(job))  # job 2552: a parked or waiting job's node_modules was pruned
+        try:
+            reinstall_pruned(root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
+            net_short = not manual and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
+            timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
+        except BaseException:
+            reinstall_hold.close()
+            raise
         try:
             cpu = None if manual else board.cpu_load_pct()
             light = board.light_job(root, job)
@@ -671,9 +678,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
                 try:
-                    with reinstalling(job):  # job 2552: a parked or waiting job's node_modules was pruned
-                        reinstall_pruned(root, job)
-                        proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
@@ -688,6 +693,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                         timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, "hard_stop", reason=str(e))
         finally:
             LAUNCH_LOCK.release()
+            reinstall_hold.close()
         if refused_live:  # not started and not queued: play_queue_tick would retry it every tick
             print(f"spawn refused: {project}/{job_id} {action}: {refused_live}", file=sys.stderr, flush=True)
             unqueue(root, job)

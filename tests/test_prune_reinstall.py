@@ -126,7 +126,7 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         with mock.patch.object(board, "ram_room", return_value=0):
             out, _ = self.launch(queued, "resume")
         self.assertIsNone(out)
-        self.assertEqual(self.order, [], "a queued launch installs nothing; play_queue_tick's launch does")
+        self.assertEqual(self.order, [("install", self.root, self.wt)], "job 2562: a queued launch installs once, before the lock")
 
     def test_failed_install_logs_and_still_starts(self):
         job_id = self.job("check")
@@ -134,6 +134,28 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.assertEqual(out, f"runs/{job_id}-resume.log")
         self.assertEqual(self.order, [("install", self.root, self.wt), ("spawn", "resume", False)])
         self.assertIn(f"reinstall: {self.wt}: install exited 3", err)
+
+    def test_install_runs_outside_launch_lock_and_hold_spans_both(self):
+        """Job 2562: the npm install never holds LAUNCH_LOCK (another launch can take it meanwhile), and REINSTALLING
+        holds the worktree from the install through board.spawn."""
+        job_id = self.job("check", stalled=True)
+        seen = []
+        install = self.install()
+
+        def install_checked(root, target, home=None):
+            seen.append(("install", serve.LAUNCH_LOCK.locked(), self.wt.resolve() in serve.REINSTALLING))
+            return install(root, target, home)
+
+        def spawn_checked(*a, **kw):
+            seen.append(("spawn", serve.LAUNCH_LOCK.locked(), self.wt.resolve() in serve.REINSTALLING))
+            return self.bspawn(*a, **kw)
+
+        with mock.patch.object(board, "cmd_install", side_effect=install_checked), \
+                mock.patch.object(board, "spawn", side_effect=spawn_checked), mock.patch("sys.stderr", new=io.StringIO()):
+            serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+        self.assertEqual(seen, [("install", False, True), ("spawn", True, True)])
+        self.assertFalse(serve.LAUNCH_LOCK.locked())
+        self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
     def prune_now(self, job_id):
         """prune_worktrees on its own thread, as prune_worktrees_bg runs it, joined within 30 s."""
