@@ -13818,8 +13818,8 @@ class AutoContinueTest(unittest.TestCase):
             self.assertFalse(wt("missing").exists())
 
     def test_prune_parked_worktrees(self):
-        """A parked job (needs-human, paused, stalled) with no live session loses only .next; an active stage or a
-        live session keeps both."""
+        """A parked job (needs-human, paused, stalled) with no live session loses .next and node_modules (job 2552: its
+        next launch reinstalls); an active stage or a live session keeps both."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
         for name in ("human", "paused", "stalled", "check", "live", "term"):
@@ -13836,7 +13836,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
             self.assertFalse((wt(name) / ".next").exists(), name)
-            self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertFalse((wt(name) / "node_modules").exists(), name)
         for name in ("check", "live", "term"):
             self.assertTrue((wt(name) / ".next/cache").is_dir(), name)
             self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
@@ -13845,7 +13845,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertTrue((wt("human") / ".next/cache").is_dir())
 
     def test_prune_e2e_builds(self):
-        """A parked or finished job loses every .next-e2e-* folder (node_modules stays for a parked one); a running
+        """A parked or finished job loses every .next-e2e-* folder (and node_modules, job 2552); a running
         job keeps its own; a symlinked one is left in place."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
@@ -13864,7 +13864,7 @@ class AutoContinueTest(unittest.TestCase):
             for n in (1, 2):
                 self.assertFalse((wt(name) / f".next-e2e-{n}").exists(), name)
             self.assertTrue((wt(name) / "src").is_dir(), name)
-        self.assertTrue((wt("human") / "node_modules/pkg").is_dir())
+        self.assertFalse((wt("human") / "node_modules").exists())
         self.assertTrue((outside / "keep").is_dir())
         for n in (1, 2):
             self.assertTrue((wt("check") / f".next-e2e-{n}/cache").is_dir())
