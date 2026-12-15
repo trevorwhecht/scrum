@@ -157,6 +157,18 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.assertFalse(serve.LAUNCH_LOCK.locked())
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
+    def test_raising_install_releases_hold_and_lock(self):
+        """Job 2562: an install that raises leaves neither the REINSTALLING hold nor LAUNCH_LOCK held."""
+        job_id = self.job("check", stalled=True)
+        with mock.patch.object(board, "cmd_install", side_effect=RuntimeError("boom")), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            try:
+                serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+            except RuntimeError:
+                pass
+        self.assertFalse(serve.LAUNCH_LOCK.locked())
+        self.assertEqual(len(serve.REINSTALLING), 0)
+
     def prune_now(self, job_id):
         """prune_worktrees on its own thread, as prune_worktrees_bg runs it, joined within 30 s."""
         jobs = board.read_board(self.root)["jobs"]
