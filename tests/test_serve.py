@@ -823,14 +823,16 @@ class ServeTest(unittest.TestCase):
                 return value
             time.sleep(0.05)
 
-    def calm_machine(self, busy="1"):
+    def calm_machine(self, busy="1", live_sessions=True):
         """Pin every real-machine reading board.machine_ok and the watchdog's resume budget take (RAM, swap, memory
         pressure, disk, CPU load, live sessions, solo holder), so a loaded parallel run never refuses or queues a start
-        a test expects; SCRUM_CPU_BUSY_PCT stands in for the CPU busy reading (job 2093)."""
+        a test expects; SCRUM_CPU_BUSY_PCT stands in for the CPU busy reading (job 2093). live_sessions=False leaves
+        the session count to the test's own SCRUM_PS file."""
         b, stack = self.serve.board, contextlib.ExitStack()
         for name, value in (("free_ram_pct", 60), ("swap_used_pct", 0), ("vm_pressure_reason", None), ("free_disk_gb", 500),
                             ("cpu_load_pct", 0), ("live_sessions", 0), ("ram_room", 5), ("solo_hold", None)):
-            stack.enter_context(mock.patch.object(b, name, return_value=value))
+            if live_sessions or name != "live_sessions":
+                stack.enter_context(mock.patch.object(b, name, return_value=value))
         stack.enter_context(mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT=busy))
         self.addCleanup(stack.close)
         return stack
@@ -12327,6 +12329,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
         ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
 
+    calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
+
     def write(self, parent, kids, lane="runall"):
         """parent stage, {child id: stage}."""
         jobs = [{"id": "001-par", "stage": parent, "lane": lane, "children": list(kids)}]
@@ -13402,6 +13406,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
     def test_sweep_parents_skips_paused_parent(self):
         live = self.ps_file("claude -p /trevskills-scrum start 9-x\n")  # a live session: no auto-play
         live.start(); self.addCleanup(live.stop)
+        self.calm_machine(live_sessions=False)  # job 2558: cmd_ready read the loaded machine and refused the start
         self.write("running", {"002-done": "done", "003-wait": "waiting"})
         data = json.loads((self.root / "board.json").read_text())
         data["jobs"][0].update(paused=True, reason="stalled in running: paused by Trevor. Fix: click Play.")
