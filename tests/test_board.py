@@ -7228,6 +7228,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._timing_row(self.root, "j", {"autoPlayed": True}, {})[0][6], "paused 2h00m")
         self.assertEqual(board._timing_row(self.root, "j", {}, {})[0][6], "2h00m")
 
+    def test_timing_marks_shop_job_rounds_cloud(self):
+        t0 = 1_700_000_000
+        self.timing_two_hour(t0)
+        (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
+        cells = board._timing_row(self.root, "j", {"shop": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}, {})[0]
+        self.assertTrue(cells[6].startswith("cloud "), cells[6])
+        self.assertFalse(board._timing_row(self.root, "k", {}, {})[0][6].startswith("cloud "))
+
     def test_timing_depends_on_fills_empty_queue_gate(self):
         self.timing_two_hour(1_700_000_000)
         job = {"depends_on": ["1439-a", "1440-b"]}
@@ -11307,6 +11315,33 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"moved": [], "arrived": [], "error": "gh: auth required"})
 
 
+class CloudWorktreeTest(unittest.TestCase):
+    def run_with(self, results):
+        """cloud_worktree with git calls answered in order: (returncode, stderr) per call; returns (path, calls, logs)."""
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            code, err = results[len(calls) - 1]
+            return subprocess.CompletedProcess(cmd, code, b"", err)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(board.subprocess, "run", side_effect=fake), \
+                mock.patch.object(board, "log_process") as log:
+            return board.cloud_worktree(Path(d), "700-x"), calls, log.call_args_list
+
+    def test_failed_add_then_good_one_returns_path(self):
+        path, calls, logs = self.run_with([(0, b""), (128, b"fatal: boom"), (0, b""), (0, b""), (0, b"")])
+        self.assertTrue(path.endswith("scrum-700-x"))
+        self.assertEqual([c[3] for c in calls], ["fetch", "worktree", "worktree", "fetch", "worktree"])
+        self.assertEqual(calls[2][4], "prune")
+        self.assertEqual(logs, [])
+
+    def test_two_failed_adds_log_git_error_line(self):
+        path, _, logs = self.run_with([(0, b""), (128, b"fatal: first\nmore"), (0, b""), (0, b""), (128, b"fatal: already exists\nx")])
+        self.assertIsNone(path)
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="fatal: already exists")])
+
+
 class ReviewPlanTest(unittest.TestCase):
     """board.py review-plan: SKILL.md Review step 2 (incremental vs full, carried-forward files, UI/UX and security skips)."""
 
@@ -11397,6 +11432,14 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertIsNone(out["since"])
         for name in self.files(n):
             self.assertNotIn("Carried forward", (self.rdir(n) / name).read_text())
+
+    def test_review_plan_check_reused_round_is_incremental_without_flag(self):
+        self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"})  # HEAD unchanged in round 2
+        self.rdir(2).mkdir(parents=True, exist_ok=True)
+        (self.rdir(2) / "check.md").write_text("CHECK: PASS\nCheck: reused from round 1, HEAD unchanged\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out["spawn"], [])  # no role the previous round passed is re-run
+        self.assertEqual(self.read(2, "code"), self.CARRIED)
 
     def test_review_plan_full_fallback_when_fix_touches_new_file(self):
         self.round_one(self.MIXED)
@@ -12054,7 +12097,7 @@ class E2eDuplicateTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         no_claude_pid(self)
 
-    def owner(self, stage="build", text="Fix e2e/a.spec.ts flake"):
+    def owner(self, stage="build", text="Fix e2e/a.spec.ts:174 flake"):
         job = board.cmd_new(self.root, "Other work")
         board.cmd_set(self.root, job, [f"stage={stage}"])
         self.write(f"{job}/feature.md", text)
@@ -12108,6 +12151,15 @@ class E2eDuplicateTest(unittest.TestCase):
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "001-x"))
         self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", self.ITEM, "002-y"), "001-x")
         self.assertIsNone(board.e2e_full_duplicate(data, self.root / "jobs", "Fix e2e/a.spec.ts", "002-y"))
+
+    def test_spec_path_alone_is_no_duplicate(self):
+        item = "E2E full suite on main fails: e2e/smoke.spec.ts \u2014 smoke.spec.ts:470 checkout; merges"
+        for feature, twin in (("Fix e2e/smoke.spec.ts", None), ("Fix smoke.spec.ts:47", None),
+                              ("Fix smoke.spec.ts:470", "001-x"), ("Fix e2e/smoke.spec.ts:470", "001-x")):
+            with self.subTest(feature=feature):
+                self.write("001-x/feature.md", feature)
+                data = {"jobs": [{"id": "001-x", "title": "t", "stage": "spec"}]}
+                self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", item, "002-y"), twin)
 
 
 class E2eSpecsTest(unittest.TestCase):
@@ -16550,6 +16602,16 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])  # the stop is read, just not counted as resume/abort
 
+    def test_spent_retry_limit_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha")
+        self.lines("questions.log", [
+            {"job": "101-alpha", "kind": "ask", "question": "auto-resume spent in spec: its retries ran out.",
+             "options": [{"command": "resume 101-alpha"}, {"command": "abort 101-alpha"}]}])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
+
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
         ids = ("101-a", "102-b", "103-c")
@@ -19037,6 +19099,25 @@ class HeavyCapReasonTest(HeavyCapBase):
             self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(3/2): 3 heavy jobs on this Mac (001-a, 002-b, 001-z)")
             self.assertEqual(board.heavy_count(self.root), 3)
             self.assertEqual(board.heavy_count(self.root, skip="002-b"), 2)
+
+    def test_one_board_read_per_board_with_interactive_job(self):
+        """Job 2544: one heavy_counted call reads each registered board.json once, a tty job's board included."""
+        other = Path(self.tmp.name) / "other" / "scrum"
+        self.live.return_value = 0
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"})
+        self.jobs({"id": "001-z", "stage": "check", "lane": "standard"}, root=other)
+        reads = []
+        real = board.read_board
+
+        def counted(root, *a, **kw):
+            reads.append(Path(root).resolve())
+            return real(root, *a, **kw)
+
+        with mock.patch.object(board, "projects", return_value={"o": other.parent}), \
+                mock.patch.object(board, "read_board", side_effect=counted), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
+            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 1))
+        self.assertEqual(sorted(map(str, reads)), sorted([str(self.root.resolve()), str(other.resolve())]))
 
     def test_queued_launch_not_counted(self):
         self.jobs({"id": "001-a", "stage": "spec", "lane": "standard", "queued_launch": {"action": "start"}},

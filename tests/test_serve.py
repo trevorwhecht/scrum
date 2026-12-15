@@ -3979,6 +3979,41 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(ac.call_count, 2, "a new updatedAt recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
+    def test_activity_budget_reuses_expired_cache(self):
+        """job 2553: once one board build has spent ACTIVITY_BUDGET_SECS in activity, later jobs keep their cached
+        activity whatever its age, so 10 slow recomputes never hold board.json for 10 s."""
+        ids = [self.serve.board.cmd_new(self.root, f"Budget {n}") for n in range(10)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        jobs = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+        old = time.time() - 3600  # an hour past the 30 s reuse window
+        for job_id in ids:
+            j = jobs[job_id]
+            self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (
+                old, j.get("updatedAt"), j.get("play_queued"), {"text": f"cached {job_id}", "at": 1})
+        computed = []
+
+        def slow(root, job):
+            if job.get("id") in ids:
+                computed.append(job["id"])
+                time.sleep(1)
+                return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            start = time.monotonic()
+            got = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            spent = time.monotonic() - start
+        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
+        self.assertLess(len(computed), 10, "every expired job recomputed")
+        for job_id in ids:
+            want = {"text": "fresh", "at": 2} if job_id in computed else {"text": f"cached {job_id}", "at": 1}
+            self.assertEqual(got[job_id]["activity"], want, job_id)
+        self.assertTrue(any(i not in computed for i in ids))
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
@@ -4915,7 +4950,7 @@ class ServeTest(unittest.TestCase):
         chat.assert_not_called()
         self.assertEqual((scrum / "backlog.md").read_text(), "# Backlog\n- [ ] [5] Cloud item <!-- several files -->\n")
         [argv] = self.stub_calls_for("Cloud item")
-        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob"])
+        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob", *self.serve.board.SLIM_FLAGS])
         self.assertEqual(self.routing_lines(scrum), [{"role": "estimator", "runner": "cloud", "model": "-", "outcome": "ok"}])
 
     def test_estimate_makes_only_read_tools_available(self):
@@ -4923,8 +4958,16 @@ class ServeTest(unittest.TestCase):
         scrum = self.estimate_scrum("est-tools", "Tools item")
         self.serve.estimate(scrum, "Tools item")
         [argv] = self.stub_calls_for("Tools item")
-        self.assertEqual(argv[argv.index("--tools") + 1:], ["Read,Grep,Glob"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertNotIn("--allowedTools", argv)
+
+    def test_estimate_loads_no_mcp_tools(self):
+        """A --tools list leaves out ToolSearch, so without --strict-mcp-config every connector's tools load (521k tokens a call)."""
+        scrum = self.estimate_scrum("est-mcp", "Mcp item")
+        self.serve.estimate(scrum, "Mcp item")
+        [argv] = self.stub_calls_for("Mcp item")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"disableAllHooks": true}')
 
     def test_estimate_failed_cloud_is_not_retried(self):
         scrum = self.estimate_scrum("est-fail", "Fail item")
@@ -7509,6 +7552,25 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.backups(), [])
         self.assertEqual(self.statuses(), ["skipped"] * 7)
 
+    def test_digest_auto_queues_growth_of_agent_file_over_cap(self):
+        agent = self.reg / "agents" / "scrum-big.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        agent.write_text("old line\n" + "x" * 25000)
+        small = self.reg / "agents" / "scrum-small.md"
+        small.write_text("old line\n")
+        self.digest([self.prop("p1", agent, new="old line plus more"), self.prop("p2", agent, new="old"),
+                     self.prop("p3", agent, new="new line"), self.prop("p4", small, new="old line plus more")])
+        applied = lambda props: ([{"id": q["id"], "target": q["target"], "why": q["why"]} for q in props], [], None)
+        with mock.patch.object(self.serve, "digest_apply", side_effect=lambda r, d, props: applied(props)) as apply:
+            out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([[q["id"] for q in c.args[2]] for c in apply.call_args_list], [["p2", "p3", "p4"]])
+        why = "agent file over 25,000 bytes: merge into an existing line"
+        self.assertEqual([(e["id"], e["reason"]) for e in out["queued"]], [("p1", why)])
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(self.statuses()[0], "queued")  # the mocked digest_apply sets no status for the rest
+        self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
+                         ["Apply digest 001 p1 to agents/scrum-big.md"])
+
     def test_revert_route_unknown_proposal_is_404(self):
         rule = self.rule("keep A\nnew line\nkeep B\n")
         self.digest([self.prop("p1", rule, status="applied")])
@@ -7581,6 +7643,13 @@ class DigestTest(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
         return f
+
+    def dirty_tracked(self):
+        """Job 2545: an uncommitted change is a modified tracked file; an untracked file no longer holds a digest edit."""
+        self.repo_file("tests/test_contracts.py", "import unittest\n# stray\n")
+
+    def clean_tracked(self):
+        self.repo_file("tests/test_contracts.py", "import unittest\n")
 
     def test_digest_auto_approves_only_repo_agents_and_skills(self):
         agent, skill = self.repo_file("agents/scrum-x.md"), self.repo_file("skills/s/SKILL.md")
@@ -7937,7 +8006,7 @@ class DigestTest(unittest.TestCase):
     def held_dirty(self):
         self.git_repo()
         runs = self.contract_tests()
-        self.repo_file("notes.txt", "stray\n")
+        self.dirty_tracked()
         self.digest([self.prop("p1", self.reg / "agents" / "scrum-x.md")])
         return runs
 
@@ -7952,7 +8021,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_once_clean(self):
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)
         self.assertEqual(self.statuses(), ["applied"])
         self.assert_landed(2)
@@ -7966,7 +8035,7 @@ class DigestTest(unittest.TestCase):
         """A retry whose push fails opens one board job and DIGEST question, then stops retrying that proposal."""
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         hook = self.origin / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\necho 'origin says no' >&2\nexit 1\n")
         hook.chmod(0o755)
@@ -8167,7 +8236,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_from_another_root(self):
         """A digest in another project's scrum/ holding an edit to reg is retried against reg, not the tick's own repo."""
         self.held_dirty()
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, True)
         d = other / "scrum" / "digests" / "001"
@@ -8184,7 +8253,7 @@ class DigestTest(unittest.TestCase):
         self.serve.digest_auto(self.scrum, "001")
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)  # still dirty
         self.assertEqual((self.statuses(), self.jobs(), self.head_count()), (["queued"], [], 1))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         path = self.scrum / "digests" / "001" / "proposals.json"
         real = self.serve.digest_apply
 
@@ -8215,7 +8284,7 @@ class DigestTest(unittest.TestCase):
     def test_digest_auto_queues_when_checkout_unsafe(self):
         agent = self.reg / "agents" / "scrum-x.md"
         cases = {"detached HEAD": lambda: self.git("checkout", "-q", "--detach"),
-                 "uncommitted changes": lambda: self.repo_file("notes.txt", "stray\n"),
+                 "uncommitted changes": lambda: self.dirty_tracked(),
                  "no contract tests": lambda: (self.git("rm", "-q", "tests/test_contracts.py"), self.git("commit", "-q", "-m", "rm"))}
         self.repo_file("agents/scrum-x.md", "keep A\nold line\nkeep B\n")
         checks = [("not a git checkout", "000", None)]
@@ -8226,7 +8295,7 @@ class DigestTest(unittest.TestCase):
             with self.subTest(why):
                 if setup:
                     shutil.rmtree(self.reg / ".git", ignore_errors=True)
-                    (self.reg / "notes.txt").unlink(missing_ok=True)
+                    self.clean_tracked()
                     self.git_repo()
                     setup()
                     heads = self.head_count()
@@ -8547,9 +8616,9 @@ class DigestTest(unittest.TestCase):
         for pid, contract_ok, why in cases:
             with self.subTest(pid), mock.patch.object(self.serve, "digest_contract_ok", return_value=contract_ok):
                 self.assertEqual(self.serve.digest_revert(self.scrum, "001", pid), (409, {"error": why}))
-        (self.reg / "notes.txt").write_text("stray\n")
+        self.dirty_tracked()
         self.assertEqual(self.serve.digest_revert(self.scrum, "001", "p4"), (409, {"error": "uncommitted changes"}))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.assertEqual(snap(), before)
         self.assertEqual(self.head_count(), heads)
         self.assertEqual(self.jobs(), [])
@@ -13784,8 +13853,8 @@ class AutoContinueTest(unittest.TestCase):
             self.assertFalse(wt("missing").exists())
 
     def test_prune_parked_worktrees(self):
-        """A parked job (needs-human, paused, stalled) with no live session loses only .next; an active stage or a
-        live session keeps both."""
+        """A parked job (needs-human, paused, stalled) with no live session loses .next and node_modules (job 2552: its
+        next launch reinstalls); an active stage or a live session keeps both."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
         for name in ("human", "paused", "stalled", "check", "live", "term"):
@@ -13802,7 +13871,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
             self.assertFalse((wt(name) / ".next").exists(), name)
-            self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertFalse((wt(name) / "node_modules").exists(), name)
         for name in ("check", "live", "term"):
             self.assertTrue((wt(name) / ".next/cache").is_dir(), name)
             self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
@@ -13811,7 +13880,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertTrue((wt("human") / ".next/cache").is_dir())
 
     def test_prune_e2e_builds(self):
-        """A parked or finished job loses every .next-e2e-* folder (node_modules stays for a parked one); a running
+        """A parked or finished job loses every .next-e2e-* folder (and node_modules, job 2552); a running
         job keeps its own; a symlinked one is left in place."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
@@ -13830,7 +13899,7 @@ class AutoContinueTest(unittest.TestCase):
             for n in (1, 2):
                 self.assertFalse((wt(name) / f".next-e2e-{n}").exists(), name)
             self.assertTrue((wt(name) / "src").is_dir(), name)
-        self.assertTrue((wt("human") / "node_modules/pkg").is_dir())
+        self.assertFalse((wt("human") / "node_modules").exists())
         self.assertTrue((outside / "keep").is_dir())
         for n in (1, 2):
             self.assertTrue((wt("check") / f".next-e2e-{n}/cache").is_dir())
@@ -13912,7 +13981,12 @@ class AutoContinueTest(unittest.TestCase):
         self.project("good", n=2)
         with mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             self.assertEqual(self.tick(), self.started("good"))
-        self.assertTrue(e.getvalue().startswith("watchdog: bad: "), e.getvalue())
+            # Background watchdog threads (offload, cloud, prune) also print here, so the bad project's line is not
+            # always first: wait on it with a deadline and match any line, never the start of the text.
+            deadline = time.time() + 30
+            while time.time() < deadline and not any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()):
+                time.sleep(0.05)
+        self.assertTrue(any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()), e.getvalue())
 
 
 class WatchdogIdleClaimableTest(unittest.TestCase):
@@ -15042,6 +15116,30 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         ready = self.costs(0.1, "uncommitted changes")
         self.tick(ready=ready)
         self.assertEqual(ready.call_count, 1)
+
+
+class DigestApplyReadyUntrackedTest(unittest.TestCase):
+    """Job 2545: an untracked file at a repo root (a stray .board.lock, runs/) is not an uncommitted change, so
+    digest_apply_ready returns None; a modified tracked file still holds it."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 1\n")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def test_untracked_file_outside_scrum_is_ready(self):
+        (self.repo / ".board.lock").write_text("")
+        self.assertIsNone(self.serve.digest_apply_ready(self.repo))
+
+    def test_modified_tracked_file_still_holds(self):
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 2\n")
+        self.assertEqual(self.serve.digest_apply_ready(self.repo), "uncommitted changes")
 
 
 class QueuedLaunchHoldTest(unittest.TestCase):
@@ -18574,6 +18672,25 @@ class E2eFullTest(unittest.TestCase):
         self.run_suite(E2E_LIST_OUTPUT, 1, last_green=self.base)
         self.assertEqual(len(self.open_items()), 2, "no duplicate on a second run")
 
+    def test_spec_path_alone_never_owns_a_failure(self):  # a live job or open line must name a failing test
+        failed = [{"spec": "e2e/smoke.spec.ts", "line": 470, "title": "smoke › checkout"}]
+        job = self.root / "jobs" / "7-x"
+        job.mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "7-x", "stage": "build", "title": "t"}]}))
+        for text, owned in (("Fix e2e/smoke.spec.ts", False), ("Fix smoke.spec.ts:47", False),
+                            ("Fix smoke.spec.ts:470", True), ("Fix e2e/smoke.spec.ts:470 now", True),
+                            ("Fix smoke › checkout", True)):
+            with self.subTest(text=text):
+                (job / "feature.md").write_text(text)
+                self.assertEqual(self.serve.e2e_full_owned(self.root, {"e2e/smoke.spec.ts"}, failed),
+                                 {"e2e/smoke.spec.ts"} if owned else set())
+        (job / "feature.md").write_text("Fix e2e/smoke.spec.ts")
+        for line, filed in (("Fix e2e/smoke.spec.ts", True), ("Fix smoke.spec.ts:470", False)):
+            with self.subTest(line=line):
+                (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] {line}\n")
+                self.serve.e2e_full_backlog(self.wt, self.root, failed, None, "h")
+                self.assertEqual(any(t.startswith("E2E full suite on main fails") for t in self.open_items()), filed)
+
     def test_no_green_run_recorded(self):
         self.run_suite(E2E_LIST_OUTPUT, 1)
         self.assertTrue(self.open_items()[0].endswith("; no green run recorded"), self.open_items())
@@ -20429,6 +20546,12 @@ class StuckAlertTest(unittest.TestCase):
                   mock.patch.object(serve.board, "boot_time", return_value=self.NOW - 100_000)):
             p.start()
             self.addCleanup(p.stop)
+        self.notes = []  # job 2472: restart_notify texts, never a real osascript
+        p = mock.patch.object(serve, "restart_notify", self.notes.append)
+        p.start()
+        self.addCleanup(p.stop)
+        serve.STUCK_FAILS.clear()
+        self.addCleanup(serve.STUCK_FAILS.clear)
 
     def alert(self, t, why=MEM, sessions=0):
         return self.serve.stuck_alert(self.NOW + t, why, sessions, send=self.sent.append)
@@ -20903,6 +21026,62 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(self.logged()[2:], [failed("last stdout line", 3), failed("exit 4", 4)])
         self.assertEqual(episode(2100, 0, "", ""), (self.LEFTOVER, ""))
         self.assertEqual(self.logged()[4:], [{"process": "Stuck alert", "result": "sent", "reason": self.MEM}])
+
+    def test_failed_send_notifies_once_and_retries_every_10_min(self):
+        """Job 2472: a nonzero exit shows on this Mac once per reason and error; the same error twice waits 10 min."""
+        calls = []
+
+        def fail(error):
+            def send(argv):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr=error)
+            return send
+        def go(t, error="syntax error (-2741)"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=fail(error))
+        self.alert(0)
+        go(150)
+        self.assertEqual(self.notes, [self.LEFTOVER + " (text not sent: syntax error (-2741))"])
+        go(300)  # the same error twice: the third pulse waits
+        go(450)
+        go(740)
+        self.assertEqual(len(calls), 2, "no second try inside 10 min of the repeat")
+        go(901)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1, "the same error notifies once")
+        go(1600, "other error")
+        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(len(calls), 4, "a new error is tried at once")
+        self.assertEqual(self.alert(1750), self.LEFTOVER, "a success ends the failures")
+        self.assertEqual(self.serve.STUCK_FAILS, {})
+
+    def test_failed_send_keyed_across_a_moving_reading(self):
+        """Job 2472: `why` changes its digits each pulse while the same send error repeats: one note, a send per 10 min."""
+        calls = []
+
+        def send(argv):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="syntax error (-2741)")
+        path = Path(tempfile.mkdtemp()) / "stuck-alert.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for i, t in enumerate((0, 150, 300, 450, 740)):
+                self.serve.stuck_deliver(path, self.NOW + t, f"free RAM {5 + i}%", ["x", "text"], send=send)
+            self.assertEqual(len(calls), 2, "the third pulse waits though the reading moved")
+            self.serve.stuck_deliver(path, self.NOW + 901, "free RAM 9%", ["x", "text"], send=send)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_timeout_never_notifies_or_waits(self):
+        """Job 2472: a timeout (job 1458) retries on the next pulse and sends no notification."""
+        def timed_out(argv):
+            raise subprocess.TimeoutExpired(argv, 120)
+        self.alert(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for t in (150, 300, 450):
+                self.assertIsNone(self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=timed_out))
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.alert(600), self.LEFTOVER)
 
     def test_never_sends_under_unittest_without_a_sender(self):
         for t in (0, 150, 300):
@@ -24602,21 +24781,31 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
         self.assertNotIn(approved, gate.call_args.args[1])
 
-    def log_picks(self, jid, question, n, by="auto-answer"):
+    def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):
-            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}]})
+            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}], "stopTitle": title})
             self.board.questions_log(self.root, {"job": jid, "pick": "Remove this job", "by": by})
 
     def test_third_identical_stop_waits_for_trevor(self):
-        """Job 2525: after 2 auto-answer picks on the same question text the third identical stop is not offered."""
+        """Job 2525: after 2 auto-answer picks on the same stop the third identical stop is not offered."""
         twice, once, other, trevor = (self.ask() for _ in range(4))
         q = self.job(twice)["question"]
         self.log_picks(twice, q, 2)
         self.log_picks(once, q, 1)
-        self.log_picks(other, "an older question", 2)
+        self.log_picks(other, "an older question", 2, title="DATABASE_CHANGE")
         self.log_picks(trevor, q, 2, by=None)
         gate, ans = self.tick(yes={twice, once, other, trevor})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {once, other, trevor})
+
+    def test_reworded_stop_on_one_cause_waits_for_trevor(self):
+        """Billmeez job 806: 2 picks after 2 differently worded DATABASE_CHANGE asks block the third; one other cause does not."""
+        reworded, mixed = self.ask("DATABASE_CHANGE"), self.ask("DATABASE_CHANGE")
+        for n in range(2):
+            self.log_picks(reworded, f"worded {n}", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 0", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 1", 1, title="CHECKS_FAILING")
+        gate, ans = self.tick(yes={reworded, mixed})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {mixed})
 
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
@@ -25090,6 +25279,36 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(seen, [("/p/repo/board.json", [("repo", "activity", 6.0)], 0.5)] * 2)
         self.assertIsNone(s.SLOW_CALLS.calls)  # cleared after the request: a later caller on this thread times into nothing
 
+    def test_slow_held_by_shows_as_call_on_the_line(self):
+        """Job 2543: board_with_activity times held_by, so a slow one is the call the slow request line names."""
+        s = self.serve
+        job = {"id": "1", "stage": "build", "title": "T"}
+        clock = [0.0]
+
+        def slow_held_by(root, j, stage):
+            clock[0] += 18.0
+            return None
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s, "held_by", slow_held_by), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s.board, "orchestrator_model", return_value=None), \
+                mock.patch.object(s.board, "stored_runs_on", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 20.0, calls, 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=20, call="held_by", n=1, total=18, wait=0)])
+
     def _fake_lock(self, clock, secs):
         class Lock:  # entering it moves the fake clock on by secs, as a wait on another poll's compute would
             def __enter__(self):
@@ -25155,7 +25374,8 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         names = [n for _, n, _ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "digest_alerts",
-            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text"]))
+            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
+            "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):

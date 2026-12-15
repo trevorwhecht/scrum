@@ -696,8 +696,11 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
     with no file here is skipped: neither is read or sent, its path stays as written, and each prints one stderr line."""
     prefixes = sorted({folder.rstrip("/"), os.path.realpath(folder)}, key=len, reverse=True)
     found = re.findall("(?:" + "|".join(map(re.escape, prefixes)) + r")/(\S+)", prompt)
+    # a repo-relative `scrum/attachments/<name>` (no path character before it) resolves in the clone: copy only
+    rel = re.findall(r"(?<![\w./~-])scrum/attachments/(\S+)", prompt)
     names, home = [], None
-    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found):
+    absolute = {n.rstrip(ATTACH_TRAIL) for n in found}
+    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found + rel):
         if not ATTACH_NAME_RE.fullmatch(raw):
             print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a plain file name)", file=sys.stderr)
             continue
@@ -710,8 +713,9 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
         marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
         if r.returncode or not marks:
             return None
-        names.append(raw)
         home = marks[-1].rstrip()
+        if raw in absolute:
+            names.append(raw)
     if not names:
         return prompt
     there = f"{home}/scrum-work/{project}/scrum/attachments/"
