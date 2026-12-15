@@ -563,6 +563,29 @@ def slim_prompt(root, job, action, prompt):
     return board.lilguy_prompt(root, job)
 
 
+def reinstall_pruned(root, job):
+    """Job 2552: run board.cmd_install(root, <worktree>) when job's worktree (under <repo>/.claude/worktrees/) has a
+    package.json but no node_modules (prune_worktrees dropped it) and project.md's Install is `npm ci`/`npm install`.
+    A failure prints one `reinstall:` stderr line and the session starts anyway. The exit code, or None when skipped."""
+    wt = Path(job.get("worktree") or "").resolve() if job.get("worktree") else None
+    if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
+            or not (wt / "package.json").is_file() or (wt / "node_modules").exists():
+        return None
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
+        return None
+    try:
+        rc = board.cmd_install(root, wt)
+    except (OSError, SystemExit) as e:
+        rc = e
+    if rc:
+        print(f"reinstall: {wt}: install exited {rc}", file=sys.stderr, flush=True)
+    return rc
+
+
 def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "acceptEdits"), manual=False, idle=False,
           account=None, nice=None, timed=None):
     """board.spawn (detached `claude -p`, runs/ log, runlog=, outcome cleared), plus the RUNS entry the dashboard
@@ -584,7 +607,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
-    A `resume` past the gates first stops a live-idle session (stop_live_idle).
+    A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch past them first runs reinstall_pruned.
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
@@ -626,6 +649,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     stop_live_idle(project, job)
+                reinstall_pruned(root, job)  # job 2552: a parked or waiting job's node_modules was pruned
                 try:
                     proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
@@ -5886,9 +5910,9 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
 
 
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
-    """Delete node_modules and .next in the worktree of every done or aborted job, and only .next (node_modules stays
-    so a resume is fast) for a parked job (needs-human, paused or stalled) with no live session (dashboard-spawned or
-    any other, per the `once` handle `alive`, scanned lazily). Only under
+    """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
+    paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
+    `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone). Only under
     repo/.claude/worktrees/ (never a lilguy job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
@@ -5899,9 +5923,9 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
             continue
         if job.get("stage") in ("done", "aborted"):
             names = ("node_modules", ".next")
-        elif ((job.get("stage") == "needs-human" or job.get("paused") or board.stalled(job))
+        elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
               and not (project and running(project, job["id"])) and not alive()(job)):
-            names = (".next",)
+            names = ("node_modules", ".next")
         else:
             continue
         wt = Path(job["worktree"]).resolve()
@@ -7824,6 +7848,7 @@ def api_merge_tick(project, root):
             board.note_queue_gate(root, job["id"], getattr(clash, "gate", None) or "spec_not_home", clash)
             continue
         try:
+            reinstall_pruned(root, job)  # job 2552: a parked job's node_modules was pruned
             board.spawn(root, job["id"], "approve", model="sonnet")
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)

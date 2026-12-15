@@ -1,0 +1,149 @@
+"""Job 2552: prune_worktrees drops node_modules of parked jobs and of waiting jobs with no live session; a launch that
+re-enters a job's worktree (resume, rework, approve, start) runs board.cmd_install first when node_modules is gone."""
+import io, json, os, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+import test_serve  # noqa: F401  its import-time env pins (SCRUM_IDLE_CLEANUP=0, SCRUM_PS, ...) apply first
+import serve
+
+board = serve.board
+
+
+class PruneNodeModulesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(os.path.realpath(tmp.name)) / "app"
+
+    def wt(self, name):
+        return self.repo / ".claude" / "worktrees" / name
+
+    def test_waiting_and_parked_lose_node_modules_live_keeps(self):
+        names = ("waiting", "stalled", "human", "paused", "waitlive", "waitrun", "build")
+        for name in names:
+            for sub in ("node_modules/pkg", ".next/cache", "src"):
+                (self.wt(name) / sub).mkdir(parents=True)
+        jobs = [{"id": "1-waiting", "stage": "waiting", "worktree": str(self.wt("waiting"))},
+                {"id": "2-stalled", "stage": "check", "stalled": True, "worktree": str(self.wt("stalled"))},
+                {"id": "3-human", "stage": "needs-human", "worktree": str(self.wt("human"))},
+                {"id": "4-paused", "stage": "build", "paused": True, "worktree": str(self.wt("paused"))},
+                {"id": "5-waitlive", "stage": "waiting", "worktree": str(self.wt("waitlive"))},
+                {"id": "6-waitrun", "stage": "waiting", "worktree": str(self.wt("waitrun"))},
+                {"id": "7-build", "stage": "build", "worktree": str(self.wt("build"))}]
+        with mock.patch.object(serve, "running", side_effect=lambda p, j: (p, j) == ("app", "6-waitrun")):
+            serve.prune_worktrees(self.repo, jobs, "app", alive=lambda: (lambda job: job["id"] == "5-waitlive"))
+        for name in ("waiting", "stalled", "human", "paused"):
+            self.assertFalse((self.wt(name) / "node_modules").exists(), name)
+            self.assertFalse((self.wt(name) / ".next").exists(), name)
+            self.assertTrue((self.wt(name) / "src").is_dir(), name)
+        for name in ("waitlive", "waitrun", "build"):
+            self.assertTrue((self.wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertTrue((self.wt(name) / ".next/cache").is_dir(), name)
+
+
+class ReinstallOnLaunchTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(os.path.realpath(tmp.name))
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "project.md").write_text("- Install: npm ci\n")
+        self.wt = self.repo / ".claude" / "worktrees" / "scrum-x"
+        (self.wt / "src").mkdir(parents=True)
+        (self.wt / "package.json").write_text("{}\n")
+        (self.wt / "package-lock.json").write_text("{}\n")
+        self.order = []
+        for p in (mock.patch.object(board, "ram_room", return_value=5),
+                  mock.patch.object(board, "cpu_load_pct", return_value=0.0),
+                  mock.patch.object(board, "caller_claude_pid", return_value=None),
+                  mock.patch.object(serve, "net_down", return_value=False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def job(self, stage, worktree=None, **extra):
+        job_id = board.cmd_new(self.root, "a job", started_by="serve")
+        with board.locked_board(self.root) as b:  # not cmd_set: it never parks a job at needs-human
+            board.find(b, job_id).update(stage=stage, worktree=str(worktree or self.wt), **extra)
+        self.addCleanup(lambda: serve.RUNS.pop(f"repo/{job_id}", None))
+        return job_id
+
+    def install(self, rc=0):
+        def run(root, target, home=None):
+            self.order.append(("install", Path(root), Path(target)))
+            if rc == 0:
+                (Path(target) / "node_modules" / "dep").mkdir(parents=True)
+            return rc
+        return run
+
+    def bspawn(self, root, job_id, action, *a, **kw):
+        self.order.append(("spawn", action, (self.wt / "node_modules" / "dep").is_dir()))
+        return mock.Mock(pid=1, account=None), f"runs/{job_id}-{action}.log"
+
+    def launch(self, job_id, action, rc=0):
+        err = io.StringIO()
+        with mock.patch.object(board, "cmd_install", side_effect=self.install(rc)), \
+                mock.patch.object(board, "spawn", side_effect=self.bspawn), mock.patch("sys.stderr", new=err):
+            out = serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}")
+        return out, err.getvalue()
+
+    def test_resume_reinstalls_before_session(self):
+        for action, stage in (("resume", "check"), ("rework", "review"), ("approve", "review"), ("start", "waiting")):
+            with self.subTest(action=action):
+                self.order.clear()
+                job_id = self.job(stage, stalled=True)
+                out, _ = self.launch(job_id, action)
+                self.assertEqual(out, f"runs/{job_id}-{action}.log")
+                self.assertEqual(self.order, [("install", self.root, self.wt), ("spawn", action, True)])
+                (self.wt / "node_modules" / "dep").rmdir()
+                (self.wt / "node_modules").rmdir()
+
+    def test_no_install_when_node_modules_there_or_not_npm(self):
+        job_id = self.job("check")
+        (self.wt / "node_modules" / "dep").mkdir(parents=True)
+        self.launch(job_id, "resume")
+        self.assertEqual(self.order, [("spawn", "resume", True)])
+        (self.wt / "node_modules" / "dep").rmdir()
+        (self.wt / "node_modules").rmdir()
+        for install in ("none", "pnpm install", ""):
+            with self.subTest(install=install):
+                self.order.clear()
+                (self.root / "project.md").write_text(f"- Install: {install}\n" if install else "- Stack: x\n")
+                self.launch(job_id, "resume")
+                self.assertEqual(self.order, [("spawn", "resume", False)])
+
+    def test_no_install_outside_worktrees_or_when_queued(self):
+        main = self.repo / "checkout"
+        main.mkdir()
+        (main / "package.json").write_text("{}\n")
+        lil = self.job("build", worktree=main)
+        self.launch(lil, "resume")
+        self.assertEqual(self.order, [("spawn", "resume", False)])
+        self.assertFalse((main / "node_modules").exists())
+        self.order.clear()
+        queued = self.job("check")
+        with mock.patch.object(board, "ram_room", return_value=0):
+            out, _ = self.launch(queued, "resume")
+        self.assertIsNone(out)
+        self.assertEqual(self.order, [], "a queued launch installs nothing; play_queue_tick's launch does")
+
+    def test_failed_install_logs_and_still_starts(self):
+        job_id = self.job("check")
+        out, err = self.launch(job_id, "resume", rc=3)
+        self.assertEqual(out, f"runs/{job_id}-resume.log")
+        self.assertEqual(self.order, [("install", self.root, self.wt), ("spawn", "resume", False)])
+        self.assertIn(f"reinstall: {self.wt}: install exited 3", err)
+
+    def test_api_merge_approve_reinstalls(self):
+        job_id = self.job("needs-human", reason=board.API_READY, pr=12)
+        with mock.patch.object(board, "cmd_install", side_effect=self.install()), \
+                mock.patch.object(board, "spawn", side_effect=self.bspawn), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda j: False):
+            serve.api_merge_tick("repo", self.root)
+        self.assertEqual(self.order, [("install", self.root, self.wt), ("spawn", "approve", True)])
+        self.assertTrue(json.loads((self.root / "board.json").read_text())["jobs"][0].get("apiMergeTried"), job_id)
+
+
+if __name__ == "__main__":
+    unittest.main()
