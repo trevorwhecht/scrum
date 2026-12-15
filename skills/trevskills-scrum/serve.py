@@ -11256,15 +11256,18 @@ def last_commit(wt, branch):
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
 ACTIVITY_REUSE_SECS = 30
+ACTIVITY_BUDGET_SECS = 5  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553)
 
 
-def activity(root, job):
+def activity(root, job, stale_ok=False):
     """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
     board.json build does no round glob, stat walk or git call for an unchanged job. A `waiting` or `needs-human` job
-    reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s). Each call gets its own copy."""
+    reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s), and so does any job when
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS); a job with no cached result still
+    computes. Each call gets its own copy."""
     key, now = (str(root), job.get("id")), time.time()
     hit = ACTIVITY_CACHE.get(key)
-    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    parked = stale_ok or job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
     if hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
         return dict(hit[3]) if hit[3] else hit[3]
     result = activity_compute(root, job)
@@ -11980,12 +11983,15 @@ def board_with_activity(root, project):
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
     costs = timed("job_costs", job_costs, project)
     gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
+    activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
             job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
-            job["activity"] = act = timed("activity", activity, root, job)
+            began = time.monotonic()
+            job["activity"] = act = timed("activity", activity, root, job, stale_ok=activity_secs >= ACTIVITY_BUDGET_SECS)
+            activity_secs += time.monotonic() - began
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
