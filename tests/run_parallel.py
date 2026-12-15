@@ -75,6 +75,7 @@ def main(argv=None):
             p.error(f"no such test file: {path}")
     start = a.start.resolve()
     env = dict(os.environ)  # before discovery: the test modules' import-time env writes never reach the shards
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # shards write no .pyc: a stale one failed two test_contracts cap tests
     env["PYTHONPATH"] = os.pathsep.join([str(start)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     t0 = time.monotonic()
     ids = list(test_ids(unittest.defaultTestLoader.discover(str(start), top_level_dir=str(start))))
