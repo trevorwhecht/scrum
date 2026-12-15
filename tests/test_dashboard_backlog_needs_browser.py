@@ -49,9 +49,13 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
               dlgScroll: dlg.scrollWidth, dlgClient: dlg.clientWidth,
               docScroll: document.documentElement.scrollWidth, docClient: document.documentElement.clientWidth};
     });
-    await page.click(`${row(3)} button[data-do="run"]`);
-    await page.click(`${row(3)} button[data-do="run"]`);
-    await page.waitForFunction(() => document.getElementById("blError").textContent);
+    // Run asks once on the button; a list re-render under load resets "Run?", so click again until the error shows, with a deadline.
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline && !(await page.evaluate(() => document.getElementById("blError").textContent))) {
+      await page.click(`${row(3)} button[data-do="run"]`, {timeout: 5000}).catch(() => {});
+      await page.waitForTimeout(150);
+    }
+    await page.waitForFunction(() => document.getElementById("blError").textContent, null, {timeout: 5000});
     got.blError = await page.evaluate(() => document.getElementById("blError").textContent);
     got.dialogOpen = await page.evaluate(() => document.getElementById("backlog").open);
     console.log(JSON.stringify(got));

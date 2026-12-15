@@ -148,6 +148,38 @@ class StopBox(unittest.TestCase):
         plain, = js(setup + ' await handlers.click({target: {closest: () => ({dataset: {answer: "a"}})}}); out(posted);')
         self.assertEqual(plain, [[ANSWER, {"key": "a", "manual": True, "cooldown_bypass": True}]])
 
+    def test_spec_question_answer_opens_note(self):
+        """Job 2494: on a SPEC_QUESTION stop, Answer (a resume option) opens the note box for Trevor's answer first."""
+        opts = [{"key": "a", "label": "Answer", "command": "resume 020-q"},
+                {"key": "b", "label": "Remove this job", "command": "abort 020-q --cascade"}]
+        setup = f'jobs = [{json.dumps({**ASKED, "stopTitle": "SPEC_QUESTION", "question": "Before the spec: which TTL?", "options": opts})}];'
+        opened, sent = js(setup + ' await handlers.click({target: {closest: () => ({dataset: {answer: "a"}})}}); out([posted.length, stopHtml]);'
+                          ' noteValue = "five minutes"; await handlers.click({target: {closest: () => ({dataset: {send: "a"}})}});'
+                          ' out(posted);')
+        self.assertEqual(opened[0], 0)  # Answer does not post at once
+        self.assertIn('placeholder="Your answer" aria-label="Your answer"', opened[1])
+        self.assertIn('data-send="a">Send answer</button>', opened[1])
+        self.assertNotIn("Anything the builder should know?", opened[1])
+        self.assertEqual(sent, [[ANSWER, {"key": "a", "note": "five minutes", "manual": True, "cooldown_bypass": True}]])
+        other = [{**o, "command": o["command"].replace("abort", "rework").replace(" --cascade", ' "x"')} for o in opts]
+        setup = f'jobs = [{json.dumps({**ASKED, "stopTitle": "BUILDER_BLOCKED", "options": other})}];'
+        plain, rework = js(setup + ' await answer("p/020-q", "a"); out(posted.splice(0));'
+                           ' await answer("p/020-q", "b"); out([posted.length, stopHtml]);')
+        self.assertEqual(plain, [[ANSWER, {"key": "a", "manual": True, "cooldown_bypass": True}]])
+        self.assertEqual(rework[0], 0)
+        self.assertIn('placeholder="Anything the builder should know? (optional)"', rework[1])
+        self.assertIn('data-send="b">Send back</button>', rework[1])
+
+    def test_spec_question_answer_kept_after_failed_resume(self):
+        """Job 2506: the resume posts, fails server side and the job is back on a SPEC_QUESTION stop: the typed answer stays in the note box."""
+        opts = [{"key": "a", "label": "Answer", "command": "resume 020-q"},
+                {"key": "b", "label": "Remove this job", "command": "abort 020-q --cascade"}]
+        setup = f'jobs = [{json.dumps({**ASKED, "stopTitle": "SPEC_QUESTION", "question": "Which TTL?", "options": opts})}];'
+        state, gone = js(setup + ' await answer("p/020-q", "a", "five minutes"); out(answerState["p/020-q"] || null);'
+                         ' jobs[0].stage = "build"; await answer("p/020-q", "a", "x"); out(answerState["p/020-q"] || null);')
+        self.assertEqual(state, {"noteOpen": "a", "note": "five minutes"})
+        self.assertIsNone(gone)
+
     def test_pending_answer_labels_clicked_button(self):
         job = {**ASKED, "options": OPTIONS}
         html, note = js(f'jobs = [{json.dumps(job)}]; answerState["p/020-q"] = {{pending: "a"}}; out(stopBox(jobs[0]));'

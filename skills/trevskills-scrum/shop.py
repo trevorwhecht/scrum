@@ -248,6 +248,14 @@ JEV_KEY_ENV = f'[ -r "{JEV_KEY_FILE}" ] && export TYPESAFE_API_KEY="$(cat "{JEV_
 START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.prompt) || exit 1; {env}" + JEV_KEY_ENV
          + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
+# start(): one home scrum/attachments file into the clone's git-excluded scrum/attachments/ (bytes on stdin, umask
+# 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a name
+# that fullmatches ATTACH_NAME_RE, shlex-quoted.
+ATTACH_COPY = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; a="$d/scrum/attachments"; umask 077 && mkdir -p "$a"'
+               ' && cat > "$a/"{f}.tmp && mv -f "$a/"{f}.tmp "$a/"{f} && echo "ATTACHED $HOME"')
+# A plain file name: no `/`, never `.`-led or `..`, so it never leaves scrum/attachments (fullmatch).
+ATTACH_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*")
+ATTACH_TRAIL = ".,;:)]}>'\"`"  # punctuation after a path in prose, never part of the name
 # ponytail: liveness is `ps -p` showing claude; a reused pid of another claude keeps a dead job alive until it ends
 # After the log tail it prints a newline and the job's `reason` from the clone's scrum/board.json when its stage there is
 # `aborted` (a session that closed its own job there leaves no PR and maybe no log line); no python3 or board adds nothing.
@@ -681,14 +689,48 @@ def stash_dirty(project: str, job_id: str, alias: str = ALIAS) -> list[str] | No
     return [ln for ln in lines[lines.index("STASHED") + 1:] if ln]
 
 
+def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> str | None:
+    """Job 2475: copy each file of home's scrum/attachments `folder` that `prompt` names by its path (as given or its
+    realpath) to the clone's scrum/attachments/, one ATTACH_COPY call each, and return the prompt with those paths moved
+    to the shop's copy; None when a copy fails. A name off ATTACH_NAME_RE (`../x`, `sub/x`, `.x`) is refused and a name
+    with no file here is skipped: neither is read or sent, its path stays as written, and each prints one stderr line."""
+    prefixes = sorted({folder.rstrip("/"), os.path.realpath(folder)}, key=len, reverse=True)
+    found = re.findall("(?:" + "|".join(map(re.escape, prefixes)) + r")/(\S+)", prompt)
+    names, home = [], None
+    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found):
+        if not ATTACH_NAME_RE.fullmatch(raw):
+            print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a plain file name)", file=sys.stderr)
+            continue
+        try:
+            data = (Path(folder) / raw).read_bytes()
+        except OSError:
+            print(f"shop: {project}: {job_id}: attachment {raw!r} not found here", file=sys.stderr)
+            continue
+        r = run(ATTACH_COPY.format(p=project, f=shlex.quote(raw)), STEP_TIMEOUT, input=data, alias=alias)
+        marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
+        if r.returncode or not marks:
+            return None
+        names.append(raw)
+        home = marks[-1].rstrip()
+    if not names:
+        return prompt
+    there = f"{home}/scrum-work/{project}/scrum/attachments/"
+    return re.sub("(?:" + "|".join(map(re.escape, prefixes)) + ")/(" + "|".join(map(re.escape, names))
+                  + r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", lambda m: there + m.group(1), prompt)
+
+
 def start(project: str, job_id: str, prompt: str, account: str, model: str | None = None,
-          alias: str = ALIAS, backlog: list[str] | None = None) -> int | None:
+          alias: str = ALIAS, backlog: list[str] | None = None, attachments: str | None = None) -> int | None:
     """Start a headless `claude -p` cloud-job session in the shop's ~/scrum-work/<project> on SHOP_ACCOUNTS `account`,
     in the background with its output in .git/scrum-shop/<job_id>.log: its pid, or None (a non-zero exit, output that
     is not a pid). `prompt` goes only on stdin, into a umask 077 prompt file. None with no ssh for a project off
     PROJECT_RE, a job id off JOB_RE or an unknown account. `backlog` (home's open lines naming a tests/ file) replaces the
-    clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it."""
+    clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it.
+    `attachments` (home's scrum/attachments folder): the files the prompt names there go to the clone first (_attach);
+    a failed copy is None with no session."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or account not in SHOP_ACCOUNTS:
+        return None
+    if attachments and (prompt := _attach(project, job_id, prompt, attachments, alias)) is None:
         return None
     lines = [ln for ln in backlog or [] if isinstance(ln, str)]
     write = (": > scrum/backlog.md" if not lines else "printf %s " + base64.b64encode(("\n".join(lines) + "\n").encode()).decode()
