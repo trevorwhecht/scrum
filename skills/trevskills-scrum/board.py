@@ -3964,9 +3964,10 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if kind not in (None, "ask"):
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
-        if resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
-            hits["resume_abort_stops"].append(job)
         question = str(q.get("question") or "")
+        if not question.startswith("auto-resume spent in ") and \
+                resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
+            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one
         if unreadable_question(question):
             hits["unreadable_asks"].append(job)
     for e in _health_file(d / "pipeline-fit.json", dict).get("jobs") or []:
