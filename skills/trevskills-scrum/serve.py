@@ -7907,6 +7907,42 @@ def api_merge_tick(project, root):
             print(f"watchdog: {project}: api merge {job['id']}: spawn refused: {e}", file=sys.stderr, flush=True)
 
 
+SLOW_TICKS_LOCK = threading.Lock()  # job 2574: held while slow_ticks_bg's thread runs its passes; one at a time, every project
+SLOW_TICKS_THREADS: list[threading.Thread] = []  # slow_ticks_bg's threads still alive at the last start (tests join them)
+
+
+def slow_ticks_bg(slows) -> bool:
+    """Job 2574: for each (project, repo, root) of `slows`, in turn, run port_sweep_tick, project_notes_tick,
+    digest_retry_tick and the ACTIONS_ALERT refresh (actions_alert, at most every ACTIONS_ALERT_EVERY per repo) on one
+    daemon thread called `slow-ticks`, so their git, gh and Jev calls (up to 28 min together) never hold the watchdog
+    thread and its stall checks and resumes. One thread at a time (SLOW_TICKS_LOCK, non-blocking): while the last one runs
+    this returns False and starts nothing. The thread reads each board itself. Each step has its own guard that prints
+    `watchdog: <project>: <step>: <e>`, so a failure skips neither the next step nor the next project. True when it
+    started the thread."""
+    if not slows or not SLOW_TICKS_LOCK.acquire(blocking=False):
+        return False
+
+    def actions(project, repo, root):
+        hit = ACTIONS_ALERT.get(str(repo))
+        if not hit or time.time() - hit[0] >= ACTIONS_ALERT_EVERY:
+            ACTIONS_ALERT[str(repo)] = (time.time(), actions_alert(repo))
+
+    def run():
+        try:
+            for project, repo, root in slows:
+                for name, step in (("port sweep", lambda: port_sweep_tick(project, repo, root)),
+                                   ("project notes", lambda: project_notes_tick(project, root, board.read_board(root)["jobs"])),
+                                   ("digest retry", lambda: digest_retry_tick(project, repo, root)),
+                                   ("actions alert", lambda: actions(project, repo, root))):
+                    try:
+                        step()
+                    except (Exception, SystemExit) as e:
+                        print(f"watchdog: {project}: {name}: {e}", file=sys.stderr, flush=True)
+        finally:
+            SLOW_TICKS_LOCK.release()
+    return start_bg(SLOW_TICKS_LOCK, SLOW_TICKS_THREADS, "slow-ticks", run)
+
+
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
@@ -8070,10 +8106,6 @@ def watchdog_tick():
                     idle.append((project, root, jobs))
                 busy[project] = resumed or busy[project]
                 pending = pending or resumed
-                try:  # its own guard: a port sweep failure never skips the passes below
-                    port_sweep_tick(project, repo, root)
-                except (Exception, SystemExit) as e:
-                    print(f"watchdog: {project}: port sweep: {e}", file=sys.stderr, flush=True)
                 try:  # its own guard: a batch-window failure must not skip auto-play candidates or e2e
                     terminal_batch_tick(project, root, jobs)
                 except (Exception, SystemExit) as e:
@@ -8113,6 +8145,7 @@ def watchdog_tick():
     replies = []  # job 1922: (project, repo, root) for reply_tick_bg, after the loop
     prunes = []  # job 2115: (repo, jobs, project) for prune_worktrees_bg, after the loop
     answers = []  # job 2328: (project, root) for auto_answer_bg, after the loop
+    slows = []  # job 2574: (project, repo, root) for slow_ticks_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
             if claim:  # a flagged child frees its Run-all/BigBoy slot
@@ -8137,10 +8170,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: api merge: {e}", file=sys.stderr, flush=True)
             offloads.append((project, repo, root, jobs))  # job 1889: offload_tick runs on offload_tick_bg's thread
-            try:  # its own guard: a project note failure must not skip shop_tick
-                project_notes_tick(project, root, jobs)
-            except (Exception, SystemExit) as e:
-                print(f"watchdog: {project}: project notes: {e}", file=sys.stderr, flush=True)
+            slows.append((project, repo, root))  # job 2574: port_sweep, project_notes, digest_retry and actions_alert run on slow_ticks_bg's thread
             shops.append((project, repo, root))  # job 1794: shop_tick(project, repo, root) runs on shop_tick_bg's thread
             replies.append((project, repo, root))  # job 1922: reply_tick runs on reply_tick_bg's thread
             prunes.append((repo, jobs, project))  # job 2115: prune_worktrees runs on prune_worktrees_bg's thread
@@ -8149,16 +8179,6 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: prod errors: {e}", file=sys.stderr, flush=True)
             answers.append((project, root))  # job 2328: auto_answer_tick runs on auto_answer_bg's thread (Jev gate call)
-            try:  # its own guard: a digest retry failure must not skip actions_alert or the next project
-                digest_retry_tick(project, repo, root)
-            except (Exception, SystemExit) as e:
-                print(f"watchdog: {project}: digest retry: {e}", file=sys.stderr, flush=True)
-            try:  # its own guard: a gh failure must not skip the next project
-                hit = ACTIONS_ALERT.get(str(repo))
-                if not hit or time.time() - hit[0] >= ACTIONS_ALERT_EVERY:
-                    ACTIONS_ALERT[str(repo)] = (time.time(), actions_alert(repo))
-            except (Exception, SystemExit) as e:
-                print(f"watchdog: {project}: actions alert: {e}", file=sys.stderr, flush=True)
         except (Exception, SystemExit) as e:
             print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
@@ -8181,6 +8201,10 @@ def watchdog_tick():
         prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: prune: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        slow_ticks_bg(slows)  # job 2574: the four slow per-project ticks, in turn, on one thread; none while the last runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: slow ticks: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         auto_answer_bg(answers)  # job 2328: every project's auto_answer_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
