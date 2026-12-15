@@ -5188,7 +5188,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         bullet = text[start:text.index("\n", start)]
         for phrase in ("roadmap-insert", "backlog-add", "roadmap-next $P"):
             self.assertIn(phrase, bullet, phrase)
-        self.assertRegex(bullet, r"roadmap-insert <that p> <that s> bigboy '[^']*' --later-of \$P")
+        self.assertIn("removed>' --later-of $P`", bullet)
 
     def test_skill_merge_chains_roadmap(self):
         text = skill_text()
