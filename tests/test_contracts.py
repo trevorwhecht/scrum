@@ -4541,7 +4541,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_cloud_artifacts_block_is_zsh_safe(self):
         text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "cloud.md").read_text()
         block = self.section(text, "- **Artifacts:**", "`board.py artifacts` prints only")
-        self.assertIn("git push origin", block)
+        self.assertIn("push origin", block)
         self.assertNotRegex(block, r"\$[A-Za-z_]+:")  # zsh reads $C:r as a modifier
 
     def test_no_zsh_modifier_after_shell_variable(self):
@@ -5429,7 +5429,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_skill_cloud_artifacts_come_home(self):
         cloud = self.lane("cloud")
         job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
-        for phrase in ("scrum-artifacts/", "GIT_INDEX_FILE", "git add -f", "git write-tree",
+        for phrase in ("scrum-artifacts/", "GIT_INDEX_FILE", "add -f", "write-tree",
                        "commit-tree", "refs/heads/scrum-artifacts/$ID", "never merged", "never has a PR",
                        "does not change the job's outcome", "merged, needs-human or obsolete abort",
                        "artifacts: pushed", "artifacts: push failed", "never deletes or force-pushes"):
@@ -5448,19 +5448,24 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         create = next(l for l in job.splitlines() if l.lstrip().startswith("- step 3 create:"))
         self.assertIn("then run `B set $ID pr=<url>`", create)  # 2131 skipped it, so its `stage=done` was refused
         sync = cloud[cloud.index("3. **Sync**"):]
-        for phrase in ('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"', "refs/scrum-home/$ID",
-                       "missing branch", 'git archive "$H"', "[scrum $ID] artifacts",
-                       "artifacts: kept scrum-artifacts/$ID", 'git update-ref -d "$H"',
-                       "scrum/jobs/$ID", "all but `feature.md`", "never overwrites the local `feature.md`",
-                       "git push origin --delete scrum-artifacts/$ID", "never force",
+        for phrase in ("artifacts-home.sh\" \"$REPO\" \"$F\" \"$ID\"", "refs/scrum-home/$ID",
+                       "artifacts: no branch", "artifacts: FAILED <git's error>", "[scrum $ID] artifacts",
+                       "`artifacts: kept ...`", "never overwrites the local `feature.md`",
+                       "all but `feature.md`", "never force", "never rewritten into several commands",
                        "B backlog-spec $ID", "B backlog-add", "(from $ID)", "**Approve** step 3", "Fallback",
-                       "B digest-due", '"due": true', "**Digest**"):
+                       "B digest-due", '"due": true', "**Digest**",
+                       "Artifacts home failed: job $ID <the printed line>; run artifacts-home.sh again, then B backlog-spec (from $ID)",
+                       "never an unreviewed merge"):
             self.assertIn(phrase, sync, phrase)
-        self.assertNotIn("--force", sync)
+        script = (ROOT / "skills" / "trevskills-scrum" / "artifacts-home.sh").read_text()
+        for phrase in ('"+refs/heads/$B:$H"', 'archive "$H"', "[scrum $ID] artifacts", "artifacts: kept $B",
+                       'update-ref -d "$H"', 'push origin --delete "$B"', "--exit-code", "feature.md"):
+            self.assertIn(phrase, script, phrase)
+        self.assertNotIn("--force", sync + script)
         self.assertNotIn("git archive FETCH_HEAD", sync)
-        # Artifacts come home after the B set, follow-ups after extracting, and the digest check last.
-        self.assertLess(sync.index("B set $ID stage=done pr=<url> reason="), sync.index('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"'))
-        self.assertLess(sync.index('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"'), sync.index("B backlog-spec $ID"))
+        # Artifacts come home after the B set, then the unreviewed-merge check, follow-ups, and the digest check last.
+        self.assertLess(sync.index("B set $ID stage=done pr=<url> reason="), sync.index("artifacts-home.sh"))
+        self.assertLess(sync.index("artifacts-home.sh"), sync.index("**Unreviewed merge.**"))
         self.assertLess(sync.index("B backlog-spec $ID"), sync.index("B digest-due"))
         readme = self.h2((ROOT / "README.md").read_text(), "## Cloud lane")
         self.assertIn("scrum-artifacts/<id>", readme)
@@ -5468,7 +5473,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_cloud_artifacts_home_syncs_rounds(self):
         cloud = self.lane("cloud")
         step = cloud[cloud.index("**Artifacts home.**"):cloud.index("**Unreviewed merge.**")]
-        tail = step[step.index("git update-ref -d"):]
+        tail = step[step.index("A good run prints"):]
         self.assertIn("`B sync $ID`", tail)
         self.assertIn("not `aborted`", tail)
         self.assertIn("never stops the tail", tail)
@@ -5492,21 +5497,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertEqual(job["rounds"], [{"check": "PASS", "security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"}])
 
     def test_cloud_artifacts_home_block_runs(self):
-        import os, tempfile, textwrap
+        import os, tempfile
+        script = ROOT / "skills" / "trevskills-scrum" / "artifacts-home.sh"
         cloud = self.lane("cloud")
-        after = cloud[cloud.index("**Artifacts home.**"):]
-        fence = after.index("```bash\n") + len("```bash\n")
-        block = textwrap.dedent(after[fence:after.index("```", fence)])
+        self.assertIn('bash "$HOME/.claude/skills/trevskills-scrum/artifacts-home.sh" "$REPO" "$F" "$ID"', cloud)
 
         def git(cwd, *args):
             return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
                                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}).stdout
 
-        for shell in ("bash", "zsh"):
+        for shell in ("bash",):
             if not shutil.which(shell):
                 continue
-            for case in ("incident", "good", "missing", "legacy"):
+            for case in ("incident", "good", "missing", "legacy", "unreachable"):
                 with self.subTest(shell=shell, case=case), tempfile.TemporaryDirectory() as tmp:
                     tmp = Path(tmp)
                     origin, repo, fdir, work = tmp / "o.git", tmp / "repo", tmp / "F", tmp / "w"
@@ -5531,11 +5535,22 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                     if case == "good":
                         (fdir / "jobs" / "1501").mkdir(parents=True)
                         (fdir / "jobs" / "1501" / "feature.md").write_text("local")
+                    if case == "unreachable":
+                        git(repo, "remote", "set-url", "origin", str(tmp / "nope.git"))
                     if case == "missing":
                         git(repo, "commit", "-q", "--allow-empty", "-m", "x")
                         git(repo, "update-ref", "refs/scrum-home/1501", "HEAD")
-                    env = {**os.environ, "REPO": str(repo), "F": str(fdir), "ID": "1501"}
-                    r = subprocess.run([shell, "-c", block], capture_output=True, text=True, env=env)
+                    env = {**os.environ, "SCRUM_ARTIFACTS_PAUSE": "0"}
+                    r = subprocess.run([shell, str(script), str(repo), str(fdir), "1501"], capture_output=True,
+                                       text=True, env=env)
+                    if case == "unreachable":
+                        self.assertEqual(r.returncode, 1, r.stderr)
+                        self.assertTrue(r.stdout.startswith("artifacts: FAILED "), r.stdout)
+                        self.assertIn("nope.git", r.stdout)
+                        self.assertEqual(git(tmp, "ls-remote", str(origin), "refs/heads/scrum-artifacts/1501").strip() != "", True)
+                        self.assertFalse((fdir / "jobs").exists())
+                        self.assertEqual(git(repo, "for-each-ref", "refs/scrum-home/").strip(), "")
+                        continue
                     self.assertEqual(r.returncode, 0, r.stderr)
                     remote = git(tmp, "ls-remote", str(origin), "refs/heads/scrum-artifacts/1501").strip()
                     self.assertEqual(git(repo, "for-each-ref", "refs/scrum-home/").strip(), "")
@@ -5548,12 +5563,26 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                         self.assertEqual(remote, "")
                         self.assertEqual((fdir / "jobs" / "1501" / "spec.md").read_text(), "spec")
                         self.assertEqual((fdir / "jobs" / "1501" / "feature.md").read_text(), "local")
+                        self.assertEqual(r.stdout.strip(), "artifacts: home")
                     elif case == "missing":
-                        self.assertEqual(r.stdout, "")
+                        self.assertEqual(r.stdout.strip(), "artifacts: no branch")
                         self.assertFalse((fdir / "jobs" / "1501").exists())
                     else:
                         self.assertEqual(remote, "")
                         self.assertFalse((fdir / "jobs" / "1501").exists())
+
+    def test_no_fenced_bash_block_has_cd_and_rm(self):
+        """The home heredoc-guard denies a Bash command that both changes directory and removes files."""
+        import re
+        files = sorted((ROOT / "skills" / "trevskills-scrum").rglob("*.md")) + sorted((ROOT / "agents").glob("*.md"))
+        bad = []
+        for f in files:
+            for m in re.finditer(r"```(?:bash|sh|zsh)\n(.*?)```", f.read_text(), re.S):
+                body = m.group(1)
+                if re.search(r"(?:^|[;&|(]\s*|\bif\s+)(?:cd|pushd)\s", body, re.M) and \
+                        re.search(r"(?:^|[;&|(]\s*|\bthen\s+)(?:rm|rmdir)\s", body, re.M):
+                    bad.append(f"{f.relative_to(ROOT)}: {body.strip().splitlines()[0][:60]}")
+        self.assertEqual(bad, [])
 
     def test_skill_cloud_stale_skill_stops(self):
         cloud = self.lane("cloud")

@@ -93,7 +93,7 @@ class CloudArtifactsBlockTest(unittest.TestCase):
 
     def test_push_failure_retries_three_times_and_reports(self):
         text = block()
-        self.assertIn("git push", text)
+        self.assertIn(" push origin", text)
         for bad in ("--force", "--delete"):
             self.assertNotIn(bad, text, bad)
         self.assertNotRegex(text, r"""push[^\n]*\s["']?\+""")  # a + refspec forces too
