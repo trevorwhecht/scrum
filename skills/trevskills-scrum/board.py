@@ -51,6 +51,9 @@
                                    " {by:back}" at p:1; with neither it is an agent item, capped at p:3 unless --critical,
                                    passed after jev-gate.py critical confirmed, makes it p:5), then
                                    estimate each in the background
+  board.py backlog-add --later-of <job id> ...
+                                   BigBoy PASS: also append the new item's {#id} to the {needs} of every open item that needs
+                                   the item claimed by that job (its "→ <job id>" line); not with --job
   board.py backlog-add --job <id> [--project <folder>] [flags] "<item>"...
                                    write each item, with its flags and target project folder, as a "Backlog: add" file
                                    jobs/<id>/followups/add-<n>.md instead (the job folder syncs home; the home backlog-spec
@@ -754,7 +757,7 @@ def check_item_length(text):
 
 
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
-               by=None, critical=False, unless_open=None, id=None):
+               by=None, critical=False, unless_open=None, id=None, later_of=None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
@@ -763,7 +766,9 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
     priority finds the open item by its {#id} on the freshly read file and only raises: it writes {p:priority} when that is
     above the current priority (unmarked counts as 2.5, as priority_key does), else changes nothing.
-    add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one."""
+    add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one.
+    add's later_of (a job id) also appends the new {#id} to the {needs} of every open item that needs the id of the item
+    whose `→ <job id>` suffix is that job (open or closed), in the same write; nothing changes when no such item exists."""
     with locked_board(root):
         lines, items = read_backlog(root)
         if op == "add":
@@ -779,10 +784,16 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             check_priority(priority)
             check_source(by, priority, top, critical)
             by = "t" if top else by
+            new_id = id or new_item_id(items)
             line = format_item({"done": False, "points": None if points is KEEP else points,
                                 "priority": source_priority(by, 5 if top else priority, critical),
                                 "text": clean(text, ITEM_MAX), "job": None, "why": None,
-                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": id or new_item_id(items)})
+                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": new_id})
+            own = next((i["id"] for i in items if later_of and i["job"] == later_of and i["id"]), None)
+            for dep in items:
+                if own and not dep["done"] and own in dep["needs"] and new_id not in dep["needs"]:
+                    dep["needs"] = dep["needs"] + [new_id]
+                    lines[dep["line"]] = format_item(dep)
             if top and items:
                 lines.insert(items[0]["line"], line)
             else:
@@ -1544,12 +1555,14 @@ def migrate_backlog_sources():
     return done
 
 
-def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None):
+def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None,
+                    later_of=None):
     """Append each non-empty item, each with the Human setup checklist `setup` ("step; step") when given; returns the
     texts as stored. An empty checklist adds nothing. top puts each item first with {p:5}; by and critical set the
     source and priority (see backlog_op). unless_open skips an item while an open item's text contains it (checked
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
-    the whole call before any write."""
+    the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
+    need that job's own item (see backlog_op)."""
     check_source(by, priority, top, critical)
     if setup is not None:
         setup_steps(setup)
@@ -1560,7 +1573,7 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     for item in items:
         if clean(item):
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
-                          unless_open=unless_open) is not None:
+                          unless_open=unless_open, later_of=later_of) is not None:
                 added.append(clean(item, ITEM_MAX))
     return added
 
@@ -12721,6 +12734,8 @@ def main(argv=None):
     src.add_argument("--trevor", action="store_true", help="Trevor's item: {by:t}, p:4 (p:5 with --priority 5)")
     src.add_argument("--back", action="store_true", help="Trevor's item for the back of the backlog: {by:back}, p:1")
     ba.add_argument("--critical", action="store_true", help="agent item jev-gate.py critical confirmed: p:5")
+    ba.add_argument("--later-of", metavar="JOB", dest="later_of",
+                    help="BigBoy PASS: open items that need the item claimed by JOB also wait on the new item")
     ba.add_argument("--job", metavar="ID", help="write each item as jobs/<id>/followups/add-<n>.md, not backlog.md")
     ba.add_argument("--project", metavar="FOLDER", help="with --job: the repo folder whose backlog files it at home")
     ba.add_argument("items", nargs="+")
@@ -13069,13 +13084,16 @@ def main(argv=None):
         by = "back" if a.back else "t" if a.trevor else None
         if a.project is not None and a.job is None:
             raise SystemExit("backlog-add --project needs --job <id>: it names the project a worker's add is filed in")
+        if a.later_of is not None and a.job is not None:
+            raise SystemExit("backlog-add --later-of cannot be combined with --job; nothing added")
         if a.job is not None:
             worker_add(a.dir, a.job, a.items, a.project, a.setup, a.priority, a.top, by, a.critical)
         elif on_worker():
             raise SystemExit("backlog-add on a shop or cloud worker needs --job <id>: this machine's backlog.md never "
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
         else:
-            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical))
+            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
+                                            later_of=a.later_of))
 
 
 def spawn_estimates(root, texts):

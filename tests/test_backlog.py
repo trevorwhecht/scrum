@@ -295,6 +295,64 @@ class BacklogTest(unittest.TestCase):
         with mock.patch.object(board, "cooling_down", return_value=False):
             return board.cmd_next(self.root)["feature"]
 
+    BIG = "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n"
+
+    def later_add(self, *extra):
+        return self.add_cli("--later-of", "230-x", *extra, "Phase 2 (Later of 230-x)")
+
+    def new_id(self):
+        return re.search(r"Phase 2 \(Later of 230-x\) \{#(\w{4})\}", self.text()).group(1)
+
+    def test_later_of_adds_new_id_to_dependents(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.assertEqual(self.later_add()[0], 0)
+        self.assertIn("- [ ] Exit check {#om2i} {needs #03xl #%s}\n" % self.new_id(), self.text())
+
+    def test_later_of_dependent_waits_until_later_done(self):
+        (self.root / "backlog.md").write_text(self.BIG + "- [ ] Other {#zzzz}\n")
+        self.later_add()
+        self.assertEqual(self.claim(), "Other")
+        text = self.text().replace("- [ ] Phase 2", "- [x] Phase 2")
+        (self.root / "backlog.md").write_text(text.replace("- [ ] Other", "- [x] Other"))
+        self.assertEqual(self.claim(), "Exit check")
+
+    def test_later_of_leaves_other_items(self):
+        before = ("# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Both {#aaaa} {needs #bbbb #03xl #cccc}\n"
+                  "- [ ] Plain {#dddd} {needs #bbbb}\n- [x] Done dep {#eeee} {needs #03xl}\n- [ ] Free {#ffff}\n")
+        (self.root / "backlog.md").write_text(before)
+        self.later_add()
+        nid = self.new_id()
+        self.assertEqual(self.text(), before.replace("{needs #bbbb #03xl #cccc}", "{needs #bbbb #03xl #cccc #%s}" % nid)
+                         + "- [ ] Phase 2 (Later of 230-x) {#%s}\n" % nid)
+
+    def test_later_of_without_claimed_item_is_plain_add(self):
+        for body in ("# Backlog\n- [ ] Exit check {#om2i} {needs #03xl}\n",
+                     "# Backlog\n- [x] Big \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n",
+                     "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Free {#ffff}\n"):
+            (self.root / "backlog.md").write_text(body)
+            self.assertEqual(self.later_add()[0], 0)
+            self.assertEqual(self.text(), body + "- [ ] Phase 2 (Later of 230-x) {#%s}\n" % self.new_id())
+
+    def test_later_of_dupe_add_changes_nothing(self):
+        held = self.BIG + "- [ ] Phase 2 (from 230-x) {#hld1}\n"
+        (self.root / "backlog.md").write_text(held)
+        code, _ = self.add_cli("--later-of", "230-x", "Phase 2 (from 230-x) more")
+        self.assertEqual((code, self.text()), (0, held))
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.later_add()
+        once = self.text()
+        self.assertEqual(once.count(self.new_id()), 2)  # its own {#id} and one {needs}
+        item = next(i for i in board.read_backlog(self.root)[1] if i["id"] == "om2i")
+        self.assertEqual(item["needs"], ["03xl", self.new_id()])
+
+    def test_later_of_with_job_refused(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        code, msg = self.add_cli("--later-of", "230-x", "--job", "230-x", "Phase 2 (Later of 230-x)")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--later-of", msg)
+        self.assertEqual(self.text(), self.BIG)
+        self.assertFalse(list(self.root.glob("jobs/230-x/followups/*")))
+
     def test_backlog_add_refuses_flag_item(self):
         # job 1414: argparse keeps a quoted "--priority 3" as a positional; saved, it was claimed as a job four times
         before = (self.root / "backlog.md").read_bytes()
