@@ -15,7 +15,7 @@ FAKE_NPM = """#!/bin/sh
 echo "$PWD|$HOME|$CLAUDE_HOME|$CODEX_HOME|$*" >> "$FAKE_LOG"
 if [ "${FAKE_NPM_FAIL:-}" = "$1" ]; then exit 3; fi
 case "$1" in
-  ci|install) mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
+  ci|install) if [ -n "${FAKE_NPM_EMPTY:-}" ]; then exit 0; fi; mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
   run) if [ "${FAKE_RUN_FAIL:-}" = "$2" ]; then exit 4; fi ;;
 esac
 exit 0
@@ -50,7 +50,7 @@ class InstallCacheTest(unittest.TestCase):
                                            "FAKE_CP_LOG": str(self.cp_log)})
         env.start()
         self.addCleanup(env.stop)
-        for k in ("FAKE_NPM_FAIL", "FAKE_RUN_FAIL", "FAKE_CP_FAIL"):
+        for k in ("FAKE_NPM_FAIL", "FAKE_RUN_FAIL", "FAKE_CP_FAIL", "FAKE_NPM_EMPTY"):
             os.environ.pop(k, None)
         self.project("npm ci")
 
@@ -142,6 +142,19 @@ class InstallCacheTest(unittest.TestCase):
         self.run_install(d)
         self.assertTrue((d / "node_modules").is_dir())
         self.assertFalse((d / "node_modules").is_symlink())
+
+    def test_no_dependencies_still_clones(self):
+        """Live run: `npm ci` on a lockfile with no dependencies writes no node_modules; the fill still makes a key."""
+        os.environ["FAKE_NPM_EMPTY"] = "1"
+        a, b = self.target("a"), self.target("b")
+        self.assertEqual(self.run_install(a)[0], 0)
+        rc, out = self.run_install(b)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("install: fallback", out)
+        self.assertEqual(len([c for c in self.calls() if c.endswith("|ci --ignore-scripts")]), 1)
+        self.assertTrue((b / "node_modules").is_dir())
+        self.assertEqual([r.split("\t")[3] for r in (self.cache / "install.log").read_text().splitlines()],
+                         ["fill", "clone"])
 
     def test_failed_install_leaves_no_cache_and_returns_code(self):
         for step in ("ci", "rebuild"):

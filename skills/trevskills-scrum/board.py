@@ -12527,6 +12527,7 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
             rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
             if rc != 0:
                 return rc
+        (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill
         if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
             shutil.rmtree(key)
         os.rename(tmp, key)
