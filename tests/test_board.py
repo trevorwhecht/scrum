@@ -7228,6 +7228,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._timing_row(self.root, "j", {"autoPlayed": True}, {})[0][6], "paused 2h00m")
         self.assertEqual(board._timing_row(self.root, "j", {}, {})[0][6], "2h00m")
 
+    def test_timing_marks_shop_job_rounds_cloud(self):
+        t0 = 1_700_000_000
+        self.timing_two_hour(t0)
+        (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
+        cells = board._timing_row(self.root, "j", {"shop": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}, {})[0]
+        self.assertTrue(cells[6].startswith("cloud "), cells[6])
+        self.assertFalse(board._timing_row(self.root, "k", {}, {})[0][6].startswith("cloud "))
+
     def test_timing_depends_on_fills_empty_queue_gate(self):
         self.timing_two_hour(1_700_000_000)
         job = {"depends_on": ["1439-a", "1440-b"]}
@@ -16593,6 +16601,16 @@ class ProcessHealthTest(unittest.TestCase):
         m = self.run_health("001")["metrics"]
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])  # the stop is read, just not counted as resume/abort
+
+    def test_spent_retry_limit_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha")
+        self.lines("questions.log", [
+            {"job": "101-alpha", "kind": "ask", "question": "auto-resume spent in spec: its retries ran out.",
+             "options": [{"command": "resume 101-alpha"}, {"command": "abort 101-alpha"}]}])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
 
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
