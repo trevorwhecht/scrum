@@ -7228,6 +7228,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._timing_row(self.root, "j", {"autoPlayed": True}, {})[0][6], "paused 2h00m")
         self.assertEqual(board._timing_row(self.root, "j", {}, {})[0][6], "2h00m")
 
+    def test_timing_marks_shop_job_rounds_cloud(self):
+        t0 = 1_700_000_000
+        self.timing_two_hour(t0)
+        (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
+        cells = board._timing_row(self.root, "j", {"shop": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}, {})[0]
+        self.assertTrue(cells[6].startswith("cloud "), cells[6])
+        self.assertFalse(board._timing_row(self.root, "k", {}, {})[0][6].startswith("cloud "))
+
     def test_timing_depends_on_fills_empty_queue_gate(self):
         self.timing_two_hour(1_700_000_000)
         job = {"depends_on": ["1439-a", "1440-b"]}
