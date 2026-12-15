@@ -5579,8 +5579,8 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for f in files:
             for m in re.finditer(r"```(?:bash|sh|zsh)\n(.*?)```", f.read_text(), re.S):
                 body = m.group(1)
-                if re.search(r"(?:^|[;&|(]\s*|\bif\s+)(?:cd|pushd)\s", body, re.M) and \
-                        re.search(r"(?:^|[;&|(]\s*|\bthen\s+)(?:rm|rmdir)\s", body, re.M):
+                lead = r"(?:^|[;&|(]|\b(?:if|then|elif|else|do))[ \t]*"
+                if re.search(lead + r"(?:cd|pushd)\s", body, re.M) and re.search(lead + r"(?:rm|rmdir)\s", body, re.M):
                     bad.append(f"{f.relative_to(ROOT)}: {body.strip().splitlines()[0][:60]}")
         self.assertEqual(bad, [])
 
