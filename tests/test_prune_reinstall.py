@@ -157,6 +157,44 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.assertFalse(serve.LAUNCH_LOCK.locked())
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
+    def test_two_launches_of_one_job_install_once_and_keep_hold_until_last(self):
+        """Job 2562: a second concurrent launch waits for the first install, skips it, and the worktree stays held
+        until both finish."""
+        job_id = self.job("check", stalled=True)
+        job = board.find(board.read_board(self.root), job_id)
+        install = self.install()
+        entered, release, calls = threading.Event(), threading.Event(), []
+
+        def slow_install(root, target, home=None):
+            calls.append(target)
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return install(root, target, home)
+
+        def run():
+            with serve.reinstalling(job):
+                serve.reinstall_pruned(self.root, job)
+
+        with mock.patch.object(board, "cmd_install", side_effect=slow_install):
+            t1 = threading.Thread(target=run)
+            t1.start()
+            self.assertTrue(entered.wait(30))
+            t2 = threading.Thread(target=run)
+            t2.start()
+            release.set()
+            t1.join(30)
+            t2.join(30)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
+
+    def test_hold_survives_first_release(self):
+        job = {"worktree": str(self.wt)}
+        with serve.reinstalling(job):
+            with serve.reinstalling(job):
+                pass
+            self.assertIn(self.wt.resolve(), serve.REINSTALLING)
+        self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
+
     def test_raising_install_releases_hold_and_lock(self):
         """Job 2562: an install that raises leaves neither the REINSTALLING hold nor LAUNCH_LOCK held."""
         job_id = self.job("check", stalled=True)

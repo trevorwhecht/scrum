@@ -565,6 +565,8 @@ def slim_prompt(root, job, action, prompt):
 
 REINSTALL_LOCK = threading.Lock()  # job 2552: guards REINSTALLING; prune_worktrees holds it while it checks and deletes
 REINSTALLING: set[Path] = set()  # resolved worktrees a launch is reinstalling or starting in; prune_worktrees skips them
+REINSTALL_HOLDS: dict[Path, int] = {}  # job 2562: holds per worktree; the last releaser leaves REINSTALLING
+REINSTALL_WT_LOCKS: dict[Path, threading.Lock] = {}  # job 2562: one reinstall_pruned at a time per worktree
 
 
 @contextlib.contextmanager
@@ -573,15 +575,18 @@ def reinstalling(job):
     watchdog's prune thread never deletes node_modules under a launch. A job with no worktree holds nothing."""
     wt = Path(job["worktree"]).resolve() if job.get("worktree") else None
     with REINSTALL_LOCK:
-        held = wt is not None and wt not in REINSTALLING
-        if held:
+        if wt is not None:
+            REINSTALL_HOLDS[wt] = REINSTALL_HOLDS.get(wt, 0) + 1
             REINSTALLING.add(wt)
     try:
         yield
     finally:
-        if held:
+        if wt is not None:
             with REINSTALL_LOCK:
-                REINSTALLING.discard(wt)
+                REINSTALL_HOLDS[wt] -= 1
+                if REINSTALL_HOLDS[wt] <= 0:
+                    del REINSTALL_HOLDS[wt]
+                    REINSTALLING.discard(wt)
 
 
 def reinstall_pruned(root, job):
@@ -598,10 +603,15 @@ def reinstall_pruned(root, job):
         return None
     if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
         return None
-    try:
-        rc = board.cmd_install(root, wt)
-    except (OSError, SystemExit) as e:
-        rc = e
+    with REINSTALL_LOCK:
+        wt_lock = REINSTALL_WT_LOCKS.setdefault(wt, threading.Lock())
+    with wt_lock:  # job 2562: a second launch of this job waits, then finds node_modules and skips
+        if (wt / "node_modules").exists():
+            return None
+        try:
+            rc = board.cmd_install(root, wt)
+        except (OSError, SystemExit) as e:
+            rc = e
     if rc:
         print(f"reinstall: {wt}: install exited {rc}", file=sys.stderr, flush=True)
     return rc
