@@ -9086,6 +9086,86 @@ class BoardTest(unittest.TestCase):
         self.assertIn("- [ ] S2 standard: Profile and fix the order-progress endpoint (~3.3s)\n- [ ] S3 standard: Last\n",
                       self.rm_text())
 
+    BACKLOG_LATER = ("# Backlog\n- [x] Big {#own1} \u2192 230-x\n- [ ] A {#aaaa} {needs #own1}\n"
+                     "- [ ] B {#bbbb} {needs #zzzz}\n")
+    GATE = "Wait for roadmap step: Phase 2 (Later of 230-x) - close it by hand"
+
+    def backlog_text(self):
+        return (self.root / "backlog.md").read_text()
+
+    def test_roadmap_insert_later_of_repoints_dependents(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        got = self.rm_cli("roadmap-insert", "1", "0", "bigboy", "Phase", "2", "--later-of", "230-x")
+        self.assertEqual(got, {"p": 1, "s": 1, "kind": "bigboy", "request": "Phase 2"})
+        self.assertIn("## P1 Split giant files\n- [ ] S1 bigboy: Phase 2\n", self.rm_text())
+        gid = re.search(re.escape(self.GATE) + r" \{#(\w{4})\} \{setup: roadmap step done\}", self.backlog_text()).group(1)
+        self.assertEqual(self.backlog_text(), self.BACKLOG_LATER.replace("{needs #own1}", "{needs #own1 #%s}" % gid)
+                         + "- [ ] %s {#%s} {setup: roadmap step done}\n" % (self.GATE, gid))
+
+    def test_roadmap_insert_later_of_dependent_waits_until_step_done(self):
+        self.roadmap("ROADMAP: x\n## P1 A\n- [~] S1 bigboy 230-x: Big\n")
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        board.cmd_roadmap_insert(self.root, 1, 1, "bigboy", "Phase 2", "230-x")
+        _, items = board.read_backlog(self.root)
+        a = next(i for i in items if i["id"] == "aaaa")
+        self.assertEqual(len(board.waiting_on(a, items, {"jobs": []})), 1)  # own item done, gate still open
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, "230-x")
+            _, items = board.read_backlog(self.root)
+            self.assertEqual(len(board.waiting_on(next(i for i in items if i["id"] == "aaaa"), items, {"jobs": []})), 1)
+            self.roadmap(self.rm_text().replace("S2 bigboy: Phase 2", "S2 bigboy 231-y: Phase 2"))
+            board.cmd_roadmap_next(self.root, "231-y")
+        _, items = board.read_backlog(self.root)
+        self.assertEqual(board.waiting_on(next(i for i in items if i["id"] == "aaaa"), items, {"jobs": []}), [])
+        self.assertIn("- [x] " + self.GATE, self.backlog_text())
+
+    def test_roadmap_insert_later_of_without_dependents_adds_no_gate(self):
+        for body in ("# Backlog\n- [ ] A {#aaaa} {needs #own1}\n",
+                     "# Backlog\n- [x] Big {#own1} \u2192 230-x\n- [ ] A {#aaaa}\n- [x] Done {#dddd} {needs #own1}\n",
+                     None):
+            self.roadmap()
+            if body is None:
+                (self.root / "backlog.md").unlink(missing_ok=True)
+            else:
+                (self.root / "backlog.md").write_text(body)
+            board.cmd_roadmap_insert(self.root, 1, 0, "bigboy", "Phase 2", "230-x")
+            self.assertIn("- [ ] S1 bigboy: Phase 2\n", self.rm_text())
+            if body is None:
+                self.assertFalse((self.root / "backlog.md").exists())
+            else:
+                self.assertEqual(self.backlog_text(), body)
+
+    def test_roadmap_insert_later_of_error_changes_nothing(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        for args in ((1, 0, "epic", "x"), (1, 0, "bigboy", "  "), (9, 0, "bigboy", "x"), (1, 9, "bigboy", "x"),
+                     (1, 0, "bigboy", "x" * 1990)):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                board.cmd_roadmap_insert(self.root, *args, "230-x")
+            self.assertEqual(self.rm_text(), self.ROADMAP)
+            self.assertEqual(self.backlog_text(), self.BACKLOG_LATER)
+
+    def test_roadmap_insert_without_later_of_leaves_backlog(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        board.cmd_roadmap_insert(self.root, 1, 0, "bigboy", "Phase 2")
+        self.assertEqual(self.backlog_text(), self.BACKLOG_LATER)
+
+    def test_roadmap_next_without_gate_unchanged(self):
+        self.roadmap()
+        closed = "# Backlog\n- [x] %s {#gate}\n- [ ] A {#aaaa} {needs #gate}\n" % self.GATE.replace("Phase 2", "Quote builder part 3, <request>")
+        (self.root / "backlog.md").write_text(closed)
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, self.J2)
+            self.assertEqual(self.backlog_text(), closed)
+        self.roadmap()
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] A {#aaaa}\n")
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, self.J2)
+            board.cmd_roadmap_next(self.root, self.J2)
+        self.assertEqual(self.backlog_text(), "# Backlog\n- [ ] A {#aaaa}\n")
+
     def test_roadmap_insert_bad_kind_errors(self):
         self.roadmap()
         for args in ((1, 2, "epic", "x"), (9, 0, "standard", "x"), (1, 5, "standard", "x"), (1, 2, "standard", "  ")):
