@@ -1142,7 +1142,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
             self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 32320, "newjob.md")  # +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 32522, "newjob.md")  # +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_one_way_door_check_gate(self):  # job 2332
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -1386,7 +1386,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("stage=plan", "B plan-apply", "planner output unreadable", "OBSOLETE:", "B abort", "B ready",
                        "runlog=runs/", "--permission-mode acceptEdits", "track-", "TRACK: ADJUST", "TRACK: OFF TRACK",
                        "bigboy off track", "gh pr diff", "Refresh spec.md: dependencies", "all_merged", "BIGBOY: GAPS",
-                       "--fix", "merged + gaps:", "Phase 2 of", "no worktree",
+                       "--fix", "merged + gaps:", "Later of", "no worktree",
                        "chain-lock", "chain-unlock"):
             self.assertIn(phrase, bigboy, phrase)
         cleanup = self.section(text, "7. **Clean up:**", "## Resuming the builder")
@@ -2651,6 +2651,32 @@ class ContractTest(unittest.TestCase):
         self.assertRegex(text, r"## Q&A[^\n]*Trevor's decisions[^\n]*Assumptions")
         self.assertIn("Never ask questions", text)
 
+    def test_spec_writer_asks_trevor_line(self):
+        """Job 2494: an `Ask Trevor` sentence in feature.md stops the job before the spec, never guessed."""
+        text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        askme = next(line for line in text.splitlines() if line.startswith("- **Askme answers.**"))
+        for phrase in ("ASK TREVOR: ", "never guessed or put under Diverged", "at most 40 words", "not a quote"):
+            self.assertIn(phrase, askme, phrase)
+        newjob = self.lane("newjob")
+        ask = newjob.index("3b. **Ask Trevor:**")
+        self.assertLess(newjob.index("3b. **Obsolete:**"), ask)
+        self.assertLess(ask, newjob.index("3c. **Lane:**"))
+        line = newjob[ask:newjob.index("\n", ask)]
+        self.assertIn("ASK TREVOR:", line)
+        self.assertIn("**Spec question**", line)
+        stops = self.lane("stops")
+        start = stops.index("- **Spec question** (New job step 3b, stage `spec`):")
+        bullet = stops[start:stops.find("\n- ", start + 1)]
+        for phrase in ("--title SPEC_QUESTION", "Answer=resume $ID", "Remove this job=abort $ID --cascade",
+                       "questions.log", "## Q&A", "Before the spec: ", "headless"):
+            self.assertIn(phrase, bullet, phrase)
+        # Job 2505: the answer must belong to the question asked, so a second Ask Trevor line raises its own ask.
+        self.assertIn('a `"question"` equal to `Before the spec: <Q>` for this Q', bullet)
+        self.assertIn("only when that ask's text is this Q", bullet)
+        # Job 2507: a fast feature.md with an Ask Trevor sentence goes to the spec writer, never copied to spec.md.
+        step3 = newjob[newjob.index("3. **Spec:**"):ask]
+        self.assertIn("no `Hard stops:` line, and no `Ask Trevor` sentence, spawn no spec writer:", step3)
+
     def test_spec_writer_documents_followup_mode(self):
         text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
         for phrase in ("**Follow-up mode.**", "followups/", "Backlog: new", "Backlog: update", "Item:", "BACKLOG",
@@ -3526,7 +3552,8 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 26)
+        self.assertEqual(len(board.STOP_TITLES), 27)
+        self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         stops = self.lane("stops")
@@ -3545,7 +3572,8 @@ class ContractTest(unittest.TestCase):
     def test_ask_lines_not_resume_abort_only(self):
         """`board.py ask` refuses an ask offering only resume/abort unless it is an automatic (exempt) ask."""
         import shlex
-        exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine")
+        exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
+                  "Before the spec: ")  # job 2494: Answer carries the answer as its note
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)
         seen_exempt = set()
@@ -3747,7 +3775,7 @@ class ContractTest(unittest.TestCase):
 
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 15)
+        self.assertLessEqual(len(stops.splitlines()), 16)  # +Spec question bullet, job 2494
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",
@@ -3822,6 +3850,25 @@ class ContractTest(unittest.TestCase):
         for phrase in ("git -C \"$WT\" rev-parse HEAD", "diff --name-only <pre-merge HEAD> HEAD -- package-lock.json",
                        "run `Install` from `project.md` in `$WT`", "never symlink `node_modules`"):
             self.assertLess(step5.index(phrase), step5.index("go to **Check gate**"), phrase)
+
+    def test_install_goes_through_b_install(self):
+        """Job 2549: every worktree Install clones the shared npm install through `B install`."""
+        newjob, merge, review = self.lane("newjob"), self.lane("merge"), self.lane("review")
+        step4 = newjob[newjob.index("4. **Worktree:**"):newjob.index("5. **Build:**")]
+        self.assertIn('run `B install "$WT"`', step4)
+        self.assertIn("never symlink `node_modules`", step4)
+        self.assertTrue(step4.rstrip().endswith("Then `B set $ID worktree=$WT stage=build`."), step4[-120:])
+        base = newjob[newjob.index('then `git -C "$WT" worktree add --detach "$WT-base" "$BASE"`'):]
+        self.assertTrue(base.startswith('then `git -C "$WT" worktree add --detach "$WT-base" "$BASE"`, run `B install '
+                                        '"$WT-base"`, '), base[:160])
+        step5 = merge[merge.index("5. **Conflicts.**"):merge.index("6. **Merge:**")]
+        self.assertIn('run `Install` from `project.md` in `$WT` as `B install "$WT"`', step5)
+        self.assertIn("never symlink `node_modules`", step5)
+        shared = review[review.index("**Shared base render (after Shared render).**"):]
+        servers = review[review.index("2. **Servers.**"):]
+        for part in (shared, servers):
+            self.assertIn('run `B install /tmp/scrum-base-$ID --home "$T"` with `$T` a fresh temp dir of its own',
+                          part[:900])
 
     def test_stop_rules_trigger_on_ask(self):
         text = skill_text()
@@ -5010,7 +5057,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 32320)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 32522)  # +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5350,7 +5397,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 32320)  # +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 32522)  # +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""

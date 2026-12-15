@@ -97,9 +97,24 @@ class AgentModelClampTest(unittest.TestCase):
     def test_builder_complex_no_from_spec_when_feature_has_no_header(self):
         self.assertEqual(self.builder(self.job(spec="Complex: no\n## AC\n")), "sonnet")
 
-    def test_builder_untouched_without_no_header_or_with_yes(self):
-        for feature in ("Plain\n## Goal\n", "Complex: yes\n## Goal\n"):
-            self.assertIsNone(self.builder(self.job(feature=feature)))
+    def test_builder_untouched_when_gate_says_opus(self):
+        self.assertIsNone(self.builder(self.job(feature="")))  # an empty feature.md gives opus without a Jev call
+
+    # Job 2542: a run-all child with a pre-written spec.md and no jev.log still gets the Model decision.
+    # In process with subprocess.run mocked, so no Jev call or Keychain read happens.
+    def test_builder_runs_the_model_gate_without_a_line_even_for_complex_yes(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("agent_model_clamp", SCRIPT)
+        clamp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(clamp)
+        d = self.job(feature="Complex: yes\nx\n", spec="Complex: yes\n## AC\n")
+        tool_input = {"subagent_type": "scrum-builder", "prompt": f"JOB_DIR={d}\nBuild it."}
+        for answer, model in (("sonnet", "sonnet"), ("opus", None)):
+            with mock.patch.object(clamp.subprocess, "run", return_value=mock.Mock(stdout=answer + "\n")) as run:
+                new = clamp.builder_model(tool_input)
+            self.assertEqual(run.call_args.args[0][2:], ["model", str(d)])
+            self.assertEqual(new and new["model"], model)
 
     def test_builder_with_model_or_bad_job_dir_is_untouched(self):
         d = self.job(feature="Complex: no\n")
