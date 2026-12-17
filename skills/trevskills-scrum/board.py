@@ -6226,22 +6226,46 @@ def reviewer_specs(job_dir) -> set[str]:
     return out
 
 
-PRE_EXISTING_TEST_RE = re.compile(r"^Test: pre-existing, (\S+) on backlog(?: \(#([a-z0-9]{4})\))?", re.M)
+# Job 2592: every `Test:`, `Lint:` and `E2E: pre-existing` line that says `on origin/main` or `on backlog`, with an optional (#id)
+PRE_EXISTING_TEST_RE = re.compile(r"^(?:Test|Lint|E2E): pre-existing, (.+?)(?: (?:fails|fail|errors|hangs|times out))? on "
+                                  r"(?:origin/main|backlog)(?: \(#([a-z0-9]{4})\))?", re.M)
+
+
+def _red_names(group: str) -> list[str]:
+    """The file or spec names in a pre-existing line's `<names>` part: split on commas, spaces and `and`."""
+    return [t for t in re.split(r"[\s,]+", group) if t and t != "and" and re.fullmatch(r"[\w@./\[\]()-]+(?::\d+)?", t)]
+
+
+def _give_item_id(root, index) -> str | None:
+    """Give the open backlog item at `index` that has no {#id} a fresh one (job 2592); its id when it has or gets one."""
+    with locked_board(root):
+        lines, items = read_backlog(root)
+        item = next((i for i in items if i["index"] == index and not i["done"]), None)
+        if item is None:
+            return None
+        if not item["id"]:
+            item["id"] = new_item_id(items)
+            lines[item["line"]] = format_item(item)
+            write_backlog(root, lines)
+        return item["id"]
 
 
 def _raise_red_test_items(root, check_md) -> None:
     """Job 2428: a test red on main waits at p:3 like any agent follow-up, so every job trips on it. For each
-    `Test: pre-existing, <file> on backlog (#<id>)` line in check.md, raise that open item to p:5 (backlog_op only raises),
-    then (job 2432) claim it with cmd_next(index) and queue_start it unless it has a {needs} marker or cooling_down().
-    With no id, or an id no open item carries, raise the first open item whose text names <file>."""
+    `Test:`, `Lint:` or `E2E: pre-existing, <names> on origin/main|backlog (#<id>)` line in check.md (job 2592), raise that
+    open item to p:5 (backlog_op only raises), then (job 2432) claim it with cmd_next(index) and queue_start it unless it
+    has a {needs} marker or cooling_down(). With no id, or an id no open item carries, raise the first open item whose text
+    names one of the <names>, first giving an item with no {#id} an id."""
     try:
         text = Path(check_md).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
-    for name, item_id in PRE_EXISTING_TEST_RE.findall(text):
+    for group, item_id in PRE_EXISTING_TEST_RE.findall(text):
         open_items = [i for i in read_backlog(root)[1] if not i["done"]]
         if not any(i["id"] == item_id for i in open_items):
-            item_id = next((i["id"] for i in open_items if name in i["text"] and i["id"]), None)
+            names = [n for t in _red_names(group) for n in (t, re.sub(r":\d+$", "", t).rpartition("/")[2])]
+            found = next((i for i in open_items if any(n in i["text"] for n in names)), None)
+            item_id = _give_item_id(root, found["index"]) if found else None
         if item_id:
             backlog_op(root, "priority", priority=5, id=item_id)
             item = next((i for i in read_backlog(root)[1] if i["id"] == item_id), None)
