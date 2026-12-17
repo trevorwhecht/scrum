@@ -136,7 +136,7 @@
   board.py window-report           remember each open usage window in windows/open.json; for each one that has closed,
                                    write windows/<window>-<resets_at>.json once (points, tokens, waste, lane fit, idle)
                                    and print the scorecards written as a JSON list
-  board.py review-plan <id> [--incremental]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
+  board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
                                    skip files, print {"spawn","since"} (since null = full review)
   board.py e2e-specs <id> | --worktree <dir> --base <ref> --project <file>  print {"mode","command","specs",
@@ -6119,10 +6119,11 @@ def _output_hit(root, files) -> bool:
         not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, out_globs, server_ok=True) for f in files if f)
 
 
-def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
+def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
     """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
-    board.json."""
+    board.json. behind_main (the Merge step's `Auto-rework: behind main` round) implies incremental and also spawns
+    `code`, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
     job = live(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
     if not wt or not base:
@@ -6134,6 +6135,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    incremental = incremental or behind_main
     try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
         incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
     except OSError:
@@ -6148,6 +6150,14 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False) -> dict:
         out_inc = new is not None and mine is not None and _output_hit(root, new & mine)
         if out_inc:
             extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
+        if behind_main:
+            extra = extra | {"code"}
+            both = (new & mine) if new is not None and mine is not None else set()
+            if any(rx.search(f) for f in both for rx in SECURITY_RES):
+                extra = extra | {"security"}
+            globs = ui_globs(root) or []
+            if any(f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs) for f in both):
+                extra = extra | {"ui", "ux"}
         spawn = [r for r in REVIEWERS if verdicts[r] == "CHANGES" or r in extra]
         rd.mkdir(parents=True, exist_ok=True)
         for r in REVIEWERS:
@@ -13044,6 +13054,7 @@ def main(argv=None):
     rp = sub.add_parser("review-plan")
     rp.add_argument("id")
     rp.add_argument("--incremental", action="store_true")
+    rp.add_argument("--behind-main", action="store_true")
     es = sub.add_parser("e2e-specs")
     es.add_argument("id", nargs="?")
     es.add_argument("--worktree")
@@ -13241,7 +13252,7 @@ def main(argv=None):
     elif a.cmd == "chain-unlock":
         print(json.dumps(cmd_chain_unlock(a.dir, a.id, a.holder)))
     elif a.cmd == "review-plan":
-        print(json.dumps(cmd_review_plan(a.dir, a.id, a.incremental)))
+        print(json.dumps(cmd_review_plan(a.dir, a.id, a.incremental, a.behind_main)))
     elif a.cmd == "e2e-specs":
         if a.id:
             print(json.dumps(cmd_e2e_specs(a.dir, a.id)))
