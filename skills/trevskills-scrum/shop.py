@@ -270,10 +270,11 @@ START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.pro
          + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
 # start(): one home scrum/attachments file into the clone's git-excluded scrum/attachments/ (bytes on stdin, umask
-# 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a name
-# that fullmatches ATTACH_NAME_RE, shlex-quoted.
-ATTACH_COPY = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; a="$d/scrum/attachments"; umask 077 && mkdir -p "$a"'
-               ' && cat > "$a/"{f}.tmp && mv -f "$a/"{f}.tmp "$a/"{f} && echo "ATTACHED $HOME"')
+# 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a file
+# name that fullmatches ATTACH_NAME_RE, shlex-quoted; {sub}: its one folder under scrum/attachments (same rule,
+# shlex-quoted), or `.` for none; mkdir -p creates it.
+ATTACH_COPY = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; a="$d/scrum/attachments"/{sub}; umask 077'
+               ' && mkdir -p "$a" && cat > "$a/"{f}.tmp && mv -f "$a/"{f}.tmp "$a/"{f} && echo "ATTACHED $HOME"')
 # A plain file name: no `/`, never `.`-led or `..`, so it never leaves scrum/attachments (fullmatch).
 ATTACH_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*")
 ATTACH_TRAIL = ".,;:)]}>'\"`"  # punctuation after a path in prose, never part of the name
@@ -714,24 +715,31 @@ def stash_dirty(project: str, job_id: str, alias: str = ALIAS) -> list[str] | No
 def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> str | None:
     """Job 2475: copy each file of home's scrum/attachments `folder` that `prompt` names by its path (as given or its
     realpath) to the clone's scrum/attachments/, one ATTACH_COPY call each, and return the prompt with those paths moved
-    to the shop's copy; None when a copy fails. A name off ATTACH_NAME_RE (`../x`, `sub/x`, `.x`) is refused and a name
-    with no file here is skipped: neither is read or sent, its path stays as written, and each prints one stderr line."""
+    to the shop's copy; None when a copy fails. A name is one file name or `<folder>/<file>`, each part fullmatching
+    ATTACH_NAME_RE; a name off that (`../x`, `a/b/c`, `.x`, `sub/.x`) is refused: one stderr line each, nothing is sent
+    and the result is None (so `start` fails and the job stays home). A name with no file here is skipped, its path
+    stays as written, with one stderr line."""
     prefixes = sorted({folder.rstrip("/"), os.path.realpath(folder)}, key=len, reverse=True)
     found = re.findall("(?:" + "|".join(map(re.escape, prefixes)) + r")/(\S+)", prompt)
     # a repo-relative `scrum/attachments/<name>` (no path character before it) resolves in the clone: copy only
     rel = re.findall(r"(?<![\w./~-])scrum/attachments/(\S+)", prompt)
     names, home = [], None
     absolute = {n.rstrip(ATTACH_TRAIL) for n in found}
-    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found + rel):
-        if not ATTACH_NAME_RE.fullmatch(raw):
-            print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a plain file name)", file=sys.stderr)
-            continue
+    raws = [n for n in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found + rel) if n]  # `` = a bare folder mention
+    refused = [n for n in raws if not all(ATTACH_NAME_RE.fullmatch(x) for x in n.split("/")) or n.count("/") > 1]
+    for raw in refused:
+        print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a file name or folder/file name)",
+              file=sys.stderr)
+    if refused:
+        return None
+    for raw in raws:
         try:
             data = (Path(folder) / raw).read_bytes()
         except OSError:
             print(f"shop: {project}: {job_id}: attachment {raw!r} not found here", file=sys.stderr)
             continue
-        r = run(ATTACH_COPY.format(p=project, f=shlex.quote(raw)), STEP_TIMEOUT, input=data, alias=alias)
+        sub, _, leaf = raw.rpartition("/")
+        r = run(ATTACH_COPY.format(p=project, f=shlex.quote(leaf), sub=shlex.quote(sub or ".")), STEP_TIMEOUT, input=data, alias=alias)
         marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
         if r.returncode or not marks:
             return None
@@ -753,7 +761,7 @@ def start(project: str, job_id: str, prompt: str, account: str, model: str | Non
     PROJECT_RE, a job id off JOB_RE or an unknown account. `backlog` (home's open lines naming a tests/ file) replaces the
     clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it.
     `attachments` (home's scrum/attachments folder): the files the prompt names there go to the clone first (_attach);
-    a failed copy is None with no session."""
+    a failed copy or a refused attachment name is None with no session."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or account not in SHOP_ACCOUNTS:
         return None
     if attachments and (prompt := _attach(project, job_id, prompt, attachments, alias)) is None:

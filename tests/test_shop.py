@@ -2581,20 +2581,15 @@ class DispatchTest(SetupCase):
         (att / "sub" / "x.png").write_bytes(b"secret-2495")
         (att / ".hidden").write_bytes(b"secret-2495")
         prompt = ("/trevskills-scrum cloud-job 964-shop-x read scrum/attachments/../secret.txt "
-                  "scrum/attachments/sub/x.png scrum/attachments/.hidden scrum/attachments/gone.png")
+                  "scrum/attachments/.hidden scrum/attachments/gone.png")
         self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
-        self.wait_done(h)
-        self.assertEqual([c[0] for c in self.calls if "scrum/attachments" in c[0]], [])
-        self.assertFalse([c for c in self.calls if c[2] and b"secret-2495" in c[2]])
-        self.assertEqual((h / "prompt").read_text(), prompt)
+            self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual(self.calls, [])
         self.assertEqual(err.getvalue().splitlines(), [
-            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment 'sub/x.png' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment 'gone.png' not found here"])
+            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a file name or folder/file name)",
+            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a file name or folder/file name)"])
 
     def test_start_fails_with_no_session_when_a_relative_attachment_copy_fails(self):
         h, clone, att = self.attach_setup()
@@ -2605,28 +2600,46 @@ class DispatchTest(SetupCase):
         self.assertEqual([c[2] for c in self.calls], [b"a"])
         self.assertFalse([c for c in self.calls if "nohup claude" in c[0]])
 
-    def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
-        """Job 2475: `../`, a sub-folder or a dot-led name is never read or sent, and its path stays as written."""
+    def test_start_copies_an_attachment_one_folder_deep(self):
+        """Job 2619: `<folder>/<file>` goes through one ATTACH_COPY call that creates the folder in the clone."""
         h, clone, att = self.attach_setup()
-        (att.parent / "secret.txt").write_bytes(b"secret-2475")
         (att / "sub").mkdir()
-        (att / "sub" / "x.png").write_bytes(b"secret-2475")
-        (att / ".hidden").write_bytes(b"secret-2475")
-        prompt = (f"/trevskills-scrum cloud-job 964-shop-x read {att}/../secret.txt and {att}/sub/x.png "
-                  f"and {att}/.hidden")
+        (att / "sub" / "x.md").write_bytes(b"# deep\n")
+        (att / "sub" / "y.md").write_bytes(b"rel")
+        prompt = f"/trevskills-scrum cloud-job 964-shop-x read {att}/sub/x.md and scrum/attachments/sub/y.md"
         self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
         self.wait_done(h)
-        self.assertEqual([c[0] for c in self.calls if "scrum/attachments" in c[0]], [])
-        self.assertFalse([c for c in self.calls if c[2] and b"secret-2475" in c[2]])
+        copies = [c for c in self.calls if "scrum/attachments" in c[0]]
+        self.assertEqual(sorted(c[2] for c in copies), [b"# deep\n", b"rel"])
+        self.assertTrue(all("mkdir -p" in c[0] and 'attachments"/sub; ' in c[0] for c in copies))
+        there = clone / "scrum" / "attachments" / "sub"
+        self.assertEqual((there / "x.md").read_bytes(), b"# deep\n")
+        self.assertEqual((there / "y.md").read_bytes(), b"rel")
+        w = f"{h}/scrum-work/onewitharts/scrum/attachments/sub"
+        self.assertEqual((h / "prompt").read_text(),
+                         f"/trevskills-scrum cloud-job 964-shop-x read {w}/x.md and scrum/attachments/sub/y.md")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
+        """Job 2475/2619: `../`, a deeper folder, a dot-led name or a shell character is never read or sent, and
+        `start` returns None so the job stays home."""
+        h, clone, att = self.attach_setup()
+        (att.parent / "secret.txt").write_bytes(b"secret-2475")
+        (att / ".hidden").write_bytes(b"secret-2475")
+        prompt = (f"/trevskills-scrum cloud-job 964-shop-x read {att}/../secret.txt and {att}/sub/deep/x.png "
+                  f"and {att}/.hidden and {att}/sub/.x and {att}/a;b/x.md and {att}/sub/$HOME.md")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual(self.calls, [])
         self.assertFalse((clone / "scrum").exists())
-        self.assertEqual((h / "prompt").read_text(), prompt)
-        self.assertEqual(err.getvalue().splitlines(), [
-            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment 'sub/x.png' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a plain file name)"])
+        msg = "shop: onewitharts: 964-shop-x: attachment %r refused (not a file name or folder/file name)"
+        self.assertEqual(err.getvalue().splitlines(), [msg % n for n in (
+            "../secret.txt", "sub/deep/x.png", ".hidden", "sub/.x", "a;b/x.md", "sub/$HOME.md")])
 
     def test_start_fails_with_no_session_when_an_attachment_copy_fails(self):
         """Job 2475: a failed copy starts no session (shop_tick's `start failed` retry runs), and a named file missing
