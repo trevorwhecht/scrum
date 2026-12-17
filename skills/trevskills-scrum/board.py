@@ -6250,6 +6250,27 @@ def _lilguy_lint_narrowed(root, check_dir) -> str | None:
     return "lint narrowed" if line is not None and lint not in line and "pre-existing" not in line else None
 
 
+LILGUY_TEST_FILE_RE = re.compile(r"(?<![\w/.-])([\w./-]+\.(?:py|[cm]?[jt]sx?))(::|\s+-k\b)?")
+
+
+def _lilguy_test_narrowed(root, check_dir) -> str | None:
+    """`test narrowed` when a passed lilguy check.md with a `Test: related only` line names a test file only through a
+    ` -k ` or `::` filter, never whole (job 2607 ran `tests/test_board.py -k route_check_`; its Check gate reruns whole
+    files). A `pre-existing` line names a file that did not run, so it counts as neither."""
+    try:
+        text = (Path(check_dir) / "check.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if first_word(Path(check_dir) / "check.md", ("PASS", "FAIL")) != "PASS" or not re.search(r"^\s*Test: related only", text, re.M):
+        return None
+    whole, filtered = set(), set()
+    for ln in text.splitlines():
+        if "pre-existing" not in ln:
+            for m in LILGUY_TEST_FILE_RE.finditer(ln):
+                (filtered if m.group(2) else whole).add(m.group(1))
+    return "test narrowed" if filtered - whole else None
+
+
 def reviewer_specs(job_dir) -> set[str]:
     """Repo paths named on the `Specs added: <n> — <files>|none` line of any round-*/review-e2e.md in the job folder."""
     out = set()
@@ -6375,7 +6396,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
             _lilguy_trigger(*diff, feature) if diff else "diff unreadable"
-        promote = promote or _lilguy_lint_narrowed(root, last if rounds else d)
+        promote = promote or _lilguy_lint_narrowed(root, last if rounds else d) \
+            or _lilguy_test_narrowed(root, last if rounds else d)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
     try:
         not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),
