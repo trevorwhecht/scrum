@@ -25547,6 +25547,34 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(self.log.call_args_list, [mock.call(
             "Watchdog", "slow request", path="/p/repo/board.json", secs=20, call="held_by", n=1, total=18, wait=0)])
 
+    def test_slow_hog_alert_shows_as_call_on_the_line(self):
+        """Job 2591: board_with_activity times mem_alert and hog_alert, so a slow one is named and untimed stays small."""
+        s = self.serve
+        clock = [0.0]
+
+        def slow_hog_alert():
+            clock[0] += 6.0
+            return None
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": []}), \
+                mock.patch.object(s, "hog_alert", slow_hog_alert), \
+                mock.patch.object(s, "mem_alert", return_value=None), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 6.5, calls, 0.0)
+        kw = self.log.call_args_list[0].kwargs
+        self.assertEqual((kw["call"], kw["total"]), ("hog_alert", 6))
+        self.assertLess(kw.get("untimed", 0), 1)
+
     def _fake_lock(self, clock, secs):
         class Lock:  # entering it moves the fake clock on by secs, as a wait on another poll's compute would
             def __enter__(self):
@@ -25611,7 +25639,8 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             s.board_with_activity(root, "repo")
         names = [n for _, n, _ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
-            "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "digest_alerts",
+            "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "mem_alert", "hog_alert",
+            "digest_alerts",
             "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
             "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})

@@ -12115,8 +12115,8 @@ def board_with_activity(root, project):
         if job.get("liveCheck") and (info := live_check_info(root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = timed("checkout_alert", checkout_alert, root.parent, data.get("jobs", []))
-    data["memAlert"] = mem_alert()  # memory twin of hogAlert, machine-wide too
-    data["hogAlert"] = hog_alert()  # machine-wide, so every board carries the same line; the dashboard shows it once
+    data["memAlert"] = timed("mem_alert", mem_alert)  # memory twin of hogAlert, machine-wide too
+    data["hogAlert"] = timed("hog_alert", hog_alert)  # machine-wide, so every board carries the same line; the dashboard shows it once
     data["digestAlerts"] = timed("digest_alerts", digest_alerts, project, root)  # job 1733: digest_ended's error.md lines, from the files
     data["replyAlerts"] = timed("reply_alerts", reply_alerts, root)  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
