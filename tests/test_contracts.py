@@ -1,4 +1,4 @@
-import json, re, shutil, subprocess, unittest
+import importlib.util, json, re, shutil, subprocess, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1087,6 +1087,18 @@ class ContractTest(unittest.TestCase):
         text = (SKILL_DIR / "lanes" / "newjob.md").read_text()
         self.assertIn("`waiting on main: <command> fails on $BASE`", text)
         self.assertIn("`Typecheck: pre-existing, fails on $BASE`", text)
+
+    def test_newjob_lint_record_matches_red_main_regex(self):
+        """Job 2598: the Check gate's Lint record, with `$BASE` as origin/main, is read by board.py's PRE_EXISTING_TEST_RE."""
+        text = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        rec = re.search(r"record `(Lint: pre-existing, [^`]+)`", text)
+        self.assertIsNotNone(rec)
+        line = rec.group(1).replace("<failing files>", "src/a.ts").replace("$BASE", "origin/main")
+        spec = importlib.util.spec_from_file_location("board_2598", BOARD_PY)
+        board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(board)
+        regex = board.PRE_EXISTING_TEST_RE
+        self.assertEqual(regex.findall(line), [("src/a.ts", "")])
 
     def test_newjob_e2e_stopped_rule(self):
         """Job 1497: a runaway-stopped job E2E is a retry, never a CHECK: FAIL, triage, rework or backlog item."""

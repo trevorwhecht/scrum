@@ -13336,12 +13336,31 @@ class RouteCheckTest(unittest.TestCase):
         forms = {
             "Test: pre-existing, src/app/serverLogGuard.test.ts fails on origin/main": "Fix src/app/serverLogGuard.test.ts",
             "Lint: pre-existing, src/services/orderService.ts on origin/main": "Lint src/services/orderService.ts",
-            "E2E: pre-existing, quote-builder-ink-group-customer on backlog": "Fix quote-builder-ink-group-customer spec",
+            "E2E: pre-existing, e2e/quote-builder-ink-group-customer.spec.ts on backlog": "Fix quote-builder-ink-group-customer.spec.ts",
         }
         for line, text in forms.items():
             with self.subTest(line=line):
                 got = self.raise_from(f"- [ ] {text} {{#abcd}} {{p:3}}\n- [ ] Other {{#zzzz}} {{p:3}}\n", line + "\n")
                 self.assertEqual(got, {text: ("abcd", 5), "Other": ("zzzz", 3)})
+
+    def test_route_check_lint_line_raises_the_item_naming_the_file_only(self):
+        """Job 2598: the Lint lines of billmeez jobs 1039, 1058, 1079 and 1082 (`<files> on origin/main`, the check gate's `on $BASE`)
+        raise the open orderService.ts item to p:5 and never an item that does not name a file token."""
+        lines = [
+            "Lint: pre-existing, src/services/orderService.ts on origin/main",
+            "Lint: pre-existing, src/services/orderService.ts (check-file-size) on origin/main",
+            "Lint: pre-existing, src/services/orderService.ts and src/lib/a.ts on origin/main",
+            "Lint: pre-existing, orderService.ts fails on origin/main",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                got = self.raise_from("- [ ] Split src/services/orderService.ts over check-file-size {#1yyk} {p:3}\n"
+                                      "- [ ] Rename the file size check helper {#zzzz} {p:3}\n", line + "\n")
+                self.assertEqual(got, {"Split src/services/orderService.ts over check-file-size": ("1yyk", 5),
+                                       "Rename the file size check helper": ("zzzz", 3)})
+
+    def test_red_names_keeps_only_file_like_tokens(self):
+        self.assertEqual(board._red_names("src/a.ts and check-file-size, b.test.ts (x) lint"), ["src/a.ts", "b.test.ts"])
 
     def test_route_check_red_main_item_with_no_id_gets_an_id_and_is_raised(self):
         got = self.raise_from("- [ ] Fix crossShopLeak.test.ts {p:3}\n",

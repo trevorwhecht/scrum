@@ -6243,8 +6243,9 @@ PRE_EXISTING_TEST_RE = re.compile(r"^(?:Test|Lint|E2E): pre-existing, (.+?)(?: (
 
 
 def _red_names(group: str) -> list[str]:
-    """The file or spec names in a pre-existing line's `<names>` part: split on commas, spaces and `and`."""
-    return [t for t in re.split(r"[\s,]+", group) if t and t != "and" and re.fullmatch(r"[\w@./\[\]()-]+(?::\d+)?", t)]
+    """The file or spec names in a pre-existing line's `<names>` part: split on commas and spaces, keeping only tokens with a `/` or a file extension (job 2598), so a plain word like `and` never picks an item."""
+    return [t for t in re.split(r"[\s,]+", group) if re.fullmatch(r"[\w@./\[\]()-]+(?::\d+)?", t)
+            and ("/" in t or re.search(r"\.\w", t))]
 
 
 def _give_item_id(root, index) -> str | None:
