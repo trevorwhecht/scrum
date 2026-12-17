@@ -739,7 +739,8 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
             print(f"shop: {project}: {job_id}: attachment {raw!r} not found here", file=sys.stderr)
             continue
         sub, _, leaf = raw.rpartition("/")
-        r = run(ATTACH_COPY.format(p=project, f=shlex.quote(leaf), sub=shlex.quote(sub or ".")), STEP_TIMEOUT, input=data, alias=alias)
+        copy = ATTACH_COPY.format(p=project, f=shlex.quote(leaf), sub=shlex.quote(sub or "."))
+        r = run(copy, STEP_TIMEOUT, input=data, alias=alias)
         marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
         if r.returncode or not marks:
             return None
