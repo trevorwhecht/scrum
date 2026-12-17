@@ -13975,6 +13975,26 @@ class RouteCheckTest(unittest.TestCase):
         self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
         self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
 
+    def test_route_check_lilguy_test_narrowed_by_filter_promotes(self):
+        # job 2607's check.md: `tests/test_board.py -k route_check_` is the only mention of the test file
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        check = self.jd / "check.md"
+        check.write_text("CHECK: PASS\nTypecheck: none\nLint: none\nTest: related only\n"
+                         "- tests/test_board.py -k route_check_: 77 tests OK; new case fails without the fix\n"
+                         "Build: skipped, lilguy lane\nE2E: skipped, lilguy lane\nProof: none — no UI glob match\n"
+                         "Test: related only (66 files OK + test_board -k route_check_ 77 OK)\n")
+        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test narrowed")
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py::RouteTest::test_a: OK\n")
+        self.assertEqual(self.route()["promote"], "test narrowed")
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py -k route_check_: OK\n- tests/test_board.py: OK\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py: OK\n- tests/test_serve.py -k a\n"
+                         "Test: pre-existing, tests/test_serve.py fails on origin/main (#abcd)\n")
+        self.assertEqual(self.route()["promote"], "test narrowed")
+        check.write_text("CHECK: PASS\nTest: pre-existing, tests/test_serve.py -k a fails on origin/main\n")
+        self.assertIsNone(self.route()["promote"])
+
     def test_route_check_lilguy_check_fails_3(self):
         self.round(1, check="FAIL")
         self.assertIsNone(self.lilguy({"src/a.py": "x\n"}, check_fails=2))
