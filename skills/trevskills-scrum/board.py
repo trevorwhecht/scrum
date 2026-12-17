@@ -10335,7 +10335,7 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout if r.returncode == 0 else None
-    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD")
+    names = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{base}...HEAD")
     if names is None:
         return None
     try:

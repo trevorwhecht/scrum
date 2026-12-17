@@ -70,6 +70,22 @@ class PromptGrowthTest(unittest.TestCase):
     def test_new_file_over_cap_fails(self):
         self.assertIn("0 bytes", self.run_case("agents/new.md", None, 26000))
 
+    def test_rename_into_prompt_dir_and_grow_fails(self):
+        self.git("init", "-q", "-b", "main")
+        self.write("docs/old.md", 30000)
+        self.write("README.md", 1)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.git("checkout", "-qb", "branch")
+        (self.wt / "skills/trevskills-scrum/lanes").mkdir(parents=True)
+        self.git("mv", "docs/old.md", "skills/trevskills-scrum/lanes/old.md")
+        self.write("skills/trevskills-scrum/lanes/old.md", 30001)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "rename and grow")
+        (self.jd / "feature.md").write_text("")
+        msg = board.prompt_growth_refusal(self.jd, {"worktree": str(self.wt), "base": "main"})
+        self.assertIn("skills/trevskills-scrum/lanes/old.md", msg)
+
     def test_no_worktree_never_blocks(self):
         self.assertIsNone(board.prompt_growth_refusal(self.jd, {"worktree": None, "base": None}))
 
