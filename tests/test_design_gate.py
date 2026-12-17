@@ -87,6 +87,18 @@ class DesignGateTest(unittest.TestCase):
         self.assertEqual(self.out.read_text().splitlines()[0], "DESIGN GATE: n/a")
         self.assertEqual(dg.parse(self.spec), {"rows": [], "paths": []})
 
+    def test_no_render_dir_or_no_routes_fails(self):
+        self.spec.write_text("## Design rows\n- D-01 logo with no route\n")
+        missing = self.tmp / "no-render"
+        self.assertEqual(dg.check(self.spec, missing, self.out), 1)
+        self.assertEqual(self.out.read_text().splitlines()[0], "DESIGN GATE: FAIL")
+        self.assertEqual(dg.parse(self.spec)["paths"], [])
+
+    def test_review_lane_runs_check_without_dev_server_and_keeps_ui(self):
+        lane = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "review.md").read_text()
+        self.assertIn("Whenever design-gate lists any `rows` (no dev server", lane)
+        self.assertIn("keep ui in `spawn` even when step 2 skips it", lane)
+
 
 if __name__ == "__main__":
     unittest.main()
