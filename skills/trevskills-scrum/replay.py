@@ -384,7 +384,13 @@ def run_case(case_dir: Path, prompt_text: str, run=None, may_start=None) -> dict
         if not review.is_file():
             out["error"] = err or "no review-code.md written"
             return out
-        found = out["blocking"] = blocking(review.read_text(errors="replace"))
+        text = review.read_text(errors="replace")
+        # A session that errored (budget, crash) or a review with no VERDICT line is no score: it would read as 0 false
+        # positives or 0 matched, and only an errored result is re-run from the cache.
+        if err or isinstance(why := classify(text), str) and why.endswith("no VERDICT line"):
+            out["error"] = err or why
+            return out
+        found = out["blocking"] = blocking(text)
         if meta.get("kind") == "clean":
             out["false_positives"] = len(found)
             return out
@@ -397,6 +403,9 @@ def run_case(case_dir: Path, prompt_text: str, run=None, may_start=None) -> dict
                                      found="\n".join(f"{i}. {t}" for i, t in enumerate(found, 1)))
         cost, text, err = session(run, judge_argv(prompt), job_dir)
         out["cost_usd"] += cost
+        if err:
+            out["error"] = err
+            return out
         m = re.search(r"\{.*\}", text, re.S)
         try:
             pairs = json.loads(m.group(0))["pairs"] if m else None

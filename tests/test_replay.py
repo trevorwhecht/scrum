@@ -312,6 +312,46 @@ class RunCaseTest(CaseBase):
         self.assertEqual(seen, [])
         self.assertEqual(self.snapshot(), before)
 
+    def test_verdictless_review_is_an_error_not_a_score(self):
+        clean = self.make_case("reg-c", kind="clean", expected=(), codex=False)
+        send = self.make_case("reg-s")
+        for case, text in ((clean, ""), (clean, "## Findings\n"), (send, "## Findings\n1. [blocking] a.py:2 — bug B\n")):
+            run, seen = self.fake(text)
+            res = replay.run_case(case, "plain prompt", run=run)
+            self.assertEqual(res["error"], "review-code.md has no VERDICT line", text)
+            self.assertEqual([s["kind"] for s in seen], ["review"])  # no judge on a half-written review
+        calls = []
+
+        def run(argv, cwd, timeout):
+            calls.append(argv)
+            job_dir = Path(next(l for l in argv[2].splitlines() if l.startswith("JOB_DIR="))[8:])
+            (job_dir / "round-1" / "review-code.md").write_text("")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "ok", "total_cost_usd": 0.2}), "")
+        for _ in range(2):  # a verdict-less result is never reused from the cache
+            res, = replay.run_set([clean], "plain prompt", run, 12.0, [0.0])
+            self.assertEqual(res["error"], "review-code.md has no VERDICT line")
+        self.assertEqual(len(calls), 2)
+
+    def test_session_error_is_kept_even_with_a_review(self):
+        case = self.make_case("reg-c", kind="clean", expected=(), codex=False)
+
+        def reviewer_errs(argv, cwd, timeout):
+            job_dir = Path(next(l for l in argv[2].splitlines() if l.startswith("JOB_DIR="))[8:])
+            (job_dir / "round-1" / "review-code.md").write_text("VERDICT: PASS\n## Findings\n")
+            return subprocess.CompletedProcess(argv, 1, json.dumps({"result": "budget hit", "is_error": True,
+                                                                    "total_cost_usd": 1.5}), "")
+        res = replay.run_case(case, "plain prompt", run=reviewer_errs)
+        self.assertEqual(res["error"], "claude exited 1: budget hit")
+        send = self.make_case("reg-s")
+        base, _ = self.fake(NEW_REVIEW)
+
+        def judge_errs(argv, cwd, timeout):
+            if "--agent" in argv:
+                return base(argv, cwd, timeout)
+            return subprocess.CompletedProcess(argv, 1, json.dumps({"result": '{"pairs": [[2, 1]]}', "is_error": True}), "")
+        res = replay.run_case(send, "plain prompt", run=judge_errs)
+        self.assertEqual((res["error"], res["matched"]), ('claude exited 1: {"pairs": [[2, 1]]}', []))
+
 
 def result(kind, matched=0, fp=0, error=None, known=2):
     return {"case": "c", "kind": kind, "known": known if kind == "sendback" else 0, "blocking": [],
