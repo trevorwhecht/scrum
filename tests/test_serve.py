@@ -4147,7 +4147,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(busy, stage="build", paused=True)
         seen = []
         real_running = self.serve.running
-        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None: seen.append(j["id"]) or "nope"), \
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None, timed=None: seen.append(j["id"]) or "nope"), \
                 mock.patch.object(self.serve, "running", side_effect=lambda p, i: i == busy or real_running(p, i)):
             def attempt():
                 nonlocal jobs
@@ -25678,7 +25678,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             s.board_with_activity(root, "repo")
         names = [n for _, n, _ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
-            "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "mem_alert", "hog_alert",
+            "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "digest_alerts",
             "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
             "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
