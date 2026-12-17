@@ -10683,11 +10683,11 @@ def log_note(root, job_id, action, text):
 
 
 # job 2389: a PASS ui/ux review that left a screen unrendered (billmeez jobs 789, 824, 880); review.md step 4 re-spawns it
-UNRENDERED_RE = re.compile(r"\bnot\s+(?:\w+\s+)?(?:rendered|exercised)\b|^\s*[-*]\s+Manual smoke:", re.I | re.M)
+UNRENDERED_RE = re.compile(r"\bnot\s+(?:\w+\s+)?(?:rendered|exercised|compared)\b|^\s*[-*]\s+Manual smoke:", re.I | re.M)
 
 
 def _left_unrendered(path):
-    """Whether a PASS ui/ux review file says `not rendered`/`not exercised` (one word allowed between) or has a
+    """Whether a PASS ui/ux review file says `not rendered`/`not exercised`/`not compared` (one word allowed between) or has a
     `- Manual smoke:` bullet, with no `Rendered: n/a` line and no `Rendered: blocked` line that names the `/tmp`
     harness it tried (jobs 3026, 3033, 3034: `Rendered: blocked` with no harness tried passed). A `Rendered: blocked`
     line without `/tmp` counts as unrendered."""
@@ -10724,13 +10724,14 @@ def cmd_sync(root, job_id):
     e2e = first_word(round_dirs[-1] / "review-e2e.md", ("PASS", "CHANGES")) if round_dirs else None
     counted = {**reviews, **({"e2e": e2e} if e2e else {})}
     invalid = [r for r, v in counted.items() if v == "INVALID"]
+    unrendered = [r for r in REVIEWERS if r in ("ui", "ux") and round_dirs
+                  and _left_unrendered(round_dirs[-1] / f"review-{r}.md")]
     verdict = None if not complete else "INVALID" if invalid else \
-        "PASS" if all(v == "PASS" for v in counted.values()) else "CHANGES"
+        ("UNRENDERED" if unrendered else "PASS") if all(v == "PASS" for v in counted.values()) else "CHANGES"
     missing = [f"review-{r}.md" for r, v in reviews.items() if v == "pending"]
     return {"round": last_n, "complete": complete, "verdict": verdict, "invalid": invalid, "missing": missing,
             "check": last["check"] if last else None, "decision": decision, "reworks": reworks, "e2e": e2e,
-            "unrendered": [r for r in REVIEWERS if r in ("ui", "ux") and round_dirs
-                           and _left_unrendered(round_dirs[-1] / f"review-{r}.md")]}
+            "unrendered": unrendered}
 
 
 # --- cloud-sync: lanes/cloud.md Sync's PR lookup and board updates, in plain Python (serve.py polls it) ---

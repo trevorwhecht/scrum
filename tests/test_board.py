@@ -4886,6 +4886,18 @@ class BoardTest(unittest.TestCase):
         self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
+    def test_sync_unrendered_pass_verdict_is_unrendered(self):
+        # BASE render finding: mygirlfriendsbox jobs 022 and 025 merged a PASS saying BASE was not freshly rendered
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "PASS")
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: PASS\nRendered: yes\nBASE was not freshly rendered.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "UNRENDERED")
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: PASS\nRendered: yes\nbase not compared\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("UNRENDERED", ["ui"]))
+
     def test_sync_unrendered_lists_blocked_without_tmp_harness(self):
         # job 2403: onewitharts jobs 3026, 3033, 3034 passed with `Rendered: blocked` and no harness tried
         job_id = board.cmd_new(self.root, "x")
