@@ -269,7 +269,7 @@ FABLE_SWITCH_7D_PCT = 85
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
-          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
+          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
@@ -280,6 +280,7 @@ SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-
           "reset": re.compile(r"^[0-9]{0,12}$"),  # the account's seven_day resets_at when board.spawn recorded it: fallback_account favours the recorded account only until then
           "cloud": re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]+$"),  # the dashboard links it
           "shop": re.compile(r"^[0-9]{1,10}$"),  # the shop Mac pid of a stage-cloud job's session (serve.py shop_tick)
+          "host": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"),  # this_host(): the machine a session started on
           "worker": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")}  # the workers.txt ssh alias that session runs on
 ID_RE = re.compile(r"^\d{3,}-[a-z0-9-]+$")
 PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")  # owner, repo, number of a GitHub PR URL
@@ -472,6 +473,11 @@ def short_title(text, n=60) -> str:
 STARTED_BY = ("serve", "runall", "wake", "hand", "shop", "digest")  # a job's started_by: who started it (write_pulse's cool-down claims skip hand, shop and digest)
 
 
+def this_host() -> str:
+    """The machine this process runs on, shaped for the `host` job field (anything outside the shape becomes `-`)."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().removesuffix(".local"))[:60].lstrip("-._") or "unknown"
+
+
 def add_job(root, board, title, job_id=None, started_by="hand"):
     """Caller must hold the board lock. job_id keeps an id given elsewhere (a cloud job keeps its local board's id).
     started_by (STARTED_BY) records who started the job."""
@@ -488,7 +494,7 @@ def add_job(root, board, title, job_id=None, started_by="hand"):
         "id": job_id, "title": title, "branch": f"scrum/{job_id}", "stage": "spec", "round": 0, "limit": 2,
         "reviews": {r: "pending" for r in REVIEWERS}, "rounds": [], "files": [],
         "pr": None, "reason": None, "worktree": None, "builder": None, "base": None, "updatedAt": now(),
-        "started_by": started_by,
+        "started_by": started_by, "host": this_host(),
     })
     return job_id
 
@@ -7345,11 +7351,35 @@ def secret_filter(text):
     return any(r.search(text) for r in SECRET_RES)
 
 
+COST_FILE = "cost.json"
+
+
+def write_cost_json(root, job_id):
+    """jobs/<id>/cost.json on a machine that is not the home Mac: {"host", "rows": [{ts, model, <TOKEN_KEYS>}]}, this
+    Mac's transcript tokens for the job summed per model and UTC day, so transcript_tokens at home can add them
+    (job 2622). Nothing is written when no transcript here belongs to the job."""
+    now_ts = time.time()
+    sums, repo = {}, Path(root).resolve().parent
+    mine = {n for n, p in projects().items() if p.resolve() == repo}
+    for r in transcript_tokens(0, now_ts + 1):
+        if r["job"] == job_id and r["project"] in mine:
+            day = int(r["ts"] // 86400 * 86400)
+            row = sums.setdefault((day, r["model"]), {"ts": r["ts"], "model": r["model"], **dict.fromkeys(TOKEN_KEYS, 0)})
+            row["ts"] = min(row["ts"], r["ts"])
+            for k in TOKEN_KEYS:
+                row[k] += r[k]
+    if sums:
+        (Path(root) / "jobs" / job_id / COST_FILE).write_text(
+            json.dumps({"host": this_host(), "rows": list(sums.values())}), encoding="utf-8")
+
+
 def cmd_artifacts(root, job_id):
     """Paths (relative to root) of the job's files that are safe to push; every other file is named in skipped-secrets.txt."""
     folder = Path(root) / "jobs" / check_id(job_id)
     if not folder.is_dir():
         raise SystemExit(f"no job folder {folder}")
+    if on_worker():
+        write_cost_json(root, job_id)
     ok, skipped = [], []
     for dirpath, dirnames, filenames in os.walk(folder):
         dirnames.sort()
@@ -7852,6 +7882,18 @@ def transcript_tokens(start, end, projects_dir=None, keep=False):
                 project, wt = place(row.pop("cwd"))
                 out.append({**row, "project": project, "job": None if digest else wt or job, "agent": agent, "skill": skill,
                             "round": rnd, "prompt_job": prompt_job, "transcript": str(path)})
+    if not on_worker():  # jobs/<id>/cost.json came home from another Mac's run (write_cost_json)
+        for name, repo in repos:
+            for path in sorted((repo / "scrum" / "jobs").glob(f"*/{COST_FILE}")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    got = [{**{k: token_count(r.get(k)) for k in TOKEN_KEYS}, "ts": float(r["ts"]), "model": r.get("model"),
+                            "project": name, "job": path.parent.name, "agent": "remote", "skill": None, "round": None,
+                            "prompt_job": path.parent.name, "transcript": str(path)} for r in data["rows"]]
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    failed.append(path)
+                    continue
+                out += [r for r in got if start <= r["ts"] < end]
     out.sort(key=lambda r: r["ts"])
     if closed and not failed:
         TRANSCRIPT_WINDOW[:] = key, [dict(r) for r in out]
@@ -10312,6 +10354,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if job["stage"] != was and "outcome" not in given:
             job.pop("outcome", None)  # the last dashboard run's outcome describes the stage it left
         if "tty" in given:
+            job["host"] = this_host()  # an interactive session start (spawn sets it for headless ones)
             job["pid"] = pid  # internal, not in FIELDS: a hand-set pid could mark a job alive forever
         if job["stage"] != was:
             job.pop("limitResetAt", None)  # serve.py's usage-limit hold ends when the job leaves its stage
@@ -13825,7 +13868,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pass
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"
