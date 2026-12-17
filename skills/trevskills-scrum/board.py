@@ -9676,7 +9676,6 @@ def resume_blocker(root, job_id, live=()):
     kids = [jobs[k] for k in parent.get("children") or [] if k in jobs]
     if job not in kids:
         kids.append(job)
-    files = {k["id"]: child_files(jobs_dir, k["id"]) for k in kids}
     # A sibling holds a slot only with a live session: `live`, or a WATCHED stage whose claude process is alive.
     # Needs-human, paused and limit-held (limitResetAt) siblings run nothing, so they never block each other.
     maybe = [k for k in kids if k["id"] not in live and k["id"] != job_id and not idle(k) and not k.get("limitResetAt")
@@ -9686,9 +9685,11 @@ def resume_blocker(root, job_id, live=()):
         k in maybe and (alive(k) if k.get("stage") in WATCHED else True)))]
     if not busy:
         return None
+    held = [job, *busy]  # slot_conflict reads only these ids' files and functions, so an idle sibling's are never read
+    files = {k["id"]: child_files(jobs_dir, k["id"]) for k in held}
     fast = (header_value(jobs_dir / job_id / "spec.md", "Lane", LANES)
             or header_value(jobs_dir / job_id / "feature.md", "Lane", LANES)) == "fast"  # as cmd_ready
-    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: spec_funcs(jobs_dir, k["id"]) for k in kids})
+    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: spec_funcs(jobs_dir, k["id"]) for k in held})
     return Blocker(*hit) if hit else None
 
 
