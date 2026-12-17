@@ -9750,6 +9750,9 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
             if legacy:  # seed [last - held, last] so legacy held time is not reclassified as unnamed
                 spans = [[last - held, last]]
             near = type(last) in (int, float) and 0 <= now - last < GATE_HELD_GAP_SECS
+            if near and head == "sweep_turn":  # job 2611: sweep_turn is not a hold; time another head was stamped in between was held by that gate
+                near = not any(h != head and type(v.get("at") if isinstance(v, dict) else v) in (int, float)
+                               and last < (v.get("at") if isinstance(v, dict) else v) <= now for h, v in seen.items())
             if near:
                 held += now - last
             if near and spans and spans[-1][1] == last:

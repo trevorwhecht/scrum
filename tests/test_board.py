@@ -9695,6 +9695,25 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual((folder / "queue-gates.txt").read_text(), "ram_room(free=10%)\n")
             self.assertGreater((folder / "queue-gates.txt").stat().st_mtime, 1000)
 
+    def test_note_current_gate_sweep_turn_not_charged_for_other_gate(self):
+        """Job 2611: a sweep_turn hit adds the gap since its last hit to "held" only when no other head was stamped between."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+
+            def hit(at, gate):
+                with mock.patch("time.time", return_value=at):
+                    board.note_current_gate(t, "002-x", gate)
+            hit(1000.0, "sweep_turn")
+            hit(1100.0, "sweep_turn")  # nothing between: still counted
+            self.assertEqual(read()["sweep_turn"]["held"], 100.0)
+            hit(1150.0, "disk")
+            hit(1400.0, "sweep_turn")  # 5 minutes after the last sweep_turn, with disk between
+            self.assertEqual(read()["sweep_turn"]["held"], 100.0)
+            hit(1500.0, "sweep_turn")  # no other head since 1400: counted again
+            self.assertEqual(read()["sweep_turn"]["held"], 200.0)
+
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
