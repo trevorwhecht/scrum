@@ -46,6 +46,7 @@ import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
 import jev  # noqa: E402
 import render  # noqa: E402
+import replay  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
 
@@ -13175,6 +13176,9 @@ PROPOSAL_STATUSES = ("pending", "applied", "queued", "rejected", "skipped", "rev
 PROPOSAL_ID_RE = re.compile(r"[\w-]+")  # the id lands in a URL path segment and in backlog item text
 DIGEST_DENIED_NAMES = ("settings.json", "settings.local.json")  # permissions and hooks: never a digest edit
 SKILL_MAX_LINES = 150
+REPLAY_TARGETS = {"agents/scrum-review-code.md": "review-code"}  # job 2628: repo-relative digest targets held for a replay gate
+REPLAY_TRIES = 2  # gate runs started for one hold before it is called inconclusive
+REPLAY_PENDING = "replay pending"
 SKILL_NAME_RE = re.compile(r"[a-z0-9-]+")
 
 
@@ -13423,13 +13427,14 @@ def digest_write_in_place(target: str, prop: dict) -> str | None:
 
 
 def digest_set_statuses(root: Path, digest_id: str, updates: dict[str, tuple[str, str | None]],
-                        from_status: str = "pending", companions: dict[str, str] | None = None) -> None:
-    """Set each id's status (and reason, when given, and companion test path, when companions has one) while it is still from_status, then trim the digest once nothing
-    is pending. The caller holds DIGEST_LOCK."""
+                        from_status: str = "pending", companions: dict[str, str] | None = None, from_reason: str | None = None) -> None:
+    """Set each id's status (and reason, when given, and companion test path, when companions has one) while it is still from_status
+    (and, when from_reason is given, still holds that reason), then trim the digest once nothing is pending. The caller holds DIGEST_LOCK."""
     d = root / "digests" / digest_id
     data, raw = read_proposals(d / "proposals.json")
     for entry in raw:
-        if (v := valid_proposal(entry)) and v["status"] == from_status and v["id"] in updates:
+        if (v := valid_proposal(entry)) and v["status"] == from_status and v["id"] in updates \
+                and (from_reason is None or v.get("reason") == from_reason):
             entry["status"], reason = updates[v["id"]]
             if reason is not None:
                 entry["reason"] = reason
@@ -13509,15 +13514,17 @@ def digest_failing_test(repo):
     return m.group(1) if m else None
 
 
-def digest_mark_applied(root, digest_id, pids, from_status="pending", companions=None):
-    """Set these still-from_status proposals to applied (with the companion test path of each in companions, in the same
-    write); once nothing is pending the digest is trimmed."""
+def digest_mark_applied(root, digest_id, pids, from_status="pending", companions=None, from_reason=None):
+    """Set these still-from_status (and still from_reason, when given) proposals to applied (with the companion test path
+    of each in companions, in the same write); once nothing is pending the digest is trimmed."""
     with DIGEST_LOCK:
-        digest_set_statuses(root, digest_id, {pid: ("applied", None) for pid in pids}, from_status=from_status, companions=companions)
+        digest_set_statuses(root, digest_id, {pid: ("applied", None) for pid in pids}, from_status=from_status, companions=companions,
+                            from_reason=from_reason)
 
 
 def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | None = None, feature: str | None = None,
-                 mark_applied: bool = True, from_status: str = "pending", ask: bool = True) -> tuple[list[dict], list[dict], str | None]:
+                 mark_applied: bool = True, from_status: str = "pending", ask: bool = True,
+                 from_reason: str | None = None) -> tuple[list[dict], list[dict], str | None]:
     """Apply one repo's edit proposals in a temporary detached worktree at origin/<branch>, running the contract tests
     there after each, commit the ones that passed under one lilguy board job in that repo's scrum/, push that commit to
     origin/<branch> and fast-forward the main checkout, which is never written to directly. Refuses (queues everything)
@@ -13525,7 +13532,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
     carries the reason it wasn't applied, and nothing of it is landed. A blocked fast-forward after the push still counts
     as applied, with the job done as `merged, not live: <why>`. title (the job and commit subject) and feature
     (feature.md) default to the Apply digest wording; mark_applied=False leaves statuses alone; from_status is the status
-    the applied proposals are flipped from. When the contract tests fail after an edit, the same old to new swap is tried
+    the applied proposals are flipped from (from_reason, when given, is the reason they must still hold). When the contract tests fail after an edit, the same old to new swap is tried
     in the one tests/*.py file holding the old text once, and lands in the same commit if the tests then pass; each
     applied entry carries that file as `companion`. A proposal carrying a `companion` (a revert) swaps old to new in that
     tests/*.py file first, which must hold the old text once, whether or not the tests would fail without it.
@@ -13673,7 +13680,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
         elif git_run(repo, "merge", "-q", "--ff-only", f"origin/{branch}").returncode:
             not_live = "fast-forward failed"
         if mark_applied:
-            digest_mark_applied(root, digest_id, {p["id"] for p, _ in done}, from_status, comp)
+            digest_mark_applied(root, digest_id, {p["id"] for p, _ in done}, from_status, comp, from_reason)
         board.cmd_set(scrum, job_id, ["stage=done"] + ([f"reason=merged, not live: {not_live}"] if not_live else []))
         return [entry(p) for p in {p["id"]: p for p, _ in done}.values()], queued, job_id
     finally:
@@ -13732,7 +13739,9 @@ def digest_auto(root, digest_id):
     """Apply, queue or skip every pending proposal, so none is left pending and the digest is trimmed. A repo edit is
     applied and committed (digest_apply) or queued as a backlog item when it can't be; a file outside every repo, or a
     git-ignored scrum/*.md file in one (digest_scrum_target), is written in place after a backup; a new skill is queued;
-    a settings or hooks file, an uneditable target or stale old text is skipped with its reason."""
+    a settings or hooks file, an uneditable target or stale old text is skipped with its reason. With at least
+    replay.REPLAY_MIN_CASES frozen cases, an edit to a REPLAY_TARGETS file is held `queued` as REPLAY_PENDING (no backlog
+    item) for digest_replay_step (job 2628)."""
     out = {"applied": [], "queued": [], "skipped": [], "job": None}
     if not board.DIGEST_RE.fullmatch(digest_id):
         return out
@@ -13756,6 +13765,7 @@ def digest_auto(root, digest_id):
         if (asked["asked"] or asked["skipped"]) and (root / "digests" / digest_id / "jobs.txt").is_file():  # only for_trevor proposals were pending: weekly_ask queued them, so trim here
             board.cmd_digest_trim(root, digest_id)
         return out
+    replay_on = replay.case_count() >= replay.REPLAY_MIN_CASES
     held, folds = {}, {}  # edit id -> (skill pid, folded into it); skill pid -> its folded edits
     absent = [x for x in pending if x["kind"] == "skill" and not os.path.lexists(x["target"])]
     for p in pending:
@@ -13807,6 +13817,8 @@ def digest_auto(root, digest_id):
             why = f"agent file over {AGENT_FILE_CAP:,} bytes: merge into an existing line"
             digest_queue_repo_edit(digest_id, p, repo, why)
             queue(p, why)
+        elif replay_on and repo and repo[1] in REPLAY_TARGETS:
+            queue(p, REPLAY_PENDING)  # digest_replay_step replays it, then applies, skips or queues it
         elif repo := repo_of(p["target"]):
             by_repo.setdefault(repo[0], []).append(p)
             where[p["id"]] = repo
@@ -13941,7 +13953,8 @@ def _digest_retry(project, repo, root, timed):
     the last one parks a DIGEST card, and the job of the first failure is then aborted, as it is when a retry lands); a
     push-failed hold whose recorded job is aborted on its target repo's board (Abort or Remove this job) is not retried. A
     landed one becomes applied; stale old text is skipped; a contract-test failure becomes a backlog item; a board job,
-    commit or push failure keeps its new reason so it is not retried. Any other refusal leaves it queued for the next tick. Status writes are under DIGEST_LOCK with from_status="queued"."""
+    commit or push failure keeps its new reason so it is not retried. Any other refusal leaves it queued for the next tick. Status writes are under DIGEST_LOCK with from_status="queued".
+    Last, digest_replay_step drives the `replay pending` holds (job 2628)."""
     timed("digest_ended", digest_ended, project, root)
     held = {}  # (digest id, target repo) -> props: a digest in this root may target another registered repo
     pushed = {}  # (digest id, proposal id) -> its raw entry, for a hold queued as `push failed`
@@ -13965,7 +13978,8 @@ def _digest_retry(project, repo, root, timed):
                 else:
                     _DIGEST_IDLE_MTIME.pop(str(f), None)
         return out
-    for d, raw in timed("read_proposals", read_all):
+    folders = timed("read_proposals", read_all)
+    for d, raw in folders:
         for v in raw:
             e, v = v, valid_proposal(v)
             if not (v and v["status"] == "queued" and v["kind"] not in (*BACKLOG_KINDS, "skill") and not digest_denied(v["target"])
@@ -14026,6 +14040,111 @@ def _digest_retry(project, repo, root, timed):
                 fresh = {i for i, (st, why) in updates.items() if st == "queued" and (why or "").startswith("push failed") and i not in mine}
                 if fresh:  # a hold's first failed push counts as try 1, so the next tick waits the gap
                     digest_note(root, digest_id, fresh, retries=1, retry_at=time.time(), job=job_id)
+    digest_replay_step(root, timed, folders)
+
+
+def replay_still_held(root: Path, digest_id: str, ids) -> list[dict]:
+    """The proposals of these ids that are still queued as REPLAY_PENDING, read now. The caller holds DIGEST_LOCK."""
+    return [v for x in read_proposals(root / "digests" / digest_id / "proposals.json")[1]
+            if (v := valid_proposal(x)) and v["id"] in ids and v["status"] == "queued" and v.get("reason") == REPLAY_PENDING]
+
+
+def replay_settle(root: Path, digest_id: str, ids, why: str) -> None:
+    """An inconclusive replay: one backlog item per proposal still held, which stays queued with reason `why` (never
+    retried)."""
+    with DIGEST_LOCK:
+        props = replay_still_held(root, digest_id, ids)
+        for p in props:
+            digest_queue_repo_edit(digest_id, p, reason=why)
+        digest_set_statuses(root, digest_id, {p["id"]: ("queued", why) for p in props}, from_status="queued", from_reason=REPLAY_PENDING)
+
+
+def replay_pass(root: Path, digest_id: str, ids, timed) -> None:
+    """A passed replay: digest_apply(from_status="queued") on the proposals still held, then what digest_auto does with
+    each one not applied (stale old text skipped; `uncommitted changes` and `push failed` held for _digest_retry with no
+    backlog item; any other reason a backlog item)."""
+    with DIGEST_LOCK:
+        props = replay_still_held(root, digest_id, ids)
+    if not props:
+        return
+    _, not_applied, job_id = timed("digest_apply", digest_apply, root, digest_id, props, from_status="queued", from_reason=REPLAY_PENDING)
+    by_id, updates = {p["id"]: p for p in props}, {}
+    for q in not_applied:
+        if q["reason"].startswith("old text found"):
+            updates[q["id"]] = ("skipped", q["reason"])
+            continue
+        if q["reason"] != "uncommitted changes" and not q["reason"].startswith("push failed"):
+            digest_queue_repo_edit(digest_id, by_id[q["id"]], reason=q["reason"])
+        updates[q["id"]] = ("queued", q["reason"])
+    if updates:
+        with DIGEST_LOCK:
+            digest_set_statuses(root, digest_id, updates, from_status="queued", from_reason=REPLAY_PENDING)
+            pushed = {i for i, (_, why) in updates.items() if (why or "").startswith("push failed")}
+            if pushed and job_id:
+                digest_note(root, digest_id, pushed, job=job_id)
+
+
+def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | None = None) -> None:
+    """Job 2628: drive each queued REPLAY_PENDING edit in root/digests. A target's entry in digests/<NNN>/replay.json
+    ({target: {"verdict", "reason", "pids"}}, written by replay.py gate) settles the proposals it names that are still
+    held: `pass` runs replay_pass, `fail` sets them skipped with its reason, `inconclusive` runs replay_settle. A held
+    proposal with no entry, while no gate is alive (replay.gate_alive), starts one detached `replay.py gate --digest-dir`
+    (never waited on; at most one per tick, none past replay.REPLAY_DAY_MAX a day) and counts it in `replay_tries`; once
+    REPLAY_TRIES starts brought no entry it is inconclusive. Every status write is under DIGEST_LOCK, re-checking the
+    proposal is still queued as REPLAY_PENDING. folders: _digest_retry's (digest folder, raw proposals) reads of this
+    tick, so nothing is read twice; None reads every folder here."""
+    if folders is None:
+        folders = []
+        for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:
+            if board.DIGEST_RE.fullmatch(d.name):
+                with DIGEST_LOCK:
+                    folders.append((d, read_proposals(d / "proposals.json")[1]))
+    for d, raw in folders:
+        held = {}  # repo-relative target -> [(proposal, raw entry)]
+        for e in raw:
+            v = valid_proposal(e)
+            if v and v["status"] == "queued" and v.get("reason") == REPLAY_PENDING and v["kind"] == "edit" \
+                    and (r := repo_of(v["target"])) and r[1] in REPLAY_TARGETS:
+                held.setdefault(r[1], []).append((v, e))
+        if not held:
+            continue
+        results = board._health_file(d / "replay.json", dict)
+        for rel, items in held.items():
+            res = results.get(rel)
+            res = res if isinstance(res, dict) and isinstance(res.get("pids"), list) else {"pids": []}
+            done = {v["id"] for v, _ in items if v["id"] in res["pids"]}
+            why = res.get("reason") if isinstance(res.get("reason"), str) else ""
+            if done and res.get("verdict") == "pass":
+                replay_pass(root, d.name, done, timed)
+            elif done and res.get("verdict") == "fail":
+                with DIGEST_LOCK:
+                    digest_set_statuses(root, d.name, {i: ("skipped", why or "replay: failed") for i in done},
+                                        from_status="queued", from_reason=REPLAY_PENDING)
+            elif done and res.get("verdict") == "inconclusive":
+                replay_settle(root, d.name, done, why if why.startswith("replay inconclusive: ") else "replay inconclusive: no reason given")
+            waiting = [(v, e) for v, e in items if v["id"] not in done]
+            if not waiting or replay.gate_alive():
+                continue
+            tries = max(e.get("replay_tries", 0) if isinstance(e.get("replay_tries"), int) else 0 for _, e in waiting)
+            ids = {v["id"] for v, _ in waiting}
+            if tries >= REPLAY_TRIES:
+                replay_settle(root, d.name, ids, f"replay inconclusive: no result after {REPLAY_TRIES} gate runs")
+                continue
+            if replay.gates_today(time.time()) >= replay.REPLAY_DAY_MAX:
+                continue
+            rdir = replay.replay_dir()
+            try:
+                rdir.mkdir(parents=True, exist_ok=True)
+                with open(rdir / "gate-out.log", "a") as log:
+                    proc = subprocess.Popen([sys.executable, str(HERE / "replay.py"), "gate", "--digest-dir", str(d)],
+                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                replay.write_lock(proc.pid)
+            except OSError as e:
+                print(f"watchdog: replay gate for digest {d.name} failed to start: {e}", file=sys.stderr, flush=True)
+                continue
+            with DIGEST_LOCK:
+                still = {p["id"] for p in replay_still_held(root, d.name, ids)}
+                digest_note(root, d.name, still, replay_tries=tries + 1)
 
 
 def weekly_set_status(path: Path, pid: str, status: str, reason: str, from_status: str = "pending") -> None:

@@ -2085,6 +2085,12 @@ class ContractTest(unittest.TestCase):
         weekly = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
         self.assertIn("**Pulse**, **Escapes**, **Backlog fallback**", weekly)
 
+    def test_digest_lane_names_replay(self):
+        """Job 2628: step 4's queued sentence names the replay hold and its two outcomes that are not an apply."""
+        step4 = next(l for l in self.lane("digest").splitlines() if l.startswith("4. If the `proposals` list is empty"))
+        for phrase in ("`replay pending`", "`replay inconclusive: ...`", "`agents/scrum-review-code.md`"):
+            self.assertIn(phrase, step4, phrase)
+
     def test_digest_lane_names_drift(self):
         """Job 2483: step 1 names $D/drift.md and the Plan drift audit item, before the processes.md sentence."""
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
@@ -3596,7 +3602,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("## Product\n", "- Users and who pays:", "- Platform and hosting:", "- Paid services:", "- Data it owns:",
                        "- Out of scope:", "- Settled decisions:", "as `unsettled`"):
             self.assertIn(phrase, setup, phrase)
-        self.assertIn("`PRODUCT QUESTION:`", newjob_3b := self.lane("newjob"))
+        self.assertIn("`PRODUCT QUESTION:`", self.lane("newjob"))
         self.assertIn("--title PRODUCT_QUESTION", self.lane("stops"))
         self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])

@@ -12,6 +12,7 @@ Find each name with `grep -n '<name>'`; never trust a line number. Every serve.p
 - `agents/scrum-digest-reader.md` writes `scrum/digests/<NNN>/notes.md`; `agents/scrum-digester.md` writes `proposals.json`.
 - `skills/trevskills-scrum/serve.py`: everything after the `# --- Digest:` comment.
 - `skills/trevskills-scrum/board.py`: `cmd_digest_due`, `cmd_digest_start`, `cmd_digest_trim`.
+- `skills/trevskills-scrum/replay.py`: freezes past jobs into replay cases, replays the code reviewer prompt on them, compares two prompt versions and runs the digest's replay gate.
 
 ## Proposal shape
 - `proposals.json` is agent-written and untrusted.
@@ -35,6 +36,7 @@ Find each name with `grep -n '<name>'`; never trust a line number. Every serve.p
   - then fast-forwards the main checkout after the Merge guard (on `<branch>`, no tracked changes); when that fails the edits stay applied and the job is done with `merged, not live: <why>`;
   - always removes the temporary worktree.
 - In `digest_auto`, an `old text found N times` result is `skipped`; any other unapplied repo edit becomes a backlog item via `digest_queue_repo_edit` (`queued`).
+- Replay gate: in `digest_auto` an edit whose repo-relative target is in `REPLAY_TARGETS` (`agents/scrum-review-code.md`) is `queued` with reason `replay pending` and no backlog item, once `replay.case_count()` is at least `REPLAY_MIN_CASES`. `_digest_retry` calls `digest_replay_step`, which starts one detached `replay.py gate --digest-dir <dir>` (lock `<replay_dir>/gate.lock`, at most `REPLAY_DAY_MAX` a day, `REPLAY_TRIES` starts) and reads `digests/<NNN>/replay.json`: `pass` re-runs `digest_apply(from_status="queued")`, `fail` sets `skipped` (`replay: found ...`), `inconclusive` queues a backlog item (`replay inconclusive: ...`). The set lives in `replay.replay_dir()` (git-excluded `scrum/replay/`, `SCRUM_REPLAY_DIR` in tests). Tests: `tests/test_replay.py`, `DigestTest.test_replay_*`.
 - A dirty-checkout refusal (uncommitted changes) leaves the proposal queued with that reason and no backlog item; watchdog_tick's digest_retry_tick re-runs digest_apply (from_status="queued") once digest_apply_ready is clean; it also retries a `push failed` hold up to DIGEST_PUSH_RETRIES times, but skips one whose recorded job is aborted on its target repo's board. A contract-test failure first tries the same edit on the one tests/*.py file holding the old text; if that passes both land in one commit, else it is queued with the failing test name.
 - Backlog items carry a pre-written spec from `digest_item_spec`; `queue_digest_item` writes the spec before the backlog line.
 - `digest_skill_check` re-checks a queued skill before its backlog job creates the file.
