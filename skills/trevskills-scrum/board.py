@@ -523,7 +523,7 @@ def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=Fa
 FIB = (1, 2, 3, 5, 8, 13)
 AFTER_REF = r"[\w./-]+:\d+(?:-[a-z0-9-]+)?"  # one {after} ref: a registered repo's folder or dashboard name, then a job number or id
 ITEM_RE = re.compile(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*?)(?: \{#([a-z0-9]{4})\})?(?: \{p:([1-5])\})?(?: \{needs((?: #[a-z0-9]{4})+)\})?"
-                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{by:(t|back)\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
+                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
 ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 KEEP = object()
 ITEM_MAX = 2000  # backlog item text; long enough that a triage merge keeps every original requirement
@@ -533,7 +533,7 @@ def clean(text, limit=300):
     return re.sub(r"\s+", " ", str(text).replace("<!--", "").replace("-->", "")).strip()[:limit]
 
 
-LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|by:(?:t|back))\}| → \d{3,}-[a-z0-9-]+")
+LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
 LOOSE_WHY_RE = re.compile(r" <!-- (.*?) -->")
 
 
@@ -557,7 +557,7 @@ def loose_item(line):
     needs = "".join(re.findall(r" \{needs((?: #[a-z0-9]{4})+)\}", tail))
     after = "".join(re.findall(r" \{after((?: " + AFTER_REF + r")+)\}", tail))
     return (m[1], m[2], text, one(r" \{#([a-z0-9]{4})\}"), min(prios) if prios else None, needs or None,
-            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{setup: [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None)
+            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{setup: [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None)
 
 
 def read_backlog(root):
@@ -567,12 +567,12 @@ def read_backlog(root):
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
-            done, pts, text, item_id, prio, needs, setup, after, by, job, why = g
+            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why = g
             items.append({"index": len(items), "line": n, "done": done == "x",
                           "points": int(pts) if pts and pts.isdigit() else None, "text": text.strip(), "why": why, "job": job,
                           "id": item_id, "priority": int(prio) if prio else None, "needs": needs.replace("#", "").split() if needs else [],
                           "setup": [s.strip() for s in setup.split(";") if s.strip()] if setup else [],
-                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by})
+                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added})
     return lines, items
 
 
@@ -584,6 +584,7 @@ def format_item(item):
             + (" {setup: " + "; ".join(item["setup"]) + "}" if item.get("setup") else "")
             + (" {after " + " ".join(item["after"]) + "}" if item.get("after") else "")
             + (f" {{by:{item['by']}}}" if item.get("by") else "")
+            + (f" {{on:{item['added']}}}" if item.get("added") else "")
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
 
 
@@ -837,7 +838,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             line = format_item({"done": False, "points": None if points is KEEP else points,
                                 "priority": source_priority(by, 5 if top else priority, critical),
                                 "text": clean(text, ITEM_MAX), "job": None, "why": None,
-                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": new_id})
+                                "setup": None if setup is None else setup_steps(setup), "by": by, "id": new_id,
+                                "added": datetime.now(timezone.utc).strftime("%Y-%m-%d")})
             own = next((i["id"] for i in items if later_of and i["job"] == later_of and i["id"]), None)
             for dep in items:
                 if own and not dep["done"] and own in dep["needs"] and new_id not in dep["needs"]:
@@ -1374,7 +1376,7 @@ def names_job(named, job_id):
 
 
 MAIN_MAC_RE = re.compile(r"\bmain\s+mac\b", re.I)  # a requeue reason that wants this Mac, not the shop (jobs 1507, 1513)
-REQUEUE_MARKS = ("priority", "by", "needs", "setup")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
+REQUEUE_MARKS = ("priority", "by", "needs", "setup", "added")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
 
 
 def requeue_job(root, job, folder, feature):
@@ -2320,6 +2322,34 @@ TTD_DAYS = 7  # the window ttd_rate averages over
 def ttd_path():
     """ttd.json, the TTD meter's rate: $SCRUM_TTD when set and non-empty, else beside projects.json."""
     return Path(os.environ.get("SCRUM_TTD") or registry_path().parent / "ttd.json")
+
+
+def ttd_history_path():
+    """ttd-history.jsonl, beside ttd_path()."""
+    return ttd_path().with_name("ttd-history.jsonl")
+
+
+def ttd_history_add(line):
+    """Append `line` (a dict with a "day" key) as one JSON line to ttd_history_path(), unless the file's last line
+    already has that day. Reads only the file's tail. Returns True when it wrote."""
+    path = ttd_history_path()
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        tail = []
+    if tail:
+        try:
+            if json.loads(tail[-1]).get("day") == line["day"]:
+                return False
+        except (ValueError, AttributeError):
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(line) + "\n")
+    return True
 
 
 def ttd_rate(now=None):
@@ -10305,7 +10335,7 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout if r.returncode == 0 else None
-    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD")
+    names = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{base}...HEAD")
     if names is None:
         return None
     try:

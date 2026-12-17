@@ -37,7 +37,7 @@ class BacklogTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def text(self):
-        return (self.root / "backlog.md").read_text()
+        return re.sub(r" \{on:\d{4}-\d{2}-\d{2}\}", "", (self.root / "backlog.md").read_text())  # the add date is pinned in AddDateTest
 
     def test_item_text_over_item_max_is_refused_not_cut(self):
         long = "x" * (board.ITEM_MAX + 1)
@@ -54,9 +54,9 @@ class BacklogTest(unittest.TestCase):
 
     def test_loose_item_comment_before_trailing_markers(self):
         g = board.loose_item("- [ ] [3] Text here {#abcd} <!-- why it matters {p:5} --> {p:2}")
-        self.assertEqual((g[2], g[3], g[4], g[10]), ("Text here", "abcd", "2", "why it matters {p:5}"))
+        self.assertEqual((g[2], g[3], g[4], g[11]), ("Text here", "abcd", "2", "why it matters {p:5}"))
         g = board.loose_item("- [ ] Text <!-- why --> {#abcd}")
-        self.assertEqual((g[2], g[3], g[10]), ("Text", "abcd", "why"))
+        self.assertEqual((g[2], g[3], g[11]), ("Text", "abcd", "why"))
         g = board.loose_item("- [ ] Text <!-- why --> prose {p:2}")  # prose after the comment: the text keeps it
         self.assertEqual(g[2], "Text <!-- why --> prose")
 
@@ -2169,6 +2169,53 @@ class WorkerBacklogTest(unittest.TestCase):
                           ({"SCRUM_API_WORKER": ""}, False)):
             with self.subTest(env=env), mock.patch.dict(os.environ, env):
                 self.assertIs(board.on_worker(), want)
+
+
+class AddDateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Dark mode\n")
+        patch = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(Path(self.tmp.name) / "projects.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def text(self):
+        return (self.root / "backlog.md").read_text()
+
+    def test_add_stamps_today_and_round_trips(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        board.backlog_op(self.root, "add", text="Fresh idea", by="t")
+        self.assertIn(f"Fresh idea {{#", self.text())
+        self.assertRegex(self.text(), r"Fresh idea \{#[a-z0-9]{4}\} \{p:\d\} \{by:t\} \{on:" + today + r"\}")
+        item = next(i for i in board.read_backlog(self.root)[1] if i["text"] == "Fresh idea")
+        self.assertEqual(item["added"], today)
+        self.assertEqual(board.format_item(item), board.read_backlog(self.root)[0][item["line"]])
+        board.backlog_op(self.root, "edit", index=item["index"], points=3)  # an edit keeps the date
+        self.assertIn(f"{{on:{today}}}", self.text())
+
+    def test_old_line_has_no_added(self):
+        _, items = board.read_backlog(self.root)
+        self.assertTrue(all(i["added"] is None for i in items))
+        g = board.loose_item("- [ ] Text {on:2026-01-02} {by:t}")
+        self.assertEqual((g[2], g[8], g[9]), ("Text", "t", "2026-01-02"))
+
+    def test_requeue_keeps_date(self):
+        item = {"done": False, "points": None, "text": "T", "job": None, "why": None, "added": "2026-01-02"}
+        self.assertEqual(board.format_item(item), "- [ ] T {on:2026-01-02}")
+        self.assertIn("added", board.REQUEUE_MARKS)
+
+
+class TtdHistoryTest(unittest.TestCase):
+    def test_one_line_a_day(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"SCRUM_TTD": str(Path(d) / "ttd.json")}):
+            self.assertTrue(board.ttd_history_add({"day": "2026-12-17", "hours": 1}))
+            self.assertFalse(board.ttd_history_add({"day": "2026-12-17", "hours": 2}))
+            self.assertTrue(board.ttd_history_add({"day": "2026-12-18", "hours": 3}))
+            rows = [json.loads(x) for x in (Path(d) / "ttd-history.jsonl").read_text().splitlines()]
+            self.assertEqual([r["hours"] for r in rows], [1, 3])
 
 
 if __name__ == "__main__":
