@@ -96,6 +96,53 @@ class BacklogTest(unittest.TestCase):
                 board.backlog_op(self.root, "edit", index=1, points=bad)
         self.assertEqual(self.text(), before)
 
+    def _ided(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n"
+            "- [x] Old thing {#aaaa} → 001-old-thing\n"
+            "- [ ] [5] Add CSV export {#bbbb} <!-- touches orders API and UI -->\n"
+            "- [ ] Dark mode {#cccc} {p:4} {needs #bbbb}\n"
+            "some note the user wrote\n")
+
+    def test_edit_by_id_round_trip(self):
+        self._ided()
+        board.backlog_op(self.root, "edit", id="cccc", text="New text", points=8)
+        self.assertEqual(self.text(), "# Backlog\n"
+                         "- [x] Old thing {#aaaa} → 001-old-thing\n"
+                         "- [ ] [5] Add CSV export {#bbbb} <!-- touches orders API and UI -->\n"
+                         "- [ ] [8] New text {#cccc} {p:4} {needs #bbbb}\n"
+                         "some note the user wrote\n")
+
+    def test_edit_by_id_survives_shift(self):
+        self._ided()
+        idx = 2  # Dark mode's index when the caller read the list
+        board.backlog_op(self.root, "delete", index=1)  # Add CSV export goes; Dark mode is now index 1
+        board.backlog_op(self.root, "add", text="Top item", top=True)  # and another item lands above it
+        board.backlog_op(self.root, "edit", index=idx, id="cccc", text="Edited")  # index ignored when id given
+        texts = [i["text"] for i in board.backlog_items(self.root)]
+        self.assertIn("Edited", texts)
+        self.assertNotIn("Dark mode", texts)
+        self.assertEqual(texts, ["Top item", "Old thing", "Edited"])
+
+    def test_edit_by_id_unknown_writes_nothing(self):
+        self._ided()
+        before = (self.root / "backlog.md").read_text()
+        for bad in ("zzzz", "aaaa", "!!", "", 5):  # unknown, done, malformed
+            with self.assertRaises(SystemExit) as cm:
+                board.backlog_op(self.root, "edit", id=bad, text="X")
+            self.assertIn("no open backlog item with id", str(cm.exception))
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+
+    def test_edit_by_id_validates_and_keeps_markers(self):
+        self._ided()
+        before = (self.root / "backlog.md").read_text()
+        for kw in ({"text": "  "}, {"text": "x" * (board.ITEM_MAX + 1)}, {"points": 4}, {"points": "5"}):
+            with self.assertRaises(SystemExit):
+                board.backlog_op(self.root, "edit", id="cccc", **kw)
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        board.backlog_op(self.root, "edit", id="cccc", text="Light mode")
+        self.assertIn("- [ ] Light mode {#cccc} {p:4} {needs #bbbb}\n", self.text())
+
     def test_delete_and_bad_index(self):
         board.backlog_op(self.root, "delete", index=1)
         self.assertNotIn("CSV", self.text())

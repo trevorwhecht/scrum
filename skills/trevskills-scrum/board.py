@@ -814,6 +814,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
     add with top inserts the item above the first item line with {p:5}, so next claims it first (newest top wins).
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
+    edit finds the item by index, or by id (4-char {#id}, open items only, index ignored) on the file read under the lock.
     priority finds the open item by its {#id} on the freshly read file and only raises: it writes {p:priority} when that is
     above the current priority (unmarked counts as 2.5, as priority_key does), else changes nothing.
     add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one.
@@ -850,7 +851,12 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             else:
                 lines.append(line)
         elif op == "edit":
-            item = pick(items, index)
+            if id is None:
+                item = pick(items, index)
+            else:  # by {#id} on the file read under the lock, so a shifted list never hits the wrong item
+                item = next((i for i in items if isinstance(id, str) and i["id"] == id and not i["done"]), None)
+                if item is None:
+                    raise SystemExit(f"no open backlog item with id {id!r}")
             old = item["text"]
             if text is not None:
                 if not clean(text):
