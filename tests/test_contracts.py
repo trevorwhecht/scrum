@@ -33,7 +33,7 @@ def skill_text():
 
     def body(m):
         heading = re.findall(r"^#{2,3} .*$", text[:m.start()], re.M)[-1]
-        parts = re.split(r"\n(?=## )", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
+        parts = re.split(r"\n(?=## (?!Product\n))", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
         part = next((p for p in parts[1:] if p.startswith(heading)), parts[0])
         return part.split("\n\n", 1)[1].rstrip("\n")
     # Merge keeps steps 1-2 in SKILL.md; its lane file continues at step 3 on the next line
@@ -3577,7 +3577,17 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 27)
+        self.assertEqual(len(board.STOP_TITLES), 28)
+        writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        for phrase in ("**Product question.**", "`PRODUCT QUESTION: <one line, at most 40 words>`", "at most 5 numbered questions",
+                       "`Recommended: <answer> — <why>`", "is never asked again"):
+            self.assertIn(phrase, writer, phrase)
+        setup = self.lane("setup")
+        for phrase in ("## Product\n", "- Users and who pays:", "- Platform and hosting:", "- Paid services:", "- Data it owns:",
+                       "- Out of scope:", "- Settled decisions:", "as `unsettled`"):
+            self.assertIn(phrase, setup, phrase)
+        self.assertIn("`PRODUCT QUESTION:`", newjob_3b := self.lane("newjob"))
+        self.assertIn("--title PRODUCT_QUESTION", self.lane("stops"))
         self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])
