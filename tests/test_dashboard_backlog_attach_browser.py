@@ -160,7 +160,7 @@ class DashboardBacklogAttachBrowserTest(unittest.TestCase):
         self.assertFalse(got["afterTwo"]["add"], got)
         self.assertEqual(got["pickedClass"], "pts p8", got)
         self.assertEqual(got["afterAdd"], {"points": "", "cls": "pts px", "blError": ""}, got)
-        text, tags = re.subn(r" \{#[a-z0-9]{4}\}", "", (self.repo / "scrum" / "backlog.md").read_text())
+        text, tags = re.subn(r" \{#[a-z0-9]{4}\}", "", re.sub(r" \{on:\d{4}-\d{2}-\d{2}\}", "", (self.repo / "scrum" / "backlog.md").read_text()))
         self.assertEqual(tags, 1, text)  # the random id tag is present; only its value is ignored
         self.assertEqual(text,
                          BACKLOG + f"- [ ] [8] Header broken [screenshot: {shot}] {{p:4}} {{by:t}}\n")
