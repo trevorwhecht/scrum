@@ -25427,6 +25427,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
+        serve.MACHINE_ALERTS.update(at=None, mem=None, hog=None)
         at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
         at.start()
         self.addCleanup(at.stop)
