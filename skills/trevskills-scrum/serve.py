@@ -8473,6 +8473,15 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             projects[project]["gates"] = None
     TTD_LEFT.update(at=now, value=left)
     try:
+        st = ttd_status()
+        if st["hours"] is not None:
+            board.ttd_history_add({
+                "day": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d"), "at": int(now), "hours": st["hours"],
+                "items": st["items"], "points": st["points"], "pts_per_hour": st["pts_per_hour"],
+                "projects": {k: {"items": v[0], "points": v[1], "unpointed": v[2]} for k, v in left.items()}})
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: pulse: ttd history: {e}", file=sys.stderr, flush=True)
+    try:
         gates = ["ram_room"] if board.ram_room(floor=0) < 1 else []
         why = board.machine_ok(next(iter(names.values())) / "scrum", claim=True) if names else None
         if why and why != board.COOLING:
