@@ -10922,6 +10922,20 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual((out["error"], self.get()["stage"]), (None, "aborted"))
         self.assertIn("PR close failed: HTTP 403", err.getvalue())
 
+    def test_capitalised_self_abort_prefix_aborts_and_is_lowercased(self):
+        for body, want in (("Obsolete: no large format service exists", "obsolete: no large format service exists"),
+                           ("Looks already fixed: shipped in 12", "looks already fixed: shipped in 12")):
+            pr = self.pr(labels=[{"name": "scrum:needs-human"}])
+            with self.gh([pr], [{"user": self.TREV, "body": body + "\n<!-- scrum needs-human -->"}]):
+                plan = board._cloud_plan(self.root.parent, self.job, [pr])
+            self.assertEqual((plan[0], plan[2]), ("ABORTED", want))
+
+    def test_negated_self_abort_prefix_stays_needs_human(self):
+        pr = self.pr(labels=[{"name": "scrum:needs-human"}])
+        with self.gh([pr], [{"user": self.TREV, "body": "Not obsolete: still needed\n<!-- scrum needs-human -->"}]):
+            plan = board._cloud_plan(self.root.parent, self.job, [pr])
+        self.assertEqual(plan[0], "NEEDS-HUMAN")
+
     def needs_human(self, comments, worktree):
         labelled = self.pr(labels=[{"name": "bug"}, {"name": "scrum:needs-human"}], base={"ref": "dev", "repo": {"full_name": "o/r"}})
         with self.gh([labelled], comments), mock.patch.object(board, "cloud_worktree", return_value=worktree) as wt:

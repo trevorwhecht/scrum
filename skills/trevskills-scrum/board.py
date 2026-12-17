@@ -10987,7 +10987,10 @@ def _cloud_plan(repo, job_id, prs, ended=False):
               if isinstance(c, dict) and author and _login(c) == author and CLOUD_MARK in str(c.get("body") or "")]
     reason = clean(bodies[-1].split("\n")[0], 300) if bodies else ""
     reason = reason or f"cloud job needs a human; no reason comment on {url}. Fix: read the PR."
-    if reason.startswith(CLOUD_SELF_ABORT) or CLOUD_MOVED.fullmatch(reason):
+    prefix = next((p for p in CLOUD_SELF_ABORT if reason.lower().startswith(p)), None)
+    if prefix:  # a capitalised `Obsolete:` counts; its prefix is lower-cased as serve.py shop_closed does
+        reason = prefix + reason[len(prefix):]
+    if prefix or CLOUD_MOVED.fullmatch(reason):
         return "ABORTED", [f"pr={url}"] + lane, reason, False, (reason.startswith("requeue:"), number), head
     pairs = ["stage=needs-human", f"pr={url}"]
     ref = (pr.get("base") or {}).get("ref")
