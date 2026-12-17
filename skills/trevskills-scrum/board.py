@@ -6320,11 +6320,12 @@ def _raise_red_test_items(root, check_md) -> None:
             item = next((i for i in read_backlog(root)[1] if i["id"] == item_id), None)
             if item and not item["done"] and not item["needs"] and not cooling_down():
                 try:  # job 2432: claim it now, queued so hand_queue_tick launches it ahead of the Run-all children
-                    job = cmd_next(root, index=item["index"]).get("id")
+                    out = cmd_next(root, index=item["index"])
                 except SystemExit:
-                    job = None  # waits, setup or a flag: it stays open at p:5
-                if job:
-                    queue_start(root, job)
+                    out = {}  # waits, setup or a flag: it stays open at p:5
+                if out.get("id"):  # job 2607: no feature.md sent the jev-gate model step to Opus; as Run now writes it
+                    (Path(root) / "jobs" / out["id"] / "feature.md").write_text(feature_text(out["feature"], out.get("points")))
+                    queue_start(root, out["id"])
 
 
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
