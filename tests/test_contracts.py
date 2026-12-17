@@ -33,7 +33,7 @@ def skill_text():
 
     def body(m):
         heading = re.findall(r"^#{2,3} .*$", text[:m.start()], re.M)[-1]
-        parts = re.split(r"\n(?=## )", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
+        parts = re.split(r"\n(?=## (?!Product\n))", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
         part = next((p for p in parts[1:] if p.startswith(heading)), parts[0])
         return part.split("\n\n", 1)[1].rstrip("\n")
     # Merge keeps steps 1-2 in SKILL.md; its lane file continues at step 3 on the next line
@@ -1154,7 +1154,7 @@ class ContractTest(unittest.TestCase):
             bash = next(l for l in text.splitlines() if "Bash is read-only, with one exception" in l)
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
-            self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
+            self.assertLessEqual(len(path.read_text()), 24200, path.name)  # +Product question spec-writer, job 2623 (trim did not fit); +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
         self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 33000, "newjob.md")  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_obsolete_waiting_work_goes_to_backlog(self):  # job 2485
@@ -3577,7 +3577,17 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 27)
+        self.assertEqual(len(board.STOP_TITLES), 28)
+        writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        for phrase in ("**Product question.**", "`PRODUCT QUESTION: <one line, at most 40 words>`", "at most 5 numbered questions",
+                       "`Recommended: <answer> — <why>`", "is never asked again"):
+            self.assertIn(phrase, writer, phrase)
+        setup = self.lane("setup")
+        for phrase in ("## Product\n", "- Users and who pays:", "- Platform and hosting:", "- Paid services:", "- Data it owns:",
+                       "- Out of scope:", "- Settled decisions:", "as `unsettled`"):
+            self.assertIn(phrase, setup, phrase)
+        self.assertIn("`PRODUCT QUESTION:`", newjob_3b := self.lane("newjob"))
+        self.assertIn("--title PRODUCT_QUESTION", self.lane("stops"))
         self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])

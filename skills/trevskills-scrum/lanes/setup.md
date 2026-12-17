@@ -26,7 +26,17 @@
 - UI globs: <space-separated globs|none>
 - Conventions to read: <absolute paths of every CLAUDE.md / AGENTS.md / rules file found>
 - Notes: <anything an agent must know, e.g. "tests need .env">
+
+## Product
+- Users and who pays: <who uses it, who pays>
+- Platform and hosting: <platform, host>
+- Paid services: <each service with its monthly cost>
+- Data it owns: <what data this product holds>
+- Out of scope: <what it will not do>
+- Settled decisions: <decision, with Trevor's date (YYYY-MM-DD)>
 ```
+
+   First-run setup writes each `## Product` item the repo does not state as `unsettled`; the spec writer stops on a PRODUCT QUESTION only for what the block leaves unsettled.
 
    `- Base branch: <branch>` is an optional line Trevor adds by hand to make every job target `<branch>` instead of `origin/HEAD` (see **New job** step 2). First-run setup never writes it.
    `- Render urls: <route>=<url>, ...` (optional, hand-added, e.g. `/order/[id]=/order/14, /quoteBuilder=/quoteBuilder?orderId=14 (note)`): the URL `B render-paths` renders for a route, so a dynamic `[param]` route gets a real dev id and a static route a query string; a trailing `(...)` note is ignored, and a dynamic route with no entry is skipped. It is not the prose `Render ids` line.
