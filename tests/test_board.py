@@ -135,6 +135,32 @@ class BoardTest(unittest.TestCase):
         (self.root / "board.json").write_text('{"jobs": [{"id": "3155-split-garment", "stage": "done"}]}')
         self.assertIsNotNone(board.backlog_op(self.root, "add", text=item))
 
+    # Job 2606: billmeez #gg9d, #yo2h, #d11q and #tnu1 repeated #1yyk (orderService.ts over 1500 lines); fixture texts
+    # written from the spec's description, the item texts are not readable on this machine.
+    ITEM_1YYK = "Split src/services/orderService.ts, check-file-size fails over 1500 lines (from 710-order-notes)"
+    DUPES_OF_1YYK = (
+        "Split src/services/orderService.ts below the 1500-line limit, check:file-size red on main (pre-existing, from 782-ship-dates)",
+        "src/services/orderService.ts is over the 1500 line cap, Lint red on main (from 831-tax-lines)",
+        "Bring src/services/orderService.ts under the check-file-size 1500 limit (pre-existing, from 960-refund-ui)",
+        "Lint: orderService.ts exceeds 1500 lines (check-file-size) (pre-existing, from 1040-shop-scope)",
+    )
+
+    def test_add_skips_red_main_lint_duplicates_of_1yyk(self):
+        for held in (f"- [ ] {self.ITEM_1YYK} {{#1yyk}} {{p:3}}", f"- [x] {self.ITEM_1YYK} {{#1yyk}} → 1086-split-order"):
+            self.backlog(f"# Backlog\n{held}\n")
+            (self.root / "board.json").write_text('{"jobs": [{"id": "1086-split-order", "stage": "build"}]}')
+            for text in self.DUPES_OF_1YYK:
+                with self.subTest(held=held[:5], text=text):
+                    self.assertIsNone(board.backlog_op(self.root, "add", text=text))
+            self.assertEqual(self.root.joinpath("backlog.md").read_text(), f"# Backlog\n{held}\n")
+
+    def test_add_files_lijr_beside_held_1yyk(self):
+        """#lijr names orderService.ts but no file-size check, so the held #1yyk never holds it."""
+        self.backlog(f"# Backlog\n- [ ] {self.ITEM_1YYK} {{#1yyk}} {{p:3}}\n")
+        lijr = "Scope getOrder in src/services/orderService.ts by shopId (pre-existing, from 1041-guest-signin)"
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text=lijr))
+        self.assertIn("Scope getOrder", self.root.joinpath("backlog.md").read_text())
+
     def test_add_keeps_item_with_other_job_or_no_from(self):
         self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n")
         self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv (from 2410-xyz)"))
@@ -13399,6 +13425,43 @@ class RouteCheckTest(unittest.TestCase):
                                       "- [ ] Rename the file size check helper {#zzzz} {p:3}\n", line + "\n")
                 self.assertEqual(got, {"Split src/services/orderService.ts over check-file-size": ("1yyk", 5),
                                        "Rename the file size check helper": ("zzzz", 3)})
+
+    # Job 2606: job 1085's Lint line raised #lijr while #1yyk was claimed; texts written from the spec's description
+    LIJR = "Scope getOrder in src/services/orderService.ts by shopId"
+    SPLIT_1YYK = "Split src/services/orderService.ts, check-file-size fails over 1500 lines"
+    LINE_1085 = "Lint: pre-existing, src/services/orderService.ts fails check-file-size (1500 limit) on origin/main, held by #1yyk\n"
+
+    def test_route_check_red_lint_line_raises_nothing_while_its_item_is_claimed(self):
+        held = board.cmd_new(self.root, "Split orderService")
+        lines = (self.LINE_1085,
+                 "Lint: pre-existing, src/services/orderService.ts {#1yyk} on origin/main\n",
+                 "Lint: pre-existing, src/services/orderService.ts (#1yyk) over the 1500-line limit on origin/main\n",
+                 "Lint: pre-existing, src/services/orderService.ts on origin/main (#1yyk)\n")
+        for line in lines:
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n"
+                                      f"- [x] {self.SPLIT_1YYK} {{#1yyk}} → {held}\n", line)
+                self.assertEqual(got, {self.LIJR: ("lijr", 3)})
+
+    def test_route_check_red_lint_line_falls_back_once_its_claiming_job_is_done(self):
+        held = board.cmd_new(self.root, "Split orderService")
+        with mock.patch.object(board, "merge_refusal", return_value=None):  # a PR-less fixture job may go done
+            board.cmd_set(self.root, held, ["stage=done"])
+        got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [x] {self.SPLIT_1YYK} {{#1yyk}} → {held}\n",
+                              self.LINE_1085)
+        self.assertEqual(got, {self.LIJR: ("lijr", 5)})
+
+    def test_route_check_red_lint_line_with_id_anywhere_raises_that_item(self):
+        for line in ("Lint: pre-existing, src/services/orderService.ts {#abcd} on origin/main\n",
+                     "Lint: pre-existing, src/services/orderService.ts on origin/main, see #abcd\n"):
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [ ] Order service split {{#abcd}} {{p:3}}\n", line)
+                self.assertEqual(got, {self.LIJR: ("lijr", 3), "Order service split": ("abcd", 5)})
+
+    def test_route_check_red_lint_line_prefers_the_file_size_item(self):
+        got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [ ] {self.SPLIT_1YYK} {{#1yyk}} {{p:3}}\n",
+                              "Lint: pre-existing, src/services/orderService.ts on origin/main\n")
+        self.assertEqual(got, {self.LIJR: ("lijr", 3), self.SPLIT_1YYK: ("1yyk", 5)})
 
     def test_red_names_keeps_only_file_like_tokens(self):
         self.assertEqual(board._red_names("src/a.ts and check-file-size, b.test.ts (x) lint"), ["src/a.ts", "b.test.ts"])
