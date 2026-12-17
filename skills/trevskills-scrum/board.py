@@ -10843,25 +10843,24 @@ def cloud_worktree_remove(repo: Path, path: str) -> None:
         print(f"cloud-sync: worktree remove {path} failed: {err}", file=sys.stderr)
 
 
-def artifacts_pushed(repo: Path, job_id: str) -> bool:
-    """Whether the cloud session pushed scrum-artifacts/<id> (Artifacts home then has work to do)."""
+def remote_branch_pushed(repo: Path, branch: str) -> bool:
+    """Whether origin has refs/heads/<branch>. An offline or failed ls-remote reads as no branch."""
     try:
         r = subprocess.run(["git", "-C", str(repo), "ls-remote", "--exit-code", "origin",
-                            f"refs/heads/scrum-artifacts/{check_id(job_id)}"], capture_output=True, timeout=30)
+                            f"refs/heads/{branch}"], capture_output=True, timeout=30)
     except (subprocess.TimeoutExpired, OSError):
         return False
     return r.returncode == 0
+
+
+def artifacts_pushed(repo: Path, job_id: str) -> bool:
+    """Whether the cloud session pushed scrum-artifacts/<id> (Artifacts home then has work to do)."""
+    return remote_branch_pushed(repo, f"scrum-artifacts/{check_id(job_id)}")
 
 
 def branch_pushed(repo: Path, job_id: str) -> bool:
-    """Whether an ended shop session pushed scrum/<id> (job 1414: its work, with no PR, comes home). An offline or failed
-    ls-remote reads as no branch."""
-    try:
-        r = subprocess.run(["git", "-C", str(repo), "ls-remote", "--exit-code", "origin",
-                            f"refs/heads/scrum/{check_id(job_id)}"], capture_output=True, timeout=30)
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return r.returncode == 0
+    """Whether an ended shop session pushed scrum/<id> (job 1414: its work, with no PR, comes home)."""
+    return remote_branch_pushed(repo, f"scrum/{check_id(job_id)}")
 
 
 def _login(item):
