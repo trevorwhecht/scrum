@@ -7135,7 +7135,7 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
         self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 3m", "10h07m"))  # the 7m ask inside the 10m Queue is Human wait
 
-    def _unnamed_queue_row(self, ask=(), asleep=()):
+    def _unnamed_queue_row(self, ask=(), asleep=(), autooff=()):
         t0 = 1_700_000_000
         p = self.write("j/feature.md", "x\n")
         os.utime(p, (t0, t0))
@@ -7144,7 +7144,7 @@ class BoardTest(unittest.TestCase):
         (runs / (datetime.fromtimestamp(t0 + 10800, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
         job = {"updatedAt": datetime.fromtimestamp(t0 + 14400, timezone.utc).isoformat()}
         with mock.patch.object(board, "_unnamed_clue", REAL_UNNAMED_CLUE):
-            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep)[0][4]
+            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep, autooff)[0][4]
 
     def test_timing_unnamed_queue_names_its_longest_clock_span(self):
         # Job 1993: the unnamed rest says where in the day it lies, so the digest can match serve.log.
@@ -7154,6 +7154,14 @@ class BoardTest(unittest.TestCase):
         ask = [(t0 + 3600, t0 + 5400)]  # a 30m answered ask splits the Queue into 1h and 1h30m
         self.assertEqual(self._unnamed_queue_row(ask), f"unnamed 2h30m (longest {hm(5400)}-{hm(10800)})")
         self.assertEqual(self._unnamed_queue_row(ask, [(t0 + 6000, t0 + 9000)]), f"asleep 50m, unnamed 1h40m (longest {hm(0)}-{hm(3600)})")  # the sleep leaves 1h before the ask, and 10m + 30m after
+
+    def test_timing_auto_off_queue_is_not_unnamed(self):
+        # Job 2594: Queue inside a stretch where the project's Auto continue was off shows `auto off`, not `unnamed`.
+        t0 = 1_700_000_000
+        row = lambda off: self._unnamed_queue_row(autooff=off)
+        self.assertEqual(row(()), "unnamed 3h00m (longest " + datetime.fromtimestamp(t0).strftime("%H:%M") + "-" + datetime.fromtimestamp(t0 + 10800).strftime("%H:%M") + ")")
+        self.assertEqual(row([(t0 - 500, t0 + 7200)]).split(" (")[0], "auto off 2h00m, unnamed 1h00m")
+        self.assertEqual(row([(t0 - 500, t0 + 20000)]), "auto off 3h00m")
 
     def test_timing_answered_ask_in_queue_is_not_unnamed(self):
         # Job 1873: a job parked on an answered ask (job 2594: Queue 4h39m, Human wait 4h36m) shows only the rest as unnamed.

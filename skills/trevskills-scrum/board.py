@@ -4312,7 +4312,7 @@ def _unnamed_clue(pieces, covered):
     return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
 
 
-def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=()):
+def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=()):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
     mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
@@ -4558,8 +4558,15 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         cells_g.append(f"asleep {_mins(queue_sleep)}")
     human_q = _union_secs(_merge_spans([(max(a, x), min(b, y)) for a, b in human for x, y in pieces if min(b, y) > max(a, x)])) if queue and human else 0  # an answered ask inside the Queue is Human wait, not an unnamed gate (job 2594)
     human_q = max(human_q - _union_secs(head_spans), 0)  # a head's span already holds its own part
-    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
-        covered = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human]]  # job 1993: where the unnamed rest lies, as clock times
+    named = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human], *([(created, created + setup_wait)] if setup_wait else [])]
+    auto_q = 0  # job 2594: Queue inside a pulse.log stretch where the project's Auto continue was off, outside every gate above
+    if queue and autooff:
+        inside = [(max(a, x), min(b, y)) for a, b in autooff for x, y in pieces if min(b, y) > max(a, x)]
+        auto_q = max(_union_secs([*inside, *named]) - _union_secs(named), 0)
+    if auto_q and _mins(auto_q) != "0m":
+        cells_g.append(f"auto off {_mins(auto_q)}")
+    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q - auto_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
+        covered = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human], *autooff]  # job 1993: where the unnamed rest lies, as clock times
         if setup_wait:
             covered.append((created, created + setup_wait))
         cells_g.append(f"unnamed {_mins(rest)}{_unnamed_clue(pieces, covered)}")
@@ -4672,7 +4679,11 @@ def write_timing(root, digest_id, jobs):
             queue.setdefault(q["job"], []).append(at)
     ticks = sorted(l["t"] for l in _json_lines(pulse_path()) if is_num(l.get("t")))  # read once: a gap over ASLEEP_GAP_S is the Mac asleep
     gaps = [(a, b) for a, b in zip(ticks, ticks[1:]) if b - a > ASLEEP_GAP_S]
-    rows = [_timing_row(root, j, board.get(j, {}), stalls, waits.get(j, ()), human.get(j, ()), queue.get(j, ()), board, gaps)
+    project = Path(root).resolve().parent.name  # the key pulse.log's projects dict uses (as `scrum.parent.name` below)
+    keyed = [l for l in _json_lines(pulse_path()) if isinstance(l.get("projects"), dict) and project in l["projects"]]
+    auto = pulse_auto(keyed, project)
+    autooff = [(a, b) for (a, on), (b, _) in zip(auto, auto[1:]) if not on and 0 < b - a <= ASLEEP_GAP_S]  # a gap over ASLEEP_GAP_S is sleep, named already
+    rows = [_timing_row(root, j, board.get(j, {}), stalls, waits.get(j, ()), human.get(j, ()), queue.get(j, ()), board, gaps, autooff)
             for j in jobs]
     lines = [f"# Timing: digest {digest_id}", "",
              "| Job | Wall | Spec | Queue | Queue gate | Rounds | Round times | Human wait | No-change rounds | E2E lock waits | Stalls | Cloud |",
