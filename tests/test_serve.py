@@ -25547,6 +25547,40 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(self.log.call_args_list, [mock.call(
             "Watchdog", "slow request", path="/p/repo/board.json", secs=20, call="held_by", n=1, total=18, wait=0)])
 
+    def test_slow_resume_refusal_step_shows_as_call_on_the_line(self):
+        """Job 2595: board_with_activity times resume_refusal's resume_gate, pick_account and resume_blocker, so the slow
+        line names the slow one (resume_refusal.pick_account), and an untimed resume_refusal call still works."""
+        s = self.serve
+        job = {"id": "1", "stage": "build", "title": "T", "parent": "p", "stalled": True, "play_queued": "2026-12-16T00:00:00Z"}
+        clock = [0.0]
+
+        def slow_pick(now):
+            clock[0] += 9.0
+            return (None, mock.Mock(reason="usage 99%"))
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s, "resumable", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s.board, "resume_gate", return_value=None), \
+                mock.patch.object(s.board, "pick_account", slow_pick), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s.board, "orchestrator_model", return_value=None), \
+                mock.patch.object(s.board, "stored_runs_on", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 12.0, calls, 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=12, call="resume_refusal.pick_account", n=1, total=9, wait=0)])
+
     def test_slow_hog_alert_shows_as_call_on_the_line(self):
         """Job 2591: board_with_activity times mem_alert and hog_alert, so a slow one is named and untimed stays small."""
         s = self.serve

@@ -1668,27 +1668,30 @@ LILGUY_RESUME = ("lilguy job: there is no pipeline to resume. Fix: finish the ch
                  "/trevskills-commitpush, or discard it, then click Abort.")
 
 
-def resume_refusal(project, root, job, manual=False, memo=None):
+def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     """Why the Resume button / auto-resume must not restart this stalled job, or None. A lilguy job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
     automatic starts of new work, never a resume), nor, unless `manual`, while no
     account has usage room (board.pick_account: a limit, a reserve, the ladder or the 5h pace); a Run-all/BigBoy child
-    also waits for the overlap rules `ready` applies to new claims."""
+    also waits for the overlap rules `ready` applies to new claims.
+    `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
+    resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     if board.lilguy_in_checkout(job):
         return LILGUY_RESUME
     if board.no_pr_job(job):
         return OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
-    machine = board.resume_gate(root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
+    machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
         RESUME_ROOM = 0  # inside watchdog_tick's resume pass: no later project resumes this tick
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
     if machine:
         return f"{board.MACHINE_WAIT}{machine}. Fix: click Resume once memory or disk frees up."
-    if not manual and (pick := board.pick_account(time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
+    if not manual and (pick := timed("resume_refusal.pick_account", board.pick_account, time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
         return f"{board.MACHINE_WAIT}{pick[1].reason}. Fix: click Resume to start it now."
-    blocker = job.get("parent") and board.resume_blocker(root, job["id"], live_ids(project))
+    blocker = job.get("parent") and timed("resume_refusal.resume_blocker", board.resume_blocker, root, job["id"], live_ids(project))
     if not blocker:
         return None
     refusal = Refusal(f"can't resume yet: {blocker}. Fix: click Resume when {', '.join(blocker.ids)} finish.")
@@ -12079,7 +12082,7 @@ def board_with_activity(root, project):
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
             refusal = timed("resume_refusal", resume_refusal, project, root, job,
-                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo)
+                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
             job["resumeRefusal"] = str(refusal) if refusal else None
             job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
