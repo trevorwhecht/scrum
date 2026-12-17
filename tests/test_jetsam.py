@@ -59,10 +59,23 @@ class JetsamTest(unittest.TestCase):
             proc("Spotify", 1000, 3)])
 
     def assertEvent(self, got, at, name, gb, started, node_gb, scrum_node):
-        self.assertEqual(sorted(got), ["at", "gb", "name", "node_gb", "pid", "scrum_node", "started"])
+        self.assertEqual(sorted(got), ["app", "app_gb", "at", "gb", "name", "node_gb", "pid", "scrum_node", "started"])
         self.assertEqual((got["name"], got["scrum_node"]), (name, scrum_node))
         for key, want in (("at", at), ("gb", gb), ("started", started), ("node_gb", node_gb)):
             self.assertAlmostEqual(got[key], want, places=4, msg=key)
+
+    def test_line_names_largest_app(self):
+        path = self.report("app", "2026-12-17 09:03:00 +0000", [
+            proc("Google Chrome Helper (Renderer)", 40000, 1) for _ in range(3)] + [
+            proc("com.apple.Virtualization.VirtualMachine", 80000, 2)])
+        event = jetsam.read_event(path)
+        self.assertEqual(event["name"], "com.apple.Virtualization.VirtualMachine")
+        self.assertEqual(event["app"], "Google Chrome")
+        self.assertAlmostEqual(event["app_gb"], 1.96608, places=4)
+        self.assertIn("largest app Google Chrome 2.0 GB", jetsam.line(event, []))
+        own = jetsam.read_event(self.report("own", "2026-12-17 09:03:00 +0000", [
+            proc("Google Chrome Helper (Renderer)", 90000, 1), proc("Google Chrome", 1000, 1)]))
+        self.assertNotIn("largest app", jetsam.line(own, []))
 
     # --- criterion 1: events(since) ---
     def test_events_reads_largest_and_scrum_node(self):
