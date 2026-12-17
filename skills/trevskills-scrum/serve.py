@@ -3639,7 +3639,11 @@ def auto_resume(project, root, jobs):
                 note_stall_hold(root, job["id"], "quiet_wait")
             elif refused(job) is None and room(job):
                 busy = True
+                board.mark_solo_run(root, job["id"])  # before the launch: new claims wait while the checks re-run (SOLO_RUN_MAX_S caps it)
                 resume_job(project, root, job, jobs, note=LOAD_WAIT_NOTE)
+                solo_run = True
+                if RESUME_ROOM is not None:
+                    RESUME_ROOM = 0  # inside a tick: no later project resumes either
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.LOAD_BLOCK_WAIT):  # no try spent, never spent
             if refused(job) is None and room(job):

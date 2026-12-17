@@ -10073,10 +10073,32 @@ class AutoResumeTest(unittest.TestCase):
     def quiet_sweep(self, load_pct, refusal=None):
         s = self.serve
         self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "reason": self.QUIETWAIT, "loadWaits": 1}]
-        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=str(load_pct)), mock.patch.object(s, "note_stall_hold") as hold:
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=str(load_pct)), mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s.board, "mark_solo_run"):
             resume = self.load_sweep(refusal)
         self.assertNotIn("p/chk", s.AUTO_RESUME)
         return resume, hold
+
+    def test_auto_resume_quiet_check_wait_resume_is_a_solo_run(self):
+        """A quiet-wait re-run reserves the Mac (soloRun) before it starts and resumes no second stalled job in the call."""
+        s = self.serve
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "reason": self.QUIETWAIT, "loadWaits": 1},
+                     {"id": "chk2", "stage": "check", "stalled": True, "reason": self.LOADWAIT, "loadWaits": 1}]
+        order = mock.Mock()
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        s.RESUME_ROOM = 5
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="100"), \
+                mock.patch.object(s.board, "mark_solo_run", side_effect=lambda *a: order("mark", *a)) as mark, \
+                mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s, "resume_job", side_effect=lambda *a, **k: order("resume", a[2]["id"])) as resume, \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "park_spent"):
+            s.auto_resume("p", self.root, self.jobs)
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["chk"])
+        mark.assert_called_once_with(self.root, "chk")
+        self.assertEqual(order.call_args_list, [mock.call("mark", self.root, "chk"), mock.call("resume", "chk")])
+        hold.assert_called_once_with(self.root, "chk2", "solo_run")
+        self.assertEqual(s.RESUME_ROOM, 0)
 
     def test_auto_resume_main_wait_holds_until_main_moves(self):
         """Job 2179: a Typecheck or Build that fails on main waits for a new main commit; no try is spent."""
