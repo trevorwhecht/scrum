@@ -6137,13 +6137,20 @@ def prod_error_signature(row: dict) -> tuple[str, str, str]:
 
 
 def prod_error_full_line(raw) -> str:
-    """The first non-blank line of a prod error message for a backlog line: emails masked, backticks quoted,
-    whitespace collapsed, capped at 1500 chars; "" for a missing or non-string message."""
+    """Every non-blank line of a prod error message before the first stack frame (a line starting `at `), joined
+    for a backlog line: emails masked, backticks quoted, whitespace collapsed, capped at 1500 chars; "" for a
+    missing or non-string message."""
     if not isinstance(raw, str):
         return ""
-    first = next((ln for ln in raw.splitlines() if ln.strip()), "")
-    first = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[email]", first).replace("`", "'")
-    return re.sub(r"\s+", " ", first).strip()[:1500]
+    kept = []
+    for ln in raw.splitlines():
+        if not ln.strip():
+            continue
+        if ln.strip().startswith("at "):
+            break
+        kept.append(ln.strip())
+    text = re.sub(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", "[email]", " ".join(kept)).replace("`", "'")
+    return re.sub(r"\s+", " ", text).strip()[:1500]
 
 
 def prod_errors_fetch(repo, project) -> list[dict] | None:
