@@ -2085,6 +2085,12 @@ class ContractTest(unittest.TestCase):
         weekly = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
         self.assertIn("**Pulse**, **Escapes**, **Backlog fallback**", weekly)
 
+    def test_digest_lane_names_replay(self):
+        """Job 2628: step 4's queued sentence names the replay hold and its two outcomes that are not an apply."""
+        step4 = next(l for l in self.lane("digest").splitlines() if l.startswith("4. If the `proposals` list is empty"))
+        for phrase in ("`replay pending`", "`replay inconclusive: ...`", "`agents/scrum-review-code.md`"):
+            self.assertIn(phrase, step4, phrase)
+
     def test_digest_lane_names_drift(self):
         """Job 2483: step 1 names $D/drift.md and the Plan drift audit item, before the processes.md sentence."""
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
