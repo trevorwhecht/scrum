@@ -14093,10 +14093,31 @@ def replay_pass(root: Path, digest_id: str, ids, timed) -> None:
                 digest_note(root, digest_id, pushed, job=job_id)
 
 
+def replay_origin_hashes(repo: Path, rel: str, props: list[dict]) -> tuple[str, str] | None:
+    """(sha256 of rel at origin/<branch>, sha256 of replay.candidate_text over props), after fetching that branch, the
+    ref digest_apply applies on. None when the fetch or `git show` fails."""
+    branch = git_run(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    if not branch or branch.startswith("-") or rel.startswith("-"):
+        return None
+    if git_run(repo, "fetch", "-q", "origin", branch).returncode:
+        return None
+    r = git_run(repo, "show", f"origin/{branch}:{rel}")
+    if r.returncode:
+        return None
+    return replay.sha(r.stdout), replay.sha(replay.candidate_text(r.stdout, props))
+
+
+def replay_drop_result(path: Path, rel: str) -> None:
+    """Remove rel's entry from a replay.json (tmp + os.replace), so the next tick gates it again."""
+    data = board._health_file(path, dict)
+    if rel in data:
+        replay.write_text(path, json.dumps({k: v for k, v in data.items() if k != rel}, indent=1) + "\n")
+
+
 def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | None = None) -> None:
     """Job 2628: drive each queued REPLAY_PENDING edit in root/digests. A target's entry in digests/<NNN>/replay.json
-    ({target: {"verdict", "reason", "pids"}}, written by replay.py gate) settles the proposals it names that are still
-    held: `pass` runs replay_pass, `fail` sets them skipped with its reason, `inconclusive` runs replay_settle. A held
+    ({target: {"verdict", "reason", "pids", "baseline", "candidate"}}, written by replay.py gate) settles the proposals it names that are still
+    held: `pass` runs replay_pass once origin's file and the candidate hash to the recorded hashes (else the entry is dropped and gated again),  `fail` sets them skipped with its reason, `inconclusive` runs replay_settle. A held
     proposal with no entry, while no gate is alive (replay.gate_alive), starts one detached `replay.py gate --digest-dir`
     (never waited on; at most one per tick, none past replay.REPLAY_DAY_MAX a day) and counts it in `replay_tries`; once
     REPLAY_TRIES starts brought no entry it is inconclusive. Every status write is under DIGEST_LOCK, re-checking the
@@ -14124,6 +14145,15 @@ def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | Non
             done = {v["id"] for v, _ in items if v["id"] in res["pids"]}
             why = res.get("reason") if isinstance(res.get("reason"), str) else ""
             if done and res.get("verdict") == "pass":
+                with DIGEST_LOCK:
+                    props = replay_still_held(root, d.name, done)
+                repo = repo_of(props[0]["target"])[0] if props else None
+                now = replay_origin_hashes(repo, rel, props) if props else None
+                if props and now is None:
+                    continue  # origin unreadable: neither applied nor discarded, retried next tick
+                if props and now != (res.get("baseline"), res.get("candidate")):
+                    replay_drop_result(d / "replay.json", rel)  # origin or the proposals changed since the gate (or an old result)
+                    continue
                 replay_pass(root, d.name, done, timed)
             elif done and res.get("verdict") == "fail":
                 with DIGEST_LOCK:
@@ -14139,7 +14169,10 @@ def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | Non
             if tries >= REPLAY_TRIES:
                 replay_settle(root, d.name, ids, f"replay inconclusive: no result after {REPLAY_TRIES} gate runs")
                 continue
+            if replay.take_lock(os.getpid()) is not None:
+                continue  # another live gate holds the lock: no start, no try spent
             if replay.gates_today(time.time()) >= replay.REPLAY_DAY_MAX:
+                replay.release_lock(os.getpid())
                 continue
             rdir = replay.replay_dir()
             try:
@@ -14147,8 +14180,9 @@ def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | Non
                 with open(rdir / "gate-out.log", "a") as log:
                     proc = subprocess.Popen([sys.executable, str(HERE / "replay.py"), "gate", "--digest-dir", str(d)],
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                replay.write_lock(proc.pid)
+                replay.write_lock(proc.pid)  # hand the lock to the child
             except OSError as e:
+                replay.release_lock(os.getpid())
                 print(f"watchdog: replay gate for digest {d.name} failed to start: {e}", file=sys.stderr, flush=True)
                 continue
             with DIGEST_LOCK:

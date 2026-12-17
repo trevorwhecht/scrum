@@ -1,6 +1,6 @@
 """Job 2628: replay.py freezes past jobs into cases, replays the code reviewer prompt on them, compares prompt versions
 and runs the digest's replay gate. Every claude session is an injected fake; git runs on temp repos."""
-import io, json, os, subprocess, sys, tempfile, time, unittest
+import hashlib, io, json, os, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -536,19 +536,136 @@ class GateTest(CaseBase):
             self.assertEqual(replay.gate(d, run=run, now=now), 0)
         self.assertEqual(sorted(prompts), ["keep\nnew rule\n", "keep\nold rule\n"])
         self.assertEqual(json.loads((d / "replay.json").read_text()), {"agents/scrum-review-code.md": {
-            "verdict": "fail", "reason": "replay: found 0 of 2 known bugs (was 1), 0 false positives (was 0)", "pids": ["p1"]}})
+            "verdict": "fail", "reason": "replay: found 0 of 2 known bugs (was 1), 0 false positives (was 0)", "pids": ["p1"],
+            "baseline": hashlib.sha256(b"keep\nold rule\n").hexdigest(),
+            "candidate": hashlib.sha256(b"keep\nnew rule\n").hexdigest()}})
         self.assertEqual(replay.gates_today(now), 1)
         self.assertFalse((self.rdir / "gate.lock").exists())
 
     def test_gate_refuses_while_another_runs(self):
         self.rdir.mkdir(parents=True)
-        (self.rdir / "gate.lock").write_text(f"{os.getppid()}\n")
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        (self.rdir / "gate.lock").write_text(f"{other.pid}\n")
         d = self.scrum / "digests" / "001"
         d.mkdir(parents=True)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(replay.gate(d, run=lambda *a: None), 1)
         self.assertTrue(replay.gate_alive())
-        self.assertEqual((self.rdir / "gate.lock").read_text(), f"{os.getppid()}\n")
+        self.assertEqual((self.rdir / "gate.lock").read_text(), f"{other.pid}\n")
+        self.assertFalse((self.rdir / "gates.log").exists())
+
+    def test_gate_accepts_lock_naming_itself(self):
+        self.rdir.mkdir(parents=True)
+        (self.rdir / "gate.lock").write_text(f"{os.getpid()}\n")
+        d = self.scrum / "digests" / "001"
+        d.mkdir(parents=True)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(replay.gate(d, run=lambda *a: None), 0)
+        self.assertEqual(len((self.rdir / "gates.log").read_text().splitlines()), 1)
+
+    def test_gate_waits_for_handover_from_parent(self):
+        self.rdir.mkdir(parents=True)
+        (self.rdir / "gate.lock").write_text(f"{os.getppid()}\n")
+        d = self.scrum / "digests" / "001"
+        d.mkdir(parents=True)
+        threading.Timer(0.3, replay.write_lock, args=(os.getpid(),)).start()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(replay.gate(d, run=lambda *a: None), 0)
+
+    def test_two_gates_one_slot(self):
+        """Two gates at once with one slot left under REPLAY_DAY_MAX log one start: the lock is held across check and append."""
+        now = time.time()
+        self.rdir.mkdir(parents=True)
+        (self.rdir / "gates.log").write_text(f"{int(now) - 60}\ta\n")
+        d = self.scrum / "digests" / "001"
+        d.mkdir(parents=True)
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        pids, codes, barrier = [os.getpid(), other.pid], [], threading.Barrier(2)
+        orig = replay.take_lock
+
+        def take(_pid):  # each thread plays one gate process
+            return orig(pids[int(threading.current_thread().name)])
+
+        def run_gate(i):
+            threading.current_thread().name = str(i)
+            barrier.wait()
+            codes.append(replay.gate(d, run=lambda *a: None, now=now, out=lambda *_: None))
+        with mock.patch.object(replay, "take_lock", side_effect=take), \
+                mock.patch.object(replay, "gates_today", side_effect=lambda n, g=replay.gates_today: (time.sleep(0.2), g(n))[1]):
+            ts = [threading.Thread(target=run_gate, args=(i,)) for i in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+        self.assertEqual(sorted(codes), [0, 1])
+        self.assertEqual(len((self.rdir / "gates.log").read_text().splitlines()), 2)
+
+
+class LockTest(Base):
+    def dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def lock(self):
+        return self.rdir / "gate.lock"
+
+    def test_free_lock_is_created(self):
+        self.assertIsNone(replay.take_lock(os.getpid()))
+        self.assertEqual(self.lock().read_text(), f"{os.getpid()}\n")
+
+    def test_live_other_pid_keeps_lock(self):
+        self.rdir.mkdir()
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        self.lock().write_text(f"{other.pid}\n")
+        self.assertEqual(replay.take_lock(os.getpid()), other.pid)
+        self.assertEqual(self.lock().read_text(), f"{other.pid}\n")
+
+    def test_dead_pid_is_taken_over(self):
+        self.rdir.mkdir()
+        self.lock().write_text(f"{self.dead_pid()}\n")
+        self.assertIsNone(replay.take_lock(os.getpid()))
+        self.assertEqual(self.lock().read_text(), f"{os.getpid()}\n")
+
+    def test_garbage_lock_is_taken_over(self):
+        self.rdir.mkdir()
+        self.lock().write_text("junk\n")
+        self.assertIsNone(replay.take_lock(os.getpid()))
+        self.assertEqual(self.lock().read_text(), f"{os.getpid()}\n")
+
+    def test_own_pid_counts_as_held(self):
+        self.rdir.mkdir()
+        self.lock().write_text(f"{os.getpid()}\n")
+        self.assertIsNone(replay.take_lock(os.getpid()))
+        self.assertEqual(self.lock().read_text(), f"{os.getpid()}\n")
+
+    def test_race_over_dead_lock_has_one_winner(self):
+        self.rdir.mkdir()
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        for _ in range(20):
+            self.lock().write_text(f"{self.dead_pid()}\n")
+            ids, got, barrier = [os.getpid(), other.pid], {}, threading.Barrier(2)
+
+            def run(i):
+                barrier.wait()
+                got[i] = replay.take_lock(ids[i])
+            ts = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+            winners = [i for i in (0, 1) if got[i] is None]
+            self.assertEqual(len(winners), 1, got)
+            self.assertEqual(got[1 - winners[0]], ids[winners[0]])
+            self.assertEqual(self.lock().read_text(), f"{ids[winners[0]]}\n")
+
+    def test_candidate_text_swaps_only_unique_old(self):
+        props = [{"old": "a", "new": "A"}, {"old": "b", "new": "B"}, {"old": "gone", "new": "X"}]
+        self.assertEqual(replay.candidate_text("a b b\n", props), "A b b\n")
 
 
 if __name__ == "__main__":

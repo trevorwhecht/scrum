@@ -8089,8 +8089,10 @@ class DigestTest(unittest.TestCase):
         self.digest([self.prop("p1", self.reg / "agents" / "scrum-review-code.md", status="queued",
                                reason="replay pending", **extra)])
         if result:
+            hashes = {"baseline": hashlib.sha256(text.encode()).hexdigest(),
+                      "candidate": hashlib.sha256(text.replace("old line", "new line", 1).encode()).hexdigest()}
             (self.scrum / "digests" / "001" / "replay.json").write_text(json.dumps(
-                {"agents/scrum-review-code.md": {**result, "pids": ["p1"]}}))
+                {"agents/scrum-review-code.md": {**hashes, **result, "pids": ["p1"]}}))
         return runs, rdir
 
     def proposal(self, pid="p1"):
@@ -8120,6 +8122,68 @@ class DigestTest(unittest.TestCase):
         self.assert_landed(2)
         self.assertEqual(starts, [])
         self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    PASS = {"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"}
+
+    def push_origin_edit(self, text):
+        """Another clone lands `text` in agents/scrum-review-code.md on the bare origin (the checkout is not touched)."""
+        other = Path(self.tmp.name) / "other-clone"
+        shutil.rmtree(other, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True, capture_output=True)
+        (other / "agents" / "scrum-review-code.md").write_text(text)
+        for args in (("config", "user.name", "t"), ("config", "user.email", "t@t"), ("config", "commit.gpgsign", "false"),
+                     ("commit", "-q", "-am", "edit"), ("push", "-q", "origin", "main")):
+            subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+
+    def test_replay_pass_applies_when_hashes_match(self):
+        self.replay_held(self.PASS)
+        with mock.patch.object(self.serve, "replay_pass", wraps=self.serve.replay_pass) as rp:
+            starts = self.tick()
+        self.assertEqual(rp.call_count, 1)
+        self.assertEqual(self.proposal()["status"], "applied")
+        self.assertEqual(starts, [])
+
+    def test_replay_pass_rerun_when_origin_changed(self):
+        self.replay_held(self.PASS)
+        self.push_origin_edit("keep A\nold line\nkeep B\nmore\n")
+        starts = self.tick(2)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.assertEqual(json.loads((self.scrum / "digests" / "001" / "replay.json").read_text()), {})
+        self.assertEqual(self.origin_head(), self.git("rev-parse", "origin/main").strip())
+        self.assertNotIn("new line", self.git("show", "origin/main:agents/scrum-review-code.md"))
+
+    def test_replay_pass_without_hashes_reruns(self):
+        self.replay_held(self.PASS)
+        f = self.scrum / "digests" / "001" / "replay.json"
+        data = json.loads(f.read_text())
+        for e in data.values():
+            del e["baseline"], e["candidate"]
+        f.write_text(json.dumps(data))
+        starts = self.tick(2)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+
+    def test_replay_pass_rerun_when_candidate_differs(self):
+        self.replay_held({**self.PASS, "candidate": "0" * 64})
+        self.assertEqual(len(self.tick(2)), 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+
+    def test_replay_pass_held_when_origin_unreadable(self):
+        self.replay_held(self.PASS)
+        f = self.scrum / "digests" / "001" / "replay.json"
+        before = f.read_text()
+        with mock.patch.object(self.serve, "git_run", return_value=subprocess.CompletedProcess([], 1, "", "no network")):
+            starts = self.tick()
+        self.assertEqual(starts, [])
+        self.assertEqual(f.read_text(), before)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.tick()  # next tick, origin readable again: applied
+        self.assertEqual(self.proposal()["status"], "applied")
 
     def test_replay_fail_skips_with_counts(self):
         why = "replay: found 1 of 3 known bugs (was 2), 0 false positives (was 0)"
@@ -8168,12 +8232,29 @@ class DigestTest(unittest.TestCase):
         (rdir / "gates.log").write_text(f"{int(now) - 3600}\ta\n{int(now) - 60}\tb\n")
         self.assertEqual(self.tick(), [])
         self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertFalse((rdir / "gate.lock").exists())  # serve.py took the lock for the cap check and gave it back
 
     def test_replay_stale_lock_restarts(self):
         _, rdir = self.replay_held(replay_tries=1)
         (rdir / "gate.lock").write_text(f"{self.dead_pid()}\n")
-        self.assertEqual(len(self.tick()), 1)
+        self.assertEqual(len(self.tick(pid=424242)), 1)
         self.assertEqual(self.proposal()["replay_tries"], 2)
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), "424242")  # the child's pid, not serve.py's
+
+    def test_replay_start_lock_held_elsewhere(self):
+        _, rdir = self.replay_held()
+        with mock.patch.object(self.serve.replay, "gate_alive", return_value=False):  # the check-then-take window
+            (rdir / "gate.lock").write_text(f"{os.getppid()}\n")
+            self.assertEqual(self.tick(), [])
+        self.assertEqual(self.proposal().get("replay_tries"), None)
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), str(os.getppid()))
+
+    def test_replay_start_failure_frees_lock(self):
+        _, rdir = self.replay_held()
+        with mock.patch.object(self.serve.subprocess, "Popen", side_effect=OSError("no fork")):
+            self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        self.assertFalse((rdir / "gate.lock").exists())
+        self.assertEqual(self.proposal().get("replay_tries"), None)
 
     def test_replay_result_ignored_after_status_change(self):
         for status in ("reverted", "skipped", "applied"):
