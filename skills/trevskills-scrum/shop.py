@@ -80,8 +80,15 @@ PLAYWRIGHT_VERSION = "1.49.1"
 PLAYWRIGHT_CHECK = '[ -d "$HOME/.local/lib/node_modules/playwright" ]'
 PLAYWRIGHT_INSTALL = ('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@'
                       + PLAYWRIGHT_VERSION)
+# WebKit for render-webkit.mjs (the 430 px shots), installed with each clone's own playwright (its pinned browser
+# revision) for every ~/scrum-work/<project> whose node_modules holds playwright. The check reads `--dry-run`'s install
+# locations, so a second run changes nothing; with no such clone both commands exit 0.
+WEBKIT_CLONES = 'for d in "$HOME"/scrum-work/*/node_modules/playwright; do [ -d "$d" ] || continue; p="${d%/node_modules/playwright}"; '
+WEBKIT_CHECK = (WEBKIT_CLONES + '(cd "$p" && npx playwright install --dry-run webkit) 2>/dev/null | sed -n '
+                "'s/.*Install location: *//p' | while IFS= read -r l; do [ -d \"$l\" ] || exit 1; done || exit 1; done; true")
+WEBKIT_INSTALL = (WEBKIT_CLONES + 'rc=0; (cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
-OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright"}
+OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 # The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
 GIT_EMAIL_CHECK = "git config --global user.email"
@@ -537,6 +544,7 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
              "codex": lambda: _install(CODEX_CHECK, CODEX_INSTALL, alias), "codex login": lambda: _codex_login(alias),
              "ruff": lambda: _install(RUFF_CHECK, RUFF_INSTALL, alias),
              "playwright": lambda: _install(PLAYWRIGHT_CHECK, PLAYWRIGHT_INSTALL, alias),
+             "webkit": lambda: _install(WEBKIT_CHECK, WEBKIT_INSTALL, alias),
              "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
     out = {}
     for name, step in steps.items():

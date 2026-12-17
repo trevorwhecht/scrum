@@ -435,7 +435,7 @@ DONE = (("sysctl", 0, HAVE_ALL), ("gh auth status", 0, ""),
         ("credential.https://github.com.helper", 0, "\n!/u/.local/bin/gh auth git-credential\n"),
         ('mkdir -p "$HOME/.claude-owa"', 0, ""), ("python3 -", 0, "same\n"), ("claude -p", 0, "ok\n"))
 ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "permissions: ok", "owa links: ok",
-          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]
+          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]
 CODEX_HINT = " (save a Codex access token to ~/.codex/access-token or run codex login on the shop)"
 GH_LOGIN = ("gh auth login --hostname github.com --git-protocol https --with-token --insecure-storage"
             " && chmod 600 ~/.config/gh/hosts.yml")
@@ -527,17 +527,17 @@ class SetupTest(SetupCase):
         self.assertEqual(lines, ["node: ok (changed)", "gh: ok", "gh login: ok", "gh git: failed (exit 1)",
                                  "git email: ok", "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
                                  "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"])
+                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
         self.assertEqual(got, {"node": "changed", "gh": "ok", "gh login": "ok", "gh git": "failed",
                                "git email": "ok", "permissions": "changed", "owa links": "changed", "account main": "ok",
                                "account owa": "not ready", "codex": "changed", "codex login": "not ready",
-                               "ruff": "ok", "playwright": "ok", "chrome": "ok", "jev key": "ok"})
+                               "ruff": "ok", "playwright": "ok", "webkit": "ok", "chrome": "ok", "jev key": "ok"})
         self.assertEqual(list(got), ["node", "gh", "gh login", "gh git", "git email", "permissions", "owa links",
-                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "chrome", "jev key"])
+                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "webkit", "chrome", "jev key"])
         self.assertEqual([(c[0].split()[0], c[1]) for c in self.calls[1:]],
                          [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("git", 60), ("python3", 60), ("mkdir", 60),
                           ("ln", 60), ("[", 120), ("[", 120), ("command", 60), ("npm", 600), ("codex", 60),
-                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("[", 60), ("[", 60)])
+                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("for", 60), ("[", 60), ("[", 60)])
         self.assertEqual(self.calls[-1], (JEV_CHECK, 60, None))
         self.assertEqual(self.setup_out(cli=True)[0], 1)
         self.shop(("setup-git", 0, ""), *answers)
@@ -546,7 +546,7 @@ class SetupTest(SetupCase):
             "permissions: ok (changed)",
             "owa links: ok (changed)", "account main: ok",
             "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]))
+            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]))
 
     def test_worker_accounts_only(self):
         self.worker_file("shopmac 2 owa,main\nnewmac 1 owa\n")
@@ -559,7 +559,7 @@ class SetupTest(SetupCase):
                     got = shop.setup(alias=alias)
                 self.assertEqual(out.getvalue().splitlines(),
                                  base + [f"account {n}: ok" for n in accounts]
-                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"])
+                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
                 self.assertEqual([k for k in got if k.startswith("account ")], [f"account {n}" for n in accounts])
                 self.assertEqual(len(self.cmds("claude -p")), len(accounts))
                 self.assertEqual({a[1] for a in self.argv if a[0] == "ssh"}, {alias})
@@ -778,18 +778,18 @@ class SetupTest(SetupCase):
     def test_ruff_installed_into_local_when_missing(self):
         self.shop(("command -v ruff", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["ruff"]), ("ruff: ok (changed)", "changed"))
+        self.assertEqual((lines[-5], got["ruff"]), ("ruff: ok (changed)", "changed"))
         [(cmd, timeout, _)] = self.cmds("pip install")
         self.assertEqual((cmd, timeout), (shop.RUFF_INSTALL, 600))
         self.assertIn('PYTHONUSERBASE="$HOME/.local"', cmd)
         self.assertIn("/usr/bin/python3 -m pip install --user", cmd)  # never the shop's uv-managed ~/.local/bin/python3
         self.shop(("command -v ruff", 1, ""), ("pip install", 1, "error: externally-managed-environment"), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
-        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright"})
+        self.assertEqual((lines[-5], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
+        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright", "webkit"})
 
     def test_codex_steps_optional(self):
-        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright"})  # never holds a dispatch
+        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright", "webkit"})  # never holds a dispatch
         self.shop(("codex login status", 1, ""), ("--with-access-token", 3, ""), *DONE)
         self.assertEqual(self.setup_out(cli=True), (0, ALL_OK[:10] + ["codex login: not ready" + CODEX_HINT]
                                                     + ALL_OK[11:]))
@@ -799,15 +799,52 @@ class SetupTest(SetupCase):
     def test_playwright_installed_into_local_when_missing(self):
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["playwright"]), ("playwright: ok (changed)", "changed"))
+        self.assertEqual((lines[-4], got["playwright"]), ("playwright: ok (changed)", "changed"))
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [(
             'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@1.49.1', 600, None)])
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), ("npm install -g --prefix", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
+        self.assertEqual((lines[-4], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
         self.shop(*DONE)  # already installed: no install call
         self.setup_out()
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [])
+
+    def test_webkit_installed_per_clone_when_missing(self):
+        self.assertEqual(shop.WEBKIT_CHECK.count("install --dry-run webkit"), 1)
+        self.shop(("--dry-run webkit", 1, ""), *DONE)
+        got, lines = self.setup_out()
+        self.assertEqual((lines[-3], got["webkit"]), ("webkit: ok (changed)", "changed"))
+        [(cmd, timeout, _)] = self.cmds("playwright install webkit")
+        self.assertEqual((cmd, timeout), (shop.WEBKIT_INSTALL, 600))
+        self.assertIn('"$HOME"/scrum-work/*/node_modules/playwright', cmd)
+        self.shop(("--dry-run webkit", 1, ""), ("playwright install webkit", 1, ""), *DONE)
+        got, lines = self.setup_out()
+        self.assertEqual((lines[-3], got["webkit"]), ("webkit: failed (exit 1)", "failed"))
+        self.shop(*DONE)  # every clone has it: no install call
+        self.setup_out()
+        self.assertEqual(self.cmds("playwright install webkit"), [])
+
+    def test_webkit_check_and_install_against_real_clones(self):
+        """Run the real commands under a fake HOME with a stub npx: a missing install location is installed once per
+        clone holding playwright, a clone without it is skipped, and a present location is left alone."""
+        home = Path(self.home)
+        for name in ("a", "b"):
+            (home / "scrum-work" / name / "node_modules" / "playwright").mkdir(parents=True)
+        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True)  # no playwright
+        bin_ = home / "bin"
+        bin_.mkdir()
+        loc = home / "cache" / "webkit"
+        (bin_ / "npx").write_text(
+            '#!/bin/sh\nif [ "$3" = "--dry-run" ]; then echo "  Install location:    ' + str(loc) + '"; '
+            'else echo "$PWD" >> "' + str(home / "log") + '"; mkdir -p "' + str(loc) + '"; fi\n')
+        (bin_ / "npx").chmod(0o755)
+        env = {"HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin"}
+        sh = lambda c: REAL_RUN(["/bin/sh", "-c", c], capture_output=True, env=env).returncode
+        self.assertEqual(sh(shop.WEBKIT_CHECK), 1)
+        self.assertEqual(sh(shop.WEBKIT_INSTALL), 0)
+        self.assertEqual(sorted((home / "log").read_text().split()),
+                         [str(home / "scrum-work" / "a"), str(home / "scrum-work" / "b")])
+        self.assertEqual(sh(shop.WEBKIT_CHECK), 0)
 
     def test_codex_installed_into_local_when_missing(self):
         self.assertEqual(shop.CODEX_VERSION, "0.166.0")
