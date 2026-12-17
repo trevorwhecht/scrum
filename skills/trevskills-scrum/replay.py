@@ -9,7 +9,7 @@ it, compare two versions of the prompt on the same cases, and run the digest's r
 
 Cases, cached results, reports, gate.lock and gates.log live in replay_dir(); a case holds other projects' diffs and
 specs, so the folder is never committed."""
-import argparse, concurrent.futures, hashlib, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, fcntl, hashlib, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +27,7 @@ REPLAY_DAY_MAX = 2  # gate runs per 24 hours, counted from gates.log
 REPLAY_PENDING = "replay pending"
 AGENT_NAME = "replay-review-code"  # never the installed scrum-review-code, so --agents cannot collide with it
 DAY = 86400
+HANDOVER_WAIT = 10.0  # seconds a gate child waits for serve.py to write its pid over serve.py's own in gate.lock
 NAME_RE = re.compile(r"[\w][\w.-]*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 BLOCKING_RE = re.compile(r"^\s*\d+\.\s*(\[blocking\].*?)\s*$", re.M)
@@ -549,7 +550,90 @@ def gate_alive() -> bool:
 
 
 def write_lock(pid: int) -> None:
+    """Name pid in gate.lock: tmp file + os.replace (the handover from serve.py to its gate child)."""
     write_text(replay_dir() / "gate.lock", f"{pid}\n")
+
+
+def _lock_pid(path: Path) -> int | None:
+    """The pid a lock file names; a file still empty (its creator is between open and write) is re-read for up to 1 s.
+    None when unreadable, missing or not a pid."""
+    for _ in range(20):
+        try:
+            text = path.read_text().strip()
+        except OSError:
+            return None
+        if text:
+            break
+        time.sleep(0.05)
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _create_lock(path: Path, pid: int) -> bool:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{pid}\n")
+    return True
+
+
+def take_lock(pid: int) -> int | None:
+    """Take <replay_dir>/gate.lock for pid, atomically (O_CREAT|O_EXCL). None when pid now holds it (it was free, held
+    by a dead or unreadable pid and taken over, or already names pid); else the live pid that holds it. A dead lock is
+    removed only while it still holds the same content, under a flock on gate.lock.guard, so a lock a live winner just
+    wrote is never deleted."""
+    path = replay_dir() / "gate.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _create_lock(path, pid):
+        return None
+    held = _lock_pid(path)
+    if held == pid:
+        return None
+    if held and held > 1 and not board.pid_gone(held):
+        return held
+    with open(path.with_name("gate.lock.guard"), "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        now = _lock_pid(path)
+        if now == pid:
+            return None
+        if now == held:  # still the dead (or unreadable) content we read
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        elif now and now > 1 and not board.pid_gone(now):
+            return now
+        if _create_lock(path, pid):
+            return None
+    winner = _lock_pid(path)
+    return None if winner == pid else (winner or 1)  # an unreadable winner still counts as holding it
+
+
+def release_lock(pid: int) -> None:
+    """Remove gate.lock when it still names pid."""
+    path = replay_dir() / "gate.lock"
+    try:
+        if int(path.read_text().strip()) == pid:
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def candidate_text(base: str, props: list[dict]) -> str:
+    """base with each proposal applied whose `old` occurs exactly once (one whose old text is gone is left out;
+    digest_apply skips it after a pass)."""
+    for p in props:
+        if base.count(p["old"]) == 1:
+            base = base.replace(p["old"], p["new"], 1)
+    return base
 
 
 def gates_today(now: float) -> int:
@@ -589,20 +673,20 @@ def held_targets(digest_dir: Path) -> dict[str, tuple[Path, list[dict]]]:
 def gate(digest_dir: Path, run=None, now: float | None = None, out=print) -> int:
     """The digest's replay gate: for each target held `replay pending` in this digest, replay the current file (the
     baseline) and the file with every held proposal applied (the candidate) on sample(REPLAY_SAMPLE) cases, and write
-    {target: {"verdict", "reason", "pids"}} to <digest_dir>/replay.json (tmp file + os.replace). Takes gate.lock (a
+    {target: {"verdict", "reason", "pids", "baseline", "candidate"}} (sha256 of the baseline and candidate text) to <digest_dir>/replay.json (tmp file + os.replace). Takes gate.lock (a
     lock naming a dead pid is taken over), refuses past REPLAY_DAY_MAX runs a day and logs its start in gates.log."""
     now = time.time() if now is None else now
     digest_dir = Path(digest_dir).resolve()
     lock = replay_dir() / "gate.lock"
     me = os.getpid()
-    try:
-        pid = int(lock.read_text().strip())
-    except (OSError, ValueError):
-        pid = None
-    if pid and pid != me and pid > 1 and not board.pid_gone(pid):
+    pid = take_lock(me)
+    deadline = time.monotonic() + HANDOVER_WAIT
+    while pid == os.getppid() and time.monotonic() < deadline:  # serve.py, about to write this child's pid over its own
+        time.sleep(0.1)
+        pid = take_lock(me)
+    if pid is not None:
         out(f"another replay gate is running (pid {pid})")
         return 1
-    write_lock(me)
     try:
         if gates_today(now) >= REPLAY_DAY_MAX:
             out(f"{REPLAY_DAY_MAX} replay gates already ran in the last 24 hours")
@@ -626,13 +710,10 @@ def gate(digest_dir: Path, run=None, now: float | None = None, out=print) -> int
             except (OSError, UnicodeDecodeError) as e:
                 results[rel] = {"verdict": "inconclusive", "reason": f"replay inconclusive: {rel} unreadable: {e}", "pids": pids}
                 continue
-            cand = base_text
-            for p in props:  # a proposal whose old text is gone is left out; digest_apply skips it after a pass
-                if cand.count(p["old"]) == 1:
-                    cand = cand.replace(p["old"], p["new"], 1)
+            cand = candidate_text(base_text, props)
             v, why = verdict(run_set(cases, base_text, run, REPLAY_GATE_BUDGET_USD, spent),
                              run_set(cases, cand, run, REPLAY_GATE_BUDGET_USD, spent))
-            results[rel] = {"verdict": v, "reason": why, "pids": pids}
+            results[rel] = {"verdict": v, "reason": why, "pids": pids, "baseline": sha(base_text), "candidate": sha(cand)}
             out(f"{rel}: {v}: {why}")
         try:
             prev = json.loads((digest_dir / "replay.json").read_text())
