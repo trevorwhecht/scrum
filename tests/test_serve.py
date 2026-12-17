@@ -21288,6 +21288,22 @@ class ProdErrorsTest(unittest.TestCase):
         self.assertEqual(full("x" * 1200), "x" * 1200)
         self.assertEqual(full("a@b.com " + "y" * 2000), "[email] " + "y" * 1492)
 
+    def test_full_line_keeps_every_line_before_the_stack(self):
+        msg = ("PrismaClientValidationError:\n"
+               "Invalid `prisma.order.updateMany()` invocation:\n\n"
+               "{ where: {}, data: {} }\n\n"
+               "Argument `amountPaid` is missing.\n"
+               "    at Object.fn (x.js:1:2)\n"
+               "Later line")
+        self.assertEqual(self.serve.prod_error_full_line(msg),
+                         "PrismaClientValidationError: Invalid 'prisma.order.updateMany()' invocation: "
+                         "{ where: {}, data: {} } Argument 'amountPaid' is missing.")
+        self.sweep([self.row("/api/orders/1", msg, 1762736400000)])
+        text = self.backlog()[0]["text"]
+        self.assertIn("Invalid 'prisma.order.updateMany()' invocation", text)
+        self.assertIn("Argument 'amountPaid' is missing.", text)
+        self.assertNotIn("Later line", text)
+
     def test_long_first_line_item_fits_item_max_and_ends_with_full_line(self):
         board = self.serve.board
         self.sweep([self.row("/api/" + "r" * 300, "Error: " + "q" * 1500, 1762736400000)])
