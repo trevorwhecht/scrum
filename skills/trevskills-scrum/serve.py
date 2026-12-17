@@ -12036,6 +12036,23 @@ def view_job(root, job):
     return 200, {"id": job["id"], "app": app}
 
 
+MACHINE_ALERTS_TTL = 15.0  # seconds mem_alert and hog_alert keep their last result: both are machine wide, so every board poll shares one scan
+MACHINE_ALERTS: dict = {"at": None, "mem": None, "hog": None}
+MACHINE_ALERTS_LOCK = threading.Lock()
+
+
+def machine_alerts(timed) -> tuple:
+    """(mem_alert(), hog_alert()) from the last scan when it is under MACHINE_ALERTS_TTL old. One lock covers the scan, so a poll
+    that arrives during a refresh waits for it and takes its result instead of scanning again."""
+    with MACHINE_ALERTS_LOCK:
+        now = time.monotonic()
+        if MACHINE_ALERTS["at"] is None or now - MACHINE_ALERTS["at"] >= MACHINE_ALERTS_TTL:
+            MACHINE_ALERTS["mem"] = timed("mem_alert", mem_alert)
+            MACHINE_ALERTS["hog"] = timed("hog_alert", hog_alert)
+            MACHINE_ALERTS["at"] = time.monotonic()
+        return MACHINE_ALERTS["mem"], MACHINE_ALERTS["hog"]
+
+
 def board_with_activity(root, project):
     """board.json plus a computed `activity` on every job that isn't done or aborted, and `routed` on every job
     (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it). A job whose Play/Resume could show (the
@@ -12122,8 +12139,7 @@ def board_with_activity(root, project):
         if job.get("liveCheck") and (info := live_check_info(root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = timed("checkout_alert", checkout_alert, root.parent, data.get("jobs", []))
-    data["memAlert"] = timed("mem_alert", mem_alert)  # memory twin of hogAlert, machine-wide too
-    data["hogAlert"] = timed("hog_alert", hog_alert)  # machine-wide, so every board carries the same line; the dashboard shows it once
+    data["memAlert"], data["hogAlert"] = machine_alerts(timed)  # machine-wide, so every board carries the same line (kept 15 s); the dashboard shows it once
     data["digestAlerts"] = timed("digest_alerts", digest_alerts, project, root)  # job 1733: digest_ended's error.md lines, from the files
     data["replyAlerts"] = timed("reply_alerts", reply_alerts, root)  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
