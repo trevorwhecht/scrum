@@ -25557,8 +25557,13 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         def slow_pick(now):
             clock[0] += 9.0
             return (None, mock.Mock(reason="usage 99%"))
+
+        def slow_checkout(_job):  # untimed work inside resume_refusal: an outer timer would count it and top pick_account
+            clock[0] += 0.5
+            return False
         self._request_state()
         with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s.board, "lilguy_in_checkout", slow_checkout), \
                 mock.patch.object(s, "resumable", return_value=True), \
                 mock.patch.object(s, "running", return_value=False), \
                 mock.patch.object(s.board, "resume_gate", return_value=None), \

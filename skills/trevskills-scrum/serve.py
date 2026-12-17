@@ -12081,8 +12081,8 @@ def board_with_activity(root, project):
         if resumable(job) and not running(project, job.get("id")):
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
-            refusal = timed("resume_refusal", resume_refusal, project, root, job,
-                            manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
+            refusal = resume_refusal(project, root, job,  # no outer timer: its seconds would always top its steps' (job 2601)
+                                     manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
             job["resumeRefusal"] = str(refusal) if refusal else None
             job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
