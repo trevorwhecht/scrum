@@ -6328,6 +6328,16 @@ def _raise_red_test_items(root, check_md) -> None:
                     queue_start(root, out["id"])
 
 
+def cmd_raise_red(root, job_id: str) -> None:
+    """Jobs 2604 and 2608: a red-main fix filed by the same job was never raised. Run _raise_red_test_items on the job's
+    newest round-*/check.md, else its check.md."""
+    d = Path(root) / "jobs" / check_id(job_id)
+    if not d.is_dir():
+        raise SystemExit(f"no job folder {d}")
+    rounds = sorted((int(p.name[6:]) for p in d.iterdir() if p.is_dir() and re.fullmatch(r"round-\d+", p.name)))
+    _raise_red_test_items(root, d / f"round-{rounds[-1]}" / "check.md" if rounds else d / "check.md")
+
+
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
     """{"promote", "clean_round", "approver_sonnet"} for the job's latest round. Whatever can't be read counts against
     the shortcut: an unreadable diff promotes a passed fast job and gives neither a clean round nor a Sonnet approver."""
@@ -12884,6 +12894,7 @@ def main(argv=None):
     s.add_argument("id")
     s.add_argument("pairs", nargs="+")
     sub.add_parser("sync").add_argument("id")
+    sub.add_parser("raise-red").add_argument("id")
     ak = sub.add_parser("ask")
     ak.add_argument("id")
     ak.add_argument("question")
@@ -13080,6 +13091,8 @@ def main(argv=None):
         cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
         print(json.dumps(cmd_sync(a.dir, a.id)))
+    elif a.cmd == "raise-red":
+        cmd_raise_red(a.dir, a.id)
     elif a.cmd == "ask":
         if unreadable_question(a.question):
             raise SystemExit("ask refused: keep the question to 40 words or fewer, with no file path or "
