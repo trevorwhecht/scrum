@@ -13431,6 +13431,25 @@ class RouteCheckTest(unittest.TestCase):
     SPLIT_1YYK = "Split src/services/orderService.ts, check-file-size fails over 1500 lines"
     LINE_1085 = "Lint: pre-existing, src/services/orderService.ts fails check-file-size (1500 limit) on origin/main, held by #1yyk\n"
 
+    def test_route_check_raised_job_gets_feature_md(self):
+        """Job 2607: the job a red-main raise claims has its feature.md before it is queued, so jev-gate's model step has text to read."""
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Fix serverLogGuard.test.ts {#abcd} {p:3} {pts:1}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, serverLogGuard.test.ts on backlog (#abcd)\n")
+        registry = Path(self.tmp.name) / "projects.json"
+        registry.write_text("{}")
+        queued = []
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(registry)}), \
+                mock.patch.object(board, "cooling_down", return_value=False), \
+                mock.patch.object(board, "queue_start", side_effect=lambda root, job: queued.append(job)):
+            self.route()
+        self.assertEqual(len(queued), 1)
+        feature = self.root / "jobs" / queued[0] / "feature.md"
+        self.assertTrue(feature.is_file())
+        self.assertIn("serverLogGuard.test.ts", feature.read_text())
+
     def test_route_check_red_lint_line_raises_nothing_while_its_item_is_claimed(self):
         held = board.cmd_new(self.root, "Split orderService")
         lines = (self.LINE_1085,
