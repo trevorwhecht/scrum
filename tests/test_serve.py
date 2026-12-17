@@ -15841,6 +15841,7 @@ class HogAlertTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
+        serve.MACHINE_ALERTS.update(at=None, mem=None, hog=None)
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "app" / "scrum"
@@ -15892,6 +15893,26 @@ class HogAlertTest(unittest.TestCase):
             self.serve.hog_alert(day)
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["kind"], c["jobs"], c["pids"]) for c in log], [("cpu-hog", ["1-a"], [93334])] * 2)
+
+
+class MachineAlertsCacheTest(HogAlertTest):
+    """board_with_activity keeps mem_alert and hog_alert's result for 15 s, so polling boards scan once."""
+
+    def test_two_polls_within_15s_scan_once_and_a_later_poll_rescans(self):
+        self.put(("1-a", "cpu_load"))
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "mem_alert", return_value="m") as mem, \
+                mock.patch.object(self.serve, "hog_alert", return_value="h") as hog:
+            first = self.serve.board_with_activity(self.root, "p")
+            clock[0] += 14
+            second = self.serve.board_with_activity(self.root, "p")
+            self.assertEqual((mem.call_count, hog.call_count), (1, 1))
+            self.assertEqual((second["memAlert"], second["hogAlert"]), ("m", "h"))
+            self.assertEqual((first["memAlert"], first["hogAlert"]), ("m", "h"))
+            clock[0] += 2
+            self.serve.board_with_activity(self.root, "p")
+            self.assertEqual((mem.call_count, hog.call_count), (2, 2))
 
 
 class MemAlertTest(HogAlertTest):
@@ -25406,6 +25427,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
+        serve.MACHINE_ALERTS.update(at=None, mem=None, hog=None)
         at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
         at.start()
         self.addCleanup(at.stop)
