@@ -88,7 +88,7 @@ class SmallFixesTest(unittest.TestCase):
         # exact text asserted below (not on points alone) with a generous deadline.
         want = "# Backlog\n- [ ] [5] -dash <!-- several files -->\n"
         def text():
-            return re.sub(r" \{#[a-z0-9]{4}\}", "", (self.root / "backlog.md").read_text())
+            return re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", (self.root / "backlog.md").read_text())
         end = time.time() + 180
         while time.time() < end and text() != want:
             time.sleep(0.1)
