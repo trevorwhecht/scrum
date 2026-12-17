@@ -8127,13 +8127,57 @@ class DigestTest(unittest.TestCase):
 
     def push_origin_edit(self, text):
         """Another clone lands `text` in agents/scrum-review-code.md on the bare origin (the checkout is not touched)."""
+        self.push_origin_edit_to("agents/scrum-review-code.md", text)
+
+    def push_origin_edit_to(self, rel, text):
         other = Path(self.tmp.name) / "other-clone"
         shutil.rmtree(other, ignore_errors=True)
         subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True, capture_output=True)
-        (other / "agents" / "scrum-review-code.md").write_text(text)
+        (other / rel).write_text(text)
         for args in (("config", "user.name", "t"), ("config", "user.email", "t@t"), ("config", "commit.gpgsign", "false"),
                      ("commit", "-q", "-am", "edit"), ("push", "-q", "origin", "main")):
             subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+
+    def test_digest_apply_expect_matches(self):
+        self.git_repo()
+        self.contract_tests()
+        x = self.reg / "agents" / "scrum-x.md"
+        self.digest([self.prop("p1", x)])
+        props = [self.prop("p1", x)]
+        sha = hashlib.sha256(b"keep A\nold line\nkeep B\n").hexdigest()
+        applied, queued, job = self.serve.digest_apply(self.scrum, "001", props, expect={"agents/scrum-x.md": sha})
+        self.assertEqual(([a["id"] for a in applied], queued), (["p1"], []))
+        self.assertIsNotNone(job)
+        self.assertEqual(self.git("show", "origin/main:agents/scrum-x.md"), "keep A\nnew line\nkeep B\n")
+
+    def test_digest_apply_expect_origin_moved(self):
+        self.git_repo()
+        self.contract_tests()
+        x = self.reg / "agents" / "scrum-x.md"
+        props = [self.prop("p1", x)]
+        sha = hashlib.sha256(b"keep A\nold line\nkeep B\n").hexdigest()
+        self.push_origin_edit_to("agents/scrum-x.md", "keep A\nold line\nkeep B\nmore\n")
+        before = self.origin_head()
+        applied, queued, job = self.serve.digest_apply(self.scrum, "001", props, expect={"agents/scrum-x.md": sha})
+        self.assertEqual((applied, job), ([], None))
+        self.assertEqual([(q["id"], q["reason"].startswith("replay stale: origin changed")) for q in queued], [("p1", True)])
+        self.assertEqual(self.origin_head(), before)
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_replay_pass_stale_drops_result(self):
+        self.replay_held(self.PASS)
+        real = self.serve.replay_origin_hashes
+
+        def moved_after_check(*a):
+            got = real(*a)
+            self.push_origin_edit("keep A\nold line\nkeep B\nmore\n")  # origin advances after the hash check
+            return got
+        with mock.patch.object(self.serve, "replay_origin_hashes", side_effect=moved_after_check):
+            self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+        self.assertEqual(json.loads((self.scrum / "digests" / "001" / "replay.json").read_text()), {})
+        self.assertNotIn("new line", self.git("show", "origin/main:agents/scrum-review-code.md"))
 
     def test_replay_pass_applies_when_hashes_match(self):
         self.replay_held(self.PASS)

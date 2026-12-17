@@ -511,6 +511,22 @@ def show(ref: str, file: str, repo: Path = REPO) -> str:
     return r.stdout
 
 
+def origin_text(repo: Path, rel: str) -> str:
+    """rel's text at origin/<the repo's current branch>, after fetching that branch (the ref digest_apply applies on).
+    Raises OSError when the branch, fetch or `git show` fails."""
+    b = git(repo, "symbolic-ref", "--short", "HEAD")
+    branch = b.stdout.strip()
+    if b.returncode or not branch or branch.startswith("-") or rel.startswith("-"):
+        raise OSError("no usable branch or path")
+    r = git(repo, "fetch", "-q", "origin", branch)
+    if r.returncode:
+        raise OSError(f"fetch failed: {r.stderr.strip()}")
+    r = git(repo, "show", f"origin/{branch}:{rel}")
+    if r.returncode:
+        raise OSError(f"git show failed: {r.stderr.strip()}")
+    return r.stdout
+
+
 def compare(file: str, old: str, new: str, n: int | None = REPLAY_SAMPLE, budget: float = REPLAY_GATE_BUDGET_USD,
             run=None, now: float | None = None, repo: Path = REPO, out=print) -> Path:
     """Run both versions of file (git show <ref>:<file>) on the same cases (all of them when n is None, else sample) and
@@ -706,9 +722,9 @@ def gate(digest_dir: Path, run=None, now: float | None = None, out=print) -> int
                 results[rel] = {"verdict": "inconclusive", "reason": "replay inconclusive: no frozen cases", "pids": pids}
                 continue
             try:
-                base_text = (repo / rel).read_text()
+                base_text = origin_text(repo, rel)
             except (OSError, UnicodeDecodeError) as e:
-                results[rel] = {"verdict": "inconclusive", "reason": f"replay inconclusive: {rel} unreadable: {e}", "pids": pids}
+                results[rel] = {"verdict": "inconclusive", "reason": f"replay inconclusive: {rel} unreadable at origin: {e}", "pids": pids}
                 continue
             cand = candidate_text(base_text, props)
             v, why = verdict(run_set(cases, base_text, run, REPLAY_GATE_BUDGET_USD, spent),
