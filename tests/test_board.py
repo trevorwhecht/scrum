@@ -8512,6 +8512,27 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_watchdog(self.root), [dead])
         fn.assert_called_once()
 
+    @mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True))
+    def test_resume_blocker_reads_files_only_for_the_job_and_busy_siblings(self):
+        stalled = ["stage=needs-human", "reason=stalled in build: no board update for 30 min and no live session. Fix: click Resume."]
+        (self.root.parent / "src").mkdir(exist_ok=True)
+        parent = self.plan(self.ticket(1), self.ticket(2), self.ticket(3, deps="T1, T2", exposure="yes"))
+        c1, c2, c3 = plan_applied(self.root, parent)["children"]
+        for k in (c1, c2, c3):
+            self.spec(k, "src/a.py")
+        board.cmd_set(self.root, c1, stalled, internal=True)
+        real = board.child_files
+        read = []
+        def spy(jobs_dir, job_id):
+            read.append(job_id)
+            return real(jobs_dir, job_id)
+        with mock.patch.object(board, "child_files", spy):
+            self.assertIsNone(board.resume_blocker(self.root, c1))  # no sibling is busy: nothing is read
+            self.assertEqual(read, [])
+            board.cmd_set(self.root, c2, ["stage=build"])  # c2 is busy, c3 idles in waiting or spec
+            self.assertEqual(board.resume_blocker(self.root, c1), f"sibling {c2} shares src/a.py")
+            self.assertEqual(sorted(read), sorted([c1, c2]))  # never the idle c3
+
     @mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True))  # the build/review siblings run
     def test_resume_blocker_fast_child_skips_unknown_file_holder(self):
         stalled = ["stage=needs-human", "reason=stalled in build: no board update for 30 min and no live session. Fix: click Resume."]
