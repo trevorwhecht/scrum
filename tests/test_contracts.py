@@ -3602,7 +3602,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("## Product\n", "- Users and who pays:", "- Platform and hosting:", "- Paid services:", "- Data it owns:",
                        "- Out of scope:", "- Settled decisions:", "as `unsettled`"):
             self.assertIn(phrase, setup, phrase)
-        self.assertIn("`PRODUCT QUESTION:`", newjob_3b := self.lane("newjob"))
+        self.assertIn("`PRODUCT QUESTION:`", self.lane("newjob"))
         self.assertIn("--title PRODUCT_QUESTION", self.lane("stops"))
         self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])

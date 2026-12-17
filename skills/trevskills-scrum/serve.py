@@ -13978,7 +13978,8 @@ def _digest_retry(project, repo, root, timed):
                 else:
                     _DIGEST_IDLE_MTIME.pop(str(f), None)
         return out
-    for d, raw in timed("read_proposals", read_all):
+    folders = timed("read_proposals", read_all)
+    for d, raw in folders:
         for v in raw:
             e, v = v, valid_proposal(v)
             if not (v and v["status"] == "queued" and v["kind"] not in (*BACKLOG_KINDS, "skill") and not digest_denied(v["target"])
@@ -14039,7 +14040,7 @@ def _digest_retry(project, repo, root, timed):
                 fresh = {i for i, (st, why) in updates.items() if st == "queued" and (why or "").startswith("push failed") and i not in mine}
                 if fresh:  # a hold's first failed push counts as try 1, so the next tick waits the gap
                     digest_note(root, digest_id, fresh, retries=1, retry_at=time.time(), job=job_id)
-    digest_replay_step(root, timed)
+    digest_replay_step(root, timed, folders)
 
 
 def replay_still_held(root: Path, digest_id: str, ids) -> list[dict]:
@@ -14083,26 +14084,22 @@ def replay_pass(root: Path, digest_id: str, ids, timed) -> None:
                 digest_note(root, digest_id, pushed, job=job_id)
 
 
-def digest_replay_step(root: Path, timed) -> None:
+def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | None = None) -> None:
     """Job 2628: drive each queued REPLAY_PENDING edit in root/digests. A target's entry in digests/<NNN>/replay.json
     ({target: {"verdict", "reason", "pids"}}, written by replay.py gate) settles the proposals it names that are still
     held: `pass` runs replay_pass, `fail` sets them skipped with its reason, `inconclusive` runs replay_settle. A held
     proposal with no entry, while no gate is alive (replay.gate_alive), starts one detached `replay.py gate --digest-dir`
     (never waited on; at most one per tick, none past replay.REPLAY_DAY_MAX a day) and counts it in `replay_tries`; once
     REPLAY_TRIES starts brought no entry it is inconclusive. Every status write is under DIGEST_LOCK, re-checking the
-    proposal is still queued as REPLAY_PENDING."""
-    d_all = sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []
-    for d in d_all:
-        f = d / "proposals.json"
-        if not board.DIGEST_RE.fullmatch(d.name):
-            continue
-        try:
-            if _DIGEST_IDLE_MTIME.get(str(f)) == f.stat().st_mtime_ns:
-                continue  # no queued proposal at the last read and unchanged since
-        except OSError:
-            continue
-        with DIGEST_LOCK:
-            raw = read_proposals(f)[1]
+    proposal is still queued as REPLAY_PENDING. folders: _digest_retry's (digest folder, raw proposals) reads of this
+    tick, so nothing is read twice; None reads every folder here."""
+    if folders is None:
+        folders = []
+        for d in sorted((root / "digests").glob("*")) if (root / "digests").is_dir() else []:
+            if board.DIGEST_RE.fullmatch(d.name):
+                with DIGEST_LOCK:
+                    folders.append((d, read_proposals(d / "proposals.json")[1]))
+    for d, raw in folders:
         held = {}  # repo-relative target -> [(proposal, raw entry)]
         for e in raw:
             v = valid_proposal(e)
