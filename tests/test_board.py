@@ -11682,6 +11682,81 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertEqual(out, {"spawn": ["security", "code"], "since": since})
         self.assertEqual(self.read(2, "ux"), self.CARRIED)
 
+    PASS_ALL = {"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"}
+
+    def main_edit(self, rel, text, wt_merge=True):
+        """Commit rel on main (through a side branch, as the fixture does) and merge main into the job branch."""
+        side = f"side-{self.git(self.repo, 'rev-parse', '--short', 'HEAD')}-{rel.replace('/', '-')}-{len(self.git(self.repo, 'branch'))}"
+        self.git(self.repo, "checkout", "-q", "-b", side)
+        (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / rel).write_text(text)
+        self.git(self.repo, "add", rel)
+        self.git(self.repo, "commit", "-q", "-m", "main change")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", side)
+        if wt_merge:
+            self.git(self.wt, "merge", "-q", "--no-edit", "main")
+
+    def test_review_plan_behind_main_spawns_code_only(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        for role in ("security", "ux", "ui"):
+            self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def respawn_case(self, rel):
+        lines = "".join(f"l{i} = {i}\n" for i in range(10))
+        self.main_edit(rel, lines)  # main already holds rel; the job branch takes it by fast-forward
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        board.cmd_set(self.root, self.job, ["base=" + base_sha])
+        since = self.round_one(self.PASS_ALL)
+        self.commit(rel, lines.replace("l0 = 0", "l0 = 5"))  # the job's own edit, seen by round 1's reviews
+        (self.rdir(1) / "head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        since = self.git(self.wt, "rev-parse", "HEAD")
+        self.main_edit(rel, lines.replace("l9 = 9", "l9 = 99"))  # the merge touches a file of the job's own diff
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out["since"], since)
+        return out["spawn"]
+
+    def test_review_plan_behind_main_respawns_role_whose_file_merge_changed(self):
+        self.assertEqual(self.respawn_case("app/api/x.py"), ["security", "code"])
+        for role in ("ux", "ui"):
+            self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def test_review_plan_behind_main_respawns_ui_roles_for_ui_file(self):
+        self.assertEqual(self.respawn_case("index.html"), ["ux", "ui", "code"])
+        self.assertEqual(self.read(2, "security"), self.CARRIED)
+
+    def test_review_plan_behind_main_full_fallback(self):
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        board.cmd_set(self.root, self.job, ["base=" + base_sha])
+        with self.subTest("merge changed an unseen job file"):
+            self.round_one(self.PASS_ALL)
+            self.main_edit("other.py", "o = 1\n")
+            out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertIsNone(out["since"])  # base stays at the old main, so other.py is in the diff but unseen
+        with self.subTest("no round-1 head.txt"):
+            (self.rdir(1) / "head.txt").unlink()
+            out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertIsNone(out["since"])
+
+    def test_review_plan_behind_main_keeps_changes_roles(self):
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "CHANGES", "code": "PASS"})
+        self.main_edit("other.py", "o = 1\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+        (self.rdir(1) / "decision.md").write_text("REWORK\nfix-now: security\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out["spawn"], ["security", "ui", "code"])
+
+    def test_review_plan_behind_main_cli(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        r = run_board("--dir", str(self.root), "review-plan", self.job, "--behind-main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"spawn": ["code"], "since": since})
+
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
         self.commit("src/a.py", "a = 3\n")

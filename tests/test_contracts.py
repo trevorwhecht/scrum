@@ -762,6 +762,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, review, phrase)
         self.assertNotIn("the Merge **Conflicts** step, or in a resumed", review)
         self.assertIn("a round started through the Merge **Conflicts** step may pass it", review)
+        self.assertIn("`B review-plan $ID --behind-main` instead (never on a later round)", review)
         self.assertIn("falls back to a full review when the merge's changed files", review)
         merge_text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         self.assertNotIn("fresh check and full review round", merge_text)
@@ -3745,6 +3746,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("Auto-rework: behind main", "merge-base --is-ancestor", "Conflicts** sub-steps 1-4",
                        "never rebase", "Never recommend declaring columns"):
             self.assertIn(phrase, migrate)
+        self.assertIn("it still runs in full; the next Review step 2 runs `B review-plan $ID --behind-main`", migrate)
         self.assertLess(migrate.index("Auto-rework: behind main"), migrate.index("On any other stop"))
 
     def test_ask_questions_have_no_paths(self):
