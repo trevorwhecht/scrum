@@ -251,7 +251,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, functools, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, fcntl, fnmatch, functools, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -10287,6 +10287,50 @@ def fast_sized_spec(d) -> bool:
                 and not header_value(d / "feature.md", "Lane", LANES))
 
 
+PROMPT_GLOBS = ("agents/*.md", "skills/trevskills-scrum/lanes/*.md", "skills/trevskills-scrum/SKILL.md")
+
+
+def prompt_growth_refusal(job_dir, job) -> str | None:
+    """Refusal text when the job's branch grows a prompt .md file past the size rule (serve.prompt_growth_refused), else
+    None. A `Prompt growth: <file> - <reason>` line above feature.md's first `## ` heading passes that file. A job with no
+    worktree or base, or any git failure, never blocks (job 2625)."""
+    wt, base = job.get("worktree"), job.get("base")
+    if not wt or not base:
+        return None
+    import serve  # here, not at the top: serve imports board
+
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", str(wt), *a], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD")
+    if names is None:
+        return None
+    try:
+        text = (Path(job_dir) / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    above = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    for rel in names.split("\n"):
+        if not rel or not any(fnmatch.fnmatchcase(rel, g) and rel.count('/') == g.count('/') for g in PROMPT_GLOBS):
+            continue
+        after = git("cat-file", "-s", f"HEAD:{rel}")
+        if after is None:
+            continue
+        sb = git("cat-file", "-s", f"{base}:{rel}")
+        before, after = int(sb) if sb and sb.strip().isdigit() else 0, int(after)
+        if not serve.prompt_growth_refused(before, after):
+            continue
+        if re.search(rf"^Prompt growth:\s*{re.escape(rel)}\s*(?:\u2014|-)", above, re.M):
+            continue
+        return (f"not merging: {rel} grows the prompt ({before:,} bytes on {base}, {after:,} now; the cap is "
+                f"{serve.AGENT_FILE_CAP:,}): merge the new rule into the line it overlaps or cut the line it supersedes. "
+                f"Only from chat: add `Prompt growth: {rel} \u2014 <reason>` above feature.md's first `## ` heading")
+    return None
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
@@ -10337,6 +10381,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 and not any(d.glob("round-*/review-code.md")):
             raise SystemExit(f"not merging: {lane} job {job_id} has no round-N/review-code.md, decision.md or "
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
+        if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
+            raise SystemExit(why)
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route

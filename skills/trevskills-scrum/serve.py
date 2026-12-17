@@ -13349,6 +13349,16 @@ def digest_queue_skill(root: Path, digest_id: str, prop: dict, edits: Sequence[d
 AGENT_FILE_CAP = 25000  # bytes: an agents/*.md file over this may not grow by digest (each byte loads every turn of that agent)
 
 
+def over_cap_grows(before: int, after: int) -> bool:
+    """True when a file already over AGENT_FILE_CAP bytes ends bigger than it was (the one size rule digest and merge share)."""
+    return before > AGENT_FILE_CAP and after > before
+
+
+def prompt_growth_refused(before: int, after: int) -> bool:
+    """True when a prompt .md file may not end at `after` bytes: over the cap and growing, or crossing the cap (job 2625)."""
+    return over_cap_grows(before, after) or before <= AGENT_FILE_CAP < after
+
+
 def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
     """True when prop edits agents/<name>.md in a repo, the file is over AGENT_FILE_CAP bytes and the edit makes it longer."""
     repo, rel = where
@@ -13358,7 +13368,7 @@ def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
         size = (repo / rel).stat().st_size
     except OSError:
         return False
-    return size > AGENT_FILE_CAP and len(prop["new"].encode()) > len(prop["old"].encode())
+    return over_cap_grows(size, size + len(prop["new"].encode()) - len(prop["old"].encode()))
 
 
 def digest_queue_repo_edit(digest_id: str, prop: dict, where: tuple[Path, str] | None = None, reason: str | None = None) -> None:
