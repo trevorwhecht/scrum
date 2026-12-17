@@ -750,8 +750,14 @@ def held_from_prefix(items, text):
     return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
 
 
-LINT_CHECK_RE = re.compile(r"check:file-size|\b1500[- ]lines?\b|\b1500-line\b")
-FROM_END_RE = re.compile(r"\(from \d+-[\w-]+\)\s*$")
+LINT_CHECK_RE = re.compile(r"check[:-]file-size|\b1500[- ](?:lines?|limit)\b")
+FROM_END_RE = re.compile(r"\((?:pre-existing, )?from \d+-[\w-]+\)\s*$")
+
+
+def file_size_keys(text):
+    """{"file-size"} when text names the file-size lint check in any form (`check:file-size`, `check-file-size`,
+    `1500 lines`, `1500-line`, `1500 limit`), else an empty set (job 2606: every form is one check)."""
+    return {"file-size"} if LINT_CHECK_RE.search(text or "") else set()
 
 
 def source_names(text):
@@ -766,19 +772,20 @@ def source_names(text):
 
 
 def held_same_work(items, text, board):
-    """True when text ends `(from <job id>)` and an open item, or one claimed by a job not done or aborted, names a
-    source file this text names and the same lint check (job 2575: cloud follow-ups re-filing held split work)."""
+    """True when text ends `(from <job id>)` or `(pre-existing, from <job id>)` and an open item, or one claimed by a job
+    not done or aborted, names a source file this text names and the file-size check (job 2575: cloud follow-ups re-filing
+    held split work; job 2606: any spelling of that check, `file_size_keys`)."""
     t = clean(text or "", ITEM_MAX)
     if not FROM_END_RE.search(t):
         return False
-    files, lint = source_names(t), set(LINT_CHECK_RE.findall(t))
+    files, lint = source_names(t), file_size_keys(t)
     if not files or not lint:
         return False
     stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
     for i in items:
         if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
             continue
-        if files & source_names(i["text"]) and lint & set(LINT_CHECK_RE.findall(i["text"])):
+        if files & source_names(i["text"]) and lint & file_size_keys(i["text"]):
             return True
     return False
 
@@ -6255,6 +6262,8 @@ def reviewer_specs(job_dir) -> set[str]:
 # Job 2592: every `Test:`, `Lint:` and `E2E: pre-existing` line that says `on origin/main` or `on backlog`, with an optional (#id)
 PRE_EXISTING_TEST_RE = re.compile(r"^(?:Test|Lint|E2E): pre-existing, (.+?)(?: (?:fails|fail|errors|hangs|times out))? on "
                                   r"(?:origin/main|backlog)(?: \(#([a-z0-9]{4})\))?", re.M)
+# Job 2606: an item id anywhere on a pre-existing line, as `(#id)`, `{#id}` or a bare `#id`
+LINE_ITEM_ID_RE = re.compile(r"(?<![\w#])[({]?#([a-z0-9]{4})(?![\w-])")
 
 
 def _red_names(group: str) -> list[str]:
@@ -6281,17 +6290,30 @@ def _raise_red_test_items(root, check_md) -> None:
     """Job 2428: a test red on main waits at p:3 like any agent follow-up, so every job trips on it. For each
     `Test:`, `Lint:` or `E2E: pre-existing, <names> on origin/main|backlog (#<id>)` line in check.md (job 2592), raise that
     open item to p:5 (backlog_op only raises), then (job 2432) claim it with cmd_next(index) and queue_start it unless it
-    has a {needs} marker or cooling_down(). With no id, or an id no open item carries, raise the first open item whose text
-    names one of the <names>, first giving an item with no {#id} an id."""
+    has a {needs} marker or cooling_down(). Job 2606: the id may sit anywhere on the line as `(#id)`, `{#id}` or `#id`, and
+    nothing is raised while the item with that id is claimed by a job not done or aborted. With no id, or an id no open or
+    held item carries, raise the first open item whose text names one of the <names> and the file-size check
+    (`file_size_keys`), else the first that names one of the <names>, first giving an item with no {#id} an id."""
     try:
         text = Path(check_md).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
-    for group, item_id in PRE_EXISTING_TEST_RE.findall(text):
-        open_items = [i for i in read_backlog(root)[1] if not i["done"]]
+    for m in PRE_EXISTING_TEST_RE.finditer(text):
+        group = m.group(1)
+        line = text[m.start():].split("\n", 1)[0]
+        ids = LINE_ITEM_ID_RE.findall(line)
+        item_id = m.group(2) or (ids[0] if ids else "")
+        items = read_backlog(root)[1]
+        open_items = [i for i in items if not i["done"]]
+        claimed = [i["job"] for i in items if item_id and i["id"] == item_id and i["done"] and i["job"]]
+        if claimed:
+            stage = {j.get("id"): j.get("stage") for j in read_board(root).get("jobs") or []}
+            if any(stage.get(job) not in (None, "done", "aborted") for job in claimed):
+                continue  # its own job is fixing it: raising another item would start a duplicate
         if not any(i["id"] == item_id for i in open_items):
             names = [n for t in _red_names(group) for n in (t, re.sub(r":\d+$", "", t).rpartition("/")[2])]
-            found = next((i for i in open_items if any(n in i["text"] for n in names)), None)
+            named = [i for i in open_items if any(n in i["text"] for n in names)]
+            found = next((i for i in named if file_size_keys(i["text"])), named[0] if named else None)
             item_id = _give_item_id(root, found["index"]) if found else None
         if item_id:
             backlog_op(root, "priority", priority=5, id=item_id)
