@@ -82,11 +82,15 @@ PLAYWRIGHT_INSTALL = ('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefi
                       + PLAYWRIGHT_VERSION)
 # WebKit for render-webkit.mjs (the 430 px shots), installed with each clone's own playwright (its pinned browser
 # revision) for every ~/scrum-work/<project> whose node_modules holds playwright. The check reads `--dry-run`'s install
-# locations, so a second run changes nothing; with no such clone both commands exit 0.
-WEBKIT_CLONES = 'for d in "$HOME"/scrum-work/*/node_modules/playwright; do [ -d "$d" ] || continue; p="${d%/node_modules/playwright}"; '
-WEBKIT_CHECK = (WEBKIT_CLONES + '(cd "$p" && npx playwright install --dry-run webkit) 2>/dev/null | sed -n '
-                "'s/.*Install location: *//p' | while IFS= read -r l; do [ -d \"$l\" ] || exit 1; done || exit 1; done; true")
-WEBKIT_INSTALL = (WEBKIT_CLONES + 'rc=0; (cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
+# locations, so a second run changes nothing; a failed or empty dry-run counts as not installed, and with no such clone
+# both commands exit 0. Run in /bin/sh: the shop's login shell is zsh, where a glob matching nothing is an error.
+WEBKIT_EACH = 'for d in "$HOME"/scrum-work/*/node_modules/playwright; do [ -d "$d" ] || continue; p="${d%/node_modules/playwright}"; '
+WEBKIT_CHECK = "/bin/sh -c " + shlex.quote(
+    WEBKIT_EACH + 'o=$(cd "$p" && npx playwright install --dry-run webkit 2>/dev/null) || exit 1; '
+    "l=$(printf '%s\\n' \"$o\" | sed -n 's/.*Install location: *//p'); [ -n \"$l\" ] || exit 1; "
+    "printf '%s\\n' \"$l\" | while IFS= read -r x; do [ -d \"$x\" ] || exit 1; done || exit 1; done; true")
+WEBKIT_INSTALL = "/bin/sh -c " + shlex.quote(
+    'rc=0; ' + WEBKIT_EACH + '(cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
 OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"

@@ -537,7 +537,7 @@ class SetupTest(SetupCase):
         self.assertEqual([(c[0].split()[0], c[1]) for c in self.calls[1:]],
                          [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("git", 60), ("python3", 60), ("mkdir", 60),
                           ("ln", 60), ("[", 120), ("[", 120), ("command", 60), ("npm", 600), ("codex", 60),
-                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("for", 60), ("[", 60), ("[", 60)])
+                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("/bin/sh", 60), ("[", 60), ("[", 60)])
         self.assertEqual(self.calls[-1], (JEV_CHECK, 60, None))
         self.assertEqual(self.setup_out(cli=True)[0], 1)
         self.shop(("setup-git", 0, ""), *answers)
@@ -824,27 +824,66 @@ class SetupTest(SetupCase):
         self.setup_out()
         self.assertEqual(self.cmds("playwright install webkit"), [])
 
-    def test_webkit_check_and_install_against_real_clones(self):
-        """Run the real commands under a fake HOME with a stub npx: a missing install location is installed once per
-        clone holding playwright, a clone without it is skipped, and a present location is left alone."""
+    def webkit_env(self, names=("a", "b"), npx=""):
+        """A fake HOME holding a clone per name (with playwright) and one without, and a stub npx running `npx`'s shell
+        body; its `--dry-run` prints the install location unless the clone's folder holds a `nodry` file."""
         home = Path(self.home)
-        for name in ("a", "b"):
+        for name in names:
             (home / "scrum-work" / name / "node_modules" / "playwright").mkdir(parents=True)
-        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True)  # no playwright
-        bin_ = home / "bin"
-        bin_.mkdir()
+        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True, exist_ok=True)  # no playwright
+        (home / "bin").mkdir(exist_ok=True)
         loc = home / "cache" / "webkit"
-        (bin_ / "npx").write_text(
-            '#!/bin/sh\nif [ "$3" = "--dry-run" ]; then echo "  Install location:    ' + str(loc) + '"; '
-            'else echo "$PWD" >> "' + str(home / "log") + '"; mkdir -p "' + str(loc) + '"; fi\n')
-        (bin_ / "npx").chmod(0o755)
-        env = {"HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin"}
-        sh = lambda c: REAL_RUN(["/bin/sh", "-c", c], capture_output=True, env=env).returncode
-        self.assertEqual(sh(shop.WEBKIT_CHECK), 1)
-        self.assertEqual(sh(shop.WEBKIT_INSTALL), 0)
-        self.assertEqual(sorted((home / "log").read_text().split()),
-                         [str(home / "scrum-work" / "a"), str(home / "scrum-work" / "b")])
-        self.assertEqual(sh(shop.WEBKIT_CHECK), 0)
+        (home / "bin" / "npx").write_text(
+            '#!/bin/sh\nif [ "$3" = "--dry-run" ]; then [ -e nodry ] && exit 3; '
+            'echo "  Install location:    ' + str(loc) + '"; else ' + npx.replace("LOC", str(loc)) +
+            '; echo "$PWD" >> "' + str(home / "log") + '"; fi\n')
+        (home / "bin" / "npx").chmod(0o755)
+        return home, loc, {"HOME": str(home), "PATH": f"{home / 'bin'}:/usr/bin:/bin"}
+
+    def test_webkit_check_and_install_against_real_clones(self):
+        """Run the real commands as ssh would, from the login shell, with a stub npx: a missing install location is
+        installed once per clone holding playwright, a clone without it is skipped, a present location is left alone."""
+        home, loc, env = self.webkit_env(npx='mkdir -p "LOC"')
+        for shell in ("/bin/sh", "/bin/zsh"):
+            if not os.path.exists(shell):
+                continue
+            with self.subTest(shell=shell):
+                shutil.rmtree(loc.parent, ignore_errors=True)
+                (home / "log").unlink(missing_ok=True)
+                sh = lambda c: REAL_RUN([shell, "-c", c], capture_output=True, env=env).returncode
+                self.assertEqual(sh(shop.WEBKIT_CHECK), 1)
+                self.assertEqual(sh(shop.WEBKIT_INSTALL), 0)
+                self.assertEqual(sorted((home / "log").read_text().split()),
+                                 [str(home / "scrum-work" / "a"), str(home / "scrum-work" / "b")])
+                self.assertEqual(sh(shop.WEBKIT_CHECK), 0)
+
+    def test_webkit_no_playwright_clone_is_ok_under_zsh(self):
+        """No clone holds playwright: the glob matches nothing, which zsh treats as an error unless run in /bin/sh."""
+        home = Path(self.home)
+        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True)
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        for shell in [x for x in ("/bin/sh", "/bin/zsh") if os.path.exists(x)]:
+            for cmd in (shop.WEBKIT_CHECK, shop.WEBKIT_INSTALL):
+                self.assertEqual(REAL_RUN([shell, "-c", cmd], capture_output=True, env=env).returncode, 0, (shell, cmd))
+
+    def test_webkit_install_failure_survives_a_later_clone(self):
+        """The first clone's install fails and the second succeeds: the step still fails."""
+        home, loc, env = self.webkit_env(npx='case "$PWD" in */a) exit 1;; esac')
+        r = REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_INSTALL], capture_output=True, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len((home / "log").read_text().split()), 1)  # b ran: the loop went on past a's failure
+
+    def test_webkit_check_failed_or_empty_dry_run_is_not_installed(self):
+        """A dry-run that exits non-zero (older playwright) or prints no install location makes the check fail."""
+        home, loc, env = self.webkit_env(names=("a",), npx='mkdir -p "LOC"')
+        loc.mkdir(parents=True)
+        run_check = lambda: REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_CHECK], capture_output=True, env=env).returncode
+        self.assertEqual(run_check(), 0)
+        (home / "scrum-work" / "a" / "nodry").write_text("")
+        self.assertEqual(run_check(), 1)  # dry-run exits 3
+        (home / "scrum-work" / "a" / "nodry").unlink()
+        (home / "bin" / "npx").write_text("#!/bin/sh\necho 'no locations here'\n")
+        self.assertEqual(run_check(), 1)  # exit 0 but no Install location line
 
     def test_codex_installed_into_local_when_missing(self):
         self.assertEqual(shop.CODEX_VERSION, "0.166.0")
