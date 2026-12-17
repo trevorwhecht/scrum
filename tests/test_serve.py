@@ -24,6 +24,7 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"  # CPU nearly idle unless a test says so;
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil unless a test says so; no test reads the real load average
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ["SCRUM_REPLAY_DIR"] = tempfile.mkdtemp()  # job 2628: no frozen replay cases, so digest_auto applies as before
 os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # e2e_full_run's buildlock.py
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
 
@@ -8041,6 +8042,181 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.statuses(), ["queued"])
         self.assertEqual(self.board.backlog_items(self.scrum), [])
         self.assertFalse((self.scrum / "backlog-specs").exists() and any((self.scrum / "backlog-specs").iterdir()))
+
+    def replay_cases(self, n):
+        """Job 2628: a temp SCRUM_REPLAY_DIR holding n frozen cases."""
+        d = Path(self.tmp.name) / "replay"
+        for i in range(n):
+            (d / "cases" / f"reg-{i}").mkdir(parents=True, exist_ok=True)
+            (d / "cases" / f"reg-{i}" / "case.json").write_text(json.dumps({"kind": "clean"}))
+        patch = mock.patch.dict(os.environ, SCRUM_REPLAY_DIR=str(d))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return d
+
+    def replay_auto(self, cases):
+        """digest_auto on a review-code edit, a builder edit and a spec-writer edit with `cases` frozen cases: (out, the
+        proposal ids handed to digest_apply)."""
+        self.replay_cases(cases)
+        for name in ("scrum-review-code", "scrum-builder", "scrum-spec-writer"):
+            self.repo_file(f"agents/{name}.md")
+        self.digest([self.prop("p1", self.reg / "agents" / "scrum-review-code.md"),
+                     self.prop("p2", self.reg / "agents" / "scrum-builder.md"),
+                     self.prop("p3", self.reg / "agents" / "scrum-spec-writer.md")])
+        applied = lambda props: ([{"id": q["id"], "target": q["target"], "why": q["why"]} for q in props], [], None)
+        with mock.patch.object(self.serve, "digest_apply", side_effect=lambda r, d, props: applied(props)) as apply:
+            out = self.serve.digest_auto(self.scrum, "001")
+        return out, [q["id"] for c in apply.call_args_list for q in c.args[2]]
+
+    def test_digest_auto_holds_review_code_edit_for_replay(self):
+        out, handed = self.replay_auto(20)
+        self.assertEqual(handed, ["p2", "p3"])
+        self.assertEqual([(e["id"], e["reason"]) for e in out["queued"]], [("p1", "replay pending")])
+        data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())["proposals"]
+        self.assertEqual((data[0]["status"], data[0]["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    def test_digest_auto_applies_without_replay_set(self):
+        out, handed = self.replay_auto(19)
+        self.assertEqual(handed, ["p1", "p2", "p3"])
+        self.assertEqual(out["queued"], [])
+
+    def replay_held(self, result=None, text="keep A\nold line\nkeep B\n", **extra):
+        """A git fixture with agents/scrum-review-code.md, digest 001 holding p1 for replay, and replay.json when given."""
+        self.git_repo(files=("agents/scrum-review-code.md",), text=text)
+        runs = self.contract_tests()
+        rdir = self.replay_cases(20)
+        self.digest([self.prop("p1", self.reg / "agents" / "scrum-review-code.md", status="queued",
+                               reason="replay pending", **extra)])
+        if result:
+            (self.scrum / "digests" / "001" / "replay.json").write_text(json.dumps(
+                {"agents/scrum-review-code.md": {**result, "pids": ["p1"]}}))
+        return runs, rdir
+
+    def proposal(self, pid="p1"):
+        return next(p for p in json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())["proposals"]
+                    if p["id"] == pid)
+
+    def tick(self, ticks=1, pid=None):
+        """digest_retry_tick `ticks` times, with each replay.py gate start caught (a process with `pid`, by default this
+        live test process) and every other Popen (git) real: the (argv, kwargs) of each gate start."""
+        real, starts = subprocess.Popen, []
+
+        def popen(argv, *a, **kw):
+            if len(argv) > 1 and str(argv[1]).endswith("replay.py"):
+                starts.append((argv, kw))
+                return mock.Mock(pid=pid or os.getpid())
+            return real(argv, *a, **kw)
+        with mock.patch.object(self.serve.subprocess, "Popen", side_effect=popen):
+            for _ in range(ticks):
+                self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        return starts
+
+    def test_replay_pass_applies(self):
+        runs, _ = self.replay_held({"verdict": "pass", "reason": "replay: found 2 of 2 known bugs (was 2), 0 false positives (was 0)"})
+        starts = self.tick()
+        self.assertEqual(self.proposal()["status"], "applied")
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nnew line\nkeep B\n")
+        self.assert_landed(2)
+        self.assertEqual(starts, [])
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    def test_replay_fail_skips_with_counts(self):
+        why = "replay: found 1 of 3 known bugs (was 2), 0 false positives (was 0)"
+        self.replay_held({"verdict": "fail", "reason": why})
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("skipped", why))
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.assert_landed(1)
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    def test_replay_inconclusive_queues_backlog_item_once(self):
+        why = "replay inconclusive: 1 of 12 case runs errored (budget)"
+        self.replay_held({"verdict": "inconclusive", "reason": why})
+        self.assertEqual(self.tick(2), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", why))
+        self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
+                         ["Apply digest 001 p1 to agents/scrum-review-code.md"])
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+
+    def test_replay_tries_used_up_is_inconclusive(self):
+        self.replay_held(replay_tries=2)
+        self.assertEqual(self.tick(2), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]),
+                         ("queued", "replay inconclusive: no result after 2 gate runs"))
+        self.assertEqual(len(self.board.backlog_items(self.scrum)), 1)
+
+    def dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def test_replay_start_is_single_and_capped(self):
+        _, rdir = self.replay_held()
+        starts = self.tick(2)  # the started gate's pid (this process) is live, so the second tick starts none
+        self.assertEqual(len(starts), 1)
+        argv, kw = starts[0]
+        self.assertEqual(argv[1:], [str(Path(self.serve.__file__).resolve().parent / "replay.py"), "gate", "--digest-dir",
+                                    str(self.scrum / "digests" / "001")])
+        self.assertTrue(kw["start_new_session"])
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), str(os.getpid()))
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+        # the gate died with no result, but two gate runs already started in the last 24 hours: no new start
+        (rdir / "gate.lock").write_text(f"{self.dead_pid()}\n")
+        now = time.time()
+        (rdir / "gates.log").write_text(f"{int(now) - 3600}\ta\n{int(now) - 60}\tb\n")
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+
+    def test_replay_stale_lock_restarts(self):
+        _, rdir = self.replay_held(replay_tries=1)
+        (rdir / "gate.lock").write_text(f"{self.dead_pid()}\n")
+        self.assertEqual(len(self.tick()), 1)
+        self.assertEqual(self.proposal()["replay_tries"], 2)
+
+    def test_replay_result_ignored_after_status_change(self):
+        for status in ("reverted", "skipped", "applied"):
+            with self.subTest(status=status):
+                shutil.rmtree(self.reg / ".git", ignore_errors=True)
+                runs, _ = self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"})
+                data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())
+                data["proposals"][0]["status"] = status
+                (self.scrum / "digests" / "001" / "proposals.json").write_text(json.dumps(data))
+                self.assertEqual(self.tick(), [])
+                self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), (status, "replay pending"))
+                self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+                self.assertEqual(runs(), [])
+        # a reason changed under it (another hold) is left alone too
+        data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())
+        data["proposals"][0].update(status="queued", reason="uncommitted changes")
+        (self.scrum / "digests" / "001" / "proposals.json").write_text(json.dumps(data))
+        with mock.patch.object(self.serve, "digest_apply_ready", return_value="uncommitted changes"):
+            self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "uncommitted changes"))
+
+    def test_replay_pass_rechecks_reason_under_lock(self):
+        """A proposal whose hold changes while digest_apply runs (after replay_pass's own read) is not flipped to applied."""
+        self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"})
+        f = self.scrum / "digests" / "001" / "proposals.json"
+
+        def changed_meanwhile(wt):
+            data = json.loads(f.read_text())
+            data["proposals"][0]["reason"] = "replay inconclusive: set by another pass"
+            f.write_text(json.dumps(data))
+            return True
+        with mock.patch.object(self.serve, "digest_contract_ok", side_effect=changed_meanwhile):
+            self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]),
+                         ("queued", "replay inconclusive: set by another pass"))
+
+    def test_replay_pass_with_stale_old_text_skips(self):
+        self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"},
+                         text="keep A\nsomething else\nkeep B\n")
+        self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("skipped", "old text found 0 times"))
+        self.assert_landed(1)
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
 
     def test_retry_tick_applies_hold_once_clean(self):
         self.held_dirty()
