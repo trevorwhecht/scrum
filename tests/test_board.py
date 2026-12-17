@@ -13549,6 +13549,17 @@ class RouteCheckTest(unittest.TestCase):
         self.assertEqual((kid["stage"], kid["queued_launch"]["action"], kid["started_by"]), ("spec", "start", "hand"))
         self.assertTrue(kid.get("play_queued"))
 
+    def test_raise_red_raises_item_from_newest_round_check(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Fix ServeTest.test_x {p:3}\n")
+        (self.jd / "round-1").mkdir(exist_ok=True)
+        (self.jd / "round-2").mkdir(exist_ok=True)
+        (self.jd / "round-2" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, test_serve ServeTest.test_x fails on origin/main\n")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            board.cmd_raise_red(self.root, self.job)
+        item = next(i for i in board.backlog_items(self.root) if "ServeTest.test_x" in i["text"])
+        self.assertEqual((item["priority"], item["done"]), (5, True))
+
     def test_route_check_cooling_down_leaves_red_item_open_at_p5(self):
         self.red_item()
         flag = Path(self.tmp.name) / "cooldown"

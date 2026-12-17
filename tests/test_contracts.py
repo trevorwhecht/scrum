@@ -5833,5 +5833,9 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "last `round-N/render/*.png`", "no screenshots gets no Proof line"):
             self.assertIn(phrase, line)
 
+    def test_raise_red_runs_after_follow_ups_in_both_lanes(self):
+        for name in ("cloud.md", "review.md"):
+            self.assertIn("`B raise-red $ID`", (SKILL_DIR / "lanes" / name).read_text(), name)
+
 if __name__ == "__main__":
     unittest.main()
