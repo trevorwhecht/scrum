@@ -7135,7 +7135,7 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
         self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 3m", "10h07m"))  # the 7m ask inside the 10m Queue is Human wait
 
-    def _unnamed_queue_row(self, ask=(), asleep=(), autooff=()):
+    def _unnamed_queue_row(self, ask=(), asleep=(), autooff=(), heldgates=None):
         t0 = 1_700_000_000
         p = self.write("j/feature.md", "x\n")
         os.utime(p, (t0, t0))
@@ -7144,7 +7144,7 @@ class BoardTest(unittest.TestCase):
         (runs / (datetime.fromtimestamp(t0 + 10800, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
         job = {"updatedAt": datetime.fromtimestamp(t0 + 14400, timezone.utc).isoformat()}
         with mock.patch.object(board, "_unnamed_clue", REAL_UNNAMED_CLUE):
-            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep, autooff)[0][4]
+            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep, autooff, heldgates)[0][4]
 
     def test_timing_unnamed_queue_names_its_longest_clock_span(self):
         # Job 1993: the unnamed rest says where in the day it lies, so the digest can match serve.log.
@@ -7162,6 +7162,33 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(row(()), "unnamed 3h00m (longest " + datetime.fromtimestamp(t0).strftime("%H:%M") + "-" + datetime.fromtimestamp(t0 + 10800).strftime("%H:%M") + ")")
         self.assertEqual(row([(t0 - 500, t0 + 7200)]).split(" (")[0], "auto off 2h00m, unnamed 1h00m")
         self.assertEqual(row([(t0 - 500, t0 + 20000)]), "auto off 3h00m")
+
+    def test_timing_held_gate_queue_is_not_unnamed(self):
+        # Job 2599: Queue inside a pulse.log `held:disk` stretch shows `held:disk`, not `unnamed`.
+        t0 = 1_700_000_000
+        row = lambda h: self._unnamed_queue_row(heldgates=h)
+        self.assertTrue(row({}).startswith("unnamed 3h00m"))
+        self.assertEqual(row({"held:disk": [(t0 - 500, t0 + 3600)]}).split(" (")[0], "held:disk 1h00m, unnamed 2h00m")
+        self.assertEqual(row({"held:disk": [(t0, t0 + 3600)], "held:swap": [(t0 + 1800, t0 + 5400)]}).split(" (")[0], "held:disk 1h00m, held:swap 30m, unnamed 1h30m")
+        self.assertEqual(row({"held:disk": [(t0 - 500, t0 + 20000)]}), "held:disk 3h00m")
+        self.assertEqual(self._unnamed_queue_row(autooff=[(t0, t0 + 3600)], heldgates={"held:disk": [(t0, t0 + 7200)]}).split(" (")[0], "auto off 1h00m, held:disk 1h00m, unnamed 1h00m")
+
+    def test_write_timing_names_held_gate_from_pulse_log(self):
+        # Job 2599: write_timing builds the spans from pulse.log projects.<project>.gates.
+        t0 = 1_700_000_000
+        project = self.root.resolve().parent.name
+        p = self.write("j/feature.md", "x\n")
+        os.utime(p, (t0, t0))
+        (self.root / "runs").mkdir(exist_ok=True)
+        (self.root / "runs" / (datetime.fromtimestamp(t0 + 10800, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        pl = self.root / "pulse.log"
+        pl.write_text("".join(json.dumps({"t": t0 + i * 600, "projects": {project: {"auto": True, "gates": ["held:disk"] if i < 6 else []}}}) + "\n" for i in range(19)))
+        self.write("board.json", json.dumps({"jobs": [{"id": "j", "stage": "done", "updatedAt": datetime.fromtimestamp(t0 + 14400, timezone.utc).isoformat()}]}))
+        (self.root / "digests" / "001").mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(board, "pulse_path", return_value=pl), mock.patch.object(board, "_unnamed_clue", REAL_UNNAMED_CLUE):
+            board.write_timing(self.root, "001", ["j"])
+        text = (self.root / "digests/001/timing.md").read_text()
+        self.assertIn("held:disk 1h00m, unnamed 2h00m", text)
 
     def test_timing_answered_ask_in_queue_is_not_unnamed(self):
         # Job 1873: a job parked on an answered ask (job 2594: Queue 4h39m, Human wait 4h36m) shows only the rest as unnamed.

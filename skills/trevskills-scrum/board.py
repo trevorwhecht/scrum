@@ -4312,7 +4312,7 @@ def _unnamed_clue(pieces, covered):
     return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
 
 
-def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=()):
+def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
     mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
@@ -4565,8 +4565,16 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         auto_q = max(_union_secs([*inside, *named]) - _union_secs(named), 0)
     if auto_q and _mins(auto_q) != "0m":
         cells_g.append(f"auto off {_mins(auto_q)}")
-    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q - auto_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
-        covered = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human], *autooff]  # job 1993: where the unnamed rest lies, as clock times
+    held_q, counted = 0, [*named, *(autooff if queue else ())]  # job 2599: Queue inside a pulse.log `held:<gate>` stretch of the project, outside every span above and the gate before it
+    for g, spans in sorted((heldgates or {}).items()) if queue else ():
+        inside = [(max(a, x), min(b, y)) for a, b in spans for x, y in pieces if min(b, y) > max(a, x)]
+        secs = max(_union_secs([*inside, *counted]) - _union_secs(counted), 0)
+        counted += inside
+        held_q += secs
+        if secs and _mins(secs) != "0m":
+            cells_g.append(f"{g} {_mins(secs)}")
+    if queue and _mins(rest := max(queue - dep_wait - other - queue_sleep - setup_wait - human_q - auto_q - held_q, 0)) != "0m":  # job 1587: a machine gate holds after the depends_on wait
+        covered = [*dep_spans, *head_spans, *asleep, *[(a, b) for a, b in human], *autooff, *[sp for v in (heldgates or {}).values() for sp in v]]  # job 1993: where the unnamed rest lies, as clock times
         if setup_wait:
             covered.append((created, created + setup_wait))
         cells_g.append(f"unnamed {_mins(rest)}{_unnamed_clue(pieces, covered)}")
@@ -4683,7 +4691,14 @@ def write_timing(root, digest_id, jobs):
     keyed = [l for l in _json_lines(pulse_path()) if isinstance(l.get("projects"), dict) and project in l["projects"]]
     auto = pulse_auto(keyed, project)
     autooff = [(a, b) for (a, on), (b, _) in zip(auto, auto[1:]) if not on and 0 < b - a <= ASLEEP_GAP_S]  # a gap over ASLEEP_GAP_S is sleep, named already
-    rows = [_timing_row(root, j, board.get(j, {}), stalls, waits.get(j, ()), human.get(j, ()), queue.get(j, ()), board, gaps, autooff)
+    heldgates = {}  # job 2599: gate -> spans between a pulse.log tick naming `held:<gate>` in this project's gates and the next tick
+    for l, nxt in zip(keyed, keyed[1:]):
+        ps = l["projects"].get(project)
+        if is_num(l.get("t")) and is_num(nxt.get("t")) and 0 < nxt["t"] - l["t"] <= ASLEEP_GAP_S and isinstance(ps, dict) and isinstance(ps.get("gates"), list):
+            for g in ps["gates"]:
+                if isinstance(g, str) and g.startswith("held:"):
+                    heldgates.setdefault(g, []).append((l["t"], nxt["t"]))
+    rows = [_timing_row(root, j, board.get(j, {}), stalls, waits.get(j, ()), human.get(j, ()), queue.get(j, ()), board, gaps, autooff, heldgates)
             for j in jobs]
     lines = [f"# Timing: digest {digest_id}", "",
              "| Job | Wall | Spec | Queue | Queue gate | Rounds | Round times | Human wait | No-change rounds | E2E lock waits | Stalls | Cloud |",
