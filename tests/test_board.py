@@ -13311,6 +13311,37 @@ class RouteCheckTest(unittest.TestCase):
         prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
         self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
 
+    def raise_from(self, backlog, check_lines):
+        (self.root / "backlog.md").write_text("# Backlog\n" + backlog)
+        if not (self.jd / "round-1").is_dir():
+            self.commit({"src/util.py": "x = 1\n"})
+            self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\n" + check_lines)
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")  # cooling down: the raised item stays open at p:5, unclaimed
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)}):
+            self.route()
+        return {i["text"]: (i["id"], i["priority"]) for i in board.backlog_items(self.root) if not i["done"]}
+
+    def test_route_check_raises_item_for_each_red_main_line_form(self):
+        """Job 2592: Test, Lint and E2E lines saying `on origin/main` or `on backlog` raise the first open item naming the file or spec."""
+        forms = {
+            "Test: pre-existing, src/app/serverLogGuard.test.ts fails on origin/main": "Fix src/app/serverLogGuard.test.ts",
+            "Lint: pre-existing, src/services/orderService.ts on origin/main": "Lint src/services/orderService.ts",
+            "E2E: pre-existing, quote-builder-ink-group-customer on backlog": "Fix quote-builder-ink-group-customer spec",
+        }
+        for line, text in forms.items():
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {text} {{#abcd}} {{p:3}}\n- [ ] Other {{#zzzz}} {{p:3}}\n", line + "\n")
+                self.assertEqual(got, {text: ("abcd", 5), "Other": ("zzzz", 3)})
+
+    def test_route_check_red_main_item_with_no_id_gets_an_id_and_is_raised(self):
+        got = self.raise_from("- [ ] Fix crossShopLeak.test.ts {p:3}\n",
+                              "Test: pre-existing, src/crossShopLeak.test.ts fails on origin/main\n")
+        (item_id, prio), = got.values()
+        self.assertRegex(item_id, r"^[a-z0-9]{4}$")
+        self.assertEqual(prio, 5)
+
     def red_item(self, tail=""):
         (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] Fix x.test.ts {{#abcd}} {{p:3}}{tail}\n")
         self.commit({"src/util.py": "x = 1\n"})
