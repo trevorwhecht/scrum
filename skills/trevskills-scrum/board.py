@@ -10980,6 +10980,21 @@ def _left_unrendered(path):
     return bool(UNRENDERED_RE.search(text))
 
 
+# jobs 3202 and 3204: build.md said no render ran while the orchestrator skipped review-ui and review-ux
+BUILD_NO_RENDER_RE = re.compile(r"\bno\s+(?:browser\s+walkthrough|render)\s+run\b|walkthrough[^\n]*\bNOT RUN\b|\bNOT RUN\b[^\n]*walkthrough", re.I)
+
+
+def _skipped_unrendered(d, round_dir):
+    """Whether the last round's review-ui.md and review-ux.md both read `Skipped by orchestrator:` and build.md says
+    no render or browser walkthrough ran."""
+    for r in ("ui", "ux"):
+        f = round_dir / f"review-{r}.md"
+        if not f.is_file() or "Skipped by orchestrator:" not in f.read_text(encoding="utf-8", errors="replace"):
+            return False
+    b = d / "build.md"
+    return b.is_file() and bool(BUILD_NO_RENDER_RE.search(b.read_text(encoding="utf-8", errors="replace")))
+
+
 def cmd_sync(root, job_id):
     d = Path(root) / "jobs" / check_id(job_id)
     if not d.is_dir():
@@ -11005,6 +11020,8 @@ def cmd_sync(root, job_id):
     invalid = [r for r, v in counted.items() if v == "INVALID"]
     unrendered = [r for r in REVIEWERS if r in ("ui", "ux") and round_dirs
                   and _left_unrendered(round_dirs[-1] / f"review-{r}.md")]
+    if round_dirs and "ui" not in unrendered and _skipped_unrendered(d, round_dirs[-1]):
+        unrendered.append("ui")
     verdict = None if not complete else "INVALID" if invalid else \
         ("UNRENDERED" if unrendered else "PASS") if all(v == "PASS" for v in counted.values()) else "CHANGES"
     missing = [f"review-{r}.md" for r, v in reviews.items() if v == "pending"]

@@ -4938,6 +4938,30 @@ class BoardTest(unittest.TestCase):
                    "VERDICT: CHANGES\nRendered: blocked — Docker is not running, the render was not attempted\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
+    def test_sync_unrendered_lists_ui_when_orchestrator_skipped_both_and_build_ran_no_render(self):
+        # jobs 3202 and 3204: build.md said no render ran, review-ui and review-ux both read `Skipped by orchestrator:`
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Walkthrough: no browser walkthrough run\n- no render run\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("UNRENDERED", ["ui"]))
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Walkthrough: NOT RUN (no browser)\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+
+    def test_sync_unrendered_skipped_reviews_with_a_render_in_build_stay_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Render: round-0 screenshots taken at 390 and 1440\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
         for r in board.REVIEWERS:
