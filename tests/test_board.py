@@ -14358,6 +14358,20 @@ class BuildCriteriaTest(unittest.TestCase):
         r = board.cmd_build_criteria(self.root, self.job)
         self.assertEqual([m["n"] for m in r["missing"]], [1, 2, 3, 4])
 
+    def test_prints_nothing_grep(self):
+        wt = Path(self.tmp.name) / "wt"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "a.txt").write_text("hit\nhit\nother\n")
+        board.cmd_set(self.root, self.job, [f"worktree={wt}"])
+        (self.jd / "spec.md").write_text(
+            "## Acceptance criteria\n"
+            "1. `grep -rn hit src` prints nothing\n"
+            "2. `grep -rn zzz src` prints nothing\n"
+            "3. `echo hit` prints nothing\n"
+            "4. `grep -rn hit src | wc -l` prints nothing\n")
+        r = self.build("1. a - PASS\n2. b - PASS\n3. c - PASS\n4. d - PASS")
+        self.assertEqual(r, {"missing": [{"n": 1, "why": "grep printed 2 lines"}]})
+
     def test_cli(self):
         self.build("1. a - PASS")
         r = run_board("--dir", str(self.root), "build-criteria", self.job)

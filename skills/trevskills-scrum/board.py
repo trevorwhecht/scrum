@@ -7415,10 +7415,29 @@ def _numbered(text, heading):
     return out
 
 
+GREP_UNSAFE_RE = re.compile(r"[|;`]|\$\(")
+
+
+def _grep_printed(line, wt):
+    """Line count a spec criterion's lone backticked `grep ...` prints in wt, for a criterion saying `prints nothing`;
+    None when the line is no such criterion or the grep can't run (no worktree, bad quoting, timeout): no verdict."""
+    if "prints nothing" not in line or not wt or not Path(wt).is_dir():
+        return None
+    cmds = [c for c in re.findall(r"`([^`]+)`", line) if c.startswith("grep ")]
+    if len(cmds) != 1 or GREP_UNSAFE_RE.search(cmds[0]):
+        return None
+    try:
+        out = subprocess.run(shlex.split(cmds[0]), cwd=wt, capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    return len([x for x in out.splitlines() if x.strip()])
+
+
 def cmd_build_criteria(root, job_id) -> dict:
     """{"missing": [{"n", "why"}]}: each numbered item of spec.md's `## Acceptance criteria` with no same-numbered line in
     build.md's `## Acceptance criteria` (why "no build.md line"), whose line says `partial` ("partial"), or says `NOT RUN`
-    with no backticked command ("NOT RUN without a command"). SystemExit for a job not on the board."""
+    with no backticked command ("NOT RUN without a command"), or whose spec line is a lone `grep` that `prints nothing`
+    but prints in the job's worktree ("grep printed <k> lines"). SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job["id"]
 
@@ -7431,7 +7450,9 @@ def cmd_build_criteria(root, job_id) -> dict:
     missing = []
     for n in sorted(spec):
         line = build.get(n)
-        if line is None:
+        if (k := _grep_printed(spec[n], job.get("worktree"))):
+            why = f"grep printed {k} lines"
+        elif line is None:
             why = "no build.md line"
         elif re.search(r"\bpartial\b", line, re.I):
             why = "partial"
