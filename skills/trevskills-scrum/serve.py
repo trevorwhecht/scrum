@@ -4930,7 +4930,7 @@ def shop_tick(project, repo, root) -> bool:
     that pool but main jobs (job 1141), new work goes instead, by auto_continue_tick's rules: a project with an `- Auto continue:`
     line, its run-all not running, a claimable backlog line (finish_first never holds it: this Mac's queue waits are not the shop's, and shop work runs on its own CPU and e2e.lock); board.cmd_next(shop=) claims the
     top item under the board lock (cool-down never refuses it) that is not lilguy (`Lane: lilguy` in its text or its
-    pre-written spec's header), names no digest proposals.json and no board.main_only_terms() term (names_main_only of
+    pre-written spec's header; job 2691: unless board.lilguy_item_held, this Mac's pulse guard held over SHOP_LILGUY_HELD_SECS), names no digest proposals.json and no board.main_only_terms() term (names_main_only of
     its text plus that spec; no Jev under the lock), and whose files (board.text_files of that spec, else
     its text) are clear_of_busy, and its feature.md is the item's text; a fresh claim that tag_runs_on still tags main
     becomes a queued `start` launch here (hold_start) with no line and no backoff, and a failed step after that leaves
@@ -5021,13 +5021,15 @@ def shop_tick(project, repo, root) -> bool:
             return False
         new, busy = True, None
         terms = board.main_only_terms()  # read before cmd_next's lock; fits never asks Jev
+        lilguy_ok = board.lilguy_item_held()  # job 2691: this Mac's guard has held its own claim long enough: lilguy items go to the shop too
 
         def fits(item):  # what the pool would take once claimed: feature.md is the item's text, spec.md its pre-written spec
             nonlocal busy
             spec = board.spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else None
-            if re.search(r"\bLane:\s*lilguy\b", item["text"], re.I) or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
-                    or board.header_value(spec, "Lane", board.LANES) == "lilguy" \
+            if not lilguy_ok and (re.search(r"\bLane:\s*lilguy\b", item["text"], re.I)
+                                  or board.header_value(spec, "Lane", board.LANES) == "lilguy") \
+                    or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms):
                 return False
