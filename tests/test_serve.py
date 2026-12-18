@@ -3909,6 +3909,9 @@ class ServeTest(unittest.TestCase):
         for path in ("/p/repo/board.json", "/api/p/repo/backlog", "/api/machine", f"/p/repo/jobs/{job}/routing.log"):
             with self.subTest(path=path):
                 code, tag, _, body = self.get_raw(path)
+                if path.endswith("board.json"):
+                    self.settle_activity()  # job 2674: the first GET queued activity; the tag is taken once it is stored
+                    code, tag, _, body = self.get_raw(path)
                 self.assertEqual(code, 200)
                 self.assertRegex(tag, r'^"[0-9a-f]{16}"$')
                 self.assertEqual(tag, '"%s"' % __import__("hashlib").sha1(body).hexdigest()[:16])
@@ -3938,6 +3941,8 @@ class ServeTest(unittest.TestCase):
             decision.write_text("APPROVE\n")
             later = time.time() + 60  # a coarse mtime can trail the job's updatedAt, so the newest event is set, not raced
             os.utime(decision, (later, later))
+            self.serve.board_with_activity(self.root, "repo")  # job 2674: queues the compute
+            self.settle_activity()
             second = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
         self.assertEqual(parses, 1, "edit_job just rewrote board.json")
         self.assertEqual(sum(1 for c in loads.call_args_list if c.args and c.args[0] == text), parses,
@@ -5174,13 +5179,7 @@ class ServeTest(unittest.TestCase):
 
     def settle_activity(self):
         """Job 2674: activity only queues a compute; wait for activity_bg's thread (30 s deadline) to store it."""
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            for t in list(self.serve.ACTIVITY_THREADS):
-                t.join(max(0.0, deadline - time.monotonic()))
-            with self.serve.ACTIVITY_QUEUE_LOCK:
-                if not self.serve.ACTIVITY_QUEUE and not self.serve.ACTIVITY_LOCK.locked():
-                    return
+        settle_activity(self.serve)
 
     def activity_now(self, job):
         """serve.activity after its queued compute has run: the first call queues, the second reads the stored result."""
@@ -7029,6 +7028,17 @@ class AiResearchTest(unittest.TestCase):
         after = snap()
         self.assertEqual(set(after) - set(before), {self.reg / "scrum" / out["log"]})  # only the run's own log
         self.assertEqual({p: after[p] for p in before}, before)
+
+
+def settle_activity(serve):
+    """Job 2674: wait (30 s deadline) until activity_bg's thread has drained its queue."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        for t in list(serve.ACTIVITY_THREADS):
+            t.join(max(0.0, deadline - time.monotonic()))
+        with serve.ACTIVITY_QUEUE_LOCK:
+            if not serve.ACTIVITY_QUEUE and not serve.ACTIVITY_LOCK.locked():
+                return
 
 
 class DigestTest(unittest.TestCase):
@@ -16906,6 +16916,8 @@ class JobCostTest(unittest.TestCase):
         rows = [{**self.row(j), "ts": t} for t in (live - 5, live) for j in ("1-a", "2-b", "3-c", "4-d")]
         rows.append({**self.row("5-e", project="other"), "ts": live})
         with mock.patch.object(self.serve.board, "transcript_tokens", return_value=rows):
+            self.jobs()  # job 2674: queues the activity computes
+            settle_activity(self.serve)
             jobs = self.jobs()
         self.assertEqual(jobs["1-a"]["activity"], {"text": "storyboard being made", "at": live})
         for j in ("2-b", "3-c", "4-d", "5-e"):
