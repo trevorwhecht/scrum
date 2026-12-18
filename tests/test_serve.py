@@ -14694,9 +14694,11 @@ class ClaimOffLimitTest(unittest.TestCase):
     def test_overdue_sweep_leaves_stall_handling(self):
         """The real auto_resume: a limit-hit stall in plan with no resume room waits (busy) without spending a try."""
         s = self.serve
-        root = self.project("a", jobs=[{"id": "001-stuck", "stage": "needs-human",
-                                        "reason": "stalled in plan: no live session", "runlog": "runs/001-stuck.log"}])
-        (root / "runs").mkdir()
+        root = self.project("a", jobs=[{"id": "001-stuck", "stage": "needs-human", "runlog": "runs/001-stuck.log"}])
+        data = json.loads((root / "board.json").read_text())  # project() blanks each reason
+        data["jobs"][0]["reason"] = "stalled in plan: no live session"
+        (root / "board.json").write_text(json.dumps(data))
+        (root / "runs").mkdir(); (root / "jobs" / "001-stuck").mkdir()
         (root / "runs" / "001-stuck.log").write_text("rate_limit: rejected (five_hour) resets_at=1700000000")
         self.project("b", n=1)
         s.AUTO_RESUME["a/001-stuck"] = [2, 1000.0]

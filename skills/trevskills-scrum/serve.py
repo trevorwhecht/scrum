@@ -5934,11 +5934,33 @@ def board_busy(project, root, jobs, by_id, alive) -> bool:
 
 SWEEP_SEEN: dict[str, tuple] = {}  # project -> claimable items at its last auto run-all start
 SWEEP_HELD: set[str] = set()  # projects a machine gate held since that start
+CLAIM_OFF_LIMIT_SECS = 1800  # job 2661: claim-off ticks in a row this long, then a tick that launched nothing sweeps anyway
+CLAIM_OFF_SINCE: float | None = None  # job 2661: when the current unbroken run of claim-off ticks began; a restart drops it
 
 
-def auto_continue_tick(busy: dict[str, bool]) -> None:
-    """watchdog_tick calls this only when its resume pass resumed nothing, nothing waits on a slot or queue (a stall
-    waiting only for its next try or reset does not count) and nothing was auto-played.
+def sweep_items(items) -> tuple:
+    """The open, setup-free, unblocked backlog item texts (board.backlog_items rows), sorted: the SWEEP_SEEN key."""
+    return tuple(sorted(i["text"] for i in items if not i["done"] and not i["setup"] and not i["waits"]))
+
+
+def sweep_due(project, root) -> bool:
+    """Job 2661: auto_continue_tick would try a run-all for this project this tick, before its machine, finish-first
+    and allowance gates: opted in, no run-all running, a claimable line, not SWEEP_HELD on the same claimable items as
+    SWEEP_SEEN, and not at the heavy cap with only heavy lines. watchdog_tick holds a lower project's idle_claim for it."""
+    if auto_continue(root) is None or running(project, "run-all") or not claimable(root):
+        return False
+    items = board.backlog_items(root)
+    if project in SWEEP_HELD and SWEEP_SEEN.get(project) == sweep_items(items):
+        return False
+    return not (board.heavy_cap_reason(root) and not any(
+        not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i) for i in items))
+
+
+def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> None:
+    """watchdog_tick calls this when its resume pass resumed nothing, nothing waits on a slot or queue (a stall
+    waiting only for its next try or reset does not count) and nothing was auto-played; and (job 2661) when the claim
+    has been off past CLAIM_OFF_LIMIT_SECS and nothing launched this tick, with `skip` naming the projects whose own
+    resume pass waited this tick: a project in skip is never a target.
     Start one headless run-all in every opted-in project (`- Auto continue: <n>`; n orders nothing) with no
     auto-started run-all still running and a claimable backlog line, in rank order: board.projects() order, which the
     dashboard's Rank dialog sets. A live, paused or stalled tree never holds it (job 751): cmd_ready keeps the new
@@ -5960,7 +5982,7 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
     try:
         for project, repo in board.projects().items():
             root = repo / "scrum"
-            if auto_continue(root) is None or project not in busy:
+            if auto_continue(root) is None or project not in busy or project in skip:
                 continue
             timed = step_timer(calls, project)
             try:
@@ -5988,8 +6010,7 @@ def auto_continue_tick(busy: dict[str, bool]) -> None:
                         note_hold(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance")
                         SWEEP_HELD.add(project)
                         return
-                    items = tuple(sorted(i["text"] for i in timed("backlog_items", board.backlog_items, root)
-                                         if not i["done"] and not i["setup"] and not i["waits"]))
+                    items = sweep_items(timed("backlog_items", board.backlog_items, root))
                     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == items:
                         note_hold(root, "sweep_held")
                         continue  # a gate held since the last sweep and it has nothing new to claim
@@ -8014,13 +8035,16 @@ def watchdog_tick():
        items for a `- Port to:` project (port_sweep_tick). Then start a due full E2E run on the main checkout (e2e_full_tick),
        then, in its own guard, a due UI sweep there (ui_sweep_tick).
        Each parked Terminal batch gets its lilguy window opened once (terminal_batch_tick). After every project's
-       resumes, in each project where none of the three started anything, idle_claim starts one long-held job.
+       resumes, in each project where none of the three started anything, idle_claim starts one long-held job,
+       unless a higher-ranked project's sweep is due (sweep_due) and may run this tick (job 2661).
     2. Auto-play: when nothing was resumed and nothing waits on a slot or queue (a stall waiting only for its next try or
        reset does not count), and no headless session runs, Play the oldest paused job.
     3. Claim: only when passes 1 and 2 started nothing and nothing waits (and, in each claim, board.finish_first finds
        no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
-       auto_continue_tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
+       auto_continue_tick. Job 2661: once the claim has been off for CLAIM_OFF_LIMIT_SECS without a break
+       (CLAIM_OFF_SINCE), a tick that launched nothing runs auto_continue_tick too, skipping each project whose own
+       hand queue or resume pass waited this tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
        (cloud_tick on cloud_tick_bg's one thread after the loop, job 2307; offload_tick too, on offload_tick_bg's one
        thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
@@ -8053,8 +8077,9 @@ def watchdog_tick():
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
     its own guard; Trevor 2026-11-20). A no-git project (board.no_git, job 1362) runs every pass, and each git or gh
     pass returns early for it (main_ff_tick, port_sweep_tick, e2e_full_tick, ui_sweep_tick, reclaim_disk, cloud_tick, actions_alert)."""
-    global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY, CLAIM_OFF_BY
+    global RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY, CLAIM_OFF_BY, CLAIM_OFF_SINCE
     CLAIM_OFF_BY = []
+    tick_began = time.time()  # job 2661: a RUNS start from here on is this tick's launch (launched_since)
     with SHOP_SENT_LOCK:  # job 1794: before this tick's first board read, so it then holds each job a pass takes after it
         SHOP_SENT.clear()
     try:
@@ -8117,6 +8142,7 @@ def watchdog_tick():
         print(f"watchdog: hard stop: {e}", file=sys.stderr, flush=True)
     busy, alive, seen, candidates, idle = {}, once(lambda: board.session_alive_fn()), [], [], []
     pending = disk_short = False
+    waited = set()  # job 2661: projects whose hand queue or resume pass waited this tick without a launch
     RESUME_ROOM, E2E_RESUMED, MACHINE_WHY = resume_budget(), False, None
     try:
         hand = set()
@@ -8130,6 +8156,8 @@ def watchdog_tick():
             print(f"watchdog: parked resume: {e}", file=sys.stderr, flush=True)
         for project in hand:
             busy[project] = pending = True
+            if not launched_since(project, tick_began):
+                waited.add(project)
         for project, repo in board.projects().items():
             try:
                 root = repo / "scrum"
@@ -8163,6 +8191,8 @@ def watchdog_tick():
                     IDLE_SINCE.pop(project, None)
                 else:  # after every project's resumes, so a claim never spends a later project's resume room
                     idle.append((project, root, jobs))
+                    if resumed:
+                        waited.add(project)
                 busy[project] = resumed or busy[project]
                 pending = pending or resumed
                 try:  # its own guard: a batch-window failure must not skip auto-play candidates or e2e
@@ -8181,8 +8211,23 @@ def watchdog_tick():
                         print(f"watchdog: {project}: ui sweep: {e}", file=sys.stderr, flush=True)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
+        due, rank = {}, {s[0]: i for i, s in enumerate(seen)}
+
+        def swept(p, r):  # job 2661: sweep_due once per project this tick; a failure is not due
+            if p not in due:
+                try:
+                    due[p] = sweep_due(p, r)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {p}: sweep due: {e}", file=sys.stderr, flush=True)
+                    due[p] = False
+            return due[p]
         for project, root, jobs in idle:
             try:
+                # job 2661: a higher-ranked project's due sweep goes first, while that sweep may run this tick
+                may = not pending or (CLAIM_OFF_SINCE is not None and time.time() - CLAIM_OFF_SINCE > CLAIM_OFF_LIMIT_SECS
+                                      and not any(launched_since(p, tick_began) for p in busy))
+                if may and any(p not in waited and swept(p, r) for p, _, r, _, _ in seen[:rank.get(project, 0)]):
+                    continue
                 if idle_claim(project, root, jobs):
                     busy[project] = pending = True
             except (Exception, SystemExit) as e:
@@ -8196,6 +8241,13 @@ def watchdog_tick():
         except (Exception, SystemExit) as e:
             print(f"watchdog: auto play: {e}", file=sys.stderr, flush=True)
     claim = not pending and not played
+    if claim:  # job 2661: the unbroken run of claim-off ticks ends
+        CLAIM_OFF_SINCE = None
+    elif CLAIM_OFF_SINCE is None:
+        CLAIM_OFF_SINCE = tick_began
+    # job 2661: past the limit, a tick that launched nothing sweeps the projects that did not wait themselves
+    overdue = not claim and not played and time.time() - CLAIM_OFF_SINCE > CLAIM_OFF_LIMIT_SECS \
+        and not any(launched_since(p, tick_began) for p in busy)
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
@@ -8296,9 +8348,9 @@ def watchdog_tick():
         shop_reclaim_tick()
     except (Exception, SystemExit) as e:
         print(f"watchdog: shop reclaim: {e}", file=sys.stderr, flush=True)
-    if claim:
+    if claim or overdue:
         try:
-            auto_continue_tick(busy)
+            auto_continue_tick(busy, skip=frozenset() if claim else frozenset(waited))
         except (Exception, SystemExit) as e:
             print(f"watchdog: auto continue: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
