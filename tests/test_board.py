@@ -19321,6 +19321,48 @@ class BacklogAddDupeTest(unittest.TestCase):
         with mock.patch.object(board, "jev_gate", side_effect=AssertionError("called")):
             self.assertEqual(board.cmd_backlog_add(self.root, ["repair login bug"]), ["repair login bug"])
 
+    def twin_setup(self):
+        """The open twin carries an {#id}; its line is the only open item, so it is the one Jev matches."""
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] fix the login bug {#tw01}\n")
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.root / "projects.json"),
+                                            "SCRUM_COOLDOWN": str(self.root / "no-cooldown")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_match_with_twin_id_adds_needs_marker(self):
+        self.twin_setup()
+        self.assertEqual(self.run_add(lambda t, items, q: [0.9]),
+                         ["repair login bug (possible dupe of fix the login bug) {needs #tw01}"])
+        item = board.backlog_items(self.root)[1]
+        self.assertEqual((item["needs"], item["waits"]), (["tw01"], ["tw01"]))
+
+    def test_twin_without_id_adds_no_needs_marker(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] fix the login bug\n")
+        self.assertEqual(self.run_add(lambda t, items, q: [0.9]), ["repair login bug (possible dupe of fix the login bug)"])
+
+    def test_next_skips_dupe_while_twin_job_is_live(self):
+        self.twin_setup()
+        self.run_add(lambda t, items, q: [0.9])
+        twin = board.cmd_next(self.root, index=0)  # the twin is claimed: its line closes, its job is live
+        self.assertEqual(twin["feature"], "fix the login bug")
+        self.assertIsNone(board.cmd_next(self.root)["id"])
+        data = board.read_board(self.root)
+        next(j for j in data["jobs"] if j["id"] == twin["id"])["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps(data))
+        self.assertEqual(board.cmd_next(self.root)["feature"],
+                         "repair login bug (possible dupe of fix the login bug)")
+
+    def test_followup_keeps_its_own_origin_last(self):
+        self.twin_setup()
+        board_data = {"jobs": [{"id": "123-origin", "stage": "build"}]}
+        (self.root / "board.json").write_text(json.dumps(board_data))
+        with mock.patch.object(board, "jev_gate", return_value=board.jev_gate()) as g, \
+                mock.patch.object(g.return_value.jev, "rank", lambda t, items, q: [0.9]):
+            marked = board.dupe_mark(self.root, "repair login bug (from 123-origin)")
+        self.assertEqual(marked, "repair login bug (possible dupe of fix the login bug) (from 123-origin) {needs #tw01}")
+        item = {"text": "repair login bug (possible dupe of fix the login bug) (from 123-origin)"}
+        self.assertEqual(board.origin_open(item, board_data), "123-origin")
+
 
 class BacklogUnlessOpenTest(unittest.TestCase):
     """Job 769: cmd_backlog_add's unless_open skips an item while an open item holds that text, checked under the lock."""

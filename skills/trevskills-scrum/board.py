@@ -1613,9 +1613,11 @@ def migrate_backlog_sources():
 
 
 def dupe_mark(root, text):
-    """text with ` (possible dupe of <item>)` appended when jev-gate's dupe step matches an open item (logged to the
-    board's jev.log); text itself on `add`, any Jev error, or when the mark would push it over ITEM_MAX. A network call:
-    never under the board lock."""
+    """text with ` (possible dupe of <item>)` added when jev-gate's dupe step matches an open item (logged to the
+    board's jev.log); text itself on `add`, any Jev error, or when the mark would push it over ITEM_MAX. The mark goes
+    before a trailing ` (from <id>)` so origin_open still reads the item's own origin. When the twin carries an `{#id}`,
+    ` {needs #<id>}` is appended too, so waiting_on holds the new item until the twin's line closes and its job is done
+    or aborted (job 2680). A network call: never under the board lock."""
     try:
         gate = jev_gate()
         decision = gate.run("dupe", lambda asked: gate.dupe_ticket(clean(text, ITEM_MAX), Path(root), asked),
@@ -1624,7 +1626,14 @@ def dupe_mark(root, text):
         return text
     if not decision.startswith("dupe "):
         return text
-    marked = f"{clean(text, ITEM_MAX)} (possible dupe of {decision[5:].replace(chr(39), '')})"
+    body, origin = clean(text, ITEM_MAX), ""
+    if m := re.search(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", body):
+        body, origin = body[:m.start()], m[0].rstrip()
+    twin = decision[5:]
+    marked = f"{body} (possible dupe of {twin.replace(chr(39), '')}){origin}"
+    twin_id = next((i["id"] for i in read_backlog(root)[1] if not i["done"] and i["id"] and i["text"] == twin), None)
+    if twin_id:
+        marked += f" {{needs #{twin_id}}}"
     return marked if len(marked) <= ITEM_MAX else text
 
 
