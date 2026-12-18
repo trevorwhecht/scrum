@@ -11739,12 +11739,18 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
     spec, paths, only = claude_split(root, job, only_paths)
     job_id = job["id"]
     moved = md_section(spec, "Moved to Terminal batch")
+    if moved is not None and only_paths:
+        raise SystemExit(f"job {job_id} spec.md already moved to a Terminal batch")  # build edits would be lost
     if moved is not None:
         m = re.search(r"`(\d{3,}-[a-z0-9-]+)`", moved)
         if only and m:
             redirect_dependents(board, job_id, m[1])
         return {"batch": m and m[1], "only": only, "created": False}, False
     batch, created = open_batch(board), False
+    if batch is not None and only_paths:
+        fp = Path(root) / "jobs" / batch["id"] / "feature.md"
+        if fp.is_file() and re.search(rf"^## From {re.escape(job_id)}:", fp.read_text(encoding="utf-8", errors="replace"), re.M):
+            raise SystemExit(f"batch {batch['id']} already has edits from {job_id}")
     if batch is None:
         bid = add_job(root, board, TERMINAL_BATCH_TITLE)
         (Path(root) / "jobs" / bid / "feature.md").write_text(TERMINAL_BATCH_INTRO)
@@ -11760,7 +11766,7 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
     feature_path = Path(root) / "jobs" / bid / "feature.md"
     feature = feature_path.read_text(encoding="utf-8", errors="replace") if feature_path.is_file() else ""
     if not re.search(rf"^## From {re.escape(job_id)}:", feature, re.M):
-        body = (md_section(spec, "Claude edits") or "").strip() or edits_body
+        body = (edits_body if only_paths else "") or (md_section(spec, "Claude edits") or "").strip() or edits_body
         if not body:
             criteria = [l.strip() for l in (md_section(spec, "Acceptance criteria") or "").splitlines()
                         if CLAUDE_DIR_RE.search(l)]
