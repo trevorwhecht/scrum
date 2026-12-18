@@ -591,10 +591,9 @@ def reinstalling(job):
                     REINSTALLING.discard(wt)
 
 
-def reinstall_pruned(root, job):
-    """Job 2552: run board.cmd_install(root, <worktree>) when job's worktree (under <repo>/.claude/worktrees/) has a
-    package.json but no node_modules (prune_worktrees dropped it) and project.md's Install is `npm ci`/`npm install`.
-    A failure prints one `reinstall:` stderr line and the session starts anyway. The exit code, or None when skipped."""
+def reinstall_target(root, job):
+    """The resolved worktree reinstall_pruned may install into (under <repo>/.claude/worktrees/, with a package.json,
+    and project.md's Install is `npm ci`/`npm install`), else None."""
     wt = Path(job.get("worktree") or "").resolve() if job.get("worktree") else None
     if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
             or not (wt / "package.json").is_file():
@@ -604,6 +603,55 @@ def reinstall_pruned(root, job):
     except OSError:
         return None
     if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
+        return None
+    return wt
+
+
+REINSTALL_THREADS: dict[Path, threading.Thread] = {}  # one background install per worktree (reinstall_async)
+REINSTALL_TRIED: set[Path] = set()  # worktrees whose background install ended; the next launch starts without a retry
+
+
+def reinstall_async(root, job):
+    """Run reinstall_pruned for job on a daemon thread, one per worktree, keeping the REINSTALLING hold until it ends
+    (the watchdog thread never waits on an ~18 s npm install). "wait" while an install runs or was just started (the
+    caller queues the launch with the `reinstalling` gate), "tried" once, right after one ended (a failed install
+    never loops: the session starts anyway, as reinstall_pruned's), None when nothing needs installing."""
+    wt = reinstall_target(root, job)
+    if wt is None:
+        return None
+    with REINSTALL_LOCK:
+        t = REINSTALL_THREADS.get(wt)
+        if t is not None and t.is_alive():
+            return "wait"
+        if wt in REINSTALL_TRIED:
+            REINSTALL_TRIED.discard(wt)
+            return "tried"
+        if (wt / "node_modules").exists():
+            return None
+    hold = contextlib.ExitStack()
+    hold.enter_context(reinstalling(job))  # taken here, so prune_worktrees never sees a gap before the thread runs
+
+    def run():
+        try:
+            reinstall_pruned(root, job)
+        finally:
+            with REINSTALL_LOCK:
+                REINSTALL_TRIED.add(wt)
+            hold.close()
+
+    t = threading.Thread(target=run, name=f"reinstall:{wt.name}", daemon=True)
+    with REINSTALL_LOCK:
+        REINSTALL_THREADS[wt] = t
+    t.start()
+    return "wait"
+
+
+def reinstall_pruned(root, job):
+    """Job 2552: run board.cmd_install(root, <worktree>) when job's worktree (under <repo>/.claude/worktrees/) has a
+    package.json but no node_modules (prune_worktrees dropped it) and project.md's Install is `npm ci`/`npm install`.
+    A failure prints one `reinstall:` stderr line and the session starts anyway. The exit code, or None when skipped."""
+    wt = reinstall_target(root, job)
+    if wt is None:
         return None
     with REINSTALL_LOCK:
         wt_lock = REINSTALL_WT_LOCKS.setdefault(wt, threading.Lock())
@@ -641,7 +689,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
-    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675).
+    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a click installs inline).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
@@ -658,8 +706,12 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     if on_board:
         reinstall_hold.enter_context(reinstalling(job))  # job 2552: a parked or waiting job's node_modules was pruned
         try:
-            reinstall_pruned(root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
-            net_short = not manual and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
+            # a non-manual launch installs on a daemon thread and queues (reinstalling gate); a click installs inline
+            installing = None if manual else reinstall_async(root, job)
+            if installing is None:
+                reinstall_pruned(root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
+            reinstall_short = installing == "wait"
+            net_short = not manual and not reinstall_short and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
             timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
         except BaseException:
             reinstall_hold.close()
@@ -674,17 +726,18 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
             first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
-            if ram_short or cpu_short or behind or net_short:
+            if ram_short or cpu_short or behind or net_short or reinstall_short:
                 proc = None
-                gates = (["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
+                gates = (["reinstalling"] if reinstall_short else ["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
                          if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
                 for gate in gates:
                     timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, gate, reason=(
                         f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
-                        else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down" else None))
-                if ram_short and not net_short:
+                        else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down"
+                        else "reinstalling: npm install is running for the job's worktree" if gate == "reinstalling" else None))
+                if ram_short and not net_short and not reinstall_short:
                     note_ram_hold(root, job_id)
-                if ram_short and not net_short and held_over(queued_at):
+                if ram_short and not net_short and not reinstall_short and held_over(queued_at):
                     hold = ram_hold_text()
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
