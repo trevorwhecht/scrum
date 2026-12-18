@@ -6836,7 +6836,7 @@ class BoardTest(unittest.TestCase):
              "projects": {"app": pr(2), "new": pr(5)}}],  # "new" absent from the earlier line: no claim
             boards={"app": [{"id": "001-a", "started_by": "serve"}, {"id": "002-b", "started_by": "runall"}],
                     "new": [{"id": f"00{n}-n", "started_by": "serve"} for n in range(1, 6)]})
-        self.assertIn("Claims during cool down: 2 — app 1 2\n", text)
+        self.assertIn("Claims during cool down: 1 — app 1\n", text)
         self.assertIn("Claims while CPU load over 500%: 0\nOther starts while CPU load over 500%: 1 — other app 1\n", text)
 
     def claim_pulse(self, gap, boards, cpu=100):
@@ -6847,27 +6847,27 @@ class BoardTest(unittest.TestCase):
              "projects": {"app": pr(top)}} for t, top in ((0, 10), (gap, 13))], boards=boards)[0]
 
     def test_pulse_claims_consecutive_numeric(self):
-        text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "hand"}, {"id": "012-b", "started_by": "runall"},
-                                             {"id": "013-c", "started_by": "runall"}]})
+        text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "hand"}, {"id": "012-b", "started_by": "serve"},
+                                             {"id": "013-c", "started_by": "serve"}]})
         self.assertIn("Claims during cool down: 2 — app 12 13\n", text)
 
     def test_pulse_lists_hand_started_in_cool_down(self):
         """Job 906: a hand-started job in a cool-down rise is listed on its own line, apart from scheduler claims."""
-        text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "hand"}, {"id": "012-b", "started_by": "runall"},
+        text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "hand"}, {"id": "012-b", "started_by": "serve"},
                                              {"id": "013-c", "started_by": "serve"}]})
         self.assertIn("Claims during cool down: 2 — app 12 13\nHand-started during cool down: 1 — app 11\n", text)
         self.tearDown(); self.setUp()
-        text = self.claim_pulse(60, {"app": [{"id": f"01{n}-x", "started_by": "runall"} for n in (1, 2, 3)]})
+        text = self.claim_pulse(60, {"app": [{"id": f"01{n}-x", "started_by": "serve"} for n in (1, 2, 3)]})
         self.assertIn("Claims during cool down: 3 — app 11 12 13\nHand-started during cool down: 0\n", text)
 
     def test_pulse_claims_skip_jobs_off_board(self):
         """Digest pulse.md read 118 claims in 56 min: a rise whose jobs are not on the board is no cool-down or hot claim."""
-        text = self.claim_pulse(60, {"app": [{"id": "010-old", "started_by": "runall"}]}, cpu=600)
+        text = self.claim_pulse(60, {"app": [{"id": "010-old", "started_by": "serve"}]}, cpu=600)
         self.assertIn("Claims during cool down: 0\nHand-started during cool down: 0\n"
                       "Claims while CPU load over 500%: 0\nOther starts while CPU load over 500%: 0\n", text)
 
     def test_pulse_claims_skip_gap(self):
-        boards = {"app": [{"id": f"01{n}-x", "started_by": "runall"} for n in (1, 2, 3)]}
+        boards = {"app": [{"id": f"01{n}-x", "started_by": "serve"} for n in (1, 2, 3)]}
         text = self.claim_pulse(121, boards, cpu=600)
         self.assertIn("Claims during cool down: 0\nHand-started during cool down: 0\n"
                       "Claims while CPU load over 500%: 0\nOther starts while CPU load over 500%: 0\n", text)
@@ -6921,9 +6921,15 @@ class BoardTest(unittest.TestCase):
         text, _ = self.pulse_digest([
             {"t": s, "sessions": 1, "cooldown": True, "focus": "app", "projects": {"app": pr(10)}},
             {"t": s + 60, "sessions": 1, "cooldown": True, "focus": "app", "projects": {"app": pr(12)}}],
-            boards={"app": [{"id": "010-old", "stage": "done", "started_by": "runall"},
+            boards={"app": [{"id": "010-old", "stage": "done", "started_by": "serve"},
                             {"id": "011-a", "stage": "spec", "started_by": "hand"},
-                            {"id": "012-b", "stage": "spec", "started_by": "runall"}]})
+                            {"id": "012-b", "stage": "spec", "started_by": "serve"}]})
+        self.assertIn("Claims during cool down: 1 — app 12\n", text)
+
+    def test_pulse_cool_down_skips_runall_claims(self):
+        """Digest 008: a run-all child creation (started_by runall) is no cool-down claim; its serve start is."""
+        text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "runall"}, {"id": "012-b", "started_by": "serve"},
+                                             {"id": "013-c", "started_by": "runall"}]})
         self.assertIn("Claims during cool down: 1 — app 12\n", text)
 
     def test_pulse_cool_down_skips_shop_claims(self):
@@ -6932,7 +6938,7 @@ class BoardTest(unittest.TestCase):
         text = self.claim_pulse(60, {"app": [{"id": "011-a", "started_by": "shop", "worker": "shopmac"},
                                              {"id": "012-b", "started_by": "runall"},
                                              {"id": "013-c", "started_by": "shop", "worker": "shopmac"}]}, cpu=600)
-        self.assertIn("Claims during cool down: 1 — app 12\nHand-started during cool down: 0\n"
+        self.assertIn("Claims during cool down: 0\nHand-started during cool down: 0\n"
                       "Claims while CPU load over 500%: 0\nOther starts while CPU load over 500%: 0\n", text)
 
     def test_pulse_cool_down_skips_digest_claims(self):
