@@ -1754,10 +1754,40 @@ def _append_manual(root, texts):
     return added
 
 
+FROM_JOB_END_RE = re.compile(r"\(from (\d{3,}-[a-z0-9-]+)\)\s*$")
+
+
+def build_claude_edits(root, job_id):
+    """(`## Claude edits` text, its backticked `.claude/` paths) of the job's build.md; ("", []) when missing."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "build.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", []
+    body = (md_section(text, "Claude edits") or "").strip()
+    return body, [p for p in dict.fromkeys(re.findall(r"`([^`\s]+)`", body)) if p.startswith(".claude/")]
+
+
 def cmd_manual_add(root, items):
-    """Append each non-empty item that isn't already an open check; returns the texts added."""
-    with locked_board(root):
-        return _append_manual(root, items)
+    """Append each non-empty item that isn't already an open check; returns the texts added. An item ending
+    `(from <id>)` that names a `.claude/` path goes to that job's Terminal batch (claude_batch, paths from its build.md
+    `## Claude edits`, even under HEADLESS_CLAUDE_DIRS) instead, when the job is on the board and has such paths."""
+    with locked_board(root) as board:
+        rest, sound_due = [], False
+        for t in items:
+            m = FROM_JOB_END_RE.search(t or "")
+            job = next((j for j in board["jobs"] if m and j["id"] == m[1]), None)
+            body, paths = build_claude_edits(root, m[1]) if job and CLAUDE_DIR_RE.search(t) else ("", [])
+            if paths:
+                try:
+                    sound_due = claude_batch(root, board, job, paths, body)[1] or sound_due
+                    continue
+                except SystemExit:
+                    pass
+            rest.append(t)
+        added = _append_manual(root, rest)
+    if sound_due:
+        play(sound("needs-human"))
+    return added
 
 
 def _manual_tick(root, lines, item):
@@ -11667,7 +11697,7 @@ TERMINAL_BATCH_INTRO = ("Lane: lilguy\nComplex: no\n\n# Terminal batch: project 
                         "session that runs on its own. Make every edit below in this repo as one change.\n")
 
 
-def claude_split(root, job) -> tuple[str, list[str], bool]:
+def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
     """(spec text, its .claude/ Likely files, only): only is True when every backticked Likely file is one. Raises
     SystemExit, before any write, for the batch job itself or a spec naming no .claude/ path."""
     if job.get("title") == TERMINAL_BATCH_TITLE:
@@ -11677,7 +11707,9 @@ def claude_split(root, job) -> tuple[str, list[str], bool]:
     except OSError:
         spec = ""
     likely = likely_backticked(spec)
-    paths = [p for p in likely if is_claude_path(p)]
+    paths = only_paths or [p for p in likely if is_claude_path(p)]
+    if only_paths:
+        return spec, paths, False
     if not paths:
         raise SystemExit(f"job {job['id']} names no project .claude/ path")
     return spec, paths, len(paths) == len(likely)
@@ -11701,18 +11733,24 @@ def redirect_dependents(board, old_id: str, new_id: str) -> list[str]:
     return changed
 
 
-def claude_batch(root, board, job) -> tuple[dict, bool]:
+def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict, bool]:
     """cmd_claude_batch's body; caller holds the lock and plays the needs-human sound when the bool (a batch was
     created) is True."""
-    spec, paths, only = claude_split(root, job)
+    spec, paths, only = claude_split(root, job, only_paths)
     job_id = job["id"]
     moved = md_section(spec, "Moved to Terminal batch")
+    if moved is not None and only_paths:
+        raise SystemExit(f"job {job_id} spec.md already moved to a Terminal batch")  # build edits would be lost
     if moved is not None:
         m = re.search(r"`(\d{3,}-[a-z0-9-]+)`", moved)
         if only and m:
             redirect_dependents(board, job_id, m[1])
         return {"batch": m and m[1], "only": only, "created": False}, False
     batch, created = open_batch(board), False
+    if batch is not None and only_paths:
+        fp = Path(root) / "jobs" / batch["id"] / "feature.md"
+        if fp.is_file() and re.search(rf"^## From {re.escape(job_id)}:", fp.read_text(encoding="utf-8", errors="replace"), re.M):
+            raise SystemExit(f"batch {batch['id']} already has edits from {job_id}")
     if batch is None:
         bid = add_job(root, board, TERMINAL_BATCH_TITLE)
         (Path(root) / "jobs" / bid / "feature.md").write_text(TERMINAL_BATCH_INTRO)
@@ -11728,7 +11766,7 @@ def claude_batch(root, board, job) -> tuple[dict, bool]:
     feature_path = Path(root) / "jobs" / bid / "feature.md"
     feature = feature_path.read_text(encoding="utf-8", errors="replace") if feature_path.is_file() else ""
     if not re.search(rf"^## From {re.escape(job_id)}:", feature, re.M):
-        body = (md_section(spec, "Claude edits") or "").strip()
+        body = (edits_body if only_paths else "") or (md_section(spec, "Claude edits") or "").strip() or edits_body
         if not body:
             criteria = [l.strip() for l in (md_section(spec, "Acceptance criteria") or "").splitlines()
                         if CLAUDE_DIR_RE.search(l)]

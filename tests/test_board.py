@@ -15209,6 +15209,43 @@ class ClaudeBatchTest(unittest.TestCase):
             "# M\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/worktrees/x/a.py`\n")
         self.assertIs(self.batch(other)["only"], False)
 
+    def test_manual_add_claude_item_goes_to_batch_not_manual_checks(self):
+        self.spec.write_text("# A\n## Likely files\n- `.claude/skills/x.md`\n")  # headless dir: no batch path in spec
+        (self.root / "jobs" / self.job / "build.md").write_text(
+            "# b\n## Claude edits\n- `.claude/skills/x.md`: add rule Z\n")
+        item = f"Make the .claude/skills/x.md edit (from {self.job})"
+        self.assertEqual(board.cmd_manual_add(self.root, [item, f"check Safari (from {self.job})"]),
+                         [f"check Safari (from {self.job})"])
+        self.assertNotIn(".claude/", (self.root / "manual-checks.md").read_text())
+        batch = next(j for j in board.read_board(self.root)["jobs"] if j["title"] == board.TERMINAL_BATCH_TITLE)
+        self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/skills/x.md`: add rule Z\n", self.feature(batch["id"]))
+
+    def _manual_item(self):
+        (self.root / "jobs" / self.job / "build.md").write_text(
+            "# b\n## Claude edits\n- `.claude/skills/x.md`: build edit\n")
+        item = f"Make the .claude/skills/x.md edit (from {self.job})"
+        return item, board.cmd_manual_add(self.root, [item])
+
+    def test_manual_add_falls_back_when_spec_already_moved(self):
+        self.spec.write_text("# A\n## Moved to Terminal batch\nBatch job: `002-x`. Paths: `.claude/hooks/c.md`.\n")
+        item, added = self._manual_item()
+        self.assertEqual(added, [item])
+        self.assertIn(".claude/skills/x.md", (self.root / "manual-checks.md").read_text())
+
+    def test_manual_add_falls_back_when_batch_already_has_job(self):
+        self.batch()
+        item, added = self._manual_item()
+        self.assertEqual(added, [item])
+
+    def test_manual_add_prefers_build_edits_over_spec_edits(self):
+        self.spec.write_text("# A\n## Likely files\n- `.claude/hooks/c.md`\n## Claude edits\n- spec text\n")
+        item, added = self._manual_item()
+        self.assertEqual(added, [])
+        batch = next(j for j in board.read_board(self.root)["jobs"] if j["title"] == board.TERMINAL_BATCH_TITLE)
+        feat = self.feature(batch["id"])
+        self.assertIn("build edit", feat)
+        self.assertNotIn("spec text", feat)
+
     def test_fallback_without_claude_edits_section(self):
         self.spec.write_text(self.SPEC.split("## Claude edits")[0] + "## Assumptions\n- none\n")
         bid = self.batch()["batch"]
