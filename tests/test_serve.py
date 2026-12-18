@@ -13860,6 +13860,31 @@ class WatchdogIdleParentTest(unittest.TestCase):
                          "the paused spec-less child runs alone and holds nothing without a live session (job 951)")
         self.assertEqual((self.job("002-kid")["stage"], self.job("002-kid")["paused"]), ("build", True))
 
+    def test_blocked_needs_human_parent_rechecked_once_an_hour(self):
+        """job 2660: a needs-human run-all parent whose reason starts `bigboy blocked` and whose only open child is parked
+        with a future wake_at goes back to running with WAITING_ON, and a second pass inside the hour skips cmd_ready."""
+        self.calm_machine(live_sessions=False)
+        getattr(self.serve, "BLOCKED_RECHECKED", {}).clear()
+        self.write("needs-human", {"002-done": "done", "003-wait": "waiting"})
+        data = json.loads((self.root / "board.json").read_text())
+        wake_at = time.time() + 5 * 86400
+        data["jobs"][0]["reason"] = "bigboy blocked: 003-wait. Fix: check each listed child's Depends on, then click Run now."
+        data["jobs"][2].update(depends_on=[], wake="approve 003-wait", wake_at=wake_at)
+        (self.root / "board.json").write_text(json.dumps(data))
+        until = datetime.fromtimestamp(wake_at, timezone.utc).isoformat()[:10]
+        spawn, ready, _ = self.tick()
+        self.assertEqual((self.job("001-par")["stage"], self.job("001-par")["reason"]),
+                         ("running", f"waiting on you in: 003-wait until {until}"))
+        spawn.assert_not_called()
+        self.assertEqual(ready.call_count, 1)
+        # back to needs-human blocked: the second pass inside the hour does not call cmd_ready again
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"][0].update(stage="needs-human", reason="bigboy blocked: 003-wait")
+        (self.root / "board.json").write_text(json.dumps(data))
+        _, ready, _ = self.tick()
+        ready.assert_not_called()
+        self.assertEqual(self.job("001-par")["stage"], "needs-human")
+
     def test_skips_no_waiting_child(self):
         self.write("running", {"002-done": "done", "003-wait": "needs-human"})
         spawn, ready, _ = self.tick()
