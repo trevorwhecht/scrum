@@ -30,7 +30,7 @@ as the redacted content the item view shows (Markdown too: its secret-looking va
 docs and replies with suggested edits. Its log lands in the scrum/runs/ of the registered project serve.py runs from;
 nothing is applied except by hand in the editor.
 """
-import argparse, base64, collections, contextlib, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, statistics, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, statistics, subprocess, sys, tempfile, threading, time, traceback
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14391,6 +14391,9 @@ SLOW_REQUEST_S = 5  # note_slow_request: a timed GET slower than this many secon
 SLOW_REQUEST_EVERY = 3600  # at most one line per path this many seconds apart
 SLOW_REQUEST_AT: dict[str, float] = {}  # url path -> time.monotonic() of its last `slow request` line
 SLOW_REQUEST_LOCK = threading.Lock()  # SLOW_REQUEST_AT's check and set as one step: ThreadingHTTPServer serves polls at once
+SLOW_STALL_PATHS = 3  # note_slow_request: this many paths slow within SLOW_STALL_WINDOW_S is one stall, not one line each
+SLOW_STALL_WINDOW_S = 60
+SLOW_STALL_RECENT: list[tuple[float, str]] = []  # (monotonic time, path) of each recent slow request that passed the hourly dedupe
 SLOW_REQUEST_PATHS = re.compile(r"/api/machine|/p/[^/]+(?:%2F[^/]+)?/board\.json")  # the two dashboard polls do_GET times
 # Handler.do_GET's per-request timing (job 2477): `calls`, a (project, call, seconds) list request_timer appends to (None
 # outside a GET), and `wait`, the seconds note_lock_wait added while waiting on BOARD_ACTIVITY_LOCKS or MACHINE_LOCK
@@ -14410,11 +14413,23 @@ def note_lock_wait(secs: float) -> None:
         SLOW_CALLS.wait += secs
 
 
+def tick_stack() -> str:
+    """The watchdog tick thread's Python stack as `func:line > func:line` (innermost last, at most 8 frames), or "" when
+    no thread runs watchdog_loop; what a stalled serve.py was doing (job 2642)."""
+    for frame in sys._current_frames().values():
+        stack = traceback.extract_stack(frame)
+        if any(f.name == "watchdog_loop" for f in stack):
+            return " > ".join(f"{f.name}:{f.lineno}" for f in stack[-8:])
+    return ""
+
+
 def note_slow_request(path: str, secs: float, calls=None, wait=None) -> None:
     """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
     logs one Watchdog `slow request` line with the url `path` and rounded `secs`. With calls (the request's SLOW_CALLS,
     job 2477) it adds slowest_call's call, n, total and untimed (seconds outside every timed call and the lock wait), and
-    `wait` (rounded lock-wait seconds) whenever calls is non-empty or wait is above 0. Never raises."""
+    `wait` (rounded lock-wait seconds) whenever calls is non-empty or wait is above 0. When SLOW_STALL_PATHS paths have
+    gone slow within SLOW_STALL_WINDOW_S seconds (job 2642: one stall held every poll), the last one logs a single
+    `slow stall` line instead (paths, cpu load %, swap used %, tick_stack), and the window starts over. Never raises."""
     try:
         if secs <= SLOW_REQUEST_S:
             return
@@ -14424,6 +14439,17 @@ def note_slow_request(path: str, secs: float, calls=None, wait=None) -> None:
             if last is not None and now - last < SLOW_REQUEST_EVERY:
                 return
             SLOW_REQUEST_AT[path] = now
+            SLOW_STALL_RECENT[:] = [(t, p) for t, p in SLOW_STALL_RECENT if now - t <= SLOW_STALL_WINDOW_S] + [(now, path)]
+            stalled = len({p for _, p in SLOW_STALL_RECENT}) >= SLOW_STALL_PATHS
+            paths = ",".join(p for _, p in SLOW_STALL_RECENT)
+            if stalled:
+                SLOW_STALL_RECENT.clear()
+        if stalled:
+            load, swap = board.cpu_load_pct(), board.swap_used_pct()
+            board.log_process("Watchdog", "slow stall", paths=paths, secs=round(secs),
+                              cpu=None if load is None else round(load), swap=None if swap is None else round(swap),
+                              stack=tick_stack())
+            return
         extra = {}
         if calls:
             top = slowest_call(calls, secs - (wait or 0))

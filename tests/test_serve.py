@@ -25732,9 +25732,46 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
         at.start()
         self.addCleanup(at.stop)
+        recent = mock.patch.object(serve, "SLOW_STALL_RECENT", [])
+        recent.start()
+        self.addCleanup(recent.stop)
         log = mock.patch.object(serve.board, "log_process")
         self.log = log.start()
         self.addCleanup(log.stop)
+
+    def test_three_slow_paths_within_a_minute_log_one_stall(self):
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve.board, "cpu_load_pct", return_value=412.6), \
+                mock.patch.object(self.serve.board, "swap_used_pct", return_value=97.2), \
+                mock.patch.object(self.serve, "tick_stack", return_value="watchdog_loop:1 > mem_alert:2"):
+            self.serve.note_slow_request("/api/machine", 15)
+            clock[0] += 10
+            self.serve.note_slow_request("/p/a/board.json", 16)
+            clock[0] += 10
+            self.serve.note_slow_request("/p/b/board.json", 19)
+            clock[0] += 100  # a later slow path starts a new window: a plain line again
+            self.serve.note_slow_request("/p/c/board.json", 8)
+        self.assertEqual(self.log.call_args_list, [
+            mock.call("Watchdog", "slow request", path="/api/machine", secs=15),
+            mock.call("Watchdog", "slow request", path="/p/a/board.json", secs=16),
+            mock.call("Watchdog", "slow stall", paths="/api/machine,/p/a/board.json,/p/b/board.json", secs=19, cpu=413,
+                      swap=97, stack="watchdog_loop:1 > mem_alert:2"),
+            mock.call("Watchdog", "slow request", path="/p/c/board.json", secs=8)])
+
+    def test_tick_stack_names_the_watchdog_thread(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def watchdog_loop():
+            started.set()
+            release.wait(10)
+        t = threading.Thread(target=watchdog_loop)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(10))
+        self.assertIn("watchdog_loop:", self.serve.tick_stack())
 
     def test_slow_machine_request_logs_once(self):
         self.serve.note_slow_request("/api/machine", 7.4)
@@ -25762,7 +25799,8 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
 
     def test_once_per_path_per_hour(self):
         clock = [1000.0]
-        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "SLOW_STALL_PATHS", 99):  # the hourly dedupe alone, never a stall line
             self.serve.note_slow_request("/p/repo/board.json", 6)
             clock[0] = 1000.0 + 3599
             self.serve.note_slow_request("/p/repo/board.json", 9)  # within the hour: nothing
