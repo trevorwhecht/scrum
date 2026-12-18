@@ -5,16 +5,15 @@
   design-gate.py check <spec.md> <render_dir> <out.md>    reads <render_dir>/manifest.json; out.md line 1 is
                                                           `DESIGN GATE: PASS|FAIL|n/a`, then `- D-NN <route> PASS|FAIL <why>` per row.
 A row with no route, an unrendered route or a missing shot is FAIL, never skipped. Exit 1 on FAIL. Stdlib only."""
-import json, re, shutil, sys
+import json, os, re, shutil, sys
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
+from render import slug  # noqa: E402  (one slug, so the shot names match render.py's)
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg")
 ROW = re.compile(r"^\s*(?:[-*]\s*)?\**(D-\d+)\b")
 FILE = re.compile(r"[~\w./\-]+\.[A-Za-z0-9]{2,5}(?::\d+)?")
-
-
-def slug(path: str) -> str:  # same as render.py's slug
-    return "root" if path == "/" else path.replace("/", "-").removeprefix("-")
 
 
 def parse(spec_path) -> dict:
