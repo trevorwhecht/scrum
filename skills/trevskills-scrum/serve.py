@@ -8616,6 +8616,12 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
         stuck_alert(now, why, sessions)
     except (Exception, SystemExit) as e:
         print(f"watchdog: pulse: stuck alert: {e}", file=sys.stderr, flush=True)
+    try:
+        with PULSE_STARTS_LOCK:
+            began = list(PULSE_STARTS)  # this interval's starts: pulse_tick clears them when it writes the line
+        starved_alert(now, projects, began, board.cooling_down())
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: pulse: starved alert: {e}", file=sys.stderr, flush=True)
     for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
         try:
             step(now)
@@ -8919,6 +8925,7 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
         own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
+        own = own or key.startswith("stvsent:")  # starved_alert: its own episode
         if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now}, cur)
 
@@ -9095,6 +9102,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent)) if v is not None})
         state.update({k: old[k] for k in ("dlow", "dclear", "dsent") if k in old})  # disk_alert_tick's keys
+        state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
     if not (fire or idle_fire) or busy or send is None and "unittest" in sys.modules:
@@ -9159,6 +9167,63 @@ def alert_dispatch(path: Path, now: float, why: str, text: str, key: str, send=N
         STUCK_SEND = threading.Thread(target=stuck_deliver, args=(path, now, why, argv, send, key), daemon=True)
         STUCK_SEND.start()
     return None
+
+
+STARVED_S = 2 * 3600  # starved_alert: a project's claimable work sits unstarted this long in a row before it texts (job 2671)
+STARVED_GAP_S = 15 * 60  # starved_alert: pulses further apart than this (serve.py was down) restart the 2 h count
+STARVED_EXEMPT = ("held:cool_down", "held:usage", "held:focus", "focus")  # gate heads that explain idleness: cool down, a usage hold, another project's Focus
+
+
+def starved_project(entry, cooling: bool = False) -> bool:
+    """live/claim_off_sweeps.py `starved` with any gate allowed: the pulse entry has `auto` true, `claimable` > 0 and `busy`
+    false, and no gate is cool down, a usage hold or Focus (STARVED_EXEMPT heads; `cooling` is the pulse's own cool-down flag)."""
+    if cooling or not isinstance(entry, dict):
+        return False
+    gates = entry.get("gates") or []
+    return (entry.get("auto") is True and board.is_num(entry.get("claimable")) and entry["claimable"] > 0
+            and entry.get("busy") is False and not any(isinstance(g, str) and g.startswith(STARVED_EXEMPT) for g in gates))
+
+
+def starved_alert(now: float, projects: dict, began: list, cooling: bool = False, send=None, background=None) -> list:
+    """Text Trevor once per episode when an opted-in project's claimable work sits unstarted for STARVED_S in a row (job 2671:
+    mygirlfriendsbox waited 20 h while billmeez ran, with nothing in needs-human). A pulse counts when starved_project says so
+    and `began` (this interval's spawn starts, pulse_tick's PULSE_STARTS) has none for that project, whatever other projects run.
+    State lives in stuck-alert.json under STUCK_LOCK: `stv:<project>` (the run's first pulse), `stvl:<project>` (its last; a gap past
+    STARVED_GAP_S restarts the count) and `stvsent:<project>` (written by stuck_deliver only after a send exits 0, so a failed
+    text is retried). A project that stops being starved loses all three, so the next run is a new episode. The text names the
+    project, its claimable count and its gates and never starts `<word>:`. Returns the texts sent inline (tests), else []."""
+    path = board.pulse_path().parent / "stuck-alert.json"
+    hits = {}
+    for project, entry in projects.items():
+        if starved_project(entry, cooling) and not any(isinstance(s, dict) and s.get("project") == project for s in began):
+            hits[project] = (int(entry["claimable"]), [g for g in entry.get("gates") or [] if isinstance(g, str)])
+    with STUCK_LOCK:
+        old = board._health_file(path, dict)
+        state = {k: v for k, v in old.items() if not k.startswith("stv")}
+        due = []
+        for project in hits:
+            since, last, sent = (old.get(f"{k}:{project}") for k in ("stv", "stvl", "stvsent"))
+            if not (board.is_num(since) and board.is_num(last) and now - last <= STARVED_GAP_S):
+                since, sent = now, None
+            state[f"stv:{project}"], state[f"stvl:{project}"] = since, now
+            if board.is_num(sent):
+                state[f"stvsent:{project}"] = sent
+            elif now - since >= STARVED_S:
+                due.append(project)
+        stuck_write_to(path, state, old)
+        busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
+    sent_texts = []
+    for project in due:
+        if busy:
+            break
+        n, gates = hits[project]
+        hours = int((now - state[f"stv:{project}"]) // 3600)
+        text = (f"{project} has {n} claimable items and nothing has started for {hours} hours. "
+                f"Gates: {', '.join(gates) or 'none shown'}.")
+        if sent_text := alert_dispatch(path, now, f"{project} starved", text, f"stvsent:{project}", send, background):
+            sent_texts.append(sent_text)
+        busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
+    return sent_texts
 
 
 def largest_process() -> str:
