@@ -14372,6 +14372,19 @@ class BuildCriteriaTest(unittest.TestCase):
         r = self.build("1. a - PASS\n2. b - PASS\n3. c - PASS\n4. d - PASS")
         self.assertEqual(r, {"missing": [{"n": 1, "why": "grep printed 2 lines"}]})
 
+    def test_prints_nothing_grep_expands_unquoted_glob(self):
+        wt = Path(self.tmp.name) / "wt"
+        (wt / "src").mkdir(parents=True)
+        (wt / "src" / "a.ts").write_text("hit\n")
+        board.cmd_set(self.root, self.job, [f"worktree={wt}"])
+        (self.jd / "spec.md").write_text(
+            "## Acceptance criteria\n"
+            "1. `grep -n hit src/*.ts` prints nothing\n"
+            "2. `grep -n hit 'src/*.ts'` prints nothing\n"
+            "3. `grep -n zzz src/*.ts` prints nothing\n")
+        r = self.build("1. a - PASS\n2. b - PASS\n3. c - PASS")
+        self.assertEqual(r, {"missing": [{"n": 1, "why": "grep printed 1 lines"}]})
+
     def test_cli(self):
         self.build("1. a - PASS")
         r = run_board("--dir", str(self.root), "build-criteria", self.job)
