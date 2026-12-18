@@ -866,9 +866,9 @@ class ContractTest(unittest.TestCase):
 
     def test_skill_jev_dupe_step(self):
         text = skill_text()
-        for phrase in ("jev-gate.py dupe", "possible dupe of", "always added"):
+        for phrase in ("jev-gate.py dupe",):
             self.assertIn(phrase, text, phrase)
-        self.assertIn("jev-gate.py dupe", self.lane("bigboy"))
+        self.assertNotIn("jev-gate.py dupe", self.lane("bigboy"))  # job 2667: board.py backlog-add runs it in code
         self.assertIn("jev-gate.py dupe", self.section(text, "## Approve", "## Migrate"))
 
     def test_skill_jev_rank_step(self):
@@ -876,7 +876,7 @@ class ContractTest(unittest.TestCase):
         new_job = self.section(text, "## New job", "## Run all")
         for phrase in ("jev-gate.py rank", "--priority", "p<N>", "never stops"):
             self.assertIn(phrase, new_job, phrase)
-        self.assertLess(new_job.index("**Dupe check** (before"), new_job.index("**Rank** (after the Dupe check"))
+        self.assertNotIn("**Dupe check**", new_job)  # job 2667: backlog-add runs the dupe step in code
 
     def test_skill_rank_on_every_backlog_add(self):
         text = skill_text()
@@ -1456,7 +1456,7 @@ class ContractTest(unittest.TestCase):
 
     def test_rank_critical_gate(self):
         new_job = self.section(skill_text(), "## New job", "## Run all")
-        rank = next(l for l in new_job.splitlines() if "**Rank** (after the Dupe check" in l)
+        rank = next(l for l in new_job.splitlines() if "**Rank** (before every" in l)
         for phrase in ("When the bare item starts with `Critical:`", "jev-gate.py critical $F/jobs/$ID",
                        "on `critical`, pass `--critical`", "caps an item with no `--trevor` at p:3"):
             self.assertIn(phrase, rank, phrase)

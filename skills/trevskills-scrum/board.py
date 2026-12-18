@@ -1612,14 +1612,31 @@ def migrate_backlog_sources():
     return done
 
 
+def dupe_mark(root, text):
+    """text with ` (possible dupe of <item>)` appended when jev-gate's dupe step matches an open item (logged to the
+    board's jev.log); text itself on `add`, any Jev error, or when the mark would push it over ITEM_MAX. A network call:
+    never under the board lock."""
+    try:
+        gate = jev_gate()
+        decision = gate.run("dupe", lambda asked: gate.dupe_ticket(clean(text, ITEM_MAX), Path(root), asked),
+                            Path(root) / "jev.log")
+    except (Exception, SystemExit):
+        return text
+    if not decision.startswith("dupe "):
+        return text
+    marked = f"{clean(text, ITEM_MAX)} (possible dupe of {decision[5:].replace(chr(39), '')})"
+    return marked if len(marked) <= ITEM_MAX else text
+
+
 def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None,
-                    later_of=None):
+                    later_of=None, dupe=False):
     """Append each non-empty item, each with the Human setup checklist `setup` ("step; step") when given; returns the
     texts as stored. An empty checklist adds nothing. top puts each item first with {p:5}; by and critical set the
     source and priority (see backlog_op). unless_open skips an item while an open item's text contains it (checked
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
     the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
-    need that job's own item (see backlog_op)."""
+    need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667) marks an item that
+    Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added."""
     check_source(by, priority, top, critical)
     if setup is not None:
         setup_steps(setup)
@@ -1629,6 +1646,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     added = []
     for item in items:
         if clean(item):
+            if dupe and unless_open is None:
+                item = dupe_mark(root, item)
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
                           unless_open=unless_open, later_of=later_of) is not None:
                 added.append(clean(item, ITEM_MAX))
@@ -13545,7 +13564,7 @@ def main(argv=None):
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
         else:
             spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
-                                            later_of=a.later_of))
+                                            later_of=a.later_of, dupe=True))
 
 
 def spawn_estimates(root, texts):
