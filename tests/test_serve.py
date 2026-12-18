@@ -23491,6 +23491,29 @@ class ReinstallBackgroundTest(unittest.TestCase):
         self.assertEqual(self.order, ["install", "spawn"])
         self.assertEqual(serve.REINSTALL_THREADS, {})
 
+    def test_prune_after_install_ends_installs_again_before_launch(self):
+        """A prune between the background install's end and the queued launch (that tick's prune reads the board from
+        before the launch queued) never lets the launch start without node_modules: it waits for a second install."""
+        self.release.set()
+        seen = []
+
+        def bspawn(root, job_id, action, *a, **kw):
+            seen.append((self.wt / "node_modules").is_dir())
+            return self.bspawn(root, job_id, action, *a, **kw)
+
+        tick_start = self.job()  # the tick's board read, from before the launch queued
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=bspawn):
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            serve.prune_worktrees(self.repo, [tick_start], alive=lambda: (lambda _job: False))
+            self.assertFalse((self.wt / "node_modules").exists())
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "waits")
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "started")
+        self.assertEqual(self.order, ["install", "install", "spawn"])
+        self.assertEqual(seen, [True])
+
     def test_failed_background_install_still_starts_once(self):
         with mock.patch.object(serve.board, "cmd_install", return_value=3), \
                 mock.patch.object(serve.board, "spawn", side_effect=self.bspawn), mock.patch("sys.stderr", new=io.StringIO()):

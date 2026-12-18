@@ -608,14 +608,15 @@ def reinstall_target(root, job):
 
 
 REINSTALL_THREADS: dict[Path, threading.Thread] = {}  # one background install per worktree (reinstall_async)
-REINSTALL_TRIED: set[Path] = set()  # worktrees whose background install ended; the next launch starts without a retry
+REINSTALL_TRIED: set[Path] = set()  # worktrees whose background install failed; the next launch starts without a retry
 
 
 def reinstall_async(root, job):
     """Run reinstall_pruned for job on a daemon thread, one per worktree, keeping the REINSTALLING hold until it ends
     (the watchdog thread never waits on an ~18 s npm install). "wait" while an install runs or was just started (the
-    caller queues the launch with the `reinstalling` gate), "tried" once, right after one ended (a failed install
-    never loops: the session starts anyway, as reinstall_pruned's), None when nothing needs installing."""
+    caller queues the launch with the `reinstalling` gate), "tried" once, right after one failed (no node_modules
+    after it: a failed install never loops, the session starts anyway, as reinstall_pruned's), None when nothing
+    needs installing. One that succeeded leaves no mark, so a prune before the launch installs again (never bare)."""
     wt = reinstall_target(root, job)
     if wt is None:
         return None
@@ -635,8 +636,9 @@ def reinstall_async(root, job):
         try:
             reinstall_pruned(root, job)
         finally:
-            with REINSTALL_LOCK:
-                REINSTALL_TRIED.add(wt)
+            with REINSTALL_LOCK:  # still held: no prune can drop node_modules before this reads it
+                if not (wt / "node_modules").exists():
+                    REINSTALL_TRIED.add(wt)
             hold.close()
 
     t = threading.Thread(target=run, name=f"reinstall:{wt.name}", daemon=True)
