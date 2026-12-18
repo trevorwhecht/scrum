@@ -4944,6 +4944,7 @@ class BoardTest(unittest.TestCase):
         skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
         for r in board.REVIEWERS:
             self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
         self.write(f"{job_id}/build.md", "STATUS: DONE\n- Walkthrough: no browser walkthrough run\n- no render run\n")
         status = board.cmd_sync(self.root, job_id)
         self.assertEqual((status["verdict"], status["unrendered"]), ("UNRENDERED", ["ui"]))
@@ -4955,6 +4956,7 @@ class BoardTest(unittest.TestCase):
         skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
         for r in board.REVIEWERS:
             self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
         self.write(f"{job_id}/build.md", "STATUS: DONE\n- Render: round-0 screenshots taken at 390 and 1440\n")
         status = board.cmd_sync(self.root, job_id)
         self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
@@ -4964,12 +4966,22 @@ class BoardTest(unittest.TestCase):
 
     def test_sync_unrendered_nothing_to_render_skips_stay_pass(self):
         job_id = board.cmd_new(self.root, "x")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
         self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
         for skip in (board.UI_SKIP, board.DELETION_SKIP, board.NOMARKUP_SKIP):
             for r in board.REVIEWERS:
                 self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
             status = board.cmd_sync(self.root, job_id)
             self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
+
+    def test_sync_unrendered_fast_lane_skip_without_ui_surface_stays_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: fast lane.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: no\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "PASS")
 
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")

@@ -10987,7 +10987,11 @@ BUILD_NO_RENDER_RE = re.compile(r"\bno\s+(?:browser\s+walkthrough|render)\s+run\
 def _skipped_unrendered(d, round_dir):
     """Whether the last round's review-ui.md and review-ux.md both read `Skipped by orchestrator:` and build.md says
     no render or browser walkthrough ran. A skip that says there is nothing to render (no UI files, a deletion diff, no
-    markup, styling or copy change) never counts."""
+    markup, styling or copy change) never counts, and neither does a job whose spec.md lacks a `UI surface: yes` line (a
+    fast lane job with no UI file gets `Skipped by orchestrator: fast lane.` too)."""
+    spec = d / "spec.md"
+    if not spec.is_file() or not re.search(r"^UI surface:\s*yes\b", spec.read_text(encoding="utf-8", errors="replace"), re.M | re.I):
+        return False
     for r in ("ui", "ux"):
         f = round_dir / f"review-{r}.md"
         text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
