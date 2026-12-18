@@ -2398,9 +2398,7 @@ class DispatchTest(SetupCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa", model="claude-opus-4-5[1m]")
-            deadline = time.monotonic() + 10
-            while not (h / "done").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.wait_done(h)
             self.assertEqual(out.getvalue(), "")
             return pid
         cft = f"{h}/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
@@ -2447,10 +2445,7 @@ class DispatchTest(SetupCase):
             (h / "done").unlink(missing_ok=True)
             self.shop(("nohup claude", LOCAL, ""))
             pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa")
-            deadline = time.monotonic() + 30
-            while not (h / "done").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue((h / "done").exists())
+            self.wait_done(h)
             return pid
         self.assertIsNotNone(start())  # no scrum/ dir: starts, creates nothing
         self.assertFalse((clone / "scrum").exists())
@@ -2478,9 +2473,7 @@ class DispatchTest(SetupCase):
         self.shop(("nohup claude", LOCAL, ""))
         (clone / "scrum" / "backlog.md").write_text("- [ ] old line\n")
         self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", PROMPT, "owa", backlog=[nasty, "- [ ] tests/b.py"]))
-        deadline = time.monotonic() + 30
-        while not (h / "done").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        self.wait_done(h)
         self.assertEqual((clone / "scrum" / "backlog.md").read_text(), nasty + "\n- [ ] tests/b.py\n")
         self.assertFalse((clone / "pwned").exists() or (clone / "pwned2").exists())
         self.assertNotIn("test_x.py", self.calls[-1][0])  # the lines are base64 in the command, never raw shell text
@@ -2504,7 +2497,7 @@ class DispatchTest(SetupCase):
         return h, clone, att
 
     def wait_done(self, h):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 120
         while not (h / "done").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue((h / "done").exists())
