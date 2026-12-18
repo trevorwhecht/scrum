@@ -1370,7 +1370,7 @@ def parked_resume_tick() -> set[str]:
         AUTO_RESUME[key] = [tries + 1, now]
         resume_job(project, root, job, jobs)
         started.add(project)
-        claim_cause(job_id)
+        claim_cause(job_id, project)  # job 2662
     return started
 
 
