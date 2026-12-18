@@ -87,6 +87,19 @@ def rank_ticket(text, root, asked):
     return q, {k: raw for k, (_, raw) in a.items()}, f"p{min(max(n, 1), 5)} {v['kind']}"
 
 
+def dupe_ticket(text, root, asked):
+    """(question, scores, decision) for one new backlog item against the open ones: `dupe <item>` or `add`.
+    board.py backlog-add calls this too (job 2667)."""
+    q, cut, _ = STEPS["dupe"]
+    items = [i["text"] for i in board.read_backlog(root)[1] if not i["done"]]
+    if not items or not text:
+        return "-", "-", "add"
+    asked.append(q)
+    scores = jev.rank(text, items, q)
+    top = max(range(len(items)), key=scores.__getitem__)
+    return q, scores, f"dupe {items[top]}" if scores[top] >= cut else "add"
+
+
 def critical_ticket(text, asked):
     """(question, raw answer, decision) for one ticket: `critical` when Jev confirms it is critical, else `normal`."""
     q, cut, _ = STEPS["critical"]
@@ -218,13 +231,7 @@ def decide(step, job, asked):
         top = max(range(len(items)), key=scores.__getitem__)
         return q, scores, f"dupe {ids[top]}" if scores[top] >= cut else "add"
     if step == "dupe":
-        items = [i["text"] for i in board.read_backlog(job.parent.parent)[1] if not i["done"]]
-        if not items or not stdin:
-            return "-", "-", "add"
-        asked.append(q)
-        scores = jev.rank(stdin, items, q)
-        top = max(range(len(items)), key=scores.__getitem__)
-        return q, scores, f"dupe {items[top]}" if scores[top] >= cut else "add"
+        return dupe_ticket(stdin, job.parent.parent, asked)
     asked.append(q)
     v, raw = jev.noul(stdin, q)
     if step == "approver":

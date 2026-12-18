@@ -19290,6 +19290,38 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class BacklogAddDupeTest(unittest.TestCase):
+    """Job 2667: cmd_backlog_add(dupe=True) runs jev-gate's dupe step in code; a match gets a suffix, an error adds unmarked."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] fix the login bug\n")
+
+    def run_add(self, jev_rank):
+        gate = board.jev_gate()
+        with mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "rank", jev_rank):
+            return board.cmd_backlog_add(self.root, ["repair login bug"], dupe=True)
+
+    def test_match_gets_suffix_and_is_logged(self):
+        self.assertEqual(self.run_add(lambda t, items, q: [0.9]), ["repair login bug (possible dupe of fix the login bug)"])
+        self.assertIn("- [ ] repair login bug (possible dupe of fix the login bug)", (self.root / "backlog.md").read_text())
+        self.assertIn("\tdupe\t", (self.root / "jev.log").read_text())
+
+    def test_no_match_adds_unmarked(self):
+        self.assertEqual(self.run_add(lambda t, items, q: [0.1]), ["repair login bug"])
+
+    def test_jev_failure_still_adds_unmarked(self):
+        def boom(t, items, q):
+            raise TimeoutError("jev down")
+        self.assertEqual(self.run_add(boom), ["repair login bug"])
+        self.assertIn("- [ ] repair login bug {#", (self.root / "backlog.md").read_text())
+
+    def test_default_makes_no_jev_call(self):
+        with mock.patch.object(board, "jev_gate", side_effect=AssertionError("called")):
+            self.assertEqual(board.cmd_backlog_add(self.root, ["repair login bug"]), ["repair login bug"])
+
+
 class BacklogUnlessOpenTest(unittest.TestCase):
     """Job 769: cmd_backlog_add's unless_open skips an item while an open item holds that text, checked under the lock."""
 
