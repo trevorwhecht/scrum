@@ -6254,11 +6254,12 @@ def _route_diff(job):
     return None if names is None else (rows, sorted(n for n in names if n))
 
 
-def _promote_trigger(rows, names):
-    """The first Fast lane promotion trigger the diff hits after CHECK: PASS, else None."""
+def _promote_trigger(rows, names, moved=0):
+    """The first Fast lane promotion trigger the diff hits after CHECK: PASS, else None. `moved` added lines (code git
+    marks as moved, cmd_move_ratio) do not count toward the size limit."""
     if binary := next((p for a, _, p in rows if a is None), None):
         return f"binary file {binary}"
-    if (lines := sum(a for a, _, _ in rows)) > FAST_MAX_LINES:  # size counts added lines only
+    if (lines := sum(a for a, _, _ in rows) - moved) > FAST_MAX_LINES:  # size counts added, not moved, lines
         return f"diff over {FAST_MAX_LINES} lines ({lines})"
     if (files := len({p for a, _, p in rows if a})) > FAST_MAX_FILES:
         return f"more than {FAST_MAX_FILES} files ({files})"
@@ -6441,7 +6442,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     elif lane == "fast" and check == "PASS":
         # a spec the e2e reviewer added counts toward no size limit; a binary one (a is None) and names still do
         specs = reviewer_specs(d) if diff else set()
-        promote = _promote_trigger([r for r in diff[0] if r[2] not in specs or r[0] is None], diff[1]) \
+        promote = _promote_trigger([r for r in diff[0] if r[2] not in specs or r[0] is None], diff[1],
+                                   cmd_move_ratio(root, job_id).get("moved", 0)) \
             if diff else "diff unreadable"
     elif lane == "lilguy" and not job.get("worktree"):
         promote = "worktree unset"

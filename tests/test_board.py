@@ -13695,6 +13695,17 @@ class RouteCheckTest(unittest.TestCase):
         self.assertEqual(self.promote({"src/a.py": "x\n" * 101, "e2e/new.spec.ts": "y\n" * 5}),
                          "diff over 100 lines (101)")
 
+    def test_fast_moved_lines_do_not_count_toward_size(self):
+        block = "".join(f"def moved_helper_{i}(value):  # relocated helper number {i}\n" for i in range(60))
+        self.fast()
+        self.commit({"src/a.py": "# a\n" + block, "src/b.py": "# b\n"})
+        self.git("branch", "-f", "main", "HEAD")
+        self.commit({"src/a.py": "# a\n", "src/b.py": "# b\n" + block + "".join(f"fresh_{i} = new_value_{i}()\n" for i in range(50))})
+        self.round(1)
+        self.assertIsNone(self.route()["promote"])  # 110 added, 60 moved: 50 count
+        self.commit({"src/c.py": "".join(f"other_{i} = different_value_{i}()\n" for i in range(60))})
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (110)")
+
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
 
@@ -13786,7 +13797,8 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promotes_on_120_added_lines(self):
         self.big_base({"src/old.py": "x\n" * 300})
         self.delete("src/old.py")
-        self.assertEqual(self.promote({"src/a.py": "x\n" * 120}), "diff over 100 lines (120)")
+        self.assertEqual(self.promote({"src/a.py": "".join(f"new line {i}\n" for i in range(120))}),  # not a copy of old.py's lines
+                         "diff over 100 lines (120)")
 
     def test_route_check_promotes_on_deleted_schema_path(self):
         for rel, want in (("prisma/schema.prisma", "schema path prisma/schema.prisma"), (".env.example", "env file .env.example"),
