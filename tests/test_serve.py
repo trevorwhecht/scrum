@@ -14061,7 +14061,9 @@ class AutoContinueTest(unittest.TestCase):
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
         self.scans = scan.call_count
-        return [c.args for c in spawn.call_args_list]
+        # Another test's leftover thread can call the patched serve.spawn for a root in its own tmp dir (jobs 2537,
+        # 2659 to 2662); only calls for a root under self.base are this test's.
+        return [c.args for c in spawn.call_args_list if self.base in Path(c.args[1]).parents]
 
     def started(self, name):
         return [(name, self.base / name / "scrum", "run-all", "run-all", "/trevskills-scrum run-all")]
@@ -14097,6 +14099,19 @@ class AutoContinueTest(unittest.TestCase):
         shutil.rmtree(self.base / "a", ignore_errors=True)
         self.project("a", 1, jobs=jobs)
         return [c for c in self.tick() if c[2] == "run-all"]
+
+    def test_tick_ignores_a_spawn_from_another_tests_thread(self):
+        """Jobs 2537, 2659 to 2662: a leftover thread calling serve.spawn for a root outside self.base while tick()
+        runs is not this tick's call."""
+        self.project("a", n=1)
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other, True)
+
+        def leak(*a, **k):
+            t = threading.Thread(target=lambda: self.serve.spawn("zz", other / "scrum", "run-all", "run-all", "x"))
+            t.start(); t.join(30)
+            return False
+        self.assertEqual(self.tick(running=leak), self.started("a"))
 
     def test_any_parent_shape_starts(self):
         for kw in ({"lane": "runall"}, {"stage": "review"}, {"stage": "plan"}):

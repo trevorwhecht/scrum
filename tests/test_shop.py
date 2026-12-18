@@ -2350,6 +2350,19 @@ class DispatchTest(SetupCase):
     """clone, start and ended run their remote commands in a local sh under the shop's temp HOME (LOCAL), with a fake
     `claude` on the shop's PATH and GitHub URLs pointed at local bare repos by that HOME's git insteadOf."""
 
+    def own_lines(self, err):
+        """The lines this test's job wrote to a redirected stderr. redirect_stderr swaps sys.stderr for every thread, so
+        another test's leftover thread can print into `err` too (jobs 2537, 2659 to 2662): judge only 964-shop-x lines."""
+        return [l for l in err.getvalue().splitlines() if "964-shop-x" in l]
+
+    def test_own_lines_ignores_a_line_another_thread_prints_in_the_redirect(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            t = threading.Thread(target=lambda: print("shop: other: 12-else: leaked", file=sys.stderr))
+            t.start(); t.join(30)
+            print("shop: onewitharts: 964-shop-x: mine", file=sys.stderr)
+        self.assertEqual(self.own_lines(err), ["shop: onewitharts: 964-shop-x: mine"])
+
     def git(self, *args, cwd=None):
         r = REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, capture_output=True,
                      text=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
@@ -2527,7 +2540,7 @@ class DispatchTest(SetupCase):
                          f"[screenshot: {w}/3f2a9c1b7d0e.png]\nSee {w}/orbit-brief.md.")
         self.assertFalse([c for c in self.calls if "Brief" in c[0] or "shot" in c[0]], "bytes on stdin only")
         self.assertFalse(list(h.rglob("pwned")))
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.own_lines(err), [])
 
     def test_start_sends_a_repo_relative_attachment_name(self):
         """A feature naming `scrum/attachments/<name>` (no path before it) sends that file to the clone and leaves
@@ -2565,7 +2578,7 @@ class DispatchTest(SetupCase):
         self.assertEqual(len([c for c in self.calls if "scrum/attachments" in c[0]]), 4)
         w = f"{h}/scrum-work/onewitharts/scrum/attachments"
         self.assertEqual((h / "prompt").read_text(), text + f"{w}/a.json {w}/d.json")
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.own_lines(err), [])
 
     def test_start_refuses_or_skips_bad_relative_names(self):
         h, clone, att = self.attach_setup()
@@ -2580,7 +2593,7 @@ class DispatchTest(SetupCase):
         with contextlib.redirect_stderr(err):
             self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
         self.assertEqual(self.calls, [])
-        self.assertEqual(err.getvalue().splitlines(), [
+        self.assertEqual(self.own_lines(err), [
             "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a file name or folder/file name)",
             "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a file name or folder/file name)"])
 
@@ -2614,7 +2627,7 @@ class DispatchTest(SetupCase):
         w = f"{h}/scrum-work/onewitharts/scrum/attachments/sub"
         self.assertEqual((h / "prompt").read_text(),
                          f"/trevskills-scrum cloud-job 964-shop-x read {w}/x.md and scrum/attachments/sub/y.md")
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.own_lines(err), [])
 
     def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
         """Job 2475/2619: `../`, a deeper folder, a dot-led name or a shell character is never read or sent, and
@@ -2631,7 +2644,7 @@ class DispatchTest(SetupCase):
         self.assertEqual(self.calls, [])
         self.assertFalse((clone / "scrum").exists())
         msg = "shop: onewitharts: 964-shop-x: attachment %r refused (not a file name or folder/file name)"
-        self.assertEqual(err.getvalue().splitlines(), [msg % n for n in (
+        self.assertEqual(self.own_lines(err), [msg % n for n in (
             "../secret.txt", "sub/deep/x.png", ".hidden", "sub/.x", "a;b/x.md", "sub/$HOME.md")])
 
     def test_start_fails_with_no_session_when_an_attachment_copy_fails(self):
@@ -2651,7 +2664,7 @@ class DispatchTest(SetupCase):
         self.wait_done(h)
         self.assertEqual((h / "prompt").read_text(), f"/trevskills-scrum cloud-job 964-shop-x "
                          f"{h}/scrum-work/onewitharts/scrum/attachments/a.png {att}/gone.png")
-        self.assertEqual(err.getvalue(), "shop: onewitharts: 964-shop-x: attachment 'gone.png' not found here\n")
+        self.assertEqual(self.own_lines(err), ["shop: onewitharts: 964-shop-x: attachment 'gone.png' not found here"])
 
     def test_start_refuses_bad_names(self):
         self.shop()
