@@ -7,7 +7,7 @@ Exit 75 while less than 24 h has passed since LIVE_CHECK_SINCE (not yet). Exit 1
 consecutive pulse lines (the window's start and end count as lines, so a pulse that stops, starts late or never
 writes is a gap) lie more than GAP_S apart and no `Sleep` entry of `pmset -g log` falls inside the gap.
 Exit 0 otherwise. Read-only."""
-import json, os, re, subprocess, sys, time
+import os, re, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -40,18 +40,10 @@ def pmset_sleeps(since: float, until: float) -> list[tuple[int, int]]:
 
 def pulse_times(since: float, until: float) -> list[int] | None:
     """The sorted `t` of each pulse.log line within since..until; None when pulse.log is missing."""
-    try:
-        text = board.pulse_path().read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    if not board.pulse_path().exists():
         return None
-    times = []
-    for line in text.splitlines():
-        try:
-            t = json.loads(line).get("t")
-        except (ValueError, AttributeError):
-            continue
-        if board.is_num(t) and since <= t <= until:
-            times.append(int(t))
+    times = [int(line["t"]) for line in board._json_lines(board.pulse_path())
+             if board.is_num(line.get("t")) and since <= line["t"] <= until]
     return sorted(times)
 
 
