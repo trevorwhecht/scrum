@@ -3777,6 +3777,32 @@ def main_ready(repo, branch) -> bool:
 GUARD_RETRIED: dict[str, str] = {}  # "project/id" -> updatedAt of the Main checkout guard ask last auto-resumed
 
 
+MAIN_READY: dict[tuple[str, str], bool] = {}  # (repo, branch) -> main_ready's last result, written by main_ff_pull on slow_ticks_bg's thread (job 2656)
+
+
+def main_ff_ready(repo, branch) -> bool:
+    """main_ff_tick's reading of main_ready: the result main_ff_pull last recorded for this repo and branch, False until
+    one is recorded. Makes no git call, so the watchdog thread never waits on a pull."""
+    return MAIN_READY.get((str(repo), branch), False)
+
+
+def main_ff_pull(project, repo, root) -> int:
+    """Job 2656: for each branch a running, unpaused BigBoy parent with the MAIN_FF reason waits on, run main_ready (the
+    `git pull --ff-only`, up to 60 s per git call) and record the result in MAIN_READY for main_ff_tick. Runs on
+    slow_ticks_bg's thread, never the watchdog's. A branch no parent waits on is not pulled and its record is dropped.
+    A no-git project makes no call. Returns how many branches it pulled."""
+    if board.no_git(root):
+        return 0
+    branches = {(job.get("base") or "main").removeprefix("origin/") for job in board.read_board(root)["jobs"]
+                if job.get("lane") == "bigboy" and job.get("stage") == "running" and not job.get("paused")
+                and (job.get("reason") or "").startswith(MAIN_FF)}
+    for key in [k for k in MAIN_READY if k[0] == str(repo) and k[1] not in branches]:
+        MAIN_READY.pop(key, None)
+    for branch in sorted(branches):
+        MAIN_READY[(str(repo), branch)] = main_ready(repo, branch)
+    return len(branches)
+
+
 def main_guard_clear(repo, branch) -> bool:
     """The main checkout is on branch, has no tracked changes and is not ahead of origin/branch (Merge's Main checkout
     guard would pass). Fetches only; a git error, a failed fetch or a 60 s timeout is False."""
@@ -3800,7 +3826,7 @@ def main_guard_clear(repo, branch) -> bool:
 
 def main_ff_tick(project, repo, root, jobs) -> bool:
     """Resume each running, unpaused BigBoy parent whose reason is MAIN_FF and whose family has no live session or chain
-    lock (family_live), once main is ready (main_ready) and resume_refusal and take_room let it: once per job and
+    lock (family_live), once main is ready (the result main_ff_pull recorded on slow_ticks_bg's thread; no git call here) and resume_refusal and take_room let it: once per job and
     updatedAt (MAIN_FF_TRIED), so a
     resume that leaves the job unchanged is not respawned every tick. Never writes the board. True when it spawned.
     A no-git project (board.no_git, job 1362) has no main to wait on: False, with no git call."""
@@ -3814,7 +3840,7 @@ def main_ff_tick(project, repo, root, jobs) -> bool:
                 or MAIN_FF_TRIED.get(key) == job.get("updatedAt") or family_live(project, root, job, by_id, alive):
             continue
         branch = (job.get("base") or "main").removeprefix("origin/")
-        if not main_ready(repo, branch) or resume_refusal(project, root, job) or not take_room():
+        if not main_ff_ready(repo, branch) or resume_refusal(project, root, job) or not take_room():
             continue
         MAIN_FF_TRIED[key] = job.get("updatedAt")
         resume_job(project, root, job, jobs)
@@ -7928,7 +7954,7 @@ SLOW_TICKS_THREADS: list[threading.Thread] = []  # slow_ticks_bg's threads still
 
 def slow_ticks_bg(slows) -> bool:
     """Job 2574: for each (project, repo, root) of `slows`, in turn, run port_sweep_tick, project_notes_tick,
-    digest_retry_tick and the ACTIONS_ALERT refresh (actions_alert, at most every ACTIONS_ALERT_EVERY per repo) on one
+    digest_retry_tick, main_ff_pull (job 2656) and the ACTIONS_ALERT refresh (actions_alert, at most every ACTIONS_ALERT_EVERY per repo) on one
     daemon thread called `slow-ticks`, so their git, gh and Jev calls (up to 28 min together) never hold the watchdog
     thread and its stall checks and resumes. One thread at a time (SLOW_TICKS_LOCK, non-blocking): while the last one runs
     this returns False and starts nothing. The thread reads each board itself. Each step has its own guard that prints
@@ -7948,6 +7974,7 @@ def slow_ticks_bg(slows) -> bool:
                 for name, step in (("port sweep", lambda: port_sweep_tick(project, repo, root)),
                                    ("project notes", lambda: project_notes_tick(project, root, board.read_board(root)["jobs"])),
                                    ("digest retry", lambda: digest_retry_tick(project, repo, root)),
+                                   ("main ff pull", lambda: main_ff_pull(project, repo, root)),
                                    ("actions alert", lambda: actions(project, repo, root))):
                     try:
                         step()

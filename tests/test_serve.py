@@ -11034,6 +11034,8 @@ class MainFfTickTest(unittest.TestCase):
         import serve
         self.serve = serve
         serve.MAIN_FF_TRIED.clear()
+        serve.MAIN_READY.clear()
+        self.addCleanup(serve.MAIN_READY.clear)
         self.root = Path(tempfile.mkdtemp()) / "scrum"; self.root.mkdir()
         self.repo = self.root.parent
         self.job = {"id": "308-big", "lane": "bigboy", "stage": "running", "base": "origin/main",
@@ -11058,6 +11060,7 @@ class MainFfTickTest(unittest.TestCase):
                 mock.patch.object(s, "resume_refusal", return_value=None), \
                 mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False), \
                 mock.patch.object(s.board, "play") as play:
+            s.main_ff_pull("p", self.repo, self.root)  # slow_ticks_bg's step records the pull
             result = s.main_ff_tick("p", self.repo, self.root, jobs)
         return result, [c.args[2:] for c in spawn.call_args_list], git, play
 
@@ -11065,7 +11068,7 @@ class MainFfTickTest(unittest.TestCase):
         s = self.serve
         jobs = json.loads((self.root / "board.json").read_text())["jobs"]
         with mock.patch.object(s, "CLAIM_OFF_BY", cause), mock.patch.object(s, "resume_job"), \
-                mock.patch.object(s, "main_ready", return_value=ready), mock.patch.object(s, "take_room", return_value=room), \
+                mock.patch.object(s, "main_ff_ready", return_value=ready), mock.patch.object(s, "take_room", return_value=room), \
                 mock.patch.object(s, "resume_refusal", return_value=refusal), mock.patch.object(s, "family_live", return_value=False), \
                 mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
             result = s.main_ff_tick("p", self.repo, self.root, jobs)
@@ -11124,6 +11127,51 @@ class MainFfTickTest(unittest.TestCase):
         self.job = before; self.write()
         self.assertEqual(self.tick()[1], [("308-big", "resume", "/trevskills-scrum resume 308-big")],
                          "a failed check never spends the try")
+
+    def test_main_ff_tick_makes_no_git_call_and_resumes_after_recorded_pull(self):
+        """Job 2656: a slow pull on the slow thread leaves main_ff_tick returning at once; a later tick resumes the parent."""
+        s = self.serve
+        started, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(argv, **kw):
+            calls.append(argv[3])
+            if argv[3] == "pull":
+                started.set()
+                self.assertTrue(release.wait(30))
+            return self.git()(argv, **kw)
+        jobs = json.loads((self.root / "board.json").read_text())["jobs"]
+        with mock.patch.object(s.subprocess, "run", side_effect=slow), mock.patch.object(s, "resume_job") as resume, \
+                mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True), \
+                mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
+            t = threading.Thread(target=lambda: s.main_ff_pull("p", self.repo, self.root), daemon=True)
+            t.start()
+            self.assertTrue(started.wait(30))
+            before = list(calls)
+            self.assertFalse(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(calls, before, "main_ff_tick made a git call")
+            resume.assert_not_called()
+            release.set()
+            t.join(30)
+            self.assertEqual(s.MAIN_READY, {(str(self.repo), "main"): True})
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(calls, before, "the later tick made a git call")
+            resume.assert_called_once()
+
+    def test_main_ff_pull_records_failure_and_skips_unwaiting_branches(self):
+        s = self.serve
+        self.assertEqual(self.tick(self.git(pull=1))[1], [])
+        self.assertEqual(s.MAIN_READY, {(str(self.repo), "main"): False})
+        self.job["reason"] = "waiting: free RAM 14% (< 20%)"
+        self.write()
+        with mock.patch.object(s.subprocess, "run") as run:
+            self.assertEqual(s.main_ff_pull("p", self.repo, self.root), 0)
+        run.assert_not_called()
+        self.assertEqual(s.MAIN_READY, {})
+
+    def test_main_ff_pull_runs_on_the_slow_thread_only(self):
+        self.assertIn('("main ff pull"', inspect.getsource(self.serve.slow_ticks_bg))
+        self.assertNotIn("main_ready(", inspect.getsource(self.serve.main_ff_tick))
+        self.assertNotIn("main_ff_pull(", inspect.getsource(self.serve.watchdog_tick))
 
     def test_main_ff_tick_once_per_update(self):
         self.assertEqual(len(self.tick()[1]), 1)
@@ -13835,7 +13883,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 lock.parent.mkdir(parents=True, exist_ok=True)
                 lock.write_text("x") if shape.get("lock") else lock.unlink(missing_ok=True)
                 before = (self.root / "board.json").read_text()
-                with mock.patch.object(self.serve, "main_ready", return_value=False), \
+                with mock.patch.object(self.serve, "main_ff_ready", return_value=False), \
                         mock.patch.object(self.board, "cooling_down", return_value=shape.get("cool", False)):
                     spawn, ready, _ = self.tick(**kw)
                 self.assertEqual((self.root / "board.json").read_text(), before)
