@@ -11447,7 +11447,9 @@ class CloudPollTest(unittest.TestCase):
         import serve
         self.serve = serve
         serve.CLOUD_LAST.clear()
+        serve.COOL_HOMES.clear()
         self.addCleanup(serve.CLOUD_LAST.clear)
+        self.addCleanup(serve.COOL_HOMES.clear)
         self.root = Path(tempfile.mkdtemp()) / "scrum"
         self.cloud = [{"id": "001-a", "stage": "cloud"}, {"id": "002-b", "stage": "build"}]
 
@@ -11478,13 +11480,16 @@ class CloudPollTest(unittest.TestCase):
         moved = [{"id": "001-art", "state": "MERGED", "pr": "u", "reason": None, "worktree": None, "artifacts": True}]
         result = {"moved": moved, "error": None}
         cs, sp = self.tick(self.cloud, now=10_000, result=result, cooling=True)
-        cs.assert_not_called()
+        self.assertEqual(cs.call_count, 1, "the sync is plain Python: it runs while cooling")
         sp.assert_not_called()
-        self.assertNotIn("p", self.serve.CLOUD_LAST)
-        cs, sp = self.tick(self.cloud, now=10_000, result=result)
-        self.assertEqual(cs.call_count, 1)
+        self.assertEqual(self.serve.COOL_HOMES, {"p": {"001-art": True}})
+        cs, sp = self.tick(self.cloud, now=10_001)  # not due: the held home still starts on the first poll after
+        cs.assert_not_called()
         self.assertEqual([c.args for c in sp.call_args_list], [
             ("p", self.root, "001-art", "cloud-home", "/trevskills-scrum cloud-home 001-art")])
+        self.assertEqual(self.serve.COOL_HOMES, {})
+        cs, sp = self.tick(self.cloud, now=10_002)
+        sp.assert_not_called()
 
     def test_cloud_poll_runs_only_when_cloud_job_exists(self):
         cs, _ = self.tick([{"id": "002-b", "stage": "build"}, {"id": "003-c", "stage": "done"}], now=10_000)
