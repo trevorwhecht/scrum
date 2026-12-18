@@ -8,7 +8,7 @@ list whose every gate starts with `held:claim_off`. A span is a run of lines whe
 entry names that project with job `run-all`; any other line ends it. Exit 1, printing the project and span, when a
 span lasts more than SPAN_S. Else exit 75 while less than 24 h has passed since LIVE_CHECK_SINCE (not yet), and 0
 otherwise. Read-only."""
-import json, os, sys, time
+import os, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,18 +22,10 @@ NOT_YET = 75
 
 def pulse_lines(since: float, until: float) -> list[dict] | None:
     """The pulse.log lines with a `t` within since..until, oldest first; None when pulse.log is missing."""
-    try:
-        text = board.pulse_path().read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    if not board.pulse_path().exists():
         return None
-    lines = []
-    for raw in text.splitlines():
-        try:
-            line = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(line, dict) and board.is_num(line.get("t")) and since <= line["t"] <= until:
-            lines.append(line)
+    lines = [line for line in board._json_lines(board.pulse_path())
+             if board.is_num(line.get("t")) and since <= line["t"] <= until]
     return sorted(lines, key=lambda line: line["t"])
 
 
