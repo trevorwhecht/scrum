@@ -32,6 +32,11 @@ def number(value) -> float:
     return float(value) if ok else 0.0
 
 
+def app_name(name) -> str:
+    """A process name cut before ` Helper`, so `Google Chrome Helper (Renderer)` is `Google Chrome`."""
+    return str(name or "?").split(" Helper", 1)[0]
+
+
 def event_at(date) -> float | None:
     """A report body's `date` (`2026-12-04 17:11:35.14 -0800`, fraction optional) as epoch seconds; None when it is
     not one."""
@@ -60,7 +65,11 @@ def read_event(path: Path) -> dict | None:
         return None
     largest = max(procs, key=lambda p: number(p.get("rpages")))
     coalition = largest.get("coalition")
-    return {"at": at, "pid": largest.get("pid"), "name": str(largest.get("name") or "?"), "gb": number(largest.get("rpages")) * page / 1e9,
+    apps: dict[str, float] = {}
+    for p in procs:
+        apps[app_name(p.get("name"))] = apps.get(app_name(p.get("name")), 0.0) + number(p.get("rpages"))
+    app = max(apps, key=apps.get)
+    return {"app": app, "app_gb": apps[app] * page / 1e9, "at": at, "pid": largest.get("pid"), "name": str(largest.get("name") or "?"), "gb": number(largest.get("rpages")) * page / 1e9,
             "started": at - number(largest.get("age")) / AGE_TICKS_PER_S,
             "node_gb": sum(number(p.get("rpages")) for p in procs if p.get("name") == "node") * page / 1e9,
             "scrum_node": largest.get("name") == "node" and coalition is not None and any(
@@ -154,7 +163,10 @@ def line(event: dict, steps: list[dict], jobs: list[str] | None = None) -> str:
     """`- <UTC minute> largest <name> <x.x> GB · node total <y.y> GB · steps: <stem> <folder>, ... · jobs: <ids> ·
     cause: <cause>`, `none` for an empty list; no `jobs:` part when `jobs` is None."""
     at = datetime.fromtimestamp(event["at"], timezone.utc).isoformat(timespec="minutes")
-    parts = [f"- {at} largest {event['name']} {event['gb']:.1f} GB", f"node total {event['node_gb']:.1f} GB",
+    parts = [f"- {at} largest {event['name']} {event['gb']:.1f} GB"]
+    if event.get("app") and event["app"] != app_name(event["name"]):
+        parts.append(f"largest app {event['app']} {event['app_gb']:.1f} GB")
+    parts += [f"node total {event['node_gb']:.1f} GB",
              "steps: " + (", ".join(s["stem"] + " " + s["folder"] for s in steps) or "none")]
     if jobs is not None:
         parts.append("jobs: " + (", ".join(jobs) or "none"))

@@ -123,6 +123,44 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(board.backlog_op(self.root, "add", text=item))
         self.assertEqual(self.root.joinpath("backlog.md").read_text().count("(from 2409-abc)"), 1)
 
+    def test_add_skips_split_item_for_file_held_by_in_flight_job(self):
+        item = "Split src/components/garmentDesigner.tsx, check:file-size fails over 1500 lines (from 3144-split)"
+        self.backlog("# Backlog\n- [x] Split garmentDesigner.tsx to pass check:file-size \u2192 3155-split-garment\n")
+        (self.root / "board.json").write_text('{"jobs": [{"id": "3155-split-garment", "stage": "build"}]}')
+        self.assertIsNone(board.backlog_op(self.root, "add", text=item))
+        self.assertEqual(self.root.joinpath("backlog.md").read_text().count("garmentDesigner.tsx"), 1)
+        # a different file, a test file, or a held job that is done still files
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Split other.tsx check:file-size (from 3144-split)"))
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix garmentDesigner.test.tsx check:file-size (from 3144-split)"))
+        (self.root / "board.json").write_text('{"jobs": [{"id": "3155-split-garment", "stage": "done"}]}')
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text=item))
+
+    # Job 2606: billmeez #gg9d, #yo2h, #d11q and #tnu1 repeated #1yyk (orderService.ts over 1500 lines); fixture texts
+    # written from the spec's description, the item texts are not readable on this machine.
+    ITEM_1YYK = "Split src/services/orderService.ts, check-file-size fails over 1500 lines (from 710-order-notes)"
+    DUPES_OF_1YYK = (
+        "Split src/services/orderService.ts below the 1500-line limit, check:file-size red on main (pre-existing, from 782-ship-dates)",
+        "src/services/orderService.ts is over the 1500 line cap, Lint red on main (from 831-tax-lines)",
+        "Bring src/services/orderService.ts under the check-file-size 1500 limit (pre-existing, from 960-refund-ui)",
+        "Lint: orderService.ts exceeds 1500 lines (check-file-size) (pre-existing, from 1040-shop-scope)",
+    )
+
+    def test_add_skips_red_main_lint_duplicates_of_1yyk(self):
+        for held in (f"- [ ] {self.ITEM_1YYK} {{#1yyk}} {{p:3}}", f"- [x] {self.ITEM_1YYK} {{#1yyk}} → 1086-split-order"):
+            self.backlog(f"# Backlog\n{held}\n")
+            (self.root / "board.json").write_text('{"jobs": [{"id": "1086-split-order", "stage": "build"}]}')
+            for text in self.DUPES_OF_1YYK:
+                with self.subTest(held=held[:5], text=text):
+                    self.assertIsNone(board.backlog_op(self.root, "add", text=text))
+            self.assertEqual(self.root.joinpath("backlog.md").read_text(), f"# Backlog\n{held}\n")
+
+    def test_add_files_lijr_beside_held_1yyk(self):
+        """#lijr names orderService.ts but no file-size check, so the held #1yyk never holds it."""
+        self.backlog(f"# Backlog\n- [ ] {self.ITEM_1YYK} {{#1yyk}} {{p:3}}\n")
+        lijr = "Scope getOrder in src/services/orderService.ts by shopId (pre-existing, from 1041-guest-signin)"
+        self.assertIsNotNone(board.backlog_op(self.root, "add", text=lijr))
+        self.assertIn("Scope getOrder", self.root.joinpath("backlog.md").read_text())
+
     def test_add_keeps_item_with_other_job_or_no_from(self):
         self.backlog("# Backlog\n- [ ] Fix conv (from 2409-abc)\n")
         self.assertIsNotNone(board.backlog_op(self.root, "add", text="Fix conv (from 2410-xyz)"))
@@ -4874,6 +4912,18 @@ class BoardTest(unittest.TestCase):
         self.write(f"{job_id}/round-1/review-code.md", "VERDICT: PASS\n- Manual smoke: run it\nnot rendered\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
+    def test_sync_unrendered_pass_verdict_is_unrendered(self):
+        # BASE render finding: mygirlfriendsbox jobs 022 and 025 merged a PASS saying BASE was not freshly rendered
+        job_id = board.cmd_new(self.root, "x")
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "PASS")
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: PASS\nRendered: yes\nBASE was not freshly rendered.\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "UNRENDERED")
+        self.write(f"{job_id}/round-1/review-ui.md", "VERDICT: PASS\nRendered: yes\nbase not compared\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("UNRENDERED", ["ui"]))
+
     def test_sync_unrendered_lists_blocked_without_tmp_harness(self):
         # job 2403: onewitharts jobs 3026, 3033, 3034 passed with `Rendered: blocked` and no harness tried
         job_id = board.cmd_new(self.root, "x")
@@ -4887,6 +4937,51 @@ class BoardTest(unittest.TestCase):
         self.write(f"{job_id}/round-1/review-ui.md",
                    "VERDICT: CHANGES\nRendered: blocked — Docker is not running, the render was not attempted\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
+    def test_sync_unrendered_lists_ui_when_orchestrator_skipped_both_and_build_ran_no_render(self):
+        # jobs 3202 and 3204: build.md said no render ran, review-ui and review-ux both read `Skipped by orchestrator:`
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Walkthrough: no browser walkthrough run\n- no render run\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("UNRENDERED", ["ui"]))
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Walkthrough: NOT RUN (no browser)\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], ["ui"])
+
+    def test_sync_unrendered_skipped_reviews_with_a_render_in_build_stay_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- Render: round-0 screenshots taken at 390 and 1440\n")
+        status = board.cmd_sync(self.root, job_id)
+        self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
+
+    def test_sync_unrendered_nothing_to_render_skips_stay_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: yes\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        for skip in (board.UI_SKIP, board.DELETION_SKIP, board.NOMARKUP_SKIP):
+            for r in board.REVIEWERS:
+                self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+            status = board.cmd_sync(self.root, job_id)
+            self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
+
+    def test_sync_unrendered_fast_lane_skip_without_ui_surface_stays_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        skip = "VERDICT: PASS\nSkipped by orchestrator: fast lane.\n"
+        for r in board.REVIEWERS:
+            self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        self.write(f"{job_id}/spec.md", "# x\nUI surface: no\n")
+        self.assertEqual(board.cmd_sync(self.root, job_id)["verdict"], "PASS")
 
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
@@ -4967,7 +5062,7 @@ class BoardTest(unittest.TestCase):
 
     def test_backlog_add_appends_unchecked_items(self):
         board.cmd_backlog_add(self.root, ["fix A (from 001-x)", "fix B (from 001-x)"])
-        self.assertEqual(re.sub(r" \{#[a-z0-9]{4}\}", "", (self.root / "backlog.md").read_text()), "# Backlog\n- [ ] fix A (from 001-x)\n- [ ] fix B (from 001-x)\n")
+        self.assertEqual(re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", (self.root / "backlog.md").read_text()), "# Backlog\n- [ ] fix A (from 001-x)\n- [ ] fix B (from 001-x)\n")
 
     # --- manual-checks.md: follow-ups only a human can do ---
     def test_manual_add_appends_unchecked_items(self):
@@ -7117,7 +7212,7 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", job, {}, (), ask)[0]
         self.assertEqual((cells[1], cells[3], cells[4], cells[7]), ("11h00m", "10m", "unnamed 3m", "10h07m"))  # the 7m ask inside the 10m Queue is Human wait
 
-    def _unnamed_queue_row(self, ask=(), asleep=()):
+    def _unnamed_queue_row(self, ask=(), asleep=(), autooff=(), heldgates=None):
         t0 = 1_700_000_000
         p = self.write("j/feature.md", "x\n")
         os.utime(p, (t0, t0))
@@ -7126,7 +7221,7 @@ class BoardTest(unittest.TestCase):
         (runs / (datetime.fromtimestamp(t0 + 10800, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
         job = {"updatedAt": datetime.fromtimestamp(t0 + 14400, timezone.utc).isoformat()}
         with mock.patch.object(board, "_unnamed_clue", REAL_UNNAMED_CLUE):
-            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep)[0][4]
+            return board._timing_row(self.root, "j", job, {}, (), ask, (), None, asleep, autooff, heldgates)[0][4]
 
     def test_timing_unnamed_queue_names_its_longest_clock_span(self):
         # Job 1993: the unnamed rest says where in the day it lies, so the digest can match serve.log.
@@ -7136,6 +7231,41 @@ class BoardTest(unittest.TestCase):
         ask = [(t0 + 3600, t0 + 5400)]  # a 30m answered ask splits the Queue into 1h and 1h30m
         self.assertEqual(self._unnamed_queue_row(ask), f"unnamed 2h30m (longest {hm(5400)}-{hm(10800)})")
         self.assertEqual(self._unnamed_queue_row(ask, [(t0 + 6000, t0 + 9000)]), f"asleep 50m, unnamed 1h40m (longest {hm(0)}-{hm(3600)})")  # the sleep leaves 1h before the ask, and 10m + 30m after
+
+    def test_timing_auto_off_queue_is_not_unnamed(self):
+        # Job 2594: Queue inside a stretch where the project's Auto continue was off shows `auto off`, not `unnamed`.
+        t0 = 1_700_000_000
+        row = lambda off: self._unnamed_queue_row(autooff=off)
+        self.assertEqual(row(()), "unnamed 3h00m (longest " + datetime.fromtimestamp(t0).strftime("%H:%M") + "-" + datetime.fromtimestamp(t0 + 10800).strftime("%H:%M") + ")")
+        self.assertEqual(row([(t0 - 500, t0 + 7200)]).split(" (")[0], "auto off 2h00m, unnamed 1h00m")
+        self.assertEqual(row([(t0 - 500, t0 + 20000)]), "auto off 3h00m")
+
+    def test_timing_held_gate_queue_is_not_unnamed(self):
+        # Job 2599: Queue inside a pulse.log `held:disk` stretch shows `held:disk`, not `unnamed`.
+        t0 = 1_700_000_000
+        row = lambda h: self._unnamed_queue_row(heldgates=h)
+        self.assertTrue(row({}).startswith("unnamed 3h00m"))
+        self.assertEqual(row({"held:disk": [(t0 - 500, t0 + 3600)]}).split(" (")[0], "held:disk 1h00m, unnamed 2h00m")
+        self.assertEqual(row({"held:disk": [(t0, t0 + 3600)], "held:swap": [(t0 + 1800, t0 + 5400)]}).split(" (")[0], "held:disk 1h00m, held:swap 30m, unnamed 1h30m")
+        self.assertEqual(row({"held:disk": [(t0 - 500, t0 + 20000)]}), "held:disk 3h00m")
+        self.assertEqual(self._unnamed_queue_row(autooff=[(t0, t0 + 3600)], heldgates={"held:disk": [(t0, t0 + 7200)]}).split(" (")[0], "auto off 1h00m, held:disk 1h00m, unnamed 1h00m")
+
+    def test_write_timing_names_held_gate_from_pulse_log(self):
+        # Job 2599: write_timing builds the spans from pulse.log projects.<project>.gates.
+        t0 = 1_700_000_000
+        project = self.root.resolve().parent.name
+        p = self.write("j/feature.md", "x\n")
+        os.utime(p, (t0, t0))
+        (self.root / "runs").mkdir(exist_ok=True)
+        (self.root / "runs" / (datetime.fromtimestamp(t0 + 10800, timezone.utc).strftime("%Y%m%d-%H%M%S") + "-start-j.log")).write_text("x")
+        pl = self.root / "pulse.log"
+        pl.write_text("".join(json.dumps({"t": t0 + i * 600, "projects": {project: {"auto": True, "gates": ["held:disk"] if i < 6 else []}}}) + "\n" for i in range(19)))
+        self.write("board.json", json.dumps({"jobs": [{"id": "j", "stage": "done", "updatedAt": datetime.fromtimestamp(t0 + 14400, timezone.utc).isoformat()}]}))
+        (self.root / "digests" / "001").mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(board, "pulse_path", return_value=pl), mock.patch.object(board, "_unnamed_clue", REAL_UNNAMED_CLUE):
+            board.write_timing(self.root, "001", ["j"])
+        text = (self.root / "digests/001/timing.md").read_text()
+        self.assertIn("held:disk 1h00m, unnamed 2h00m", text)
 
     def test_timing_answered_ask_in_queue_is_not_unnamed(self):
         # Job 1873: a job parked on an answered ask (job 2594: Queue 4h39m, Human wait 4h36m) shows only the rest as unnamed.
@@ -7233,6 +7363,14 @@ class BoardTest(unittest.TestCase):
         self.timing_two_hour(1_700_000_000)
         self.assertEqual(board._timing_row(self.root, "j", {"autoPlayed": True}, {})[0][6], "paused 2h00m")
         self.assertEqual(board._timing_row(self.root, "j", {}, {})[0][6], "2h00m")
+
+    def test_timing_marks_shop_job_rounds_cloud(self):
+        t0 = 1_700_000_000
+        self.timing_two_hour(t0)
+        (self.root / "jobs/j/shop-at.txt").write_text(f"{t0 + 600}\n")
+        cells = board._timing_row(self.root, "j", {"shop": "shopmac", "updatedAt": datetime.fromtimestamp(t0 + 7200, timezone.utc).isoformat()}, {})[0]
+        self.assertTrue(cells[6].startswith("cloud "), cells[6])
+        self.assertFalse(board._timing_row(self.root, "k", {}, {})[0][6].startswith("cloud "))
 
     def test_timing_depends_on_fills_empty_queue_gate(self):
         self.timing_two_hour(1_700_000_000)
@@ -8425,6 +8563,27 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_watchdog(self.root), [dead])
         fn.assert_called_once()
 
+    @mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True))
+    def test_resume_blocker_reads_files_only_for_the_job_and_busy_siblings(self):
+        stalled = ["stage=needs-human", "reason=stalled in build: no board update for 30 min and no live session. Fix: click Resume."]
+        (self.root.parent / "src").mkdir(exist_ok=True)
+        parent = self.plan(self.ticket(1), self.ticket(2), self.ticket(3, deps="T1, T2", exposure="yes"))
+        c1, c2, c3 = plan_applied(self.root, parent)["children"]
+        for k in (c1, c2, c3):
+            self.spec(k, "src/a.py")
+        board.cmd_set(self.root, c1, stalled, internal=True)
+        real = board.child_files
+        read = []
+        def spy(jobs_dir, job_id):
+            read.append(job_id)
+            return real(jobs_dir, job_id)
+        with mock.patch.object(board, "child_files", spy):
+            self.assertIsNone(board.resume_blocker(self.root, c1))  # no sibling is busy: nothing is read
+            self.assertEqual(read, [])
+            board.cmd_set(self.root, c2, ["stage=build"])  # c2 is busy, c3 idles in waiting or spec
+            self.assertEqual(board.resume_blocker(self.root, c1), f"sibling {c2} shares src/a.py")
+            self.assertEqual(sorted(read), sorted([c1, c2]))  # never the idle c3
+
     @mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True))  # the build/review siblings run
     def test_resume_blocker_fast_child_skips_unknown_file_holder(self):
         stalled = ["stage=needs-human", "reason=stalled in build: no board update for 30 min and no live session. Fix: click Resume."]
@@ -9084,6 +9243,86 @@ class BoardTest(unittest.TestCase):
         self.assertIn("- [ ] S2 standard: Profile and fix the order-progress endpoint (~3.3s)\n- [ ] S3 standard: Last\n",
                       self.rm_text())
 
+    BACKLOG_LATER = ("# Backlog\n- [x] Big {#own1} \u2192 230-x\n- [ ] A {#aaaa} {needs #own1}\n"
+                     "- [ ] B {#bbbb} {needs #zzzz}\n")
+    GATE = "Wait for roadmap step: Phase 2 (Later of 230-x) - close it by hand"
+
+    def backlog_text(self):
+        return (self.root / "backlog.md").read_text()
+
+    def test_roadmap_insert_later_of_repoints_dependents(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        got = self.rm_cli("roadmap-insert", "1", "0", "bigboy", "Phase", "2", "--later-of", "230-x")
+        self.assertEqual(got, {"p": 1, "s": 1, "kind": "bigboy", "request": "Phase 2"})
+        self.assertIn("## P1 Split giant files\n- [ ] S1 bigboy: Phase 2\n", self.rm_text())
+        gid = re.search(re.escape(self.GATE) + r" \{#(\w{4})\} \{setup: roadmap step done\}", self.backlog_text()).group(1)
+        self.assertEqual(self.backlog_text(), self.BACKLOG_LATER.replace("{needs #own1}", "{needs #own1 #%s}" % gid)
+                         + "- [ ] %s {#%s} {setup: roadmap step done}\n" % (self.GATE, gid))
+
+    def test_roadmap_insert_later_of_dependent_waits_until_step_done(self):
+        self.roadmap("ROADMAP: x\n## P1 A\n- [~] S1 bigboy 230-x: Big\n")
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        board.cmd_roadmap_insert(self.root, 1, 1, "bigboy", "Phase 2", "230-x")
+        _, items = board.read_backlog(self.root)
+        a = next(i for i in items if i["id"] == "aaaa")
+        self.assertEqual(len(board.waiting_on(a, items, {"jobs": []})), 1)  # own item done, gate still open
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, "230-x")
+            _, items = board.read_backlog(self.root)
+            self.assertEqual(len(board.waiting_on(next(i for i in items if i["id"] == "aaaa"), items, {"jobs": []})), 1)
+            self.roadmap(self.rm_text().replace("S2 bigboy: Phase 2", "S2 bigboy 231-y: Phase 2"))
+            board.cmd_roadmap_next(self.root, "231-y")
+        _, items = board.read_backlog(self.root)
+        self.assertEqual(board.waiting_on(next(i for i in items if i["id"] == "aaaa"), items, {"jobs": []}), [])
+        self.assertIn("- [x] " + self.GATE, self.backlog_text())
+
+    def test_roadmap_insert_later_of_without_dependents_adds_no_gate(self):
+        for body in ("# Backlog\n- [ ] A {#aaaa} {needs #own1}\n",
+                     "# Backlog\n- [x] Big {#own1} \u2192 230-x\n- [ ] A {#aaaa}\n- [x] Done {#dddd} {needs #own1}\n",
+                     None):
+            self.roadmap()
+            if body is None:
+                (self.root / "backlog.md").unlink(missing_ok=True)
+            else:
+                (self.root / "backlog.md").write_text(body)
+            board.cmd_roadmap_insert(self.root, 1, 0, "bigboy", "Phase 2", "230-x")
+            self.assertIn("- [ ] S1 bigboy: Phase 2\n", self.rm_text())
+            if body is None:
+                self.assertFalse((self.root / "backlog.md").exists())
+            else:
+                self.assertEqual(self.backlog_text(), body)
+
+    def test_roadmap_insert_later_of_error_changes_nothing(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        for args in ((1, 0, "epic", "x"), (1, 0, "bigboy", "  "), (9, 0, "bigboy", "x"), (1, 9, "bigboy", "x"),
+                     (1, 0, "bigboy", "x" * 1990)):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                board.cmd_roadmap_insert(self.root, *args, "230-x")
+            self.assertEqual(self.rm_text(), self.ROADMAP)
+            self.assertEqual(self.backlog_text(), self.BACKLOG_LATER)
+
+    def test_roadmap_insert_without_later_of_leaves_backlog(self):
+        self.roadmap()
+        (self.root / "backlog.md").write_text(self.BACKLOG_LATER)
+        board.cmd_roadmap_insert(self.root, 1, 0, "bigboy", "Phase 2")
+        self.assertEqual(self.backlog_text(), self.BACKLOG_LATER)
+
+    def test_roadmap_next_without_gate_unchanged(self):
+        self.roadmap()
+        closed = "# Backlog\n- [x] %s {#gate}\n- [ ] A {#aaaa} {needs #gate}\n" % self.GATE.replace("Phase 2", "Quote builder part 3, <request>")
+        (self.root / "backlog.md").write_text(closed)
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, self.J2)
+            self.assertEqual(self.backlog_text(), closed)
+        self.roadmap()
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] A {#aaaa}\n")
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            board.cmd_roadmap_next(self.root, self.J2)
+            board.cmd_roadmap_next(self.root, self.J2)
+        self.assertEqual(self.backlog_text(), "# Backlog\n- [ ] A {#aaaa}\n")
+
     def test_roadmap_insert_bad_kind_errors(self):
         self.roadmap()
         for args in ((1, 2, "epic", "x"), (9, 0, "standard", "x"), (1, 5, "standard", "x"), (1, 2, "standard", "  ")):
@@ -9506,6 +9745,25 @@ class CurrentGateTextTest(unittest.TestCase):
             board.note_queue_gate(t, "002-x", "ram_room(free=4%)")
             self.assertEqual((folder / "queue-gates.txt").read_text(), "ram_room(free=10%)\n")
             self.assertGreater((folder / "queue-gates.txt").stat().st_mtime, 1000)
+
+    def test_note_current_gate_sweep_turn_not_charged_for_other_gate(self):
+        """Job 2611: a sweep_turn hit adds the gap since its last hit to "held" only when no other head was stamped between."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+
+            def hit(at, gate):
+                with mock.patch("time.time", return_value=at):
+                    board.note_current_gate(t, "002-x", gate)
+            hit(1000.0, "sweep_turn")
+            hit(1100.0, "sweep_turn")  # nothing between: still counted
+            self.assertEqual(read()["sweep_turn"]["held"], 100.0)
+            hit(1150.0, "disk")
+            hit(1400.0, "sweep_turn")  # 5 minutes after the last sweep_turn, with disk between
+            self.assertEqual(read()["sweep_turn"]["held"], 100.0)
+            hit(1500.0, "sweep_turn")  # no other head since 1400: counted again
+            self.assertEqual(read()["sweep_turn"]["held"], 200.0)
 
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
@@ -10781,6 +11039,20 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual((out["error"], self.get()["stage"]), (None, "aborted"))
         self.assertIn("PR close failed: HTTP 403", err.getvalue())
 
+    def test_capitalised_self_abort_prefix_aborts_and_is_lowercased(self):
+        for body, want in (("Obsolete: no large format service exists", "obsolete: no large format service exists"),
+                           ("Looks already fixed: shipped in 12", "looks already fixed: shipped in 12")):
+            pr = self.pr(labels=[{"name": "scrum:needs-human"}])
+            with self.gh([pr], [{"user": self.TREV, "body": body + "\n<!-- scrum needs-human -->"}]):
+                plan = board._cloud_plan(self.root.parent, self.job, [pr])
+            self.assertEqual((plan[0], plan[2]), ("ABORTED", want))
+
+    def test_negated_self_abort_prefix_stays_needs_human(self):
+        pr = self.pr(labels=[{"name": "scrum:needs-human"}])
+        with self.gh([pr], [{"user": self.TREV, "body": "Not obsolete: still needed\n<!-- scrum needs-human -->"}]):
+            plan = board._cloud_plan(self.root.parent, self.job, [pr])
+        self.assertEqual(plan[0], "NEEDS-HUMAN")
+
     def needs_human(self, comments, worktree):
         labelled = self.pr(labels=[{"name": "bug"}, {"name": "scrum:needs-human"}], base={"ref": "dev", "repo": {"full_name": "o/r"}})
         with self.gh([labelled], comments), mock.patch.object(board, "cloud_worktree", return_value=worktree) as wt:
@@ -11313,6 +11585,33 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"moved": [], "arrived": [], "error": "gh: auth required"})
 
 
+class CloudWorktreeTest(unittest.TestCase):
+    def run_with(self, results):
+        """cloud_worktree with git calls answered in order: (returncode, stderr) per call; returns (path, calls, logs)."""
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            code, err = results[len(calls) - 1]
+            return subprocess.CompletedProcess(cmd, code, b"", err)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(board.subprocess, "run", side_effect=fake), \
+                mock.patch.object(board, "log_process") as log:
+            return board.cloud_worktree(Path(d), "700-x"), calls, log.call_args_list
+
+    def test_failed_add_then_good_one_returns_path(self):
+        path, calls, logs = self.run_with([(0, b""), (128, b"fatal: boom"), (0, b""), (0, b""), (0, b"")])
+        self.assertTrue(path.endswith("scrum-700-x"))
+        self.assertEqual([c[3] for c in calls], ["fetch", "worktree", "worktree", "fetch", "worktree"])
+        self.assertEqual(calls[2][4], "prune")
+        self.assertEqual(logs, [])
+
+    def test_two_failed_adds_log_git_error_line(self):
+        path, _, logs = self.run_with([(0, b""), (128, b"fatal: first\nmore"), (0, b""), (0, b""), (128, b"fatal: already exists\nx")])
+        self.assertIsNone(path)
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="fatal: already exists")])
+
+
 class ReviewPlanTest(unittest.TestCase):
     """board.py review-plan: SKILL.md Review step 2 (incremental vs full, carried-forward files, UI/UX and security skips)."""
 
@@ -11404,6 +11703,14 @@ class ReviewPlanTest(unittest.TestCase):
         for name in self.files(n):
             self.assertNotIn("Carried forward", (self.rdir(n) / name).read_text())
 
+    def test_review_plan_check_reused_round_is_incremental_without_flag(self):
+        self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"})  # HEAD unchanged in round 2
+        self.rdir(2).mkdir(parents=True, exist_ok=True)
+        (self.rdir(2) / "check.md").write_text("CHECK: PASS\nCheck: reused from round 1, HEAD unchanged\n")
+        out = board.cmd_review_plan(self.root, self.job)
+        self.assertEqual(out["spawn"], [])  # no role the previous round passed is re-run
+        self.assertEqual(self.read(2, "code"), self.CARRIED)
+
     def test_review_plan_full_fallback_when_fix_touches_new_file(self):
         self.round_one(self.MIXED)
         self.commit("src/b.py", "b = 1\n")
@@ -11425,6 +11732,81 @@ class ReviewPlanTest(unittest.TestCase):
         out = board.cmd_review_plan(self.root, self.job, incremental=True)
         self.assertEqual(out, {"spawn": ["security", "code"], "since": since})
         self.assertEqual(self.read(2, "ux"), self.CARRIED)
+
+    PASS_ALL = {"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"}
+
+    def main_edit(self, rel, text, wt_merge=True):
+        """Commit rel on main (through a side branch, as the fixture does) and merge main into the job branch."""
+        side = f"side-{self.git(self.repo, 'rev-parse', '--short', 'HEAD')}-{rel.replace('/', '-')}-{len(self.git(self.repo, 'branch'))}"
+        self.git(self.repo, "checkout", "-q", "-b", side)
+        (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / rel).write_text(text)
+        self.git(self.repo, "add", rel)
+        self.git(self.repo, "commit", "-q", "-m", "main change")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", side)
+        if wt_merge:
+            self.git(self.wt, "merge", "-q", "--no-edit", "main")
+
+    def test_review_plan_behind_main_spawns_code_only(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        for role in ("security", "ux", "ui"):
+            self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def respawn_case(self, rel):
+        lines = "".join(f"l{i} = {i}\n" for i in range(10))
+        self.main_edit(rel, lines)  # main already holds rel; the job branch takes it by fast-forward
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        board.cmd_set(self.root, self.job, ["base=" + base_sha])
+        since = self.round_one(self.PASS_ALL)
+        self.commit(rel, lines.replace("l0 = 0", "l0 = 5"))  # the job's own edit, seen by round 1's reviews
+        (self.rdir(1) / "head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        since = self.git(self.wt, "rev-parse", "HEAD")
+        self.main_edit(rel, lines.replace("l9 = 9", "l9 = 99"))  # the merge touches a file of the job's own diff
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out["since"], since)
+        return out["spawn"]
+
+    def test_review_plan_behind_main_respawns_role_whose_file_merge_changed(self):
+        self.assertEqual(self.respawn_case("app/api/x.py"), ["security", "code"])
+        for role in ("ux", "ui"):
+            self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def test_review_plan_behind_main_respawns_ui_roles_for_ui_file(self):
+        self.assertEqual(self.respawn_case("index.html"), ["ux", "ui", "code"])
+        self.assertEqual(self.read(2, "security"), self.CARRIED)
+
+    def test_review_plan_behind_main_full_fallback(self):
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        board.cmd_set(self.root, self.job, ["base=" + base_sha])
+        with self.subTest("merge changed an unseen job file"):
+            self.round_one(self.PASS_ALL)
+            self.main_edit("other.py", "o = 1\n")
+            out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertIsNone(out["since"])  # base stays at the old main, so other.py is in the diff but unseen
+        with self.subTest("no round-1 head.txt"):
+            (self.rdir(1) / "head.txt").unlink()
+            out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertIsNone(out["since"])
+
+    def test_review_plan_behind_main_keeps_changes_roles(self):
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "CHANGES", "code": "PASS"})
+        self.main_edit("other.py", "o = 1\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+        (self.rdir(1) / "decision.md").write_text("REWORK\nfix-now: security\n")
+        out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+        self.assertEqual(out["spawn"], ["security", "ui", "code"])
+
+    def test_review_plan_behind_main_cli(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        r = run_board("--dir", str(self.root), "review-plan", self.job, "--behind-main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"spawn": ["code"], "since": since})
 
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
@@ -13170,6 +13552,112 @@ class RouteCheckTest(unittest.TestCase):
         prio = {i["id"]: i["priority"] for i in board.backlog_items(self.root)}
         self.assertEqual(prio, {"0r0a": 5, "zzzz": 3, "bbbb": 5, "cccc": 2})
 
+    def raise_from(self, backlog, check_lines):
+        (self.root / "backlog.md").write_text("# Backlog\n" + backlog)
+        if not (self.jd / "round-1").is_dir():
+            self.commit({"src/util.py": "x = 1\n"})
+            self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\n" + check_lines)
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")  # cooling down: the raised item stays open at p:5, unclaimed
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)}):
+            self.route()
+        return {i["text"]: (i["id"], i["priority"]) for i in board.backlog_items(self.root) if not i["done"]}
+
+    def test_route_check_raises_item_for_each_red_main_line_form(self):
+        """Job 2592: Test, Lint and E2E lines saying `on origin/main` or `on backlog` raise the first open item naming the file or spec."""
+        forms = {
+            "Test: pre-existing, src/app/serverLogGuard.test.ts fails on origin/main": "Fix src/app/serverLogGuard.test.ts",
+            "Lint: pre-existing, src/services/orderService.ts on origin/main": "Lint src/services/orderService.ts",
+            "E2E: pre-existing, e2e/quote-builder-ink-group-customer.spec.ts on backlog": "Fix quote-builder-ink-group-customer.spec.ts",
+        }
+        for line, text in forms.items():
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {text} {{#abcd}} {{p:3}}\n- [ ] Other {{#zzzz}} {{p:3}}\n", line + "\n")
+                self.assertEqual(got, {text: ("abcd", 5), "Other": ("zzzz", 3)})
+
+    def test_route_check_lint_line_raises_the_item_naming_the_file_only(self):
+        """Job 2598: the Lint lines of billmeez jobs 1039, 1058, 1079 and 1082 (`<files> on origin/main`, the check gate's `on $BASE`)
+        raise the open orderService.ts item to p:5 and never an item that does not name a file token."""
+        lines = [
+            "Lint: pre-existing, src/services/orderService.ts on origin/main",
+            "Lint: pre-existing, src/services/orderService.ts (check-file-size) on origin/main",
+            "Lint: pre-existing, src/services/orderService.ts and src/lib/a.ts on origin/main",
+            "Lint: pre-existing, orderService.ts fails on origin/main",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                got = self.raise_from("- [ ] Split src/services/orderService.ts over check-file-size {#1yyk} {p:3}\n"
+                                      "- [ ] Rename the file size check helper {#zzzz} {p:3}\n", line + "\n")
+                self.assertEqual(got, {"Split src/services/orderService.ts over check-file-size": ("1yyk", 5),
+                                       "Rename the file size check helper": ("zzzz", 3)})
+
+    # Job 2606: job 1085's Lint line raised #lijr while #1yyk was claimed; texts written from the spec's description
+    LIJR = "Scope getOrder in src/services/orderService.ts by shopId"
+    SPLIT_1YYK = "Split src/services/orderService.ts, check-file-size fails over 1500 lines"
+    LINE_1085 = "Lint: pre-existing, src/services/orderService.ts fails check-file-size (1500 limit) on origin/main, held by #1yyk\n"
+
+    def test_route_check_raised_job_gets_feature_md(self):
+        """Job 2607: the job a red-main raise claims has its feature.md before it is queued, so jev-gate's model step has text to read."""
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Fix serverLogGuard.test.ts {#abcd} {p:3} {pts:1}\n")
+        self.commit({"src/util.py": "x = 1\n"})
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, serverLogGuard.test.ts on backlog (#abcd)\n")
+        registry = Path(self.tmp.name) / "projects.json"
+        registry.write_text("{}")
+        queued = []
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(registry)}), \
+                mock.patch.object(board, "cooling_down", return_value=False), \
+                mock.patch.object(board, "queue_start", side_effect=lambda root, job: queued.append(job)):
+            self.route()
+        self.assertEqual(len(queued), 1)
+        feature = self.root / "jobs" / queued[0] / "feature.md"
+        self.assertTrue(feature.is_file())
+        self.assertIn("serverLogGuard.test.ts", feature.read_text())
+
+    def test_route_check_red_lint_line_raises_nothing_while_its_item_is_claimed(self):
+        held = board.cmd_new(self.root, "Split orderService")
+        lines = (self.LINE_1085,
+                 "Lint: pre-existing, src/services/orderService.ts {#1yyk} on origin/main\n",
+                 "Lint: pre-existing, src/services/orderService.ts (#1yyk) over the 1500-line limit on origin/main\n",
+                 "Lint: pre-existing, src/services/orderService.ts on origin/main (#1yyk)\n")
+        for line in lines:
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n"
+                                      f"- [x] {self.SPLIT_1YYK} {{#1yyk}} → {held}\n", line)
+                self.assertEqual(got, {self.LIJR: ("lijr", 3)})
+
+    def test_route_check_red_lint_line_falls_back_once_its_claiming_job_is_done(self):
+        held = board.cmd_new(self.root, "Split orderService")
+        with mock.patch.object(board, "merge_refusal", return_value=None):  # a PR-less fixture job may go done
+            board.cmd_set(self.root, held, ["stage=done"])
+        got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [x] {self.SPLIT_1YYK} {{#1yyk}} → {held}\n",
+                              self.LINE_1085)
+        self.assertEqual(got, {self.LIJR: ("lijr", 5)})
+
+    def test_route_check_red_lint_line_with_id_anywhere_raises_that_item(self):
+        for line in ("Lint: pre-existing, src/services/orderService.ts {#abcd} on origin/main\n",
+                     "Lint: pre-existing, src/services/orderService.ts on origin/main, see #abcd\n"):
+            with self.subTest(line=line):
+                got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [ ] Order service split {{#abcd}} {{p:3}}\n", line)
+                self.assertEqual(got, {self.LIJR: ("lijr", 3), "Order service split": ("abcd", 5)})
+
+    def test_route_check_red_lint_line_prefers_the_file_size_item(self):
+        got = self.raise_from(f"- [ ] {self.LIJR} {{#lijr}} {{p:3}}\n- [ ] {self.SPLIT_1YYK} {{#1yyk}} {{p:3}}\n",
+                              "Lint: pre-existing, src/services/orderService.ts on origin/main\n")
+        self.assertEqual(got, {self.LIJR: ("lijr", 3), self.SPLIT_1YYK: ("1yyk", 5)})
+
+    def test_red_names_keeps_only_file_like_tokens(self):
+        self.assertEqual(board._red_names("src/a.ts and check-file-size, b.test.ts (x) lint"), ["src/a.ts", "b.test.ts"])
+
+    def test_route_check_red_main_item_with_no_id_gets_an_id_and_is_raised(self):
+        got = self.raise_from("- [ ] Fix crossShopLeak.test.ts {p:3}\n",
+                              "Test: pre-existing, src/crossShopLeak.test.ts fails on origin/main\n")
+        (item_id, prio), = got.values()
+        self.assertRegex(item_id, r"^[a-z0-9]{4}$")
+        self.assertEqual(prio, 5)
+
     def red_item(self, tail=""):
         (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] Fix x.test.ts {{#abcd}} {{p:3}}{tail}\n")
         self.commit({"src/util.py": "x = 1\n"})
@@ -13186,6 +13674,17 @@ class RouteCheckTest(unittest.TestCase):
         kid = next(j for j in board.read_board(self.root)["jobs"] if j["id"] != self.job)
         self.assertEqual((kid["stage"], kid["queued_launch"]["action"], kid["started_by"]), ("spec", "start", "hand"))
         self.assertTrue(kid.get("play_queued"))
+
+    def test_raise_red_raises_item_from_newest_round_check(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Fix ServeTest.test_x {p:3}\n")
+        (self.jd / "round-1").mkdir(exist_ok=True)
+        (self.jd / "round-2").mkdir(exist_ok=True)
+        (self.jd / "round-2" / "check.md").write_text(
+            "CHECK: PASS\nTest: pre-existing, test_serve ServeTest.test_x fails on origin/main\n")
+        with mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(Path(self.tmp.name) / "no-flag")}):
+            board.cmd_raise_red(self.root, self.job)
+        item = next(i for i in board.backlog_items(self.root) if "ServeTest.test_x" in i["text"])
+        self.assertEqual((item["priority"], item["done"]), (5, True))
 
     def test_route_check_cooling_down_leaves_red_item_open_at_p5(self):
         self.red_item()
@@ -13246,6 +13745,17 @@ class RouteCheckTest(unittest.TestCase):
         self.e2e_note("Specs added: 1 — e2e/new.spec.ts")
         self.assertEqual(self.promote({"src/a.py": "x\n" * 101, "e2e/new.spec.ts": "y\n" * 5}),
                          "diff over 100 lines (101)")
+
+    def test_fast_moved_lines_do_not_count_toward_size(self):
+        block = "".join(f"def moved_helper_{i}(value):  # relocated helper number {i}\n" for i in range(60))
+        self.fast()
+        self.commit({"src/a.py": "# a\n" + block, "src/b.py": "# b\n"})
+        self.git("branch", "-f", "main", "HEAD")
+        self.commit({"src/a.py": "# a\n", "src/b.py": "# b\n" + block + "".join(f"fresh_{i} = new_value_{i}()\n" for i in range(50))})
+        self.round(1)
+        self.assertIsNone(self.route()["promote"])  # 110 added, 60 moved: 50 count
+        self.commit({"src/c.py": "".join(f"other_{i} = different_value_{i}()\n" for i in range(60))})
+        self.assertEqual(self.route()["promote"], "diff over 100 lines (110)")
 
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
@@ -13338,7 +13848,8 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promotes_on_120_added_lines(self):
         self.big_base({"src/old.py": "x\n" * 300})
         self.delete("src/old.py")
-        self.assertEqual(self.promote({"src/a.py": "x\n" * 120}), "diff over 100 lines (120)")
+        self.assertEqual(self.promote({"src/a.py": "".join(f"new line {i}\n" for i in range(120))}),  # not a copy of old.py's lines
+                         "diff over 100 lines (120)")
 
     def test_route_check_promotes_on_deleted_schema_path(self):
         for rel, want in (("prisma/schema.prisma", "schema path prisma/schema.prisma"), (".env.example", "env file .env.example"),
@@ -13580,6 +14091,47 @@ class RouteCheckTest(unittest.TestCase):
         self.assertIsNone(self.route()["promote"])
         (self.jd / "feature.md").write_text("Edit merge.md wording\n")
         self.assertEqual(self.route()["promote"], "rules file skills/trevskills-scrum/lanes/merge.md not in feature.md")
+
+    def lilguy_lint(self, project_lint, check_lint):
+        (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n- Lint: {project_lint}\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
+        return self.lilguy({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
+
+    def test_route_check_lilguy_narrowed_npm_run_lint_promotes(self):
+        self.assertEqual(self.lilguy_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
+
+    def test_route_check_lilguy_whole_npm_run_lint_stays(self):
+        self.assertIsNone(self.lilguy_lint("npm run lint", "pass (npm run lint)"))
+
+    def test_route_check_lilguy_lint_read_from_latest_round(self):
+        self.round(1)
+        (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
+        self.assertEqual(self.lilguy_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
+
+    def test_route_check_lilguy_narrowed_eslint_dot_stays(self):
+        self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
+        self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
+
+    def test_route_check_lilguy_test_narrowed_by_filter_promotes(self):
+        # job 2607's check.md: `tests/test_board.py -k route_check_` is the only mention of the test file
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        check = self.jd / "check.md"
+        check.write_text("CHECK: PASS\nTypecheck: none\nLint: none\nTest: related only\n"
+                         "- tests/test_board.py -k route_check_: 77 tests OK; new case fails without the fix\n"
+                         "Build: skipped, lilguy lane\nE2E: skipped, lilguy lane\nProof: none — no UI glob match\n"
+                         "Test: related only (66 files OK + test_board -k route_check_ 77 OK)\n")
+        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test narrowed")
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py::RouteTest::test_a: OK\n")
+        self.assertEqual(self.route()["promote"], "test narrowed")
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py -k route_check_: OK\n- tests/test_board.py: OK\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py: OK\n- tests/test_serve.py -k a\n"
+                         "Test: pre-existing, tests/test_serve.py fails on origin/main (#abcd)\n")
+        self.assertEqual(self.route()["promote"], "test narrowed")
+        check.write_text("CHECK: PASS\nTest: pre-existing, tests/test_serve.py -k a fails on origin/main\n")
+        self.assertIsNone(self.route()["promote"])
 
     def test_route_check_lilguy_check_fails_3(self):
         self.round(1, check="FAIL")
@@ -14707,6 +15259,43 @@ class ClaudeBatchTest(unittest.TestCase):
         (self.root / "jobs" / other / "spec.md").write_text(
             "# M\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/worktrees/x/a.py`\n")
         self.assertIs(self.batch(other)["only"], False)
+
+    def test_manual_add_claude_item_goes_to_batch_not_manual_checks(self):
+        self.spec.write_text("# A\n## Likely files\n- `.claude/skills/x.md`\n")  # headless dir: no batch path in spec
+        (self.root / "jobs" / self.job / "build.md").write_text(
+            "# b\n## Claude edits\n- `.claude/skills/x.md`: add rule Z\n")
+        item = f"Make the .claude/skills/x.md edit (from {self.job})"
+        self.assertEqual(board.cmd_manual_add(self.root, [item, f"check Safari (from {self.job})"]),
+                         [f"check Safari (from {self.job})"])
+        self.assertNotIn(".claude/", (self.root / "manual-checks.md").read_text())
+        batch = next(j for j in board.read_board(self.root)["jobs"] if j["title"] == board.TERMINAL_BATCH_TITLE)
+        self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/skills/x.md`: add rule Z\n", self.feature(batch["id"]))
+
+    def _manual_item(self):
+        (self.root / "jobs" / self.job / "build.md").write_text(
+            "# b\n## Claude edits\n- `.claude/skills/x.md`: build edit\n")
+        item = f"Make the .claude/skills/x.md edit (from {self.job})"
+        return item, board.cmd_manual_add(self.root, [item])
+
+    def test_manual_add_falls_back_when_spec_already_moved(self):
+        self.spec.write_text("# A\n## Moved to Terminal batch\nBatch job: `002-x`. Paths: `.claude/hooks/c.md`.\n")
+        item, added = self._manual_item()
+        self.assertEqual(added, [item])
+        self.assertIn(".claude/skills/x.md", (self.root / "manual-checks.md").read_text())
+
+    def test_manual_add_falls_back_when_batch_already_has_job(self):
+        self.batch()
+        item, added = self._manual_item()
+        self.assertEqual(added, [item])
+
+    def test_manual_add_prefers_build_edits_over_spec_edits(self):
+        self.spec.write_text("# A\n## Likely files\n- `.claude/hooks/c.md`\n## Claude edits\n- spec text\n")
+        item, added = self._manual_item()
+        self.assertEqual(added, [])
+        batch = next(j for j in board.read_board(self.root)["jobs"] if j["title"] == board.TERMINAL_BATCH_TITLE)
+        feat = self.feature(batch["id"])
+        self.assertIn("build edit", feat)
+        self.assertNotIn("spec text", feat)
 
     def test_fallback_without_claude_edits_section(self):
         self.spec.write_text(self.SPEC.split("## Claude edits")[0] + "## Assumptions\n- none\n")
@@ -16564,6 +17153,16 @@ class ProcessHealthTest(unittest.TestCase):
         m = self.run_health("001")["metrics"]
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])  # the stop is read, just not counted as resume/abort
+
+    def test_spent_retry_limit_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha")
+        self.lines("questions.log", [
+            {"job": "101-alpha", "kind": "ask", "question": "auto-resume spent in spec: its retries ran out.",
+             "options": [{"command": "resume 101-alpha"}, {"command": "abort 101-alpha"}]}])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
 
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
@@ -18591,7 +19190,7 @@ class NewSameTitleTest(unittest.TestCase):
 
 
 class FastSizedStandardRefusalTest(unittest.TestCase):
-    """Digests 060, 061 (job 949): lane=standard is refused on an unlaned job whose spec.md is fast-sized."""
+    """Digests 060, 061 (job 949, job 2502): lane=standard becomes lane=fast on an unlaned job whose spec.md is fast-sized."""
     MSG = "set lane=fast: spec.md Size is within 100 lines, 10 files (New job step 3c)"
 
     def setUp(self):
@@ -18610,11 +19209,9 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
 
     def test_job_949_spec_is_refused(self):
         self.spec()
-        with self.assertRaises(SystemExit) as e:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             board.cmd_set(self.root, self.id, ["lane=standard"])
-        self.assertEqual(str(e.exception), self.MSG)
-        self.assertIsNone(self.lane())
-        board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertEqual(out.getvalue().strip(), self.MSG)
         self.assertEqual(self.lane(), "fast")
 
     def test_other_cases_still_set_standard(self):
@@ -19052,6 +19649,25 @@ class HeavyCapReasonTest(HeavyCapBase):
             self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(3/2): 3 heavy jobs on this Mac (001-a, 002-b, 001-z)")
             self.assertEqual(board.heavy_count(self.root), 3)
             self.assertEqual(board.heavy_count(self.root, skip="002-b"), 2)
+
+    def test_one_board_read_per_board_with_interactive_job(self):
+        """Job 2544: one heavy_counted call reads each registered board.json once, a tty job's board included."""
+        other = Path(self.tmp.name) / "other" / "scrum"
+        self.live.return_value = 0
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"})
+        self.jobs({"id": "001-z", "stage": "check", "lane": "standard"}, root=other)
+        reads = []
+        real = board.read_board
+
+        def counted(root, *a, **kw):
+            reads.append(Path(root).resolve())
+            return real(root, *a, **kw)
+
+        with mock.patch.object(board, "projects", return_value={"o": other.parent}), \
+                mock.patch.object(board, "read_board", side_effect=counted), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
+            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 1))
+        self.assertEqual(sorted(map(str, reads)), sorted([str(self.root.resolve()), str(other.resolve())]))
 
     def test_queued_launch_not_counted(self):
         self.jobs({"id": "001-a", "stage": "spec", "lane": "standard", "queued_launch": {"action": "start"}},
@@ -19533,6 +20149,15 @@ class ReplyMarkerTest(unittest.TestCase):
         self.assertIsNone(board.reply_marker("x {reply: -rf 2026-11-10}"))
         self.assertIsNone(board.reply_marker("x {reply: sanmar.com 2026-13-40}"))
         self.assertIsNone(board.reply_marker("x {reply: sanmar.com} and more"))
+        self.assertEqual(board.reply_marker("x {reply: thread:1a0b4e88fb910000 2026-12-14}"),
+                         ("thread:1a0b4e88fb910000", "2026-12-14"))
+        self.assertEqual(board.reply_marker("x {reply: thread:1a0b}"), ("thread:1a0b", None))
+        self.assertEqual(board.reply_strip("x {reply: thread:1a0b 2026-12-14}"), "x")
+        self.assertIsNone(board.reply_marker("x {reply: thread:xyz 2026-12-14}"))
+        self.assertIsNone(board.reply_marker("x {reply: thread:1a0b 2026-13-40}"))
+
+    def test_manual_add_stamps_thread_marker(self):
+        self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: thread:1a0b}"]), ["x {reply: thread:1a0b 2026-12-04}"])
 
     def test_manual_add_stamps_today(self):
         self.assertEqual(board.cmd_manual_add(self.root, ["x {reply: a.com}", "plain", "y {reply: b.com 2026-11-01}"]),

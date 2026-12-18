@@ -9,14 +9,15 @@ opus on purpose and are never touched.
 
 Job 1438: a `scrum-builder` call with no `model` (the orchestrator skipped New job step 3's builder Model decision, so
 the builder ran on Opus) gets `model: sonnet` when the JOB_DIR named in its prompt says so: jev.log's last `model` line
-decides sonnet, or, with no such line, feature.md's (else spec.md's) `Complex:` header is `no` (board.header_value, no
-Jev call). That second case appends a `model` line to jev.log. Any error leaves the call alone.
+decides sonnet, or, with no such line, `jev-gate.py model <JOB_DIR>` (30 s timeout, appends its own jev.log line)
+answers sonnet (job 2542: a run-all child with a pre-written spec.md skipped step 3's Model decision and a `Complex: yes`
+header left it on Opus with no Jev call). Any error or an opus answer leaves the call alone.
 
 Job 1933: a model-less `scrum-spec-writer` call (the orchestrator skipped New job step 3's spec-model decision) gets
 `model: sonnet` when jev.log's last `spec-model` line says sonnet, or, with no such line, when
 `jev-gate.py spec-model <JOB_DIR>` (30 s timeout, appends its own jev.log line) answers sonnet. An error, a timeout or
 an opus answer leaves the call alone."""
-import datetime, json, os, re, subprocess, sys
+import json, os, re, subprocess, sys
 from pathlib import Path
 
 RANK = {"haiku": 0, "sonnet": 1}  # any other model (opus, fable, inherit, an unknown id) ranks 2: pricier than both
@@ -60,15 +61,9 @@ def builder_model(tool_input):
         return None
     last = last_decision(job, "model")
     if last is None:
-        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-        import board
-        if (board.header_value(job / "feature.md", "Complex", ("yes", "no"))
-                or board.header_value(job / "spec.md", "Complex", ("yes", "no"))) != "no":
-            return None
-        with open(job / "jev.log", "a") as out:
-            out.write("\t".join((datetime.datetime.now().isoformat(timespec="seconds"), "model", "-",
-                                 "Complex: no (agent-model-clamp)", "sonnet", "0.00")) + "\n")
-        last = "sonnet"
+        gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jev-gate.py")
+        last = subprocess.run([sys.executable, gate, "model", str(job)], capture_output=True, text=True,
+                              timeout=30, check=True).stdout.strip()
     return {**tool_input, "model": "sonnet"} if last == "sonnet" else None
 
 

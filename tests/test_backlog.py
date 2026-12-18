@@ -37,7 +37,7 @@ class BacklogTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def text(self):
-        return (self.root / "backlog.md").read_text()
+        return re.sub(r" \{on:\d{4}-\d{2}-\d{2}\}", "", (self.root / "backlog.md").read_text())  # the add date is pinned in AddDateTest
 
     def test_item_text_over_item_max_is_refused_not_cut(self):
         long = "x" * (board.ITEM_MAX + 1)
@@ -54,9 +54,9 @@ class BacklogTest(unittest.TestCase):
 
     def test_loose_item_comment_before_trailing_markers(self):
         g = board.loose_item("- [ ] [3] Text here {#abcd} <!-- why it matters {p:5} --> {p:2}")
-        self.assertEqual((g[2], g[3], g[4], g[10]), ("Text here", "abcd", "2", "why it matters {p:5}"))
+        self.assertEqual((g[2], g[3], g[4], g[11]), ("Text here", "abcd", "2", "why it matters {p:5}"))
         g = board.loose_item("- [ ] Text <!-- why --> {#abcd}")
-        self.assertEqual((g[2], g[3], g[10]), ("Text", "abcd", "why"))
+        self.assertEqual((g[2], g[3], g[11]), ("Text", "abcd", "why"))
         g = board.loose_item("- [ ] Text <!-- why --> prose {p:2}")  # prose after the comment: the text keeps it
         self.assertEqual(g[2], "Text <!-- why --> prose")
 
@@ -95,6 +95,53 @@ class BacklogTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 board.backlog_op(self.root, "edit", index=1, points=bad)
         self.assertEqual(self.text(), before)
+
+    def _ided(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n"
+            "- [x] Old thing {#aaaa} → 001-old-thing\n"
+            "- [ ] [5] Add CSV export {#bbbb} <!-- touches orders API and UI -->\n"
+            "- [ ] Dark mode {#cccc} {p:4} {needs #bbbb}\n"
+            "some note the user wrote\n")
+
+    def test_edit_by_id_round_trip(self):
+        self._ided()
+        board.backlog_op(self.root, "edit", id="cccc", text="New text", points=8)
+        self.assertEqual(self.text(), "# Backlog\n"
+                         "- [x] Old thing {#aaaa} → 001-old-thing\n"
+                         "- [ ] [5] Add CSV export {#bbbb} <!-- touches orders API and UI -->\n"
+                         "- [ ] [8] New text {#cccc} {p:4} {needs #bbbb}\n"
+                         "some note the user wrote\n")
+
+    def test_edit_by_id_survives_shift(self):
+        self._ided()
+        idx = 2  # Dark mode's index when the caller read the list
+        board.backlog_op(self.root, "delete", index=1)  # Add CSV export goes; Dark mode is now index 1
+        board.backlog_op(self.root, "add", text="Top item", top=True)  # and another item lands above it
+        board.backlog_op(self.root, "edit", index=idx, id="cccc", text="Edited")  # index ignored when id given
+        texts = [i["text"] for i in board.backlog_items(self.root)]
+        self.assertIn("Edited", texts)
+        self.assertNotIn("Dark mode", texts)
+        self.assertEqual(texts, ["Top item", "Old thing", "Edited"])
+
+    def test_edit_by_id_unknown_writes_nothing(self):
+        self._ided()
+        before = (self.root / "backlog.md").read_text()
+        for bad in ("zzzz", "aaaa", "!!", "", 5):  # unknown, done, malformed
+            with self.assertRaises(SystemExit) as cm:
+                board.backlog_op(self.root, "edit", id=bad, text="X")
+            self.assertIn("no open backlog item with id", str(cm.exception))
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+
+    def test_edit_by_id_validates_and_keeps_markers(self):
+        self._ided()
+        before = (self.root / "backlog.md").read_text()
+        for kw in ({"text": "  "}, {"text": "x" * (board.ITEM_MAX + 1)}, {"points": 4}, {"points": "5"}):
+            with self.assertRaises(SystemExit):
+                board.backlog_op(self.root, "edit", id="cccc", **kw)
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        board.backlog_op(self.root, "edit", id="cccc", text="Light mode")
+        self.assertIn("- [ ] Light mode {#cccc} {p:4} {needs #bbbb}\n", self.text())
 
     def test_delete_and_bad_index(self):
         board.backlog_op(self.root, "delete", index=1)
@@ -294,6 +341,63 @@ class BacklogTest(unittest.TestCase):
     def claim(self):
         with mock.patch.object(board, "cooling_down", return_value=False):
             return board.cmd_next(self.root)["feature"]
+
+    BIG = "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n"
+
+    def later_add(self, *extra):
+        return self.add_cli("--later-of", "230-x", *extra, "Phase 2 (Later of 230-x)")
+
+    def new_id(self):
+        return re.search(r"Phase 2 \(Later of 230-x\) \{#(\w{4})\}", self.text()).group(1)
+
+    def test_later_of_adds_new_id_to_dependents(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.assertEqual(self.later_add()[0], 0)
+        self.assertIn("- [ ] Exit check {#om2i} {needs #03xl #%s}\n" % self.new_id(), self.text())
+
+    def test_later_of_dependent_waits_until_later_done(self):
+        (self.root / "backlog.md").write_text(self.BIG + "- [ ] Other {#zzzz}\n")
+        self.later_add()
+        self.assertEqual(self.claim(), "Other")
+        text = self.text().replace("- [ ] Phase 2", "- [x] Phase 2")
+        (self.root / "backlog.md").write_text(text.replace("- [ ] Other", "- [x] Other"))
+        self.assertEqual(self.claim(), "Exit check")
+
+    def test_later_of_leaves_other_items(self):
+        before = ("# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Both {#aaaa} {needs #bbbb #03xl #cccc}\n"
+                  "- [ ] Plain {#dddd} {needs #bbbb}\n- [x] Done dep {#eeee} {needs #03xl}\n- [ ] Free {#ffff}\n")
+        (self.root / "backlog.md").write_text(before)
+        self.later_add()
+        nid = self.new_id()
+        self.assertEqual(self.text(), before.replace("{needs #bbbb #03xl #cccc}", "{needs #bbbb #03xl #cccc #%s}" % nid)
+                         + "- [ ] Phase 2 (Later of 230-x) {#%s}\n" % nid)
+
+    def test_later_of_without_claimed_item_is_plain_add(self):
+        for body in ("# Backlog\n- [ ] Exit check {#om2i} {needs #03xl}\n",
+                     "# Backlog\n- [x] Big \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n",
+                     "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Free {#ffff}\n"):
+            (self.root / "backlog.md").write_text(body)
+            self.assertEqual(self.later_add()[0], 0)
+            self.assertEqual(self.text(), body + "- [ ] Phase 2 (Later of 230-x) {#%s}\n" % self.new_id())
+
+    def test_later_of_dupe_add_changes_nothing(self):
+        held = self.BIG + "- [ ] Phase 2 (from 230-x) {#hld1}\n"
+        (self.root / "backlog.md").write_text(held)
+        code, _ = self.add_cli("--later-of", "230-x", "Phase 2 (from 230-x) more")
+        self.assertEqual((code, self.text()), (0, held))
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.later_add()
+        once = self.text()
+        self.assertEqual(once.count(self.new_id()), 2)  # its own {#id} and one {needs}
+        item = next(i for i in board.read_backlog(self.root)[1] if i["id"] == "om2i")
+        self.assertEqual(item["needs"], ["03xl", self.new_id()])
+
+    def test_later_of_with_job_writes_followup(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        code, msg = self.add_cli("--later-of", "230-x", "--job", "230-x", "Phase 2 (Later of 230-x)")
+        self.assertEqual((code, msg), (0, ""))
+        self.assertEqual(self.text(), self.BIG)
+        self.assertEqual([p.name for p in self.root.glob("jobs/230-x/followups/*")], ["add-1.md"])
 
     def test_backlog_add_refuses_flag_item(self):
         # job 1414: argparse keeps a quoted "--priority 3" as a positional; saved, it was claimed as a job four times
@@ -1898,12 +2002,61 @@ class WorkerBacklogTest(unittest.TestCase):
                 lines = (self.followups() / f"add-{n}.md").read_text().splitlines()
                 for line in want:
                     self.assertIn(line, lines)
+                self.assertFalse([l for l in lines if l.startswith("Later-of:")])
         for flags in (("--top", "--priority", "3"), ("--back", "--top"), ("--critical", "--trevor"),
                       ("--priority", "9")):
             with self.subTest(bad=flags):
                 code, err = self.cli("--job", "042-x", *flags, "--", "Bad combo")
                 self.assertNotEqual(code, 0)
                 self.assertEqual(len(list(self.followups().iterdir())), 4)
+
+    def test_worker_add_writes_later_of(self):
+        before = self.backlog(self.home)
+        code, err = self.cli("--job", "230-x", "--later-of", "230-x", "--", "Phase 2")
+        self.assertEqual(code, 0, err)
+        lines = (self.root / "jobs" / "230-x" / "followups" / "add-1.md").read_text().splitlines()
+        self.assertEqual(lines, ["Backlog: add", "Item: Phase 2", "Later-of: 230-x"])
+        self.assertEqual(self.backlog(self.home), before)
+
+    def test_worker_add_bad_later_of_writes_nothing(self):
+        code, err = self.cli("--job", "230-x", "--later-of", "../x", "--", "Phase 2")
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.root / "jobs" / "230-x").exists())
+
+    def test_parse_followup_bad_later_of(self):
+        ok = board.parse_followup("Backlog: add\nItem: A\nLater-of: 230-x\n")
+        self.assertEqual(ok[2]["later_of"], "230-x")
+        self.assertIsNone(board.parse_followup("Backlog: add\nItem: A\n")[2]["later_of"])
+        for bad in ("../x", "", "a b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                board.parse_followup(f"Backlog: add\nItem: A\nLater-of: {bad}\n")
+        self.write_add("add-1.md", "Backlog: add\nItem: A\nLater-of: ../x\n")
+        self.write_add("add-2.md", "Backlog: add\nItem: B\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual((out["skipped"], out["added"]), (["add-1.md"], ["B"]))
+
+    BIG = "# Backlog\n- [x] Big {#03xl} \u2192 230-x\n- [ ] Exit check {#om2i} {needs #03xl}\n- [ ] Free {#ffff}\n"
+
+    def test_backlog_spec_add_later_of_repoints_dependents(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.write_add("add-1.md", "Backlog: add\nItem: Phase 2\nLater-of: 230-x\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], ["Phase 2"])
+        items = {i["text"]: i for i in board.read_backlog(self.root)[1]}
+        nid = items["Phase 2"]["id"]
+        self.assertTrue(nid)
+        self.assertEqual(items["Exit check"]["needs"], ["03xl", nid])
+        self.assertEqual(items["Free"]["needs"], [])
+        self.assertEqual(items["Big"]["needs"], [])
+
+    def test_backlog_spec_add_later_of_rerun_no_copy(self):
+        (self.root / "backlog.md").write_text(self.BIG)
+        self.write_add("add-1.md", "Backlog: add\nItem: Phase 2\nLater-of: 230-x\n")
+        board.cmd_backlog_spec(self.root, self.JOB)
+        once = (self.root / "backlog.md").read_bytes()
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], [])
+        self.assertEqual((self.root / "backlog.md").read_bytes(), once)
 
     def test_project_needs_job(self):
         for worker in ("SCRUM_SHOP", None):
@@ -2063,6 +2216,53 @@ class WorkerBacklogTest(unittest.TestCase):
                           ({"SCRUM_API_WORKER": ""}, False)):
             with self.subTest(env=env), mock.patch.dict(os.environ, env):
                 self.assertIs(board.on_worker(), want)
+
+
+class AddDateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Dark mode\n")
+        patch = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(Path(self.tmp.name) / "projects.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def text(self):
+        return (self.root / "backlog.md").read_text()
+
+    def test_add_stamps_today_and_round_trips(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        board.backlog_op(self.root, "add", text="Fresh idea", by="t")
+        self.assertIn(f"Fresh idea {{#", self.text())
+        self.assertRegex(self.text(), r"Fresh idea \{#[a-z0-9]{4}\} \{p:\d\} \{by:t\} \{on:" + today + r"\}")
+        item = next(i for i in board.read_backlog(self.root)[1] if i["text"] == "Fresh idea")
+        self.assertEqual(item["added"], today)
+        self.assertEqual(board.format_item(item), board.read_backlog(self.root)[0][item["line"]])
+        board.backlog_op(self.root, "edit", index=item["index"], points=3)  # an edit keeps the date
+        self.assertIn(f"{{on:{today}}}", self.text())
+
+    def test_old_line_has_no_added(self):
+        _, items = board.read_backlog(self.root)
+        self.assertTrue(all(i["added"] is None for i in items))
+        g = board.loose_item("- [ ] Text {on:2026-01-02} {by:t}")
+        self.assertEqual((g[2], g[8], g[9]), ("Text", "t", "2026-01-02"))
+
+    def test_requeue_keeps_date(self):
+        item = {"done": False, "points": None, "text": "T", "job": None, "why": None, "added": "2026-01-02"}
+        self.assertEqual(board.format_item(item), "- [ ] T {on:2026-01-02}")
+        self.assertIn("added", board.REQUEUE_MARKS)
+
+
+class TtdHistoryTest(unittest.TestCase):
+    def test_one_line_a_day(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"SCRUM_TTD": str(Path(d) / "ttd.json")}):
+            self.assertTrue(board.ttd_history_add({"day": "2026-12-17", "hours": 1}))
+            self.assertFalse(board.ttd_history_add({"day": "2026-12-17", "hours": 2}))
+            self.assertTrue(board.ttd_history_add({"day": "2026-12-18", "hours": 3}))
+            rows = [json.loads(x) for x in (Path(d) / "ttd-history.jsonl").read_text().splitlines()]
+            self.assertEqual([r["hours"] for r in rows], [1, 3])
 
 
 if __name__ == "__main__":

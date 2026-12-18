@@ -175,9 +175,9 @@ class OffloadTriggerTest(OffloadBase):
         self.assert_offloaded()
 
     def test_cooldown_still_offloads(self):
-        """Cool down cools only this Mac: the cloud runner still claims under it (Trevor 2026-12-05); a disk refusal holds it."""
+        """Cool down cools only this Mac: the cloud runner still claims under it (Trevor 2026-12-05); a session-cap refusal holds it."""
         self.project()
-        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
+        with mock.patch.object(self.board, "machine_ok", return_value="3 sessions running (ceiling 3)"):
             self.tick()
         self.assert_nothing()
         (self.base / "cooldown").write_text("")
@@ -192,11 +192,14 @@ class OffloadTriggerTest(OffloadBase):
                 self.tick(f"x{n}")
                 self.assert_nothing(f"x{n}")
 
-    def test_disk_and_session_cap_do_not_offload(self):
+    def test_disk_hold_offloads(self):
         self.project()
-        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100", SCRUM_FREE_DISK_GB="1"):
+        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
             self.tick()
-        self.assert_nothing()
+        self.assert_offloaded()
+
+    def test_session_cap_does_not_offload(self):
+        self.project()
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="100"), \
                 mock.patch.object(self.board, "live_sessions", return_value=self.board.MAX_SESSIONS):
             self.tick()
@@ -503,10 +506,10 @@ class OffloadCloudRouteTest(OffloadBase):
 
     def test_machine_hold_logs_once_while_its_reading_moves(self):
         self.project()
-        for reading in ("free disk 5 GB (< 10 GB)", "free disk 4 GB (< 10 GB)"):
+        for reading in ("3 sessions running (ceiling 3)", "4 sessions running (ceiling 4)"):
             with mock.patch.object(self.board, "machine_ok", return_value=reading):
                 self.tick()
-        self.assertEqual([l["reason"] for l in self.skipped()], ["machine hold: disk"])
+        self.assertEqual([l["reason"] for l in self.skipped()], ["machine hold: session_cap(3/3)", "machine hold: session_cap(4/4)"])
 
     def test_every_item_left_home_logs_nothing_claimable(self):
         self.cloud_credit()
@@ -815,8 +818,8 @@ class OffloadAutoSetupTest(OffloadBase):
         stop = self.stop()
         self.assertIn("- [x] Fix the widget", self.backlog())
         self.envfile.write_text(ENV_TEXT + MAIN_ENV)  # Trevor ran setup main himself
-        with mock.patch.object(self.board, "machine_ok", return_value="free disk 5 GB (< 10 GB)"):
-            self.tick()  # a disk hold returns before any claim; the stop is requeued anyway
+        with mock.patch.object(self.board, "machine_ok", return_value="3 sessions running (ceiling 3)"):
+            self.tick()  # a session-cap hold returns before any claim; the stop is requeued anyway
         old, = self.jobs()
         self.assertEqual((old["id"], old["stage"]), (stop["id"], "aborted"))
         self.assertIn("- [ ] Fix the widget\n", self.backlog())
@@ -965,7 +968,7 @@ class OffloadWorkerTest(OffloadBase):
 
     def test_machine_room_keeps_every_other_hold(self):
         self.project()
-        with mock.patch.object(self.board, "machine_ok", return_value="free disk 1.0 GB (< 20 GB)"):
+        with mock.patch.object(self.board, "machine_ok", return_value="3 sessions running (ceiling 3)"):
             self.tick_room()
         self.project("other", items=(), jobs=[{"id": f"10{i}-c", "stage": "cloud"} for i in range(4)])
         self.tick_room()
@@ -1096,7 +1099,7 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages(), {"1000-b": "spec", "999-a": "cloud"})
 
     def test_other_gate_or_no_likely_files_or_paused_left_held(self):
-        root = self.setup_project([("1-a", "disk", {}), ("2-b", "swap", {}), ("3-c", "swap", {"paused": True}),
+        root = self.setup_project([("1-a", "sessions", {}), ("2-b", "swap", {}), ("3-c", "swap", {"paused": True}),
                                    ("4-d", "swap", {"setup": "pending"})])
         for jid, n in (("1-a", 1), ("3-c", 3), ("4-d", 4)):  # distinct files: only the gate or flag holds each
             (root / "jobs" / jid / "spec.md").write_text(f"# Spec\n\n## Likely files\n- `src/u{n}.py`\n")

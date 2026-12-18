@@ -24,6 +24,7 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"  # CPU nearly idle unless a test says so;
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil unless a test says so; no test reads the real load average
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ["SCRUM_REPLAY_DIR"] = tempfile.mkdtemp()  # job 2628: no frozen replay cases, so digest_auto applies as before
 os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # e2e_full_run's buildlock.py
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
 
@@ -533,7 +534,7 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "estimate"):
             code, items = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": text})
         self.assertEqual(code, 200)
-        self.assertIn(f"- [ ] {text} {{p:4}} {{by:t}}\n", re.sub(r" \{#[a-z0-9]{4}\}", "", (self.root / "backlog.md").read_text()))
+        self.assertIn(f"- [ ] {text} {{p:4}} {{by:t}}\n", re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", (self.root / "backlog.md").read_text()))
         with mock.patch.object(self.serve, "spawn"):
             code, out = self.req("POST", "/api/p/repo/backlog/run", {"index": items[-1]["index"]})
         self.assertEqual(code, 202)
@@ -556,7 +557,7 @@ class ServeTest(unittest.TestCase):
                                  (200, body["text"], 4, "t"))
         self.assertEqual(items[0]["by"], "t")
         before = path.read_text()
-        self.assertEqual(re.sub(r" \{#[a-z0-9]{4}\}", "", before), "# Backlog\n- [ ] T {p:5} {by:t}\n- [ ] [3] Dark mode\n- [ ] CSV export\n"
+        self.assertEqual(re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", before), "# Backlog\n- [ ] T {p:5} {by:t}\n- [ ] [3] Dark mode\n- [ ] CSV export\n"
                                  "- [ ] L {p:4} {by:t}\n- [ ] M {p:4} {by:t}\n- [ ] N {p:4} {by:t}\n")
         for bad in ("soon", "", "Next", 0, False, True, ["next"]):
             code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "S", "urgency": bad})
@@ -592,7 +593,7 @@ class ServeTest(unittest.TestCase):
             time.sleep(0.2)
         self.assertEqual(code, 200)
         self.assertEqual((items[-1]["text"], items[-1]["points"]), ("Picked by hand", 8))
-        self.assertIn("- [ ] [8] Picked by hand {p:4} {by:t}\n", re.sub(r" \{#[a-z0-9]{4}\}", "", (self.root / "backlog.md").read_text()))
+        self.assertIn("- [ ] [8] Picked by hand {p:4} {by:t}\n", re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", (self.root / "backlog.md").read_text()))
         est.assert_not_called()
 
     def test_add_with_bad_points_rejected(self):
@@ -823,14 +824,16 @@ class ServeTest(unittest.TestCase):
                 return value
             time.sleep(0.05)
 
-    def calm_machine(self, busy="1"):
+    def calm_machine(self, busy="1", live_sessions=True):
         """Pin every real-machine reading board.machine_ok and the watchdog's resume budget take (RAM, swap, memory
         pressure, disk, CPU load, live sessions, solo holder), so a loaded parallel run never refuses or queues a start
-        a test expects; SCRUM_CPU_BUSY_PCT stands in for the CPU busy reading (job 2093)."""
+        a test expects; SCRUM_CPU_BUSY_PCT stands in for the CPU busy reading (job 2093). live_sessions=False leaves
+        the session count to the test's own SCRUM_PS file."""
         b, stack = self.serve.board, contextlib.ExitStack()
         for name, value in (("free_ram_pct", 60), ("swap_used_pct", 0), ("vm_pressure_reason", None), ("free_disk_gb", 500),
                             ("cpu_load_pct", 0), ("live_sessions", 0), ("ram_room", 5), ("solo_hold", None)):
-            stack.enter_context(mock.patch.object(b, name, return_value=value))
+            if live_sessions or name != "live_sessions":
+                stack.enter_context(mock.patch.object(b, name, return_value=value))
         stack.enter_context(mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT=busy))
         self.addCleanup(stack.close)
         return stack
@@ -2128,7 +2131,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([i["text"] for i in self.serve.board.backlog_items(scrum)], ["Cli item A", "Cli item B"])
         self.assertTrue(self.wait_for(lambda: [i["points"] for i in self.serve.board.backlog_items(scrum)] == [5, 5], 60),
                         (scrum / "backlog.md").read_text())
-        self.assertEqual(re.sub(r" \{#[a-z0-9]{4}\}", "", (scrum / "backlog.md").read_text()),
+        self.assertEqual(re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", (scrum / "backlog.md").read_text()),
                          "# Backlog\n- [ ] [5] Cli item A <!-- several files -->\n- [ ] [5] Cli item B <!-- several files -->\n")
 
     def test_backlog_add_library_call_spawns_no_estimate(self):
@@ -3979,6 +3982,85 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(ac.call_count, 2, "a new updatedAt recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
+    def test_activity_budget_reuses_expired_cache(self):
+        """job 2553: once one board build has spent ACTIVITY_BUDGET_SECS in activity, later jobs keep their cached
+        activity whatever its age, so 10 slow recomputes never hold board.json for 10 s."""
+        ids = [self.serve.board.cmd_new(self.root, f"Budget {n}") for n in range(10)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        jobs = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+        old = time.time() - 3600  # an hour past the 30 s reuse window
+        for job_id in ids:
+            j = jobs[job_id]
+            self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (
+                old, j.get("updatedAt"), j.get("play_queued"), {"text": f"cached {job_id}", "at": 1})
+        computed = []
+
+        def slow(root, job):
+            if job.get("id") in ids:
+                computed.append(job["id"])
+                time.sleep(1)
+                return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            start = time.monotonic()
+            got = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            spent = time.monotonic() - start
+        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
+        self.assertLess(len(computed), 10, "every expired job recomputed")
+        for job_id in ids:
+            want = {"text": "fresh", "at": 2} if job_id in computed else {"text": f"cached {job_id}", "at": 1}
+            self.assertEqual(got[job_id]["activity"], want, job_id)
+        self.assertTrue(any(i not in computed for i in ids))
+
+    def test_activity_budget_cold_cache(self):
+        """job 2572: with a cold ACTIVITY_CACHE, jobs past the budget get no activity and no compute, so one board
+        build stays under 7 s and the next poll fills the rest."""
+        ids = [self.serve.board.cmd_new(self.root, f"Cold {n}") for n in range(10)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+
+        def slow(root, job):
+            if job.get("id") in ids:
+                time.sleep(1)
+                return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            start = time.monotonic()
+            self.serve.board_with_activity(self.root, "repo")
+            spent = time.monotonic() - start
+        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
+
+    def test_activity_budget_leaves_room_under_slow_request(self):
+        """job 2654: activity's budget sits at least 3 s under SLOW_REQUEST_S, and a build whose fake activity has spent
+        the budget calls activity with stale_ok from then on, so the build's other calls still fit before the Watchdog line."""
+        self.assertLessEqual(self.serve.ACTIVITY_BUDGET_SECS, self.serve.SLOW_REQUEST_S - 3)
+        ids = [self.serve.board.cmd_new(self.root, f"Slow {n}") for n in range(4)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        seen = []
+
+        def spend(root, job, stale_ok=False):
+            if job.get("id") in ids:
+                seen.append(stale_ok)
+                time.sleep(self.serve.ACTIVITY_BUDGET_SECS + 0.2)
+            return None
+
+        with mock.patch.object(self.serve, "activity", side_effect=spend):
+            self.serve.board_with_activity(self.root, "repo")
+        self.assertEqual(seen[0], False)
+        self.assertEqual(seen.count(False), 1, "activity kept running without stale_ok after the budget was spent")
+        self.assertTrue(all(seen[1:]) and len(seen) == len(ids))
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
@@ -4088,7 +4170,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(busy, stage="build", paused=True)
         seen = []
         real_running = self.serve.running
-        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None: seen.append(j["id"]) or "nope"), \
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None, timed=None: seen.append(j["id"]) or "nope"), \
                 mock.patch.object(self.serve, "running", side_effect=lambda p, i: i == busy or real_running(p, i)):
             def attempt():
                 nonlocal jobs
@@ -4915,7 +4997,7 @@ class ServeTest(unittest.TestCase):
         chat.assert_not_called()
         self.assertEqual((scrum / "backlog.md").read_text(), "# Backlog\n- [ ] [5] Cloud item <!-- several files -->\n")
         [argv] = self.stub_calls_for("Cloud item")
-        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob"])
+        self.assertEqual([argv[0], *argv[2:]], ["-p", "--model", "sonnet", "--tools", "Read,Grep,Glob", *self.serve.board.SLIM_FLAGS])
         self.assertEqual(self.routing_lines(scrum), [{"role": "estimator", "runner": "cloud", "model": "-", "outcome": "ok"}])
 
     def test_estimate_makes_only_read_tools_available(self):
@@ -4923,8 +5005,16 @@ class ServeTest(unittest.TestCase):
         scrum = self.estimate_scrum("est-tools", "Tools item")
         self.serve.estimate(scrum, "Tools item")
         [argv] = self.stub_calls_for("Tools item")
-        self.assertEqual(argv[argv.index("--tools") + 1:], ["Read,Grep,Glob"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertNotIn("--allowedTools", argv)
+
+    def test_estimate_loads_no_mcp_tools(self):
+        """A --tools list leaves out ToolSearch, so without --strict-mcp-config every connector's tools load (521k tokens a call)."""
+        scrum = self.estimate_scrum("est-mcp", "Mcp item")
+        self.serve.estimate(scrum, "Mcp item")
+        [argv] = self.stub_calls_for("Mcp item")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"disableAllHooks": true}')
 
     def test_estimate_failed_cloud_is_not_retried(self):
         scrum = self.estimate_scrum("est-fail", "Fail item")
@@ -7509,6 +7599,25 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.backups(), [])
         self.assertEqual(self.statuses(), ["skipped"] * 7)
 
+    def test_digest_auto_queues_growth_of_agent_file_over_cap(self):
+        agent = self.reg / "agents" / "scrum-big.md"
+        agent.parent.mkdir(parents=True, exist_ok=True)
+        agent.write_text("old line\n" + "x" * 25000)
+        small = self.reg / "agents" / "scrum-small.md"
+        small.write_text("old line\n")
+        self.digest([self.prop("p1", agent, new="old line plus more"), self.prop("p2", agent, new="old"),
+                     self.prop("p3", agent, new="new line"), self.prop("p4", small, new="old line plus more")])
+        applied = lambda props: ([{"id": q["id"], "target": q["target"], "why": q["why"]} for q in props], [], None)
+        with mock.patch.object(self.serve, "digest_apply", side_effect=lambda r, d, props: applied(props)) as apply:
+            out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([[q["id"] for q in c.args[2]] for c in apply.call_args_list], [["p2", "p3", "p4"]])
+        why = "agent file over 25,000 bytes: merge into an existing line"
+        self.assertEqual([(e["id"], e["reason"]) for e in out["queued"]], [("p1", why)])
+        self.assertEqual(out["skipped"], [])
+        self.assertEqual(self.statuses()[0], "queued")  # the mocked digest_apply sets no status for the rest
+        self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
+                         ["Apply digest 001 p1 to agents/scrum-big.md"])
+
     def test_revert_route_unknown_proposal_is_404(self):
         rule = self.rule("keep A\nnew line\nkeep B\n")
         self.digest([self.prop("p1", rule, status="applied")])
@@ -7581,6 +7690,13 @@ class DigestTest(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
         return f
+
+    def dirty_tracked(self):
+        """Job 2545: an uncommitted change is a modified tracked file; an untracked file no longer holds a digest edit."""
+        self.repo_file("tests/test_contracts.py", "import unittest\n# stray\n")
+
+    def clean_tracked(self):
+        self.repo_file("tests/test_contracts.py", "import unittest\n")
 
     def test_digest_auto_approves_only_repo_agents_and_skills(self):
         agent, skill = self.repo_file("agents/scrum-x.md"), self.repo_file("skills/s/SKILL.md")
@@ -7937,7 +8053,7 @@ class DigestTest(unittest.TestCase):
     def held_dirty(self):
         self.git_repo()
         runs = self.contract_tests()
-        self.repo_file("notes.txt", "stray\n")
+        self.dirty_tracked()
         self.digest([self.prop("p1", self.reg / "agents" / "scrum-x.md")])
         return runs
 
@@ -7949,10 +8065,310 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.board.backlog_items(self.scrum), [])
         self.assertFalse((self.scrum / "backlog-specs").exists() and any((self.scrum / "backlog-specs").iterdir()))
 
+    def replay_cases(self, n):
+        """Job 2628: a temp SCRUM_REPLAY_DIR holding n frozen cases."""
+        d = Path(self.tmp.name) / "replay"
+        for i in range(n):
+            (d / "cases" / f"reg-{i}").mkdir(parents=True, exist_ok=True)
+            (d / "cases" / f"reg-{i}" / "case.json").write_text(json.dumps({"kind": "clean"}))
+        patch = mock.patch.dict(os.environ, SCRUM_REPLAY_DIR=str(d))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return d
+
+    def replay_auto(self, cases):
+        """digest_auto on a review-code edit, a builder edit and a spec-writer edit with `cases` frozen cases: (out, the
+        proposal ids handed to digest_apply)."""
+        self.replay_cases(cases)
+        for name in ("scrum-review-code", "scrum-builder", "scrum-spec-writer"):
+            self.repo_file(f"agents/{name}.md")
+        self.digest([self.prop("p1", self.reg / "agents" / "scrum-review-code.md"),
+                     self.prop("p2", self.reg / "agents" / "scrum-builder.md"),
+                     self.prop("p3", self.reg / "agents" / "scrum-spec-writer.md")])
+        applied = lambda props: ([{"id": q["id"], "target": q["target"], "why": q["why"]} for q in props], [], None)
+        with mock.patch.object(self.serve, "digest_apply", side_effect=lambda r, d, props: applied(props)) as apply:
+            out = self.serve.digest_auto(self.scrum, "001")
+        return out, [q["id"] for c in apply.call_args_list for q in c.args[2]]
+
+    def test_digest_auto_holds_review_code_edit_for_replay(self):
+        out, handed = self.replay_auto(20)
+        self.assertEqual(handed, ["p2", "p3"])
+        self.assertEqual([(e["id"], e["reason"]) for e in out["queued"]], [("p1", "replay pending")])
+        data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())["proposals"]
+        self.assertEqual((data[0]["status"], data[0]["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    def test_digest_auto_applies_without_replay_set(self):
+        out, handed = self.replay_auto(19)
+        self.assertEqual(handed, ["p1", "p2", "p3"])
+        self.assertEqual(out["queued"], [])
+
+    def replay_held(self, result=None, text="keep A\nold line\nkeep B\n", **extra):
+        """A git fixture with agents/scrum-review-code.md, digest 001 holding p1 for replay, and replay.json when given."""
+        self.git_repo(files=("agents/scrum-review-code.md",), text=text)
+        runs = self.contract_tests()
+        rdir = self.replay_cases(20)
+        self.digest([self.prop("p1", self.reg / "agents" / "scrum-review-code.md", status="queued",
+                               reason="replay pending", **extra)])
+        if result:
+            hashes = {"baseline": hashlib.sha256(text.encode()).hexdigest(),
+                      "candidate": hashlib.sha256(text.replace("old line", "new line", 1).encode()).hexdigest()}
+            (self.scrum / "digests" / "001" / "replay.json").write_text(json.dumps(
+                {"agents/scrum-review-code.md": {**hashes, **result, "pids": ["p1"]}}))
+        return runs, rdir
+
+    def proposal(self, pid="p1"):
+        return next(p for p in json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())["proposals"]
+                    if p["id"] == pid)
+
+    def tick(self, ticks=1, pid=None):
+        """digest_retry_tick `ticks` times, with each replay.py gate start caught (a process with `pid`, by default this
+        live test process) and every other Popen (git) real: the (argv, kwargs) of each gate start."""
+        real, starts = subprocess.Popen, []
+
+        def popen(argv, *a, **kw):
+            if len(argv) > 1 and str(argv[1]).endswith("replay.py"):
+                starts.append((argv, kw))
+                return mock.Mock(pid=pid or os.getpid())
+            return real(argv, *a, **kw)
+        with mock.patch.object(self.serve.subprocess, "Popen", side_effect=popen):
+            for _ in range(ticks):
+                self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        return starts
+
+    def test_replay_pass_applies(self):
+        runs, _ = self.replay_held({"verdict": "pass", "reason": "replay: found 2 of 2 known bugs (was 2), 0 false positives (was 0)"})
+        starts = self.tick()
+        self.assertEqual(self.proposal()["status"], "applied")
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nnew line\nkeep B\n")
+        self.assert_landed(2)
+        self.assertEqual(starts, [])
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    PASS = {"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"}
+
+    def push_origin_edit(self, text):
+        """Another clone lands `text` in agents/scrum-review-code.md on the bare origin (the checkout is not touched)."""
+        self.push_origin_edit_to("agents/scrum-review-code.md", text)
+
+    def push_origin_edit_to(self, rel, text):
+        other = Path(self.tmp.name) / "other-clone"
+        shutil.rmtree(other, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True, capture_output=True)
+        (other / rel).write_text(text)
+        for args in (("config", "user.name", "t"), ("config", "user.email", "t@t"), ("config", "commit.gpgsign", "false"),
+                     ("commit", "-q", "-am", "edit"), ("push", "-q", "origin", "main")):
+            subprocess.run(["git", "-C", str(other), *args], check=True, capture_output=True)
+
+    def test_digest_apply_expect_matches(self):
+        self.git_repo()
+        self.contract_tests()
+        x = self.reg / "agents" / "scrum-x.md"
+        self.digest([self.prop("p1", x)])
+        props = [self.prop("p1", x)]
+        sha = hashlib.sha256(b"keep A\nold line\nkeep B\n").hexdigest()
+        applied, queued, job = self.serve.digest_apply(self.scrum, "001", props, expect={"agents/scrum-x.md": sha})
+        self.assertEqual(([a["id"] for a in applied], queued), (["p1"], []))
+        self.assertIsNotNone(job)
+        self.assertEqual(self.git("show", "origin/main:agents/scrum-x.md"), "keep A\nnew line\nkeep B\n")
+
+    def test_digest_apply_expect_origin_moved(self):
+        self.git_repo()
+        self.contract_tests()
+        x = self.reg / "agents" / "scrum-x.md"
+        props = [self.prop("p1", x)]
+        sha = hashlib.sha256(b"keep A\nold line\nkeep B\n").hexdigest()
+        self.push_origin_edit_to("agents/scrum-x.md", "keep A\nold line\nkeep B\nmore\n")
+        before = self.origin_head()
+        applied, queued, job = self.serve.digest_apply(self.scrum, "001", props, expect={"agents/scrum-x.md": sha})
+        self.assertEqual((applied, job), ([], None))
+        self.assertEqual([(q["id"], q["reason"].startswith("replay stale: origin changed")) for q in queued], [("p1", True)])
+        self.assertEqual(self.origin_head(), before)
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_replay_pass_stale_drops_result(self):
+        self.replay_held(self.PASS)
+        real = self.serve.replay_origin_hashes
+
+        def moved_after_check(*a):
+            got = real(*a)
+            self.push_origin_edit("keep A\nold line\nkeep B\nmore\n")  # origin advances after the hash check
+            return got
+        with mock.patch.object(self.serve, "replay_origin_hashes", side_effect=moved_after_check):
+            self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+        self.assertEqual(json.loads((self.scrum / "digests" / "001" / "replay.json").read_text()), {})
+        self.assertNotIn("new line", self.git("show", "origin/main:agents/scrum-review-code.md"))
+
+    def test_replay_pass_applies_when_hashes_match(self):
+        self.replay_held(self.PASS)
+        with mock.patch.object(self.serve, "replay_pass", wraps=self.serve.replay_pass) as rp:
+            starts = self.tick()
+        self.assertEqual(rp.call_count, 1)
+        self.assertEqual(self.proposal()["status"], "applied")
+        self.assertEqual(starts, [])
+
+    def test_replay_pass_rerun_when_origin_changed(self):
+        self.replay_held(self.PASS)
+        self.push_origin_edit("keep A\nold line\nkeep B\nmore\n")
+        starts = self.tick(2)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.assertEqual(json.loads((self.scrum / "digests" / "001" / "replay.json").read_text()), {})
+        self.assertEqual(self.origin_head(), self.git("rev-parse", "origin/main").strip())
+        self.assertNotIn("new line", self.git("show", "origin/main:agents/scrum-review-code.md"))
+
+    def test_replay_pass_without_hashes_reruns(self):
+        self.replay_held(self.PASS)
+        f = self.scrum / "digests" / "001" / "replay.json"
+        data = json.loads(f.read_text())
+        for e in data.values():
+            del e["baseline"], e["candidate"]
+        f.write_text(json.dumps(data))
+        starts = self.tick(2)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+
+    def test_replay_pass_rerun_when_candidate_differs(self):
+        self.replay_held({**self.PASS, "candidate": "0" * 64})
+        self.assertEqual(len(self.tick(2)), 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+
+    def test_replay_pass_held_when_origin_unreadable(self):
+        self.replay_held(self.PASS)
+        f = self.scrum / "digests" / "001" / "replay.json"
+        before = f.read_text()
+        with mock.patch.object(self.serve, "git_run", return_value=subprocess.CompletedProcess([], 1, "", "no network")):
+            starts = self.tick()
+        self.assertEqual(starts, [])
+        self.assertEqual(f.read_text(), before)
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "replay pending"))
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.tick()  # next tick, origin readable again: applied
+        self.assertEqual(self.proposal()["status"], "applied")
+
+    def test_replay_fail_skips_with_counts(self):
+        why = "replay: found 1 of 3 known bugs (was 2), 0 false positives (was 0)"
+        self.replay_held({"verdict": "fail", "reason": why})
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("skipped", why))
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+        self.assert_landed(1)
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
+    def test_replay_inconclusive_queues_backlog_item_once(self):
+        why = "replay inconclusive: 1 of 12 case runs errored (budget)"
+        self.replay_held({"verdict": "inconclusive", "reason": why})
+        self.assertEqual(self.tick(2), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", why))
+        self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
+                         ["Apply digest 001 p1 to agents/scrum-review-code.md"])
+        self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+
+    def test_replay_tries_used_up_is_inconclusive(self):
+        self.replay_held(replay_tries=2)
+        self.assertEqual(self.tick(2), [])
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]),
+                         ("queued", "replay inconclusive: no result after 2 gate runs"))
+        self.assertEqual(len(self.board.backlog_items(self.scrum)), 1)
+
+    def dead_pid(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    def test_replay_start_is_single_and_capped(self):
+        _, rdir = self.replay_held()
+        starts = self.tick(2)  # the started gate's pid (this process) is live, so the second tick starts none
+        self.assertEqual(len(starts), 1)
+        argv, kw = starts[0]
+        self.assertEqual(argv[1:], [str(Path(self.serve.__file__).resolve().parent / "replay.py"), "gate", "--digest-dir",
+                                    str(self.scrum / "digests" / "001")])
+        self.assertTrue(kw["start_new_session"])
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), str(os.getpid()))
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertEqual(self.proposal()["status"], "queued")
+        # the gate died with no result, but two gate runs already started in the last 24 hours: no new start
+        (rdir / "gate.lock").write_text(f"{self.dead_pid()}\n")
+        now = time.time()
+        (rdir / "gates.log").write_text(f"{int(now) - 3600}\ta\n{int(now) - 60}\tb\n")
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.proposal()["replay_tries"], 1)
+        self.assertFalse((rdir / "gate.lock").exists())  # serve.py took the lock for the cap check and gave it back
+
+    def test_replay_stale_lock_restarts(self):
+        _, rdir = self.replay_held(replay_tries=1)
+        (rdir / "gate.lock").write_text(f"{self.dead_pid()}\n")
+        self.assertEqual(len(self.tick(pid=424242)), 1)
+        self.assertEqual(self.proposal()["replay_tries"], 2)
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), "424242")  # the child's pid, not serve.py's
+
+    def test_replay_start_lock_held_elsewhere(self):
+        _, rdir = self.replay_held()
+        with mock.patch.object(self.serve.replay, "gate_alive", return_value=False):  # the check-then-take window
+            (rdir / "gate.lock").write_text(f"{os.getppid()}\n")
+            self.assertEqual(self.tick(), [])
+        self.assertEqual(self.proposal().get("replay_tries"), None)
+        self.assertEqual((rdir / "gate.lock").read_text().strip(), str(os.getppid()))
+
+    def test_replay_start_failure_frees_lock(self):
+        _, rdir = self.replay_held()
+        with mock.patch.object(self.serve.subprocess, "Popen", side_effect=OSError("no fork")):
+            self.serve.digest_retry_tick("reg", self.reg, self.scrum)
+        self.assertFalse((rdir / "gate.lock").exists())
+        self.assertEqual(self.proposal().get("replay_tries"), None)
+
+    def test_replay_result_ignored_after_status_change(self):
+        for status in ("reverted", "skipped", "applied"):
+            with self.subTest(status=status):
+                shutil.rmtree(self.reg / ".git", ignore_errors=True)
+                runs, _ = self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"})
+                data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())
+                data["proposals"][0]["status"] = status
+                (self.scrum / "digests" / "001" / "proposals.json").write_text(json.dumps(data))
+                self.assertEqual(self.tick(), [])
+                self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), (status, "replay pending"))
+                self.assertEqual((self.reg / "agents" / "scrum-review-code.md").read_text(), "keep A\nold line\nkeep B\n")
+                self.assertEqual(runs(), [])
+        # a reason changed under it (another hold) is left alone too
+        data = json.loads((self.scrum / "digests" / "001" / "proposals.json").read_text())
+        data["proposals"][0].update(status="queued", reason="uncommitted changes")
+        (self.scrum / "digests" / "001" / "proposals.json").write_text(json.dumps(data))
+        with mock.patch.object(self.serve, "digest_apply_ready", return_value="uncommitted changes"):
+            self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("queued", "uncommitted changes"))
+
+    def test_replay_pass_rechecks_reason_under_lock(self):
+        """A proposal whose hold changes while digest_apply runs (after replay_pass's own read) is not flipped to applied."""
+        self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"})
+        f = self.scrum / "digests" / "001" / "proposals.json"
+
+        def changed_meanwhile(wt):
+            data = json.loads(f.read_text())
+            data["proposals"][0]["reason"] = "replay inconclusive: set by another pass"
+            f.write_text(json.dumps(data))
+            return True
+        with mock.patch.object(self.serve, "digest_contract_ok", side_effect=changed_meanwhile):
+            self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]),
+                         ("queued", "replay inconclusive: set by another pass"))
+
+    def test_replay_pass_with_stale_old_text_skips(self):
+        self.replay_held({"verdict": "pass", "reason": "replay: found 1 of 1 known bugs (was 1), 0 false positives (was 0)"},
+                         text="keep A\nsomething else\nkeep B\n")
+        self.tick()
+        self.assertEqual((self.proposal()["status"], self.proposal()["reason"]), ("skipped", "old text found 0 times"))
+        self.assert_landed(1)
+        self.assertEqual(self.board.backlog_items(self.scrum), [])
+
     def test_retry_tick_applies_hold_once_clean(self):
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)
         self.assertEqual(self.statuses(), ["applied"])
         self.assert_landed(2)
@@ -7966,7 +8382,7 @@ class DigestTest(unittest.TestCase):
         """A retry whose push fails opens one board job and DIGEST question, then stops retrying that proposal."""
         self.held_dirty()
         self.serve.digest_auto(self.scrum, "001")
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         hook = self.origin / "hooks" / "pre-receive"
         hook.write_text("#!/bin/sh\necho 'origin says no' >&2\nexit 1\n")
         hook.chmod(0o755)
@@ -8167,7 +8583,7 @@ class DigestTest(unittest.TestCase):
     def test_retry_tick_applies_hold_from_another_root(self):
         """A digest in another project's scrum/ holding an edit to reg is retried against reg, not the tick's own repo."""
         self.held_dirty()
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, True)
         d = other / "scrum" / "digests" / "001"
@@ -8184,7 +8600,7 @@ class DigestTest(unittest.TestCase):
         self.serve.digest_auto(self.scrum, "001")
         self.serve.digest_retry_tick("reg", self.reg, self.scrum)  # still dirty
         self.assertEqual((self.statuses(), self.jobs(), self.head_count()), (["queued"], [], 1))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         path = self.scrum / "digests" / "001" / "proposals.json"
         real = self.serve.digest_apply
 
@@ -8210,12 +8626,13 @@ class DigestTest(unittest.TestCase):
             (self.scrum / "board.json").write_text('{"jobs": []}')
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # job 2574: digest_retry_tick's thread
         self.assertIn("watchdog: reg: digest retry: boom", err.getvalue())
 
     def test_digest_auto_queues_when_checkout_unsafe(self):
         agent = self.reg / "agents" / "scrum-x.md"
         cases = {"detached HEAD": lambda: self.git("checkout", "-q", "--detach"),
-                 "uncommitted changes": lambda: self.repo_file("notes.txt", "stray\n"),
+                 "uncommitted changes": lambda: self.dirty_tracked(),
                  "no contract tests": lambda: (self.git("rm", "-q", "tests/test_contracts.py"), self.git("commit", "-q", "-m", "rm"))}
         self.repo_file("agents/scrum-x.md", "keep A\nold line\nkeep B\n")
         checks = [("not a git checkout", "000", None)]
@@ -8226,7 +8643,7 @@ class DigestTest(unittest.TestCase):
             with self.subTest(why):
                 if setup:
                     shutil.rmtree(self.reg / ".git", ignore_errors=True)
-                    (self.reg / "notes.txt").unlink(missing_ok=True)
+                    self.clean_tracked()
                     self.git_repo()
                     setup()
                     heads = self.head_count()
@@ -8547,9 +8964,9 @@ class DigestTest(unittest.TestCase):
         for pid, contract_ok, why in cases:
             with self.subTest(pid), mock.patch.object(self.serve, "digest_contract_ok", return_value=contract_ok):
                 self.assertEqual(self.serve.digest_revert(self.scrum, "001", pid), (409, {"error": why}))
-        (self.reg / "notes.txt").write_text("stray\n")
+        self.dirty_tracked()
         self.assertEqual(self.serve.digest_revert(self.scrum, "001", "p4"), (409, {"error": "uncommitted changes"}))
-        (self.reg / "notes.txt").unlink()
+        self.clean_tracked()
         self.assertEqual(snap(), before)
         self.assertEqual(self.head_count(), heads)
         self.assertEqual(self.jobs(), [])
@@ -9979,10 +10396,32 @@ class AutoResumeTest(unittest.TestCase):
     def quiet_sweep(self, load_pct, refusal=None):
         s = self.serve
         self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "reason": self.QUIETWAIT, "loadWaits": 1}]
-        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=str(load_pct)), mock.patch.object(s, "note_stall_hold") as hold:
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=str(load_pct)), mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s.board, "mark_solo_run"):
             resume = self.load_sweep(refusal)
         self.assertNotIn("p/chk", s.AUTO_RESUME)
         return resume, hold
+
+    def test_auto_resume_quiet_check_wait_resume_is_a_solo_run(self):
+        """A quiet-wait re-run reserves the Mac (soloRun) before it starts and resumes no second stalled job in the call."""
+        s = self.serve
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "reason": self.QUIETWAIT, "loadWaits": 1},
+                     {"id": "chk2", "stage": "check", "stalled": True, "reason": self.LOADWAIT, "loadWaits": 1}]
+        order = mock.Mock()
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        s.RESUME_ROOM = 5
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="100"), \
+                mock.patch.object(s.board, "mark_solo_run", side_effect=lambda *a: order("mark", *a)) as mark, \
+                mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s, "resume_job", side_effect=lambda *a, **k: order("resume", a[2]["id"])) as resume, \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "park_spent"):
+            s.auto_resume("p", self.root, self.jobs)
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["chk"])
+        mark.assert_called_once_with(self.root, "chk")
+        self.assertEqual(order.call_args_list, [mock.call("mark", self.root, "chk"), mock.call("resume", "chk")])
+        hold.assert_called_once_with(self.root, "chk2", "solo_run")
+        self.assertEqual(s.RESUME_ROOM, 0)
 
     def test_auto_resume_main_wait_holds_until_main_moves(self):
         """Job 2179: a Typecheck or Build that fails on main waits for a new main commit; no try is spent."""
@@ -10595,6 +11034,8 @@ class MainFfTickTest(unittest.TestCase):
         import serve
         self.serve = serve
         serve.MAIN_FF_TRIED.clear()
+        serve.MAIN_READY.clear()
+        self.addCleanup(serve.MAIN_READY.clear)
         self.root = Path(tempfile.mkdtemp()) / "scrum"; self.root.mkdir()
         self.repo = self.root.parent
         self.job = {"id": "308-big", "lane": "bigboy", "stage": "running", "base": "origin/main",
@@ -10619,6 +11060,7 @@ class MainFfTickTest(unittest.TestCase):
                 mock.patch.object(s, "resume_refusal", return_value=None), \
                 mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False), \
                 mock.patch.object(s.board, "play") as play:
+            s.main_ff_pull("p", self.repo, self.root)  # slow_ticks_bg's step records the pull
             result = s.main_ff_tick("p", self.repo, self.root, jobs)
         return result, [c.args[2:] for c in spawn.call_args_list], git, play
 
@@ -10626,7 +11068,7 @@ class MainFfTickTest(unittest.TestCase):
         s = self.serve
         jobs = json.loads((self.root / "board.json").read_text())["jobs"]
         with mock.patch.object(s, "CLAIM_OFF_BY", cause), mock.patch.object(s, "resume_job"), \
-                mock.patch.object(s, "main_ready", return_value=ready), mock.patch.object(s, "take_room", return_value=room), \
+                mock.patch.object(s, "main_ff_ready", return_value=ready), mock.patch.object(s, "take_room", return_value=room), \
                 mock.patch.object(s, "resume_refusal", return_value=refusal), mock.patch.object(s, "family_live", return_value=False), \
                 mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
             result = s.main_ff_tick("p", self.repo, self.root, jobs)
@@ -10685,6 +11127,68 @@ class MainFfTickTest(unittest.TestCase):
         self.job = before; self.write()
         self.assertEqual(self.tick()[1], [("308-big", "resume", "/trevskills-scrum resume 308-big")],
                          "a failed check never spends the try")
+
+    def test_main_ff_tick_makes_no_git_call_and_resumes_after_recorded_pull(self):
+        """Job 2656: a slow pull on the slow thread leaves main_ff_tick returning at once; a later tick resumes the parent."""
+        s = self.serve
+        started, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(argv, **kw):
+            calls.append(argv[3])
+            if argv[3] == "pull":
+                started.set()
+                self.assertTrue(release.wait(30))
+            return self.git()(argv, **kw)
+        jobs = json.loads((self.root / "board.json").read_text())["jobs"]
+        with mock.patch.object(s.subprocess, "run", side_effect=slow), mock.patch.object(s, "resume_job") as resume, \
+                mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True), \
+                mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
+            t = threading.Thread(target=lambda: s.main_ff_pull("p", self.repo, self.root), daemon=True)
+            t.start()
+            self.assertTrue(started.wait(30))
+            before = list(calls)
+            self.assertFalse(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(calls, before, "main_ff_tick made a git call")
+            resume.assert_not_called()
+            release.set()
+            t.join(30)
+            self.assertEqual(s.MAIN_READY, {(str(self.repo), "main"): True})
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(calls, before, "the later tick made a git call")
+            resume.assert_called_once()
+
+    def test_one_recorded_pull_resumes_only_one_parent_per_branch(self):
+        """Job 2656 review: two MAIN_FF parents on one branch, one recorded pull: only the first is resumed."""
+        s = self.serve
+        second = {**self.job, "id": "310-big"}
+        jobs = [self.job, second]
+        s.MAIN_READY[(str(self.repo), "main")] = True
+        with mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "take_room", return_value=True), mock.patch.object(s, "family_live", return_value=False), \
+                mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["308-big"])
+            self.assertFalse(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(resume.call_count, 1)
+            s.MAIN_READY[(str(self.repo), "main")] = True  # a new pull
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["308-big", "310-big"])
+
+    def test_main_ff_pull_records_failure_and_skips_unwaiting_branches(self):
+        s = self.serve
+        self.assertEqual(self.tick(self.git(pull=1))[1], [])
+        self.assertEqual(s.MAIN_READY, {(str(self.repo), "main"): False})
+        self.job["reason"] = "waiting: free RAM 14% (< 20%)"
+        self.write()
+        with mock.patch.object(s.subprocess, "run") as run:
+            self.assertEqual(s.main_ff_pull("p", self.repo, self.root), 0)
+        run.assert_not_called()
+        self.assertEqual(s.MAIN_READY, {})
+
+    def test_main_ff_pull_runs_on_the_slow_thread_only(self):
+        self.assertIn('("main ff pull"', inspect.getsource(self.serve.slow_ticks_bg))
+        self.assertNotIn("main_ready(", inspect.getsource(self.serve.main_ff_tick))
+        self.assertNotIn("main_ff_pull(", inspect.getsource(self.serve.watchdog_tick))
 
     def test_main_ff_tick_once_per_update(self):
         self.assertEqual(len(self.tick()[1]), 1)
@@ -12257,6 +12761,11 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.addCleanup(lambda: [serve.RUNS.pop(k, None) for k in list(serve.RUNS) if k.startswith("idle/")])
         ic = mock.patch.object(serve, "idle_claim", return_value=False)  # idle_claim claims on the first tick; IdleClaimTest covers it
         ic.start(); self.addCleanup(ic.stop)
+        # job 2567: a needs-human fixture starts auto_answer_bg's thread, whose real Jev gate outlived the test and then
+        # called the NEXT test's mocked serve.spawn (a stray `resume` in test_orphan_respawn_skips); join it before the next setUp
+        self.addCleanup(lambda: [t.join(30) for t in list(serve.AUTO_ANSWER_THREADS)])
+
+    calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
 
     def write(self, parent, kids, lane="runall"):
         """parent stage, {child id: stage}."""
@@ -13333,6 +13842,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
     def test_sweep_parents_skips_paused_parent(self):
         live = self.ps_file("claude -p /trevskills-scrum start 9-x\n")  # a live session: no auto-play
         live.start(); self.addCleanup(live.stop)
+        self.calm_machine(live_sessions=False)  # job 2558: cmd_ready read the loaded machine and refused the start
         self.write("running", {"002-done": "done", "003-wait": "waiting"})
         data = json.loads((self.root / "board.json").read_text())
         data["jobs"][0].update(paused=True, reason="stalled in running: paused by Trevor. Fix: click Play.")
@@ -13390,7 +13900,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 lock.parent.mkdir(parents=True, exist_ok=True)
                 lock.write_text("x") if shape.get("lock") else lock.unlink(missing_ok=True)
                 before = (self.root / "board.json").read_text()
-                with mock.patch.object(self.serve, "main_ready", return_value=False), \
+                with mock.patch.object(self.serve, "main_ff_ready", return_value=False), \
                         mock.patch.object(self.board, "cooling_down", return_value=shape.get("cool", False)):
                     spawn, ready, _ = self.tick(**kw)
                 self.assertEqual((self.root / "board.json").read_text(), before)
@@ -13784,8 +14294,8 @@ class AutoContinueTest(unittest.TestCase):
             self.assertFalse(wt("missing").exists())
 
     def test_prune_parked_worktrees(self):
-        """A parked job (needs-human, paused, stalled) with no live session loses only .next; an active stage or a
-        live session keeps both."""
+        """A parked job (needs-human, paused, stalled) with no live session loses .next and node_modules (job 2552: its
+        next launch reinstalls); an active stage or a live session keeps both."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
         for name in ("human", "paused", "stalled", "check", "live", "term"):
@@ -13802,7 +14312,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
             self.assertFalse((wt(name) / ".next").exists(), name)
-            self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertFalse((wt(name) / "node_modules").exists(), name)
         for name in ("check", "live", "term"):
             self.assertTrue((wt(name) / ".next/cache").is_dir(), name)
             self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
@@ -13811,7 +14321,7 @@ class AutoContinueTest(unittest.TestCase):
         self.assertTrue((wt("human") / ".next/cache").is_dir())
 
     def test_prune_e2e_builds(self):
-        """A parked or finished job loses every .next-e2e-* folder (node_modules stays for a parked one); a running
+        """A parked or finished job loses every .next-e2e-* folder (and node_modules, job 2552); a running
         job keeps its own; a symlinked one is left in place."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
@@ -13830,7 +14340,7 @@ class AutoContinueTest(unittest.TestCase):
             for n in (1, 2):
                 self.assertFalse((wt(name) / f".next-e2e-{n}").exists(), name)
             self.assertTrue((wt(name) / "src").is_dir(), name)
-        self.assertTrue((wt("human") / "node_modules/pkg").is_dir())
+        self.assertFalse((wt("human") / "node_modules").exists())
         self.assertTrue((outside / "keep").is_dir())
         for n in (1, 2):
             self.assertTrue((wt("check") / f".next-e2e-{n}/cache").is_dir())
@@ -13912,7 +14422,12 @@ class AutoContinueTest(unittest.TestCase):
         self.project("good", n=2)
         with mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             self.assertEqual(self.tick(), self.started("good"))
-        self.assertTrue(e.getvalue().startswith("watchdog: bad: "), e.getvalue())
+            # Background watchdog threads (offload, cloud, prune) also print here, so the bad project's line is not
+            # always first: wait on it with a deadline and match any line, never the start of the text.
+            deadline = time.time() + 30
+            while time.time() < deadline and not any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()):
+                time.sleep(0.05)
+        self.assertTrue(any(l.startswith("watchdog: bad: ") for l in e.getvalue().splitlines()), e.getvalue())
 
 
 class WatchdogIdleClaimableTest(unittest.TestCase):
@@ -15044,6 +15559,30 @@ class DigestRetrySlowStepTest(unittest.TestCase):
         self.assertEqual(ready.call_count, 1)
 
 
+class DigestApplyReadyUntrackedTest(unittest.TestCase):
+    """Job 2545: an untracked file at a repo root (a stray .board.lock, runs/) is not an uncommitted change, so
+    digest_apply_ready returns None; a modified tracked file still holds it."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.repo = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 1\n")
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def test_untracked_file_outside_scrum_is_ready(self):
+        (self.repo / ".board.lock").write_text("")
+        self.assertIsNone(self.serve.digest_apply_ready(self.repo))
+
+    def test_modified_tracked_file_still_holds(self):
+        (self.repo / "tests" / "test_contracts.py").write_text("x = 2\n")
+        self.assertEqual(self.serve.digest_apply_ready(self.repo), "uncommitted changes")
+
+
 class QueuedLaunchHoldTest(unittest.TestCase):
     """Job 1356 (digest 148): a queued `start` the RAM gate held past RAM_HOLD_SECS starts once machine_ok(claim=True)
     allows (spawn idle=True, as idle_claim does), and a launch spawn still holds is named in the pulse as
@@ -15690,6 +16229,7 @@ class HogAlertTest(unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
+        serve.MACHINE_ALERTS.update(at=None, mem=None, hog=None)
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "app" / "scrum"
@@ -15741,6 +16281,26 @@ class HogAlertTest(unittest.TestCase):
             self.serve.hog_alert(day)
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["kind"], c["jobs"], c["pids"]) for c in log], [("cpu-hog", ["1-a"], [93334])] * 2)
+
+
+class MachineAlertsCacheTest(HogAlertTest):
+    """board_with_activity keeps mem_alert and hog_alert's result for 15 s, so polling boards scan once."""
+
+    def test_two_polls_within_15s_scan_once_and_a_later_poll_rescans(self):
+        self.put(("1-a", "cpu_load"))
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "mem_alert", return_value="m") as mem, \
+                mock.patch.object(self.serve, "hog_alert", return_value="h") as hog:
+            first = self.serve.board_with_activity(self.root, "p")
+            clock[0] += 14
+            second = self.serve.board_with_activity(self.root, "p")
+            self.assertEqual((mem.call_count, hog.call_count), (1, 1))
+            self.assertEqual((second["memAlert"], second["hogAlert"]), ("m", "h"))
+            self.assertEqual((first["memAlert"], first["hogAlert"]), ("m", "h"))
+            clock[0] += 2
+            self.serve.board_with_activity(self.root, "p")
+            self.assertEqual((mem.call_count, hog.call_count), (2, 2))
 
 
 class MemAlertTest(HogAlertTest):
@@ -16189,6 +16749,7 @@ class ActionsAlertTest(unittest.TestCase):
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             for t in list(self.serve.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # job 2574: actions_alert's thread
 
     def test_watchdog_throttles(self):
         with mock.patch.object(self.serve, "actions_alert", return_value="onewitharts: x") as gh:
@@ -16352,6 +16913,9 @@ class WeeklyTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         patcher = mock.patch.object(self.serve, "spawn")
         self.spawn = patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(self.serve, "auto_answer_gate", return_value=set())  # no Jev: every pick asks, as before
+        self.gate = patcher.start()
         self.addCleanup(patcher.stop)
 
     def use(self, five=10, seven=10, left=86400, age=0, owa=False):
@@ -16551,6 +17115,44 @@ class WeeklyTest(unittest.TestCase):
             self.serve.weekly_ask(f"10{n}")
             [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 10{n} " in j["title"]]
             self.assertEqual(job["recommend"], {"key": key, "why": f"why {pick}"})
+
+    def build_pick(self, target, jev):
+        """weekly_ask on one Build it pick with auto_answer_gate answering `jev` (True: names the job): (out, job)."""
+        self.weekly_digest([self.prop("p1", target, pick="build", pickWhy="small doc fix")])
+        self.gate.side_effect = lambda root, text: {text.split("\n")[0]} if jev else set()
+        out = self.serve.weekly_ask("001")
+        return out, self.board.read_board(self.scrum)["jobs"][0]
+
+    def test_ask_build_pick_jev_yes_queues_the_job_with_no_question(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        out, job = self.build_pick(self.reg / "CLAUDE.md", True)
+        self.assertEqual(out["asked"], [{"id": "p1", "project": "reg", "job": job["id"], "auto": True}])
+        self.assertEqual((job["stage"], job.get("options"), job.get("stopTitle")), ("spec", None, None))
+        self.assertTrue(job["play_queued"])
+        self.assertEqual(job["queued_launch"], {"action": "start", "prompt": f"/trevskills-scrum start {job['id']}", "stage": "spec"})
+        self.assertTrue((self.scrum / "jobs" / job["id"] / "spec.md").exists())
+        self.assertIn("Build it | resume", self.gate.call_args[0][1])
+
+    def test_ask_build_pick_jev_no_still_asks(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        out, job = self.build_pick(self.reg / "CLAUDE.md", False)
+        self.assertEqual(out["asked"], [{"id": "p1", "project": "reg", "job": job["id"]}])
+        self.assertEqual((job["stage"], job["recommend"]["key"]), ("needs-human", "a"))
+        self.assertIsNone(job.get("play_queued"))
+
+    def test_ask_for_trevor_build_pick_never_goes_to_jev(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", pick="build", pickWhy="x", for_trevor=True)])
+        self.serve.weekly_ask("001")
+        self.gate.assert_not_called()
+        self.assertEqual(self.board.read_board(self.scrum)["jobs"][0]["stage"], "needs-human")
+
+    def test_ask_global_edit_never_goes_to_jev(self):
+        rule = self.rule()
+        self.weekly_digest([self.prop("p1", rule, pick="build", pickWhy="x")])
+        self.serve.weekly_ask("001")
+        self.gate.assert_not_called()
+        self.assertEqual(self.board.read_board(self.scrum)["jobs"][0]["stage"], "needs-human")
 
     def test_ask_without_a_known_pick_has_no_recommend(self):
         (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
@@ -20448,6 +21050,12 @@ class StuckAlertTest(unittest.TestCase):
                   mock.patch.object(serve.board, "boot_time", return_value=self.NOW - 100_000)):
             p.start()
             self.addCleanup(p.stop)
+        self.notes = []  # job 2472: restart_notify texts, never a real osascript
+        p = mock.patch.object(serve, "restart_notify", self.notes.append)
+        p.start()
+        self.addCleanup(p.stop)
+        serve.STUCK_FAILS.clear()
+        self.addCleanup(serve.STUCK_FAILS.clear)
 
     def alert(self, t, why=MEM, sessions=0):
         return self.serve.stuck_alert(self.NOW + t, why, sessions, send=self.sent.append)
@@ -20923,6 +21531,62 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(episode(2100, 0, "", ""), (self.LEFTOVER, ""))
         self.assertEqual(self.logged()[4:], [{"process": "Stuck alert", "result": "sent", "reason": self.MEM}])
 
+    def test_failed_send_notifies_once_and_retries_every_10_min(self):
+        """Job 2472: a nonzero exit shows on this Mac once per reason and error; the same error twice waits 10 min."""
+        calls = []
+
+        def fail(error):
+            def send(argv):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr=error)
+            return send
+        def go(t, error="syntax error (-2741)"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=fail(error))
+        self.alert(0)
+        go(150)
+        self.assertEqual(self.notes, [self.LEFTOVER + " (text not sent: syntax error (-2741))"])
+        go(300)  # the same error twice: the third pulse waits
+        go(450)
+        go(740)
+        self.assertEqual(len(calls), 2, "no second try inside 10 min of the repeat")
+        go(901)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1, "the same error notifies once")
+        go(1600, "other error")
+        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(len(calls), 4, "a new error is tried at once")
+        self.assertEqual(self.alert(1750), self.LEFTOVER, "a success ends the failures")
+        self.assertEqual(self.serve.STUCK_FAILS, {})
+
+    def test_failed_send_keyed_across_a_moving_reading(self):
+        """Job 2472: `why` changes its digits each pulse while the same send error repeats: one note, a send per 10 min."""
+        calls = []
+
+        def send(argv):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="syntax error (-2741)")
+        path = Path(tempfile.mkdtemp()) / "stuck-alert.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for i, t in enumerate((0, 150, 300, 450, 740)):
+                self.serve.stuck_deliver(path, self.NOW + t, f"free RAM {5 + i}%", ["x", "text"], send=send)
+            self.assertEqual(len(calls), 2, "the third pulse waits though the reading moved")
+            self.serve.stuck_deliver(path, self.NOW + 901, "free RAM 9%", ["x", "text"], send=send)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_timeout_never_notifies_or_waits(self):
+        """Job 2472: a timeout (job 1458) retries on the next pulse and sends no notification."""
+        def timed_out(argv):
+            raise subprocess.TimeoutExpired(argv, 120)
+        self.alert(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for t in (150, 300, 450):
+                self.assertIsNone(self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=timed_out))
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.alert(600), self.LEFTOVER)
+
     def test_never_sends_under_unittest_without_a_sender(self):
         for t in (0, 150, 300):
             self.assertIsNone(self.serve.stuck_alert(self.NOW + t, self.MEM, 0))
@@ -21095,6 +21759,22 @@ class ProdErrorsTest(unittest.TestCase):
         self.assertEqual(full("x" * 2000), "x" * 1500)
         self.assertEqual(full("x" * 1200), "x" * 1200)
         self.assertEqual(full("a@b.com " + "y" * 2000), "[email] " + "y" * 1492)
+
+    def test_full_line_keeps_every_line_before_the_stack(self):
+        msg = ("PrismaClientValidationError:\n"
+               "Invalid `prisma.order.updateMany()` invocation:\n\n"
+               "{ where: {}, data: {} }\n\n"
+               "Argument `amountPaid` is missing.\n"
+               "    at Object.fn (x.js:1:2)\n"
+               "Later line")
+        self.assertEqual(self.serve.prod_error_full_line(msg),
+                         "PrismaClientValidationError: Invalid 'prisma.order.updateMany()' invocation: "
+                         "{ where: {}, data: {} } Argument 'amountPaid' is missing.")
+        self.sweep([self.row("/api/orders/1", msg, 1762736400000)])
+        text = self.backlog()[0]["text"]
+        self.assertIn("Invalid 'prisma.order.updateMany()' invocation", text)
+        self.assertIn("Argument 'amountPaid' is missing.", text)
+        self.assertNotIn("Later line", text)
 
     def test_long_first_line_item_fits_item_max_and_ends_with_full_line(self):
         board = self.serve.board
@@ -21707,6 +22387,101 @@ class ViewRouteTest(unittest.TestCase):
         self.put(line="View: Terminal /x\n")
         self.serve.BOARD_ACTIVITY_CACHE.clear()
         self.assertNotIn("view", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
+
+    # --- job 2581: the page line, the ArtFiles folder, cmd_ask ---
+    def art(self):
+        art = self.home / "Desktop" / "ArtFiles"
+        (art / "real" / "boards").mkdir(parents=True)
+        (art / "real" / "boards" / "index.html").write_text("<p>boards</p>")
+        (art / "real" / "boards" / "a.png").write_bytes(b"PNG")
+        (self.vid / "still").mkdir(exist_ok=True)
+        (self.vid / "still" / "link").symlink_to(art / "real")
+        return art
+
+    def test_page_line_gives_page_and_no_view(self):
+        art = self.art()
+        for app in ("Safari", "Google Chrome"):
+            with self.subTest(app=app):
+                self.put(line=f"View: {app} {art}/real/boards/index.html\n")
+                self.assertEqual(self.serve.view_target(self.root, self.job)[0], None)
+                got = self.serve.view_target(self.root, self.job, True)
+                self.assertEqual(got, (app, os.path.realpath(art / "real" / "boards" / "index.html"), ""))
+
+    def test_app_line_plus_page_line_gives_both(self):
+        art = self.art()
+        self.put(line=f"View: QuickTime Player {self.clip}\nView: Google Chrome {art}/real/boards/index.html\n")
+        self.assertEqual(self.serve.view_target(self.root, self.job)[:2], ("QuickTime Player", os.path.realpath(self.clip)))
+        self.assertEqual(self.serve.view_target(self.root, self.job, True)[0], "Google Chrome")
+
+    def test_page_through_symlink_into_artfiles_is_accepted(self):
+        art = self.art()
+        self.put(line=f"View: Safari {self.vid}/still/link/boards/index.html\n")
+        self.assertEqual(self.serve.view_target(self.root, self.job, True)[1], os.path.realpath(art / "real" / "boards" / "index.html"))
+
+    def test_page_refusals(self):
+        self.art()
+        (self.base / "outside" / "p.html").write_text("<p>")
+        (self.vid / "motion" / "p.html").write_text("<p>")
+        for why, line in (("outside", f"View: Safari {self.base}/outside/p.html\n"),
+                          ("browser on mp4", f"View: Safari {self.clip}\n"),
+                          ("quicktime on html", f"View: QuickTime Player {self.vid}/motion/p.html\n"),
+                          ("relative", "View: Safari motion/p.html\n"),
+                          ("missing", f"View: Safari {self.vid}/motion/none.html\n")):
+            with self.subTest(why=why):
+                self.put(line=line)
+                self.assertIsNone(self.serve.view_target(self.root, self.job, True)[0])
+        self.put(line=f"View: Safari {self.clip}\n")
+        self.assertIsNone(self.serve.view_target(self.root, self.job)[0], "Safari is no View app")
+
+    def test_preview_files_accept_artfiles_symlink(self):
+        art = self.art()
+        (self.root / "jobs" / "010-cut" / "preview.md").write_text(f"- {self.vid}/still/link/boards/a.png\n")
+        got = self.serve.preview_files(self.root, self.job)
+        self.assertEqual([g[0] for g in got], [os.path.realpath(art / "real" / "boards" / "a.png")])
+
+    def test_board_sets_page_quoted_relative_to_home(self):
+        for name in ("checkout_alert", "hog_alert"):
+            p = mock.patch.object(self.serve, name, return_value=None)
+            p.start(); self.addCleanup(p.stop)
+        art = self.art()
+        (art / "real" / "boards" / "my page.html").write_text("<p>")
+        self.put(line=f"View: Google Chrome {art}/real/boards/my page.html\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.BOARD_ACTIVITY_CACHE.clear)
+        job = self.serve.board_with_activity(self.root, "edit")["jobs"][0]
+        self.assertEqual(job["page"], "Desktop/ArtFiles/real/boards/my%20page.html")
+        self.assertNotIn("view", job)
+        self.put(line=f"View: QuickTime Player {self.clip}\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        self.assertNotIn("page", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
+
+    def ask(self, line=None, preview=None):
+        import board
+        d = self.root / "jobs" / "010-cut"
+        for name, text in (("view.md", line), ("preview.md", preview)):
+            if text is None:
+                (d / name).unlink(missing_ok=True)
+            else:
+                (d / name).write_text(text)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "010-cut", "title": "Cut", "stage": "build", "lane": "edit"}]}))
+        before = (self.root / "board.json").read_text()
+        opts = ["Approve=approve 010-cut", "Back=rework 010-cut \"x\"", "Remove=abort 010-cut"]
+        try:
+            board.cmd_ask(self.root, "010-cut", "Approve this?", opts, title="EDIT_APPROVE")
+        except SystemExit as e:
+            self.assertEqual((self.root / "board.json").read_text(), before, "nothing written on a refusal")
+            return str(e)
+        return None
+
+    def test_ask_refused_with_nothing_to_open_accepted_with_page(self):
+        art = self.art()
+        err = self.ask(None, None)
+        self.assertIn("view.md", err)
+        self.assertIn("preview.md", err)
+        self.assertIsNone(self.ask(f"View: Google Chrome {art}/real/boards/index.html\n"))
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["stage"], "needs-human")
+        self.assertIsNotNone(self.ask(f"View: Safari {self.base}/outside/nope.html\n"))
+        self.assertIsNone(self.ask(None, f"- {art}/real/boards/a.png\n"), "a valid preview file is enough")
 
 
 class RestartWhenSafeTest(unittest.TestCase):
@@ -22778,6 +23553,47 @@ class EditPreviewTest(_OwnServer, unittest.TestCase):
         self.assertEqual((code, body), (206, self.CLIP[2:13]))
         self.assertNotIn("read_bytes", inspect.getsource(self.serve.Handler.send_preview))
 
+    def test_page_route_serves_page_and_sibling_with_csp(self):
+        home = Path(self.tmp.name) / "home"
+        art = home / "Desktop" / "ArtFiles" / "proj"
+        (art / "review").mkdir(parents=True)
+        (art / "out").mkdir()
+        (art / "review" / "v2.html").write_text("<script>1</script>")
+        (art / "out" / "master.mp4").write_bytes(self.CLIP)
+        (art / "out" / "x.css").write_text("a{}")
+        (art / "out" / "run.py").write_text("x")
+        (art / ".hidden").mkdir()
+        (art / ".hidden" / "s.png").write_bytes(b"x")
+        (home / "Desktop" / "secret.png").write_bytes(b"x")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "010-cut", "stage": "needs-human", "lane": "edit", "stopTitle": "EDIT_APPROVE"},
+            {"id": "012-built", "stage": "needs-human", "lane": "edit", "stopTitle": "VIDEO_REVIEW"}]}))
+        for j in ("010-cut", "012-built"):
+            (self.root / "jobs" / j).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / j / "view.md").write_text(f"View: Google Chrome {art}/review/v2.html\n")
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        url = "/api/p/repo/jobs/010-cut/page/Desktop/ArtFiles/proj/"
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            code, h, body = self.get(url + "review/v2.html")
+            self.assertEqual((code, body), (200, b"<script>1</script>"))
+            self.assertEqual(h["Content-Security-Policy"], "sandbox allow-scripts allow-popups")
+            self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+            self.assertTrue(h["Content-Type"].startswith("text/html"))
+            code, h, body = self.get(url + "review/../out/master.mp4", {"Range": "bytes=0-1"})
+            self.assertEqual((code, body, h["Content-Security-Policy"]), (206, b"01", "sandbox allow-scripts allow-popups"))
+            self.assertEqual(self.get(url + "out/x.css")[0], 200)
+            for bad in (url + "out/run.py", url + ".hidden/s.png", "/api/p/repo/jobs/010-cut/page/Desktop/secret.png",
+                        url + "out/none.png", "/api/p/repo/jobs/010-cut/page/etc/hosts",
+                        "/api/p/repo/jobs/012-built/page/Desktop/ArtFiles/proj/review/v2.html",
+                        "/api/p/repo/jobs/099-none/page/Desktop/ArtFiles/proj/review/v2.html"):
+                self.assertEqual(self.get(bad)[0], 404, bad)
+            self.assertEqual(self.get(url + "review/v2.html", {"Host": "evil.example"})[0], 403)
+
+    def test_both_routes_share_send_file(self):
+        self.assertIn("self.send_file(", inspect.getsource(self.serve.Handler.send_preview))
+        self.assertIn("self.send_file(", inspect.getsource(self.serve.Handler.send_page))
+        self.assertNotIn("Content-Range", inspect.getsource(self.serve.Handler.send_page))
+
 
 class AgentLinksTest(unittest.TestCase):
     """Job 1290: agent_links_tick re-runs install.sh when a ~/.claude/agents/scrum-*.md link is dangling, points outside the checkout or is missing.
@@ -23067,12 +23883,14 @@ class ProjectNotesTickTest(unittest.TestCase):
             "project-notes: p: 001-a: project-note: scrum/project.md is missing",
             "project-notes: p: 002-b: disk full"])
 
-    def test_watchdog_runs_it_guarded_between_cloud_and_shop(self):
+    def test_watchdog_runs_it_guarded_on_the_slow_thread(self):
+        """Job 2574: watchdog_tick only queues the project for slow_ticks_bg; the thread runs project_notes_tick in its own guard."""
         src = inspect.getsource(self.serve.watchdog_tick)
-        at = src.index("project_notes_tick(project, root, jobs)")
-        self.assertLess(src.index("clouds.append((project, root, jobs))"), at)
-        self.assertLess(at, src.index("shop_tick(project, repo, root)"))
-        self.assertTrue(src[:at].rstrip().endswith("try:  # its own guard: a project note failure must not skip shop_tick"))
+        self.assertNotIn("project_notes_tick(", src)
+        self.assertIn("slows.append((project, repo, root))", src)
+        bg = inspect.getsource(self.serve.slow_ticks_bg)
+        self.assertIn("project_notes_tick(project, root,", bg)
+        self.assertIn('("project notes"', bg)
 
 
 class ProjectLineTickTest(unittest.TestCase):
@@ -23173,6 +23991,22 @@ class ParkedResumeTickTest(unittest.TestCase):
         self.assertEqual(s.RESUME_ROOM, 0)
         self.assertEqual(s.CLAIM_OFF_BY, ["2967-parked"])
         self.assertEqual(s.AUTO_RESUME["onewitharts/2967-parked"][0], 1)
+
+    def test_shop_homed_spec_stall_resumes_before_other_projects_queued_start(self):
+        s = self.serve
+        homed = dict(self.parked, id="2479-homed", stage="spec",
+                     reason="stalled: shop session ended leaving PR #9; its branch scrum/2479-homed is home for the local pipeline")
+        self.put("onewitharts", homed)
+        s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume, \
+                mock.patch.object(s, "spawn", return_value="log") as spawn:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+            first = s.board.read_board(self.roots["billmeez"])["jobs"]
+            self.assertEqual(s.launch_queued("billmeez", self.roots["billmeez"], first[0], first), "stop")
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["2479-homed"])
+        spawn.assert_not_called()
 
     def test_oldest_park_first_across_projects(self):
         s = self.serve
@@ -24065,7 +24899,7 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual((self.root / "manual-checks.md").read_text(),
                          f"# Manual checks\n- [x] {self.ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n")
         backlog = (self.root / "backlog.md").read_text()
-        self.assertRegex(backlog, r"^# Backlog\n- \[ \] after SanMar onboarding, do X \{#[a-z0-9]{4}\} \{p:5\} \{by:t\}\n"
+        self.assertRegex(backlog, r"^# Backlog\n- \[ \] after SanMar onboarding, do X \{#[a-z0-9]{4}\} \{p:5\} \{by:t\} \{on:\d{4}-\d{2}-\d{2}\}\n"
                                   r"- \[ \] Dark mode\n$")
         self.assertEqual(json.loads((self.root / "reply-hits.json").read_text()), [
             {"item": self.ITEM, "domain": "sanmar.com", "subject": "Ready for test order",
@@ -24081,6 +24915,63 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual(q["q"], ["from:sanmar.com after:1794268800"])
         self.assertEqual(q["includeSpamTrash"], ["true"])
         self.assertEqual(list_call[2], "atoken-SECRET")
+
+    def thread_fake(self, messages):
+        def fetch(url, data=None, token=None):
+            self.calls.append((url, data, token))
+            if url == "https://oauth2.googleapis.com/token":
+                return {"access_token": "atoken-SECRET"}
+            parts = urllib.parse.urlsplit(url)
+            if parts.path == "/gmail/v1/users/me/threads/1a0b":
+                return {"id": "1a0b", "messages": messages}
+            raise AssertionError(f"unexpected url {url}")
+        return fetch
+
+    def thread_setup(self):
+        self.manual = self.MANUAL.replace("sanmar.com 2026-11-10", "thread:1a0b 2026-11-10")
+        (self.root / "manual-checks.md").write_text(self.manual)
+
+    def test_thread_hit_skips_sent_and_old(self):
+        self.thread_setup()
+        old = {"id": "a", "internalDate": "1794000000000", "labelIds": ["INBOX"]}  # 2026-11-07, before the marker day
+        sent = {"id": "b", "internalDate": "1794931200000", "labelIds": ["SENT"]}
+        reply = dict(self.MSG, internalDate="1795000000000", labelIds=["INBOX", "UNREAD"])
+        self.assertEqual(self.tick(self.thread_fake([old, sent, reply])), "")
+        self.assertIn(f"- [x] {self.ITEM}", (self.root / "manual-checks.md").read_text())
+        self.assertRegex((self.root / "backlog.md").read_text(), rf"- \[ \] {self.ITEM} \{{#[a-z0-9]{{4}}\}}")
+        hit = json.loads((self.root / "reply-hits.json").read_text())[0]
+        self.assertEqual((hit["domain"], hit["subject"], hit["at"]), ("thread:1a0b", "Ready for test order", "2026-11-18T11:06:40Z"))
+        url = urllib.parse.urlsplit(self.calls[1][0])
+        self.assertEqual(url.path, "/gmail/v1/users/me/threads/1a0b")
+        self.assertEqual(urllib.parse.parse_qs(url.query)["format"], ["metadata"])
+
+    def test_thread_no_hit(self):
+        self.thread_setup()
+        old = {"id": "a", "internalDate": "1794000000000", "labelIds": ["INBOX"]}
+        sent = {"id": "b", "internalDate": "1794931200000", "labelIds": ["SENT"]}
+        self.assertEqual(self.tick(self.thread_fake([old, sent])), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_thread_draft_no_hit(self):  # job 2535 round 1: our own unsent draft (DRAFT, no SENT) is not the vendor's reply
+        self.thread_setup()
+        draft = dict(self.MSG, internalDate="1795000000000", labelIds=["DRAFT"])
+        self.assertEqual(self.tick(self.thread_fake([draft])), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
+    def test_thread_call_failure(self):
+        self.thread_setup()
+        def fetch(url, data=None, token=None):
+            if "threads" in url:
+                raise OSError("down")
+            return {"access_token": "t"}
+        err = self.tick(fetch)
+        self.assertEqual((self.root / "manual-checks.md").read_text(), self.manual)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+        self.assertIn("watchdog: reply: owa:", err)
 
     def test_no_mail_changes_nothing(self):
         self.assertEqual(self.tick(self.fake(messages=False)), "")
@@ -24545,7 +25436,7 @@ class AutoAnswerTest(unittest.TestCase):
     def test_refused_titles_never_answered(self):
         self.assertEqual(self.serve.AUTO_ANSWER_HUMAN_TITLES, {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS",
                                                                 "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP",
-                                                                "SPEC_QUESTION"})
+                                                                "SPEC_QUESTION", "PRODUCT_QUESTION"})
         for title in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES):
             with self.subTest(title=title):
                 jid = self.ask(title, age=7200)
@@ -24564,21 +25455,31 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
         self.assertNotIn(approved, gate.call_args.args[1])
 
-    def log_picks(self, jid, question, n, by="auto-answer"):
+    def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):
-            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}]})
+            self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}], "stopTitle": title})
             self.board.questions_log(self.root, {"job": jid, "pick": "Remove this job", "by": by})
 
     def test_third_identical_stop_waits_for_trevor(self):
-        """Job 2525: after 2 auto-answer picks on the same question text the third identical stop is not offered."""
+        """Job 2525: after 2 auto-answer picks on the same stop the third identical stop is not offered."""
         twice, once, other, trevor = (self.ask() for _ in range(4))
         q = self.job(twice)["question"]
         self.log_picks(twice, q, 2)
         self.log_picks(once, q, 1)
-        self.log_picks(other, "an older question", 2)
+        self.log_picks(other, "an older question", 2, title="DATABASE_CHANGE")
         self.log_picks(trevor, q, 2, by=None)
         gate, ans = self.tick(yes={twice, once, other, trevor})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {once, other, trevor})
+
+    def test_reworded_stop_on_one_cause_waits_for_trevor(self):
+        """Billmeez job 806: 2 picks after 2 differently worded DATABASE_CHANGE asks block the third; one other cause does not."""
+        reworded, mixed = self.ask("DATABASE_CHANGE"), self.ask("DATABASE_CHANGE")
+        for n in range(2):
+            self.log_picks(reworded, f"worded {n}", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 0", 1, title="DATABASE_CHANGE")
+        self.log_picks(mixed, "worded 1", 1, title="CHECKS_FAILING")
+        gate, ans = self.tick(yes={reworded, mixed})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {mixed})
 
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
@@ -24765,10 +25666,46 @@ class AutoAnswerTest(unittest.TestCase):
             for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
             self.assertTrue(started.wait(30), "auto_answer_tick started on its thread")
             self.assertFalse(release.is_set(), "the tick returned while auto_answer_tick still blocks")
-            digest.assert_called_once()
             release.set()
             self.join_auto_answers()
+            for t in list(s.SLOW_TICKS_THREADS): t.join(30)
+            digest.assert_called_once()
         self.assertEqual(runs, [("reg", self.root)])
+
+    def test_watchdog_tick_returns_while_port_sweep_sleeps_and_starts_one_slow_thread(self):
+        """Job 2574: a stubbed port_sweep_tick that blocks leaves watchdog_tick returning at once; a second tick starts
+        no second `slow-ticks` thread; the digest retry after it still runs on that thread."""
+        s = self.serve
+        release, started, runs = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def sweep(project, repo, root):
+            runs.append(project)
+            started.set()
+            release.wait(30)
+
+        def slow_threads():
+            return [t for t in threading.enumerate() if t.name == "slow-ticks"]
+
+        with mock.patch.object(s.board, "projects", return_value={"reg": self.root.parent}), \
+                mock.patch.object(s, "port_sweep_tick", side_effect=sweep), mock.patch.object(s, "auto_answer_tick"), \
+                mock.patch.object(s, "idle_cleanup"), mock.patch.object(s, "spawn"), \
+                mock.patch.object(s, "project_notes_tick"), mock.patch.object(s, "actions_alert", return_value=None), \
+                mock.patch.object(s, "digest_retry_tick") as digest, mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            self.assertTrue(started.wait(30), "port_sweep_tick started on its thread")
+            self.assertFalse(release.is_set(), "the tick returned while port_sweep_tick still blocks")
+            self.assertEqual(len(slow_threads()), 1)
+            digest.assert_not_called()
+            s.watchdog_tick()
+            self.assertEqual(len(slow_threads()), 1, "a second tick starts no second thread")
+            self.assertEqual(runs, ["reg"])
+            release.set()
+            for t in list(s.SLOW_TICKS_THREADS): t.join(30)
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
+            self.join_auto_answers()
+        digest.assert_called_once()
 
     def test_auto_answer_bg_one_at_a_time_and_failure_does_not_skip_next(self):
         """auto_answer_bg returns False while its last thread runs; a project whose tick fails prints
@@ -24919,12 +25856,77 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
     def setUp(self):
         import serve
         self.serve = serve
+        serve.MACHINE_ALERTS.update(at=None, mem=None, hog=None)
         at = mock.patch.object(serve, "SLOW_REQUEST_AT", {})
         at.start()
         self.addCleanup(at.stop)
+        recent = mock.patch.object(serve, "SLOW_STALL_RECENT", [])
+        recent.start()
+        self.addCleanup(recent.stop)
         log = mock.patch.object(serve.board, "log_process")
         self.log = log.start()
         self.addCleanup(log.stop)
+
+    def test_three_slow_paths_within_a_minute_log_one_stall(self):
+        clock = [1000.0]
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve.board, "cpu_load_pct", return_value=412.6), \
+                mock.patch.object(self.serve.board, "swap_used_pct", return_value=97.2), \
+                mock.patch.object(self.serve, "tick_stack", return_value="watchdog_loop:1 > mem_alert:2"):
+            self.serve.note_slow_request("/api/machine", 15)
+            clock[0] += 10
+            self.serve.note_slow_request("/p/a/board.json", 16)
+            clock[0] += 10
+            self.serve.note_slow_request("/p/b/board.json", 19)
+            clock[0] += 100  # a later slow path starts a new window: a plain line again
+            self.serve.note_slow_request("/p/c/board.json", 8)
+        self.assertEqual(self.log.call_args_list, [
+            mock.call("Watchdog", "slow request", path="/api/machine", secs=15),
+            mock.call("Watchdog", "slow request", path="/p/a/board.json", secs=16),
+            mock.call("Watchdog", "slow stall", paths="/api/machine,/p/a/board.json,/p/b/board.json", secs=19, cpu=413,
+                      swap=97, stack="watchdog_loop:1 > mem_alert:2", threads=mock.ANY, busy=mock.ANY),
+            mock.call("Watchdog", "slow request", path="/p/c/board.json", secs=8)])
+
+    def test_stall_line_names_cached_board_when_a_request_thread_is_parked_in_it(self):
+        """Job 2650: the stall line's busy= names the function each other thread is in, here cached_board."""
+        release, started = threading.Event(), threading.Event()
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "board.json").write_text('{"jobs": []}')
+
+        def parked(_text):
+            started.set()
+            release.wait(10)
+            return {"jobs": []}
+        with mock.patch.object(self.serve.json, "loads", side_effect=parked):
+            t = threading.Thread(target=self.serve.cached_board, args=(root,))
+            t.start()
+            self.addCleanup(t.join)
+            self.addCleanup(release.set)
+            self.assertTrue(started.wait(10))
+            clock = [1000.0]
+            with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+                for p in ("/api/machine", "/p/a/board.json", "/p/b/board.json"):
+                    self.serve.note_slow_request(p, 15)
+                    clock[0] += 1
+        stall = self.log.call_args_list[-1]
+        self.assertEqual(stall.args[1], "slow stall")
+        self.assertIn("cached_board:", stall.kwargs["busy"])
+        self.assertGreaterEqual(stall.kwargs["threads"], 2)
+
+    def test_tick_stack_names_the_watchdog_thread(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def watchdog_loop():
+            started.set()
+            release.wait(10)
+        t = threading.Thread(target=watchdog_loop)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(10))
+        self.assertIn("watchdog_loop:", self.serve.tick_stack())
 
     def test_slow_machine_request_logs_once(self):
         self.serve.note_slow_request("/api/machine", 7.4)
@@ -24952,7 +25954,8 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
 
     def test_once_per_path_per_hour(self):
         clock = [1000.0]
-        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "SLOW_STALL_PATHS", 99):  # the hourly dedupe alone, never a stall line
             self.serve.note_slow_request("/p/repo/board.json", 6)
             clock[0] = 1000.0 + 3599
             self.serve.note_slow_request("/p/repo/board.json", 9)  # within the hour: nothing
@@ -25052,6 +26055,103 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(seen, [("/p/repo/board.json", [("repo", "activity", 6.0)], 0.5)] * 2)
         self.assertIsNone(s.SLOW_CALLS.calls)  # cleared after the request: a later caller on this thread times into nothing
 
+    def test_slow_held_by_shows_as_call_on_the_line(self):
+        """Job 2543: board_with_activity times held_by, so a slow one is the call the slow request line names."""
+        s = self.serve
+        job = {"id": "1", "stage": "build", "title": "T"}
+        clock = [0.0]
+
+        def slow_held_by(root, j, stage):
+            clock[0] += 18.0
+            return None
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s, "held_by", slow_held_by), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s.board, "orchestrator_model", return_value=None), \
+                mock.patch.object(s.board, "stored_runs_on", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 20.0, calls, 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=20, call="held_by", n=1, total=18, wait=0)])
+
+    def test_slow_resume_refusal_step_shows_as_call_on_the_line(self):
+        """Job 2595: board_with_activity times resume_refusal's resume_gate, pick_account and resume_blocker, so the slow
+        line names the slow one (resume_refusal.pick_account), and an untimed resume_refusal call still works."""
+        s = self.serve
+        job = {"id": "1", "stage": "build", "title": "T", "parent": "p", "stalled": True, "play_queued": "2026-12-16T00:00:00Z"}
+        clock = [0.0]
+
+        def slow_pick(now):
+            clock[0] += 9.0
+            return (None, mock.Mock(reason="usage 99%"))
+
+        def slow_checkout(_job):  # untimed work inside resume_refusal: an outer timer would count it and top pick_account
+            clock[0] += 0.5
+            return False
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
+                mock.patch.object(s.board, "lilguy_in_checkout", slow_checkout), \
+                mock.patch.object(s, "resumable", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s.board, "resume_gate", return_value=None), \
+                mock.patch.object(s.board, "pick_account", slow_pick), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s.board, "orchestrator_model", return_value=None), \
+                mock.patch.object(s.board, "stored_runs_on", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 12.0, calls, 0.0)
+        self.assertEqual(self.log.call_args_list, [mock.call(
+            "Watchdog", "slow request", path="/p/repo/board.json", secs=12, call="resume_refusal.pick_account", n=1, total=9, wait=0)])
+
+    def test_slow_hog_alert_shows_as_call_on_the_line(self):
+        """Job 2591: board_with_activity times mem_alert and hog_alert, so a slow one is named and untimed stays small."""
+        s = self.serve
+        clock = [0.0]
+
+        def slow_hog_alert():
+            clock[0] += 6.0
+            return None
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": []}), \
+                mock.patch.object(s, "hog_alert", slow_hog_alert), \
+                mock.patch.object(s, "mem_alert", return_value=None), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "digest_alerts", return_value=[]), \
+                mock.patch.object(s, "reply_alerts", return_value=[]), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "auto_off", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None):
+            s.board_with_activity(Path("/nonexistent/scrum"), "repo")
+            calls = list(s.SLOW_CALLS.calls)
+        s.note_slow_request("/p/repo/board.json", 6.5, calls, 0.0)
+        kw = self.log.call_args_list[0].kwargs
+        self.assertEqual((kw["call"], kw["total"]), ("hog_alert", 6))
+        self.assertLess(kw.get("untimed", 0), 1)
+
     def _fake_lock(self, clock, secs):
         class Lock:  # entering it moves the fake clock on by secs, as a wait on another poll's compute would
             def __enter__(self):
@@ -25116,8 +26216,10 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             s.board_with_activity(root, "repo")
         names = [n for _, n, _ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
-            "job_costs", "activity", "activity", "resume_refusal", "resume_refusal", "checkout_alert", "digest_alerts",
-            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text"]))
+            "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
+            "digest_alerts",
+            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
+            "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):

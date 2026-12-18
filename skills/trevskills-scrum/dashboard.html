@@ -155,6 +155,8 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop.approve{border-color:var(--pass);background:color-mix(in srgb,var(--pass) 8%,var(--card))}.stop.approve b{color:var(--pass)}
 .stop .preview{display:grid;gap:8px;margin-top:8px}.stop .preview video,.stop .preview img{display:block;width:auto;max-width:100%;height:auto;border-radius:6px}.stop .preview video{width:100%}.stop .preview video,.stop .preview img{max-height:30vh;object-fit:contain}  /* clip, sheet and Approve fit one 1440x900 screen */
 .stop .acts{display:grid;gap:8px;margin-top:8px}.stop .acts .btn{width:100%;font-size:15px;text-align:left;overflow-wrap:anywhere}
+.stop a.btn[data-page]{display:flex;align-items:center;box-sizing:border-box;width:100%;margin-top:8px;font-size:15px;text-decoration:none}
+.stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
 .stop .acts .badge{margin:0 0 0 2px;vertical-align:middle}.stop .acts .note{margin:-4px 0 0}
 .stop .sendback{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
 details.more summary{display:flex;align-items:center;min-height:44px;min-width:44px;width:max-content;cursor:pointer;color:var(--muted);font-size:13px}
@@ -1632,17 +1634,27 @@ function keepPreview(old, box) {
 // The one renderer of a stop: the issue once, then one large button per option (A/B/C), the rework option with an
 // optional note. A session paused on a prompt gets the same box with its prompt.
 // A SPEC_QUESTION stop's resume option carries Trevor's answer to the spec question as its note (lanes/stops.md Spec question).
-const specAnswer = (job, opt) => job.stopTitle === "SPEC_QUESTION" && /^resume /.test(opt?.command || "");
+const specAnswer = (job, opt) => ["SPEC_QUESTION", "PRODUCT_QUESTION"].includes(job.stopTitle) && /^resume /.test(opt?.command || "");
+// esc() first, then each http(s) URL becomes a link; a trailing . , or ) stays outside it.
+function linkify(text) {
+  return esc(text).replace(/https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)\S)+/g, m => {
+    const t = m.match(/[.,)]+$/)?.[0] || "", url = t ? m.slice(0, -t.length) : m;
+    return `<a href="${url}" target="_blank" rel="noopener">${url}</a>${t}`;
+  });
+}
 function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
-    <b>Waiting on you</b><p>${esc(job.waiting)}</p><p>Answer it in the job's terminal.</p></div>`;
+    <b>Waiting on you</b><p>${linkify(job.waiting)}</p><p>Answer it in the job's terminal.</p></div>`;
   if (job.stage !== "needs-human" || playQueued(job) || isStalled(job) || answering(job)) return "";
   const st = answerState[job.key] || {}, run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss");
   const rec = job.recommend, dis = off ? " disabled" : "";
   // An EDIT_APPROVE edit job with a View line (serve.py `view`) opens its file in the right app: View sits first in the box, beside Approve.
   const view = job.stopTitle === "EDIT_APPROVE" && job.view && !job.play_queued
     ? `<button class="btn tall" type="button" data-view${viewing[job.key] || off ? " disabled" : ""}>${viewing[job.key] ? "Opening…" : "View"}</button>` : "";
+  // A job with a page (serve.py `page`, an .html line in view.md) gets a link the dashboard serves, so it opens on the phone too.
+  const pageLink = job.page
+    ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
   const buttons = view + (job.play_queued ? "" : stopOptions(job).map((o, i) => {
     const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key;
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
@@ -1655,7 +1667,7 @@ function stopBox(job) {
     <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${dis}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
-    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${esc(job.question || stopIssue(job.reason))}</p>${fix ? `<p>${esc(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
+    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
 }
 
 function renderActions(job) {

@@ -1396,7 +1396,7 @@ class ShopTickTest(unittest.TestCase):
 
     def test_dispatch_passes_home_attachments_folder_to_start(self):
         """Job 2475: shop.start gets home's scrum/attachments folder, so the files feature.md names there go along."""
-        root = self.project("mm", self.runall({"id": "043-a"}))
+        self.project("mm", self.runall({"id": "043-a"}))
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.sh.start.call_args.kwargs["attachments"], f"{self.projects['mm']}/scrum/attachments")
 

@@ -1,4 +1,4 @@
-import json, re, shutil, subprocess, unittest
+import importlib.util, json, re, shutil, subprocess, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +33,7 @@ def skill_text():
 
     def body(m):
         heading = re.findall(r"^#{2,3} .*$", text[:m.start()], re.M)[-1]
-        parts = re.split(r"\n(?=## )", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
+        parts = re.split(r"\n(?=## (?!Product\n))", (SKILL_DIR / "lanes" / f"{m.group(1)}.md").read_text())
         part = next((p for p in parts[1:] if p.startswith(heading)), parts[0])
         return part.split("\n\n", 1)[1].rstrip("\n")
     # Merge keeps steps 1-2 in SKILL.md; its lane file continues at step 3 on the next line
@@ -762,6 +762,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, review, phrase)
         self.assertNotIn("the Merge **Conflicts** step, or in a resumed", review)
         self.assertIn("a round started through the Merge **Conflicts** step may pass it", review)
+        self.assertIn("`B review-plan $ID --behind-main` instead (never on a later round)", review)
         self.assertIn("falls back to a full review when the merge's changed files", review)
         merge_text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         self.assertNotIn("fresh check and full review round", merge_text)
@@ -1088,6 +1089,18 @@ class ContractTest(unittest.TestCase):
         self.assertIn("`waiting on main: <command> fails on $BASE`", text)
         self.assertIn("`Typecheck: pre-existing, fails on $BASE`", text)
 
+    def test_newjob_lint_record_matches_red_main_regex(self):
+        """Job 2598: the Check gate's Lint record, with `$BASE` as origin/main, is read by board.py's PRE_EXISTING_TEST_RE."""
+        text = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        rec = re.search(r"record `(Lint: pre-existing, [^`]+)`", text)
+        self.assertIsNotNone(rec)
+        line = rec.group(1).replace("<failing files>", "src/a.ts").replace("$BASE", "origin/main")
+        spec = importlib.util.spec_from_file_location("board_2598", BOARD_PY)
+        board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(board)
+        regex = board.PRE_EXISTING_TEST_RE
+        self.assertEqual(regex.findall(line), [("src/a.ts", "")])
+
     def test_newjob_e2e_stopped_rule(self):
         """Job 1497: a runaway-stopped job E2E is a retry, never a CHECK: FAIL, triage, rework or backlog item."""
         text = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -1141,8 +1154,30 @@ class ContractTest(unittest.TestCase):
             bash = next(l for l in text.splitlines() if "Bash is read-only, with one exception" in l)
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
-            self.assertLessEqual(len(path.read_text()), 23800, path.name)  # +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 32490, "newjob.md")  # +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+            self.assertLessEqual(len(path.read_text()), 24900, path.name)  # +Numbered design rows spec-writer, job 2624 (trim did not fit); +Product question spec-writer, job 2623 (trim did not fit); +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 33000, "newjob.md")  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+
+    def test_numbered_design_rows(self):  # job 2624
+        writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        rule = next(l for l in writer.splitlines() if l.startswith("- **Design rows.**"))
+        for phrase in ("D-01", "D-02", "the design file and line", "every piece", "approved design file"):
+            self.assertIn(phrase, rule, phrase)
+        approver = (ROOT / "agents" / "scrum-approver.md").read_text()
+        para = next(l for l in approver.splitlines() if l.startswith("**Design rows.**"))
+        for phrase in ("D-01", "1920 Chrome", "430 WebKit", "design's crop", "never APPROVE", "REWORK"):
+            self.assertIn(phrase, para, phrase)
+
+    def test_obsolete_waiting_work_goes_to_backlog(self):  # job 2485
+        newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
+        line = next(l for l in newjob.splitlines() if "**Obsolete:**" in l)
+        for phrase in ("agent work that can run once something else lands", "`backlog-add` it with `{after <repo>:<job>}` or `{needs #id}`",
+                       "`B manual-add '<rest of the line> (from $ID)'` for steps only Trevor can do"):
+            self.assertIn(phrase, line, phrase)
+        self.assertLess(line.index("Closed unwatched, check:"), line.index("B abort $ID"))
+        big = (SKILL_DIR / "lanes" / "bigboy.md").read_text()
+        bullet = next(l for l in big.splitlines() if l.lstrip().startswith("- **Obsolete:**"))
+        order = [bullet.index(s) for s in ("`backlog-add` it with `{after <repo>:<job>}` or `{needs #id}`", "`manual-add` only what Trevor must do", "B abort <child>")]
+        self.assertEqual(order, sorted(order))
 
     def test_one_way_door_check_gate(self):  # job 2332
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
@@ -1386,7 +1421,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("stage=plan", "B plan-apply", "planner output unreadable", "OBSOLETE:", "B abort", "B ready",
                        "runlog=runs/", "--permission-mode acceptEdits", "track-", "TRACK: ADJUST", "TRACK: OFF TRACK",
                        "bigboy off track", "gh pr diff", "Refresh spec.md: dependencies", "all_merged", "BIGBOY: GAPS",
-                       "--fix", "merged + gaps:", "Later of", "no worktree",
+                       "--fix", "merged + gaps:", "Later of", "--later-of $P", "no worktree",
                        "chain-lock", "chain-unlock"):
             self.assertIn(phrase, bigboy, phrase)
         cleanup = self.section(text, "7. **Clean up:**", "## Resuming the builder")
@@ -1731,7 +1766,7 @@ class ContractTest(unittest.TestCase):
         pins = ("   - Before editing text in an agents, lanes or SKILL.md file, read the size-cap and "
                 "adjacency pins in `tests/test_contracts.py` for that file; trim or retarget in the same "
                 "commit and record the test edit as a ruling in build.md.")
-        self.assertIn(handoff + "\n" + b5 + "\n" + b6 + "\n" + pins + "\n   - When code moves", text)
+        self.assertIn(handoff + "\n" + b5 + "\n" + b6 + "\n" + pins + "\n   - Add no `eslint-disable` or `.skip` line", text)
         self.assertIn("\n" + running_app, text)
 
     def test_builder_rules_digest_011_015_026(self):
@@ -2049,6 +2084,12 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, escapes, phrase)
         weekly = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
         self.assertIn("**Pulse**, **Escapes**, **Backlog fallback**", weekly)
+
+    def test_digest_lane_names_replay(self):
+        """Job 2628: step 4's queued sentence names the replay hold and its two outcomes that are not an apply."""
+        step4 = next(l for l in self.lane("digest").splitlines() if l.startswith("4. If the `proposals` list is empty"))
+        for phrase in ("`replay pending`", "`replay inconclusive: ...`", "`agents/scrum-review-code.md`"):
+            self.assertIn(phrase, step4, phrase)
 
     def test_digest_lane_names_drift(self):
         """Job 2483: step 1 names $D/drift.md and the Plan drift audit item, before the processes.md sentence."""
@@ -3552,7 +3593,17 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 27)
+        self.assertEqual(len(board.STOP_TITLES), 28)
+        writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
+        for phrase in ("**Product question.**", "`PRODUCT QUESTION: <one line, at most 40 words>`", "at most 5 numbered questions",
+                       "`Recommended: <answer> — <why>`", "is never asked again"):
+            self.assertIn(phrase, writer, phrase)
+        setup = self.lane("setup")
+        for phrase in ("## Product\n", "- Users and who pays:", "- Platform and hosting:", "- Paid services:", "- Data it owns:",
+                       "- Out of scope:", "- Settled decisions:", "as `unsettled`"):
+            self.assertIn(phrase, setup, phrase)
+        self.assertIn("`PRODUCT QUESTION:`", self.lane("newjob"))
+        self.assertIn("--title PRODUCT_QUESTION", self.lane("stops"))
         self.assertIn("must not guess", board.STOP_TITLES["SPEC_QUESTION"])
         self.assertIn("production setting", board.STOP_TITLES["PROD_SETUP_NEEDED"])
         self.assertIn("only Trevor can turn on", board.STOP_TITLES["PROD_SETUP_NEEDED"])
@@ -3721,6 +3772,7 @@ class ContractTest(unittest.TestCase):
         for phrase in ("Auto-rework: behind main", "merge-base --is-ancestor", "Conflicts** sub-steps 1-4",
                        "never rebase", "Never recommend declaring columns"):
             self.assertIn(phrase, migrate)
+        self.assertIn("it still runs in full; the next Review step 2 runs `B review-plan $ID --behind-main`", migrate)
         self.assertLess(migrate.index("Auto-rework: behind main"), migrate.index("On any other stop"))
 
     def test_ask_questions_have_no_paths(self):
@@ -3850,6 +3902,25 @@ class ContractTest(unittest.TestCase):
         for phrase in ("git -C \"$WT\" rev-parse HEAD", "diff --name-only <pre-merge HEAD> HEAD -- package-lock.json",
                        "run `Install` from `project.md` in `$WT`", "never symlink `node_modules`"):
             self.assertLess(step5.index(phrase), step5.index("go to **Check gate**"), phrase)
+
+    def test_install_goes_through_b_install(self):
+        """Job 2549: every worktree Install clones the shared npm install through `B install`."""
+        newjob, merge, review = self.lane("newjob"), self.lane("merge"), self.lane("review")
+        step4 = newjob[newjob.index("4. **Worktree:**"):newjob.index("5. **Build:**")]
+        self.assertIn('run `B install "$WT"`', step4)
+        self.assertIn("never symlink `node_modules`", step4)
+        self.assertTrue(step4.rstrip().endswith("Then `B set $ID worktree=$WT stage=build`."), step4[-120:])
+        base = newjob[newjob.index('then `git -C "$WT" worktree add --detach "$WT-base" "$BASE"`'):]
+        self.assertTrue(base.startswith('then `git -C "$WT" worktree add --detach "$WT-base" "$BASE"`, run `B install '
+                                        '"$WT-base"`, '), base[:160])
+        step5 = merge[merge.index("5. **Conflicts.**"):merge.index("6. **Merge:**")]
+        self.assertIn('run `Install` from `project.md` in `$WT` as `B install "$WT"`', step5)
+        self.assertIn("never symlink `node_modules`", step5)
+        shared = review[review.index("**Shared base render (after Shared render).**"):]
+        servers = review[review.index("2. **Servers.**"):]
+        for part in (shared, servers):
+            self.assertIn('run `B install /tmp/scrum-base-$ID --home "$T"` with `$T` a fresh temp dir of its own',
+                          part[:900])
 
     def test_stop_rules_trigger_on_ask(self):
         text = skill_text()
@@ -4029,7 +4100,7 @@ class ContractTest(unittest.TestCase):
         text = DASHBOARD.read_text()
         self.assertNotIn("nextStep", text)
         box = text[text.index("function stopBox(job)"):text.index("function renderActions")]
-        self.assertIn("esc(job.question || stopIssue(job.reason))", box)
+        self.assertIn("linkify(job.question || stopIssue(job.reason))", box)
         self.assertIn("the agent's question in full", box)
         status = text[text.index("const statusLine = "):text.index("function stopBox(job)")]
         self.assertIn("`Waiting on you: ${stopIssue(job.question || job.reason)}`", status)
@@ -4510,7 +4581,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_cloud_artifacts_block_is_zsh_safe(self):
         text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "cloud.md").read_text()
         block = self.section(text, "- **Artifacts:**", "`board.py artifacts` prints only")
-        self.assertIn("git push origin", block)
+        self.assertIn("push origin", block)
         self.assertNotRegex(block, r"\$[A-Za-z_]+:")  # zsh reads $C:r as a modifier
 
     def test_no_zsh_modifier_after_shell_variable(self):
@@ -4613,8 +4684,11 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "contact_sheet.py", "review/v<V>.html", "Archivve/<project>-archive.zip", "~/Desktop/videos/",
                        "ElevenLabs", "Suno", "only when Trevor asks", "vid-img-editing/motion/video/",
                        "never reuses a version number", "`edit-builder`", "`edit-reviewer`",
-                       "`View: QuickTime Player <the master's absolute path>`"):
+                       "`View: QuickTime Player <the master's absolute path>`",
+                       "`View: Google Chrome <the page's absolute path>`", "opens from the link in this box"):
             self.assertIn(phrase, animation, phrase)
+        self.assertNotIn("is open on this Mac", animation)
+        self.assertIn("`View: Google Chrome <absolute path of the .html>`", approval)
         # Trevor 2026-11-24: one storyboard per film (a new version of a film he has watched gets none), notes on it start the build, captures are reused, and the reviewer watches
         # the rendered master, never stills of the page.
         for step, end, phrases in (
@@ -5038,7 +5112,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
         promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
-        self.assertLessEqual(len(self.lane("newjob")), 32490)  # +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 33000)  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_e2e_reviewer_skips_checked_specs(self):
         review = self.section(skill_text(), "## Review (WAIT FOR ALL)", "## Approve")
@@ -5157,6 +5231,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         bullet = text[start:text.index("\n", start)]
         for phrase in ("roadmap-insert", "backlog-add", "roadmap-next $P"):
             self.assertIn(phrase, bullet, phrase)
+        self.assertIn("removed>' --later-of $P`", bullet)
 
     def test_skill_merge_chains_roadmap(self):
         text = skill_text()
@@ -5378,7 +5453,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("an `aborted` job whose reason starts `moved to ` without a `pr`",
                        "runs only **Artifacts home** then **Follow-ups**"):
             self.assertIn(phrase, tail, phrase)
-        self.assertLessEqual(len(self.lane("newjob")), 32490)  # +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
+        self.assertLessEqual(len(self.lane("newjob")), 33000)  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
     def test_cloud_needs_human_reports_moved_abort(self):
         """Job 1521: a cloud Wrong-project move reaches GitHub, and Sync turns it into an abort with no requeue."""
@@ -5397,7 +5472,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_skill_cloud_artifacts_come_home(self):
         cloud = self.lane("cloud")
         job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
-        for phrase in ("scrum-artifacts/", "GIT_INDEX_FILE", "git add -f", "git write-tree",
+        for phrase in ("scrum-artifacts/", "GIT_INDEX_FILE", "add -f", "write-tree",
                        "commit-tree", "refs/heads/scrum-artifacts/$ID", "never merged", "never has a PR",
                        "does not change the job's outcome", "merged, needs-human or obsolete abort",
                        "artifacts: pushed", "artifacts: push failed", "never deletes or force-pushes"):
@@ -5416,19 +5491,24 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         create = next(l for l in job.splitlines() if l.lstrip().startswith("- step 3 create:"))
         self.assertIn("then run `B set $ID pr=<url>`", create)  # 2131 skipped it, so its `stage=done` was refused
         sync = cloud[cloud.index("3. **Sync**"):]
-        for phrase in ('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"', "refs/scrum-home/$ID",
-                       "missing branch", 'git archive "$H"', "[scrum $ID] artifacts",
-                       "artifacts: kept scrum-artifacts/$ID", 'git update-ref -d "$H"',
-                       "scrum/jobs/$ID", "all but `feature.md`", "never overwrites the local `feature.md`",
-                       "git push origin --delete scrum-artifacts/$ID", "never force",
+        for phrase in ("artifacts-home.sh\" \"$REPO\" \"$F\" \"$ID\"", "refs/scrum-home/$ID",
+                       "artifacts: no branch", "artifacts: FAILED <git's error>", "[scrum $ID] artifacts",
+                       "`artifacts: kept ...`", "never overwrites the local `feature.md`",
+                       "all but `feature.md`", "never force", "never rewritten into several commands",
                        "B backlog-spec $ID", "B backlog-add", "(from $ID)", "**Approve** step 3", "Fallback",
-                       "B digest-due", '"due": true', "**Digest**"):
+                       "B digest-due", '"due": true', "**Digest**",
+                       "Artifacts home failed: job $ID <the printed line>; run artifacts-home.sh again, then B backlog-spec (from $ID)",
+                       "never an unreviewed merge"):
             self.assertIn(phrase, sync, phrase)
-        self.assertNotIn("--force", sync)
+        script = (ROOT / "skills" / "trevskills-scrum" / "artifacts-home.sh").read_text()
+        for phrase in ('"+refs/heads/$B:$H"', 'archive "$H"', "[scrum $ID] artifacts", "artifacts: kept $B",
+                       'update-ref -d "$H"', 'push origin --delete "$B"', "--exit-code", "feature.md"):
+            self.assertIn(phrase, script, phrase)
+        self.assertNotIn("--force", sync + script)
         self.assertNotIn("git archive FETCH_HEAD", sync)
-        # Artifacts come home after the B set, follow-ups after extracting, and the digest check last.
-        self.assertLess(sync.index("B set $ID stage=done pr=<url> reason="), sync.index('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"'))
-        self.assertLess(sync.index('git fetch origin "+refs/heads/scrum-artifacts/${ID}:$H"'), sync.index("B backlog-spec $ID"))
+        # Artifacts come home after the B set, then the unreviewed-merge check, follow-ups, and the digest check last.
+        self.assertLess(sync.index("B set $ID stage=done pr=<url> reason="), sync.index("artifacts-home.sh"))
+        self.assertLess(sync.index("artifacts-home.sh"), sync.index("**Unreviewed merge.**"))
         self.assertLess(sync.index("B backlog-spec $ID"), sync.index("B digest-due"))
         readme = self.h2((ROOT / "README.md").read_text(), "## Cloud lane")
         self.assertIn("scrum-artifacts/<id>", readme)
@@ -5436,7 +5516,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_cloud_artifacts_home_syncs_rounds(self):
         cloud = self.lane("cloud")
         step = cloud[cloud.index("**Artifacts home.**"):cloud.index("**Unreviewed merge.**")]
-        tail = step[step.index("git update-ref -d"):]
+        tail = step[step.index("A good run prints"):]
         self.assertIn("`B sync $ID`", tail)
         self.assertIn("not `aborted`", tail)
         self.assertIn("never stops the tail", tail)
@@ -5460,21 +5540,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertEqual(job["rounds"], [{"check": "PASS", "security": "PASS", "ux": "PASS", "ui": "PASS", "code": "PASS"}])
 
     def test_cloud_artifacts_home_block_runs(self):
-        import os, tempfile, textwrap
+        import os, tempfile
+        script = ROOT / "skills" / "trevskills-scrum" / "artifacts-home.sh"
         cloud = self.lane("cloud")
-        after = cloud[cloud.index("**Artifacts home.**"):]
-        fence = after.index("```bash\n") + len("```bash\n")
-        block = textwrap.dedent(after[fence:after.index("```", fence)])
+        self.assertIn('bash "$HOME/.claude/skills/trevskills-scrum/artifacts-home.sh" "$REPO" "$F" "$ID"', cloud)
 
         def git(cwd, *args):
             return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
                                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}).stdout
 
-        for shell in ("bash", "zsh"):
+        for shell in ("bash",):
             if not shutil.which(shell):
                 continue
-            for case in ("incident", "good", "missing", "legacy"):
+            for case in ("incident", "good", "missing", "legacy", "unreachable"):
                 with self.subTest(shell=shell, case=case), tempfile.TemporaryDirectory() as tmp:
                     tmp = Path(tmp)
                     origin, repo, fdir, work = tmp / "o.git", tmp / "repo", tmp / "F", tmp / "w"
@@ -5499,11 +5578,22 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                     if case == "good":
                         (fdir / "jobs" / "1501").mkdir(parents=True)
                         (fdir / "jobs" / "1501" / "feature.md").write_text("local")
+                    if case == "unreachable":
+                        git(repo, "remote", "set-url", "origin", str(tmp / "nope.git"))
                     if case == "missing":
                         git(repo, "commit", "-q", "--allow-empty", "-m", "x")
                         git(repo, "update-ref", "refs/scrum-home/1501", "HEAD")
-                    env = {**os.environ, "REPO": str(repo), "F": str(fdir), "ID": "1501"}
-                    r = subprocess.run([shell, "-c", block], capture_output=True, text=True, env=env)
+                    env = {**os.environ, "SCRUM_ARTIFACTS_PAUSE": "0"}
+                    r = subprocess.run([shell, str(script), str(repo), str(fdir), "1501"], capture_output=True,
+                                       text=True, env=env)
+                    if case == "unreachable":
+                        self.assertEqual(r.returncode, 1, r.stderr)
+                        self.assertTrue(r.stdout.startswith("artifacts: FAILED "), r.stdout)
+                        self.assertIn("nope.git", r.stdout)
+                        self.assertEqual(git(tmp, "ls-remote", str(origin), "refs/heads/scrum-artifacts/1501").strip() != "", True)
+                        self.assertFalse((fdir / "jobs").exists())
+                        self.assertEqual(git(repo, "for-each-ref", "refs/scrum-home/").strip(), "")
+                        continue
                     self.assertEqual(r.returncode, 0, r.stderr)
                     remote = git(tmp, "ls-remote", str(origin), "refs/heads/scrum-artifacts/1501").strip()
                     self.assertEqual(git(repo, "for-each-ref", "refs/scrum-home/").strip(), "")
@@ -5516,12 +5606,26 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                         self.assertEqual(remote, "")
                         self.assertEqual((fdir / "jobs" / "1501" / "spec.md").read_text(), "spec")
                         self.assertEqual((fdir / "jobs" / "1501" / "feature.md").read_text(), "local")
+                        self.assertEqual(r.stdout.strip(), "artifacts: home")
                     elif case == "missing":
-                        self.assertEqual(r.stdout, "")
+                        self.assertEqual(r.stdout.strip(), "artifacts: no branch")
                         self.assertFalse((fdir / "jobs" / "1501").exists())
                     else:
                         self.assertEqual(remote, "")
                         self.assertFalse((fdir / "jobs" / "1501").exists())
+
+    def test_no_fenced_bash_block_has_cd_and_rm(self):
+        """The home heredoc-guard denies a Bash command that both changes directory and removes files."""
+        import re
+        files = sorted((ROOT / "skills" / "trevskills-scrum").rglob("*.md")) + sorted((ROOT / "agents").glob("*.md"))
+        bad = []
+        for f in files:
+            for m in re.finditer(r"```(?:bash|sh|zsh)\n(.*?)```", f.read_text(), re.S):
+                body = m.group(1)
+                lead = r"(?:^|[;&|(]|\b(?:if|then|elif|else|do))[ \t]*"
+                if re.search(lead + r"(?:cd|pushd)\s", body, re.M) and re.search(lead + r"(?:rm|rmdir)\s", body, re.M):
+                    bad.append(f"{f.relative_to(ROOT)}: {body.strip().splitlines()[0][:60]}")
+        self.assertEqual(bad, [])
 
     def test_skill_cloud_stale_skill_stops(self):
         cloud = self.lane("cloud")
@@ -5756,6 +5860,10 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("`Proof: scrum/jobs/$ID/proof/ (<the png file names>)`", "any lane",
                        "last `round-N/render/*.png`", "no screenshots gets no Proof line"):
             self.assertIn(phrase, line)
+
+    def test_raise_red_runs_after_follow_ups_in_both_lanes(self):
+        for name in ("cloud.md", "review.md"):
+            self.assertIn("`B raise-red $ID`", (SKILL_DIR / "lanes" / name).read_text(), name)
 
 if __name__ == "__main__":
     unittest.main()

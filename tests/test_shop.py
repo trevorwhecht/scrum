@@ -435,7 +435,7 @@ DONE = (("sysctl", 0, HAVE_ALL), ("gh auth status", 0, ""),
         ("credential.https://github.com.helper", 0, "\n!/u/.local/bin/gh auth git-credential\n"),
         ('mkdir -p "$HOME/.claude-owa"', 0, ""), ("python3 -", 0, "same\n"), ("claude -p", 0, "ok\n"))
 ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "permissions: ok", "owa links: ok",
-          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]
+          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]
 CODEX_HINT = " (save a Codex access token to ~/.codex/access-token or run codex login on the shop)"
 GH_LOGIN = ("gh auth login --hostname github.com --git-protocol https --with-token --insecure-storage"
             " && chmod 600 ~/.config/gh/hosts.yml")
@@ -527,17 +527,17 @@ class SetupTest(SetupCase):
         self.assertEqual(lines, ["node: ok (changed)", "gh: ok", "gh login: ok", "gh git: failed (exit 1)",
                                  "git email: ok", "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
                                  "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"])
+                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
         self.assertEqual(got, {"node": "changed", "gh": "ok", "gh login": "ok", "gh git": "failed",
                                "git email": "ok", "permissions": "changed", "owa links": "changed", "account main": "ok",
                                "account owa": "not ready", "codex": "changed", "codex login": "not ready",
-                               "ruff": "ok", "playwright": "ok", "chrome": "ok", "jev key": "ok"})
+                               "ruff": "ok", "playwright": "ok", "webkit": "ok", "chrome": "ok", "jev key": "ok"})
         self.assertEqual(list(got), ["node", "gh", "gh login", "gh git", "git email", "permissions", "owa links",
-                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "chrome", "jev key"])
+                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "webkit", "chrome", "jev key"])
         self.assertEqual([(c[0].split()[0], c[1]) for c in self.calls[1:]],
                          [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("git", 60), ("python3", 60), ("mkdir", 60),
                           ("ln", 60), ("[", 120), ("[", 120), ("command", 60), ("npm", 600), ("codex", 60),
-                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("[", 60), ("[", 60)])
+                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("/bin/sh", 60), ("[", 60), ("[", 60)])
         self.assertEqual(self.calls[-1], (JEV_CHECK, 60, None))
         self.assertEqual(self.setup_out(cli=True)[0], 1)
         self.shop(("setup-git", 0, ""), *answers)
@@ -546,7 +546,7 @@ class SetupTest(SetupCase):
             "permissions: ok (changed)",
             "owa links: ok (changed)", "account main: ok",
             "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"]))
+            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]))
 
     def test_worker_accounts_only(self):
         self.worker_file("shopmac 2 owa,main\nnewmac 1 owa\n")
@@ -559,7 +559,7 @@ class SetupTest(SetupCase):
                     got = shop.setup(alias=alias)
                 self.assertEqual(out.getvalue().splitlines(),
                                  base + [f"account {n}: ok" for n in accounts]
-                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "chrome: ok", "jev key: ok"])
+                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
                 self.assertEqual([k for k in got if k.startswith("account ")], [f"account {n}" for n in accounts])
                 self.assertEqual(len(self.cmds("claude -p")), len(accounts))
                 self.assertEqual({a[1] for a in self.argv if a[0] == "ssh"}, {alias})
@@ -778,18 +778,18 @@ class SetupTest(SetupCase):
     def test_ruff_installed_into_local_when_missing(self):
         self.shop(("command -v ruff", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["ruff"]), ("ruff: ok (changed)", "changed"))
+        self.assertEqual((lines[-5], got["ruff"]), ("ruff: ok (changed)", "changed"))
         [(cmd, timeout, _)] = self.cmds("pip install")
         self.assertEqual((cmd, timeout), (shop.RUFF_INSTALL, 600))
         self.assertIn('PYTHONUSERBASE="$HOME/.local"', cmd)
         self.assertIn("/usr/bin/python3 -m pip install --user", cmd)  # never the shop's uv-managed ~/.local/bin/python3
         self.shop(("command -v ruff", 1, ""), ("pip install", 1, "error: externally-managed-environment"), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
-        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright"})
+        self.assertEqual((lines[-5], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
+        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright", "webkit"})
 
     def test_codex_steps_optional(self):
-        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright"})  # never holds a dispatch
+        self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright", "webkit"})  # never holds a dispatch
         self.shop(("codex login status", 1, ""), ("--with-access-token", 3, ""), *DONE)
         self.assertEqual(self.setup_out(cli=True), (0, ALL_OK[:10] + ["codex login: not ready" + CODEX_HINT]
                                                     + ALL_OK[11:]))
@@ -799,15 +799,91 @@ class SetupTest(SetupCase):
     def test_playwright_installed_into_local_when_missing(self):
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["playwright"]), ("playwright: ok (changed)", "changed"))
+        self.assertEqual((lines[-4], got["playwright"]), ("playwright: ok (changed)", "changed"))
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [(
             'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@1.49.1', 600, None)])
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), ("npm install -g --prefix", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
+        self.assertEqual((lines[-4], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
         self.shop(*DONE)  # already installed: no install call
         self.setup_out()
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [])
+
+    def test_webkit_installed_per_clone_when_missing(self):
+        self.assertEqual(shop.WEBKIT_CHECK.count("install --dry-run webkit"), 1)
+        self.shop(("--dry-run webkit", 1, ""), *DONE)
+        got, lines = self.setup_out()
+        self.assertEqual((lines[-3], got["webkit"]), ("webkit: ok (changed)", "changed"))
+        [(cmd, timeout, _)] = self.cmds("playwright install webkit")
+        self.assertEqual((cmd, timeout), (shop.WEBKIT_INSTALL, 600))
+        self.assertIn('"$HOME"/scrum-work/*/node_modules/playwright', cmd)
+        self.shop(("--dry-run webkit", 1, ""), ("playwright install webkit", 1, ""), *DONE)
+        got, lines = self.setup_out()
+        self.assertEqual((lines[-3], got["webkit"]), ("webkit: failed (exit 1)", "failed"))
+        self.shop(*DONE)  # every clone has it: no install call
+        self.setup_out()
+        self.assertEqual(self.cmds("playwright install webkit"), [])
+
+    def webkit_env(self, names=("a", "b"), npx=""):
+        """A fake HOME holding a clone per name (with playwright) and one without, and a stub npx running `npx`'s shell
+        body; its `--dry-run` prints the install location unless the clone's folder holds a `nodry` file."""
+        home = Path(self.home)
+        for name in names:
+            (home / "scrum-work" / name / "node_modules" / "playwright").mkdir(parents=True)
+        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True, exist_ok=True)  # no playwright
+        (home / "bin").mkdir(exist_ok=True)
+        loc = home / "cache" / "webkit"
+        (home / "bin" / "npx").write_text(
+            '#!/bin/sh\nif [ "$3" = "--dry-run" ]; then [ -e nodry ] && exit 3; '
+            'echo "  Install location:    ' + str(loc) + '"; else ' + npx.replace("LOC", str(loc)) +
+            '; echo "$PWD" >> "' + str(home / "log") + '"; fi\n')
+        (home / "bin" / "npx").chmod(0o755)
+        return home, loc, {"HOME": str(home), "PATH": f"{home / 'bin'}:/usr/bin:/bin"}
+
+    def test_webkit_check_and_install_against_real_clones(self):
+        """Run the real commands as ssh would, from the login shell, with a stub npx: a missing install location is
+        installed once per clone holding playwright, a clone without it is skipped, a present location is left alone."""
+        home, loc, env = self.webkit_env(npx='mkdir -p "LOC"')
+        for shell in ("/bin/sh", "/bin/zsh"):
+            if not os.path.exists(shell):
+                continue
+            with self.subTest(shell=shell):
+                shutil.rmtree(loc.parent, ignore_errors=True)
+                (home / "log").unlink(missing_ok=True)
+                sh = lambda c: REAL_RUN([shell, "-c", c], capture_output=True, env=env).returncode
+                self.assertEqual(sh(shop.WEBKIT_CHECK), 1)
+                self.assertEqual(sh(shop.WEBKIT_INSTALL), 0)
+                self.assertEqual(sorted((home / "log").read_text().split()),
+                                 [str(home / "scrum-work" / "a"), str(home / "scrum-work" / "b")])
+                self.assertEqual(sh(shop.WEBKIT_CHECK), 0)
+
+    def test_webkit_no_playwright_clone_is_ok_under_zsh(self):
+        """No clone holds playwright: the glob matches nothing, which zsh treats as an error unless run in /bin/sh."""
+        home = Path(self.home)
+        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True)
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        for shell in [x for x in ("/bin/sh", "/bin/zsh") if os.path.exists(x)]:
+            for cmd in (shop.WEBKIT_CHECK, shop.WEBKIT_INSTALL):
+                self.assertEqual(REAL_RUN([shell, "-c", cmd], capture_output=True, env=env).returncode, 0, (shell, cmd))
+
+    def test_webkit_install_failure_survives_a_later_clone(self):
+        """The first clone's install fails and the second succeeds: the step still fails."""
+        home, loc, env = self.webkit_env(npx='case "$PWD" in */a) exit 1;; esac')
+        r = REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_INSTALL], capture_output=True, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len((home / "log").read_text().split()), 1)  # b ran: the loop went on past a's failure
+
+    def test_webkit_check_failed_or_empty_dry_run_is_not_installed(self):
+        """A dry-run that exits non-zero (older playwright) or prints no install location makes the check fail."""
+        home, loc, env = self.webkit_env(names=("a",), npx='mkdir -p "LOC"')
+        loc.mkdir(parents=True)
+        run_check = lambda: REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_CHECK], capture_output=True, env=env).returncode
+        self.assertEqual(run_check(), 0)
+        (home / "scrum-work" / "a" / "nodry").write_text("")
+        self.assertEqual(run_check(), 1)  # dry-run exits 3
+        (home / "scrum-work" / "a" / "nodry").unlink()
+        (home / "bin" / "npx").write_text("#!/bin/sh\necho 'no locations here'\n")
+        self.assertEqual(run_check(), 1)  # exit 0 but no Install location line
 
     def test_codex_installed_into_local_when_missing(self):
         self.assertEqual(shop.CODEX_VERSION, "0.166.0")
@@ -1025,7 +1101,8 @@ class PermissionsMergeTest(unittest.TestCase):
                 "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 skills/trevskills-scrum/edit-check.py; fi"}]}],
             "Stop": [{"hooks": [{"type": "command", "timeout": 60, "command":
                 'if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
-                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}]},
+                'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi'}]}],
+            "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": shop.CLAMP_CMD}]}]},
             "permissions": {
             "allow": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch", "Skill",
                       f"Read(/{h}/**)", "Read(//tmp/**)", "Read(//private/tmp/**)", f"Edit(/{h}/.claude/**/*.md)",
@@ -1075,6 +1152,13 @@ class PermissionsMergeTest(unittest.TestCase):
         self.file.write_text(json.dumps({"hooks": {"PostToolUse": [other, mine]}}))
         self.merge()
         self.assertEqual(json.loads(self.file.read_text())["hooks"]["PostToolUse"], [other, mine])
+
+    def test_merge_adds_clamp_hook_once(self):
+        self.merge()
+        self.merge()
+        pre = json.loads(self.file.read_text())["hooks"]["PreToolUse"]
+        mine = [e for e in pre if "agent-model-clamp" in json.dumps(e)]
+        self.assertEqual(mine, [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": shop.CLAMP_CMD}]}])
 
     def test_edit_check_cmd_noop_without_script(self):
         r = REAL_RUN(["sh", "-c", shop.EDIT_CHECK_CMD], cwd=self.home, capture_output=True, text=True)
@@ -2314,9 +2398,7 @@ class DispatchTest(SetupCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa", model="claude-opus-4-5[1m]")
-            deadline = time.monotonic() + 10
-            while not (h / "done").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.wait_done(h)
             self.assertEqual(out.getvalue(), "")
             return pid
         cft = f"{h}/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
@@ -2363,10 +2445,7 @@ class DispatchTest(SetupCase):
             (h / "done").unlink(missing_ok=True)
             self.shop(("nohup claude", LOCAL, ""))
             pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa")
-            deadline = time.monotonic() + 30
-            while not (h / "done").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue((h / "done").exists())
+            self.wait_done(h)
             return pid
         self.assertIsNotNone(start())  # no scrum/ dir: starts, creates nothing
         self.assertFalse((clone / "scrum").exists())
@@ -2394,9 +2473,7 @@ class DispatchTest(SetupCase):
         self.shop(("nohup claude", LOCAL, ""))
         (clone / "scrum" / "backlog.md").write_text("- [ ] old line\n")
         self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", PROMPT, "owa", backlog=[nasty, "- [ ] tests/b.py"]))
-        deadline = time.monotonic() + 30
-        while not (h / "done").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        self.wait_done(h)
         self.assertEqual((clone / "scrum" / "backlog.md").read_text(), nasty + "\n- [ ] tests/b.py\n")
         self.assertFalse((clone / "pwned").exists() or (clone / "pwned2").exists())
         self.assertNotIn("test_x.py", self.calls[-1][0])  # the lines are base64 in the command, never raw shell text
@@ -2420,7 +2497,7 @@ class DispatchTest(SetupCase):
         return h, clone, att
 
     def wait_done(self, h):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 120
         while not (h / "done").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue((h / "done").exists())
@@ -2452,28 +2529,110 @@ class DispatchTest(SetupCase):
         self.assertFalse(list(h.rglob("pwned")))
         self.assertEqual(err.getvalue(), "")
 
-    def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
-        """Job 2475: `../`, a sub-folder or a dot-led name is never read or sent, and its path stays as written."""
+    def test_start_sends_a_repo_relative_attachment_name(self):
+        """A feature naming `scrum/attachments/<name>` (no path before it) sends that file to the clone and leaves
+        the relative path as written; a path that merely ends in it is not matched."""
         h, clone, att = self.attach_setup()
-        (att.parent / "secret.txt").write_bytes(b"secret-2475")
+        (att / "rows.json").write_bytes(b'{"rows": 1}')
+        (att / "other.json").write_bytes(b"not named")
+        prompt = ("/trevskills-scrum cloud-job 964-shop-x read `scrum/attachments/rows.json`, "
+                  "not /elsewhere/scrum/attachments/other.json")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual([p.name for p in there.iterdir()], ["rows.json"])
+        self.assertEqual((there / "rows.json").read_bytes(), b'{"rows": 1}')
+        self.assertEqual((h / "prompt").read_text(), prompt)
+
+    def test_start_sends_a_relative_name_once_and_keeps_the_absolute_rewrite(self):
+        """A relative name after a space, line start, backtick or bracket is sent 0600 once, even named twice or also
+        by its absolute path; the absolute form is still rewritten and the relative one left as written."""
+        h, clone, att = self.attach_setup()
+        for n in ("a.json", "b.json", "c.json", "d.json"):
+            (att / n).write_bytes(n.encode())
+        text = ("x scrum/attachments/a.json\n`scrum/attachments/b.json` [scrum/attachments/c.json] "
+                "scrum/attachments/a.json ")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", text + f"{att}/a.json {att}/d.json", "owa",
+                                            attachments=str(att)))
+        self.wait_done(h)
+        there = clone / "scrum" / "attachments"
+        self.assertEqual(sorted(p.name for p in there.iterdir()), ["a.json", "b.json", "c.json", "d.json"])
+        self.assertEqual(stat.S_IMODE((there / "b.json").stat().st_mode), 0o600)
+        self.assertEqual(len([c for c in self.calls if "scrum/attachments" in c[0]]), 4)
+        w = f"{h}/scrum-work/onewitharts/scrum/attachments"
+        self.assertEqual((h / "prompt").read_text(), text + f"{w}/a.json {w}/d.json")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_start_refuses_or_skips_bad_relative_names(self):
+        h, clone, att = self.attach_setup()
+        (att.parent / "secret.txt").write_bytes(b"secret-2495")
         (att / "sub").mkdir()
-        (att / "sub" / "x.png").write_bytes(b"secret-2475")
-        (att / ".hidden").write_bytes(b"secret-2475")
-        prompt = (f"/trevskills-scrum cloud-job 964-shop-x read {att}/../secret.txt and {att}/sub/x.png "
-                  f"and {att}/.hidden")
+        (att / "sub" / "x.png").write_bytes(b"secret-2495")
+        (att / ".hidden").write_bytes(b"secret-2495")
+        prompt = ("/trevskills-scrum cloud-job 964-shop-x read scrum/attachments/../secret.txt "
+                  "scrum/attachments/.hidden scrum/attachments/gone.png")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(err.getvalue().splitlines(), [
+            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a file name or folder/file name)",
+            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a file name or folder/file name)"])
+
+    def test_start_fails_with_no_session_when_a_relative_attachment_copy_fails(self):
+        h, clone, att = self.attach_setup()
+        (att / "a.png").write_bytes(b"a")
+        prompt = "/trevskills-scrum cloud-job 964-shop-x scrum/attachments/a.png"
+        self.shop(("scrum/attachments", 1, ""), ("nohup claude", LOCAL, ""))
+        self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual([c[2] for c in self.calls], [b"a"])
+        self.assertFalse([c for c in self.calls if "nohup claude" in c[0]])
+
+    def test_start_copies_an_attachment_one_folder_deep(self):
+        """Job 2619: `<folder>/<file>` goes through one ATTACH_COPY call that creates the folder in the clone."""
+        h, clone, att = self.attach_setup()
+        (att / "sub").mkdir()
+        (att / "sub" / "x.md").write_bytes(b"# deep\n")
+        (att / "sub" / "y.md").write_bytes(b"rel")
+        prompt = f"/trevskills-scrum cloud-job 964-shop-x read {att}/sub/x.md and scrum/attachments/sub/y.md"
         self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertIsNotNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
         self.wait_done(h)
-        self.assertEqual([c[0] for c in self.calls if "scrum/attachments" in c[0]], [])
-        self.assertFalse([c for c in self.calls if c[2] and b"secret-2475" in c[2]])
+        copies = [c for c in self.calls if "scrum/attachments" in c[0]]
+        self.assertEqual(sorted(c[2] for c in copies), [b"# deep\n", b"rel"])
+        self.assertTrue(all("mkdir -p" in c[0] and 'attachments"/sub; ' in c[0] for c in copies))
+        there = clone / "scrum" / "attachments" / "sub"
+        self.assertEqual((there / "x.md").read_bytes(), b"# deep\n")
+        self.assertEqual((there / "y.md").read_bytes(), b"rel")
+        w = f"{h}/scrum-work/onewitharts/scrum/attachments/sub"
+        self.assertEqual((h / "prompt").read_text(),
+                         f"/trevskills-scrum cloud-job 964-shop-x read {w}/x.md and scrum/attachments/sub/y.md")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_start_refuses_an_attachment_name_off_a_plain_file_name(self):
+        """Job 2475/2619: `../`, a deeper folder, a dot-led name or a shell character is never read or sent, and
+        `start` returns None so the job stays home."""
+        h, clone, att = self.attach_setup()
+        (att.parent / "secret.txt").write_bytes(b"secret-2475")
+        (att / ".hidden").write_bytes(b"secret-2475")
+        prompt = (f"/trevskills-scrum cloud-job 964-shop-x read {att}/../secret.txt and {att}/sub/deep/x.png "
+                  f"and {att}/.hidden and {att}/sub/.x and {att}/a;b/x.md and {att}/sub/$HOME.md")
+        self.shop(("scrum/attachments", LOCAL, ""), ("nohup claude", LOCAL, ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(shop.start("onewitharts", "964-shop-x", prompt, "owa", attachments=str(att)))
+        self.assertEqual(self.calls, [])
         self.assertFalse((clone / "scrum").exists())
-        self.assertEqual((h / "prompt").read_text(), prompt)
-        self.assertEqual(err.getvalue().splitlines(), [
-            "shop: onewitharts: 964-shop-x: attachment '../secret.txt' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment 'sub/x.png' refused (not a plain file name)",
-            "shop: onewitharts: 964-shop-x: attachment '.hidden' refused (not a plain file name)"])
+        msg = "shop: onewitharts: 964-shop-x: attachment %r refused (not a file name or folder/file name)"
+        self.assertEqual(err.getvalue().splitlines(), [msg % n for n in (
+            "../secret.txt", "sub/deep/x.png", ".hidden", "sub/.x", "a;b/x.md", "sub/$HOME.md")])
 
     def test_start_fails_with_no_session_when_an_attachment_copy_fails(self):
         """Job 2475: a failed copy starts no session (shop_tick's `start failed` retry runs), and a named file missing

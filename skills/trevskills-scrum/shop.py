@@ -80,8 +80,19 @@ PLAYWRIGHT_VERSION = "1.49.1"
 PLAYWRIGHT_CHECK = '[ -d "$HOME/.local/lib/node_modules/playwright" ]'
 PLAYWRIGHT_INSTALL = ('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@'
                       + PLAYWRIGHT_VERSION)
+# WebKit for render-webkit.mjs (the 430 px shots), installed with each clone's own playwright (its pinned browser
+# revision) for every ~/scrum-work/<project> whose node_modules holds playwright. The check reads `--dry-run`'s install
+# locations, so a second run changes nothing; a failed or empty dry-run counts as not installed, and with no such clone
+# both commands exit 0. Run in /bin/sh: the shop's login shell is zsh, where a glob matching nothing is an error.
+WEBKIT_EACH = 'for d in "$HOME"/scrum-work/*/node_modules/playwright; do [ -d "$d" ] || continue; p="${d%/node_modules/playwright}"; '
+WEBKIT_CHECK = "/bin/sh -c " + shlex.quote(
+    WEBKIT_EACH + 'o=$(cd "$p" && npx playwright install --dry-run webkit 2>/dev/null) || exit 1; '
+    "l=$(printf '%s\\n' \"$o\" | sed -n 's/.*Install location: *//p'); [ -n \"$l\" ] || exit 1; "
+    "printf '%s\\n' \"$l\" | while IFS= read -r x; do [ -d \"$x\" ] || exit 1; done || exit 1; done; true")
+WEBKIT_INSTALL = "/bin/sh -c " + shlex.quote(
+    'rc=0; ' + WEBKIT_EACH + '(cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
-OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright"}
+OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 # The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
 GIT_EMAIL_CHECK = "git config --global user.email"
@@ -127,7 +138,11 @@ EDIT_CHECK_CMD = "if [ -f skills/trevskills-scrum/edit-check.py ]; then python3 
 # edits. Silent outside shop sessions and until md_sync has pulled the script; otherwise the script's own exit code.
 STOP_CHECK_CMD = ('if [ -n "$SCRUM_SHOP" ] && [ -f "$HOME/.claude/skills/trevskills-scrum/shop-stop.py" ]; then '
                   'python3 "$HOME/.claude/skills/trevskills-scrum/shop-stop.py"; fi')
-# Runs on the shop's python3 after PERMS = ..., EDIT_CHECK_CMD = ... and STOP_CHECK_CMD = ... lines: union, never
+# The agent-model-clamp PreToolUse hook (job 2533): the clamp board.NO_CACHE_TAX gives local spawns, so a `Complex: no`
+# builder stays off Opus on shop runs. Silent until md_sync has pulled the script.
+CLAMP_CMD = ('if [ -f "$HOME/.claude/skills/trevskills-scrum/agent-model-clamp.py" ]; then '
+             'python3 "$HOME/.claude/skills/trevskills-scrum/agent-model-clamp.py"; fi')
+# Runs on the shop's python3 after PERMS = ..., EDIT_CHECK_CMD = ..., STOP_CHECK_CMD = ... and CLAMP_CMD = ... lines: union, never
 # remove; write only on a change, atomically.
 MERGE_SCRIPT = r'''
 home = os.path.expanduser("~")
@@ -166,6 +181,12 @@ if not isinstance(stop, list):
     sys.exit("settings.json: hooks.Stop is not a list")
 if "shop-stop" not in json.dumps(stop):
     stop.append({"hooks": [{"type": "command", "command": STOP_CHECK_CMD, "timeout": 60}]})
+    changed = True
+pre = hooks.setdefault("PreToolUse", [])
+if not isinstance(pre, list):
+    sys.exit("settings.json: hooks.PreToolUse is not a list")
+if "agent-model-clamp" not in json.dumps(pre):
+    pre.append({"matcher": "Agent|Task", "hooks": [{"type": "command", "command": CLAMP_CMD}]})
     changed = True
 if changed:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -249,10 +270,11 @@ START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.pro
          + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
 # start(): one home scrum/attachments file into the clone's git-excluded scrum/attachments/ (bytes on stdin, umask
-# 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a name
-# that fullmatches ATTACH_NAME_RE, shlex-quoted.
-ATTACH_COPY = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; a="$d/scrum/attachments"; umask 077 && mkdir -p "$a"'
-               ' && cat > "$a/"{f}.tmp && mv -f "$a/"{f}.tmp "$a/"{f} && echo "ATTACHED $HOME"')
+# 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a file
+# name that fullmatches ATTACH_NAME_RE, shlex-quoted; {sub}: its one folder under scrum/attachments (same rule,
+# shlex-quoted), or `.` for none; mkdir -p creates it.
+ATTACH_COPY = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; a="$d/scrum/attachments"/{sub}; umask 077'
+               ' && mkdir -p "$a" && cat > "$a/"{f}.tmp && mv -f "$a/"{f}.tmp "$a/"{f} && echo "ATTACHED $HOME"')
 # A plain file name: no `/`, never `.`-led or `..`, so it never leaves scrum/attachments (fullmatch).
 ATTACH_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*")
 ATTACH_TRAIL = ".,;:)]}>'\"`"  # punctuation after a path in prose, never part of the name
@@ -406,7 +428,7 @@ def _permissions_script() -> str:
     """The Python the shop runs from stdin to merge SHOP_PERMISSIONS into its ~/.claude/settings.json; prints
     `changed` or `same`, and exits non-zero without writing on malformed JSON."""
     return (f"import json, os, sys, tempfile\nPERMS = json.loads({json.dumps(SHOP_PERMISSIONS)!r})\nEDIT_CHECK_CMD = {EDIT_CHECK_CMD!r}\n"
-            f"STOP_CHECK_CMD = {STOP_CHECK_CMD!r}\n{MERGE_SCRIPT}")
+            f"STOP_CHECK_CMD = {STOP_CHECK_CMD!r}\nCLAMP_CMD = {CLAMP_CMD!r}\n{MERGE_SCRIPT}")
 
 
 def _done(r: subprocess.CompletedProcess) -> tuple[str, str]:
@@ -527,6 +549,7 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
              "codex": lambda: _install(CODEX_CHECK, CODEX_INSTALL, alias), "codex login": lambda: _codex_login(alias),
              "ruff": lambda: _install(RUFF_CHECK, RUFF_INSTALL, alias),
              "playwright": lambda: _install(PLAYWRIGHT_CHECK, PLAYWRIGHT_INSTALL, alias),
+             "webkit": lambda: _install(WEBKIT_CHECK, WEBKIT_INSTALL, alias),
              "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
     out = {}
     for name, step in steps.items():
@@ -692,26 +715,38 @@ def stash_dirty(project: str, job_id: str, alias: str = ALIAS) -> list[str] | No
 def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> str | None:
     """Job 2475: copy each file of home's scrum/attachments `folder` that `prompt` names by its path (as given or its
     realpath) to the clone's scrum/attachments/, one ATTACH_COPY call each, and return the prompt with those paths moved
-    to the shop's copy; None when a copy fails. A name off ATTACH_NAME_RE (`../x`, `sub/x`, `.x`) is refused and a name
-    with no file here is skipped: neither is read or sent, its path stays as written, and each prints one stderr line."""
+    to the shop's copy; None when a copy fails. A name is one file name or `<folder>/<file>`, each part fullmatching
+    ATTACH_NAME_RE; a name off that (`../x`, `a/b/c`, `.x`, `sub/.x`) is refused: one stderr line each, nothing is sent
+    and the result is None (so `start` fails and the job stays home). A name with no file here is skipped, its path
+    stays as written, with one stderr line."""
     prefixes = sorted({folder.rstrip("/"), os.path.realpath(folder)}, key=len, reverse=True)
     found = re.findall("(?:" + "|".join(map(re.escape, prefixes)) + r")/(\S+)", prompt)
+    # a repo-relative `scrum/attachments/<name>` (no path character before it) resolves in the clone: copy only
+    rel = re.findall(r"(?<![\w./~-])scrum/attachments/(\S+)", prompt)
     names, home = [], None
-    for raw in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found):
-        if not ATTACH_NAME_RE.fullmatch(raw):
-            print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a plain file name)", file=sys.stderr)
-            continue
+    absolute = {n.rstrip(ATTACH_TRAIL) for n in found}
+    raws = [n for n in dict.fromkeys(n.rstrip(ATTACH_TRAIL) for n in found + rel) if n]  # `` = a bare folder mention
+    refused = [n for n in raws if not all(ATTACH_NAME_RE.fullmatch(x) for x in n.split("/")) or n.count("/") > 1]
+    for raw in refused:
+        print(f"shop: {project}: {job_id}: attachment {raw!r} refused (not a file name or folder/file name)",
+              file=sys.stderr)
+    if refused:
+        return None
+    for raw in raws:
         try:
             data = (Path(folder) / raw).read_bytes()
         except OSError:
             print(f"shop: {project}: {job_id}: attachment {raw!r} not found here", file=sys.stderr)
             continue
-        r = run(ATTACH_COPY.format(p=project, f=shlex.quote(raw)), STEP_TIMEOUT, input=data, alias=alias)
+        sub, _, leaf = raw.rpartition("/")
+        copy = ATTACH_COPY.format(p=project, f=shlex.quote(leaf), sub=shlex.quote(sub or "."))
+        r = run(copy, STEP_TIMEOUT, input=data, alias=alias)
         marks = [ln[len("ATTACHED "):] for ln in r.stdout.splitlines() if ln.startswith("ATTACHED /")]
         if r.returncode or not marks:
             return None
-        names.append(raw)
         home = marks[-1].rstrip()
+        if raw in absolute:
+            names.append(raw)
     if not names:
         return prompt
     there = f"{home}/scrum-work/{project}/scrum/attachments/"
@@ -727,7 +762,7 @@ def start(project: str, job_id: str, prompt: str, account: str, model: str | Non
     PROJECT_RE, a job id off JOB_RE or an unknown account. `backlog` (home's open lines naming a tests/ file) replaces the
     clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it.
     `attachments` (home's scrum/attachments folder): the files the prompt names there go to the clone first (_attach);
-    a failed copy is None with no session."""
+    a failed copy or a refused attachment name is None with no session."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or account not in SHOP_ACCOUNTS:
         return None
     if attachments and (prompt := _attach(project, job_id, prompt, attachments, alias)) is None:
