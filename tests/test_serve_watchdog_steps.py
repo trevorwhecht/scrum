@@ -198,6 +198,41 @@ class PulseLockTest(unittest.TestCase):
             for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         publish.assert_called_once_with({})
 
+    def test_claim_off_by_a_lower_ranked_project_never_holds_a_higher_ranked_one(self):
+        """Job 2662: billmeez (rank 5) waiting turned the claim off; mygirlfriendsbox (rank 3) still sweeps with claim=True, billmeez with claim=False."""
+        import tempfile
+        from pathlib import Path
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, base)
+        repos = {}
+        for name in ("high", "low"):
+            (base / name / "scrum").mkdir(parents=True)
+            (base / name / "scrum" / "board.json").write_text('{"jobs": []}')
+            repos[name] = base / name
+
+        def idle(project, root, jobs):
+            if project == "low":
+                serve.claim_cause("958-low-child", "low")
+            return project == "low"
+        with mock.patch.object(serve.board, "projects", return_value=repos), \
+                mock.patch.object(serve, "idle_claim", side_effect=idle), \
+                mock.patch.object(serve, "sweep_parents") as sweep, mock.patch.object(serve, "start_ready"), \
+                mock.patch.object(serve, "wake_waiting"), mock.patch.object(serve, "queue_ready_waiting"), \
+                mock.patch.object(serve, "api_merge_tick"), mock.patch.object(serve, "prod_errors_tick"), \
+                mock.patch.multiple(serve, window_tick=mock.DEFAULT, weekly_tick=mock.DEFAULT, cooldown_chime=mock.DEFAULT,
+                                    idle_cleanup=mock.DEFAULT, stop_leftovers=mock.DEFAULT, stop_two_sessions=mock.DEFAULT,
+                                    stop_same_tests=mock.DEFAULT, report_hogs=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
+                                    write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT, e2e_runaway_tick=mock.DEFAULT,
+                                    hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT, cloud_tick_bg=mock.DEFAULT,
+                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT,
+                                    prune_worktrees_bg=mock.DEFAULT, auto_answer_bg=mock.DEFAULT, slow_ticks_bg=mock.DEFAULT,
+                                    publish_busy=mock.DEFAULT), \
+                mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):
+            serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)
+        got = {c.args[0]: c.kwargs["claim"] for c in sweep.call_args_list}
+        self.assertEqual(got, {"high": True, "low": False})
+
     def test_pulse_snapshot_never_empty(self):
         """pulse_loop's snapshot, taken repeatedly against a thread republishing the same full map, never sees it empty
         or half built. A tiny switch interval makes the GIL hand over between clear() and update() often. The loop runs

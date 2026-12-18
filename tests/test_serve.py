@@ -24241,6 +24241,7 @@ class ParkedResumeTickTest(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(s.RESUME_ROOM, 0)
         self.assertEqual(s.CLAIM_OFF_BY, ["2967-parked"])
+        self.assertEqual(s.CLAIM_OFF_PROJECT, ["onewitharts"])  # job 2662: the cause names its project
         self.assertEqual(s.AUTO_RESUME["onewitharts/2967-parked"][0], 1)
 
     def test_shop_homed_spec_stall_resumes_before_other_projects_queued_start(self):
