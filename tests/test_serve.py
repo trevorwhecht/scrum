@@ -21335,6 +21335,44 @@ class StuckAlertTest(unittest.TestCase):
     def alert(self, t, why=MEM, sessions=0):
         return self.serve.stuck_alert(self.NOW + t, why, sessions, send=self.sent.append)
 
+    def starved(self, t, gates=("held:claim_off",), claimable=3, began=(), project="box", **entry):
+        """Job 2671: one starved_alert pulse at NOW + t for `project`."""
+        e = {"claimable": claimable, "busy": False, "auto": True, "gates": list(gates), **entry}
+        return self.serve.starved_alert(self.NOW + t, {project: e}, list(began), send=self.sent.append)
+
+    def test_starved_project_texts_once_after_two_hours(self):
+        step = 600
+        texts = [self.starved(t) for t in range(0, 2 * 3600 + 1, step)]
+        self.assertEqual([x for x in texts[:-1] if x], [], "under 2 h in a row: no text")
+        want = "box has 3 claimable items and nothing has started for 2 hours. Gates: held:claim_off."
+        self.assertEqual(texts[-1], [want])
+        self.assertEqual(self.sent, [[str(self.script), "alert-handle", want]])
+        self.assertEqual(self.starved(2 * 3600 + step), [], "same episode: no second text")
+        self.assertEqual(len(self.sent), 1)
+        state = json.loads((self.base / "stuck-alert.json").read_text())
+        self.assertIn("stvsent:box", state)
+        self.starved(2 * 3600 + 2 * step, claimable=0)  # idle: episode over
+        self.assertFalse([k for k in json.loads((self.base / "stuck-alert.json").read_text()) if k.startswith("stv")])
+
+    def test_project_that_started_within_two_hours_texts_nothing(self):
+        for t in range(0, 3 * 3600 + 1, 600):
+            began = [{"project": "box", "job": "7-x", "cpu": 1}] if t == 3600 else []
+            self.assertEqual(self.starved(t, began=began), [])
+        self.assertEqual(self.sent, [], "a start at 1 h restarted the count; 2 h had not passed since")
+        got = self.starved(3 * 3600 + 600, began=[{"project": "other", "job": "9-y"}])  # another project's start never resets it
+        self.assertEqual([x[:3] for x in got], ["box"], "2 h after the 1 h start's reset it texts")
+
+    def test_project_held_only_by_cool_down_texts_nothing(self):
+        for t in range(0, 3 * 3600 + 1, 600):
+            self.assertEqual(self.starved(t, gates=("held:cool_down",)), [])
+            self.assertEqual(self.starved(t, gates=("held:usage_pace", "held:claim_off")), [])
+        self.assertEqual(self.sent, [])
+
+    def test_two_hour_count_restarts_after_a_pulse_gap(self):
+        self.starved(0)
+        self.starved(3 * 3600)  # serve.py was down: a new run, not 3 h starved
+        self.assertEqual(self.sent, [])
+
     def test_two_held_pulses_text_once(self):
         self.assertIsNone(self.alert(0))
         self.assertEqual((self.sent, self.ps_calls), ([], []), "one held pulse: no text and no ps")
