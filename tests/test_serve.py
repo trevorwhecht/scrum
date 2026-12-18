@@ -4039,6 +4039,28 @@ class ServeTest(unittest.TestCase):
             spent = time.monotonic() - start
         self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
 
+    def test_activity_budget_leaves_room_under_slow_request(self):
+        """job 2654: activity's budget sits at least 3 s under SLOW_REQUEST_S, and a build whose fake activity has spent
+        the budget calls activity with stale_ok from then on, so the build's other calls still fit before the Watchdog line."""
+        self.assertLessEqual(self.serve.ACTIVITY_BUDGET_SECS, self.serve.SLOW_REQUEST_S - 3)
+        ids = [self.serve.board.cmd_new(self.root, f"Slow {n}") for n in range(4)]
+        for job_id in ids:
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        seen = []
+
+        def spend(root, job, stale_ok=False):
+            if job.get("id") in ids:
+                seen.append(stale_ok)
+                time.sleep(self.serve.ACTIVITY_BUDGET_SECS + 0.2)
+            return None
+
+        with mock.patch.object(self.serve, "activity", side_effect=spend):
+            self.serve.board_with_activity(self.root, "repo")
+        self.assertEqual(seen[0], False)
+        self.assertEqual(seen.count(False), 1, "activity kept running without stale_ok after the budget was spent")
+        self.assertTrue(all(seen[1:]) and len(seen) == len(ids))
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
