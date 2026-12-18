@@ -39,6 +39,10 @@ class ExitedRunTest(unittest.TestCase):
             patch = mock.patch.object(board, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
+        # no Jev: auto_answer_tick must not answer the spent-respawn park with Try again, a second resume
+        patch = mock.patch.object(serve, "auto_answer_gate", return_value=set())
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def job(self, job_id):
         return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
