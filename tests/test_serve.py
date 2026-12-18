@@ -3954,6 +3954,24 @@ class ServeTest(unittest.TestCase):
         self.assertEqual({j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}[live]["title"],
                          "Cache renamed")
 
+    def test_board_build_rereads_feature_md_only_when_changed(self):
+        b = self.serve.board
+        job = b.cmd_new(self.root, "Runs on cache")
+        self.addCleanup(self.edit_job, job, stage="aborted")
+        self.edit_job(job, stage="build")
+        feature = self.root / "jobs" / job / "feature.md"
+        feature.write_text("Runs on cache\nRuns on: shop\n")
+        self.serve.RUNS_ON_CACHE.clear()
+        with mock.patch.object(b, "header_value", wraps=b.header_value) as hv:
+            first = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            reads = sum(1 for c in hv.call_args_list if c.args[0] == feature)
+            second = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            self.assertEqual(sum(1 for c in hv.call_args_list if c.args[0] == feature), reads,
+                             "an unchanged feature.md is not read again")
+            feature.write_text("Runs on cache edited\nRuns on: main\n")
+            third = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        self.assertEqual((first[job]["runsOn"], second[job]["runsOn"], third[job]["runsOn"]), ("shop", "shop", "main"))
+
     def test_activity_reused_for_30s_while_updated_at_unchanged(self):
         job = {"id": "act-reuse", "stage": "build", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
         self.serve.ACTIVITY_CACHE.clear()
