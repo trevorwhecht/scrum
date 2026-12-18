@@ -14333,7 +14333,7 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
             fix = board.clean(f"{title}: {p['why']}".replace('"', "'"), board.ITEM_MAX - len(tail))
             question = (f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
                         "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.")
-            if not root and weekly_build_safe(scrum, job_id, question, digest_recommend(p, {"build": "a"}) if p.get("pick") == "build" else None):
+            if not root and not p.get("for_trevor") and weekly_build_safe(scrum, job_id, question, digest_recommend(p, {"build": "a"}) if p.get("pick") == "build" else None):
                 with board.locked_board(scrum) as b:  # as queue_ready_waiting queues a start: play_queue_tick launches it past every gate
                     board.find(b, job_id).update(stage="spec", reason=None, updatedAt=board.now(), play_queued=board.now(), queued_launch={
                         "action": "start", "prompt": f"/trevskills-scrum start {job_id}", "stage": "spec"})

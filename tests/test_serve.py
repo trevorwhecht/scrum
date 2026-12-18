@@ -17053,6 +17053,13 @@ class WeeklyTest(unittest.TestCase):
         self.assertEqual((job["stage"], job["recommend"]["key"]), ("needs-human", "a"))
         self.assertIsNone(job.get("play_queued"))
 
+    def test_ask_for_trevor_build_pick_never_goes_to_jev(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        self.weekly_digest([self.prop("p1", self.reg / "CLAUDE.md", pick="build", pickWhy="x", for_trevor=True)])
+        self.serve.weekly_ask("001")
+        self.gate.assert_not_called()
+        self.assertEqual(self.board.read_board(self.scrum)["jobs"][0]["stage"], "needs-human")
+
     def test_ask_global_edit_never_goes_to_jev(self):
         rule = self.rule()
         self.weekly_digest([self.prop("p1", rule, pick="build", pickWhy="x")])
