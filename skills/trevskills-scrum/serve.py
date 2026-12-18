@@ -3843,6 +3843,7 @@ def main_ff_tick(project, repo, root, jobs) -> bool:
         if not main_ff_ready(repo, branch) or resume_refusal(project, root, job) or not take_room():
             continue
         MAIN_FF_TRIED[key] = job.get("updatedAt")
+        MAIN_READY.pop((str(repo), branch), None)  # job 2656: one recorded pull is spent by one resume; the next parent waits for a new pull
         resume_job(project, root, job, jobs)
         spawned = True
         claim_cause(job["id"])  # job 1640

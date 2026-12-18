@@ -11157,6 +11157,23 @@ class MainFfTickTest(unittest.TestCase):
             self.assertEqual(calls, before, "the later tick made a git call")
             resume.assert_called_once()
 
+    def test_one_recorded_pull_resumes_only_one_parent_per_branch(self):
+        """Job 2656 review: two MAIN_FF parents on one branch, one recorded pull: only the first is resumed."""
+        s = self.serve
+        second = {**self.job, "id": "310-big"}
+        jobs = [self.job, second]
+        s.MAIN_READY[(str(self.repo), "main")] = True
+        with mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "take_room", return_value=True), mock.patch.object(s, "family_live", return_value=False), \
+                mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["308-big"])
+            self.assertFalse(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual(resume.call_count, 1)
+            s.MAIN_READY[(str(self.repo), "main")] = True  # a new pull
+            self.assertTrue(s.main_ff_tick("p", self.repo, self.root, jobs))
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["308-big", "310-big"])
+
     def test_main_ff_pull_records_failure_and_skips_unwaiting_branches(self):
         s = self.serve
         self.assertEqual(self.tick(self.git(pull=1))[1], [])
