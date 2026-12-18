@@ -14048,6 +14048,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual((kid["stage"], kid["reason"], kid["limitResetAt"]), ("build", None, 1_800_000_000))
 
     def test_orphan_respawn_skips(self):
+        self.calm_machine()  # job 2675: the loaded machine's readings changed what the tick spawned in the chain lock case
         lock = self.root / "jobs" / "001-par" / ".chain.lock"
         cases = [("fresh", {"minutes": 2}, {}), ("alive", {}, {"alive": lambda job: job["id"] == "002-claimed"}),
                  ("running", {}, {"running": lambda p, j: j == "002-claimed"}), ("chain lock", {}, {}),
