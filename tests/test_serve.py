@@ -14374,7 +14374,7 @@ class AutoContinueTest(unittest.TestCase):
                 lower = "b" if first == "a" else "a"
                 self.project(first, n=9, jobs=[{"id": "001-x", "stage": "done", "updatedAt": "2026-01-01T00:00:00+00:00"}])
                 self.project(lower, n=1, focus=True, jobs=[{"id": "001-y", "stage": "done", "updatedAt": self.board.now()}])
-                answers = iter([None, "free RAM 14% (< 20%)"])  # auto continue's two claim checks; resumes pass
+                answers = iter([None, None, "free RAM 14% (< 20%)"])  # sweep_due's check of the higher project (job 2665), then auto continue's two claim checks; resumes pass
                 with mock.patch.object(self.board, "machine_ok",
                                        side_effect=lambda path, **kw: next(answers) if kw.get("claim") else None):
                     self.assertEqual(self.tick(), self.started(first))
