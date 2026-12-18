@@ -452,12 +452,6 @@ def held_order(root, job):
     return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
-def project_rank(project):
-    """Job 2662: the index of project in board.projects() (rank order); past the end when it is not listed."""
-    names = list(board.projects())
-    return names.index(project) if project in names else len(names)
-
-
 CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap")  # gate heads a CPU-only start cannot clear
 
 
@@ -8260,7 +8254,8 @@ def watchdog_tick():
     overdue = not claim and not played and time.time() - CLAIM_OFF_SINCE > CLAIM_OFF_LIMIT_SECS \
         and not any(launched_since(p, tick_began) for p in busy)
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
-    cause_rank = project_rank(CLAIM_OFF_PROJECT[0]) if cause and CLAIM_OFF_PROJECT else None  # job 2662
+    names = list(board.projects())  # job 2662: rank = index in board.projects()
+    cause_rank = names.index(CLAIM_OFF_PROJECT[0]) if cause and CLAIM_OFF_PROJECT and CLAIM_OFF_PROJECT[0] in names else None
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     clouds = []  # job 2307: (project, root, jobs) for cloud_tick_bg, after the loop
@@ -8272,7 +8267,7 @@ def watchdog_tick():
     for project, repo, root, jobs, flagged in seen:
         try:
             # job 2662: a claim_off whose cause is a lower ranked project's job never holds this higher ranked project's children
-            pclaim = claim or (cause_rank is not None and project_rank(project) < cause_rank)
+            pclaim = claim or (cause_rank is not None and project in names and names.index(project) < cause_rank)
             if pclaim:  # a flagged child frees its Run-all/BigBoy slot
                 for parent in dict.fromkeys(j["parent"] for j in jobs if j["id"] in flagged and j.get("parent")):
                     start_ready(project, root, parent)
