@@ -14441,13 +14441,31 @@ def tick_stack() -> str:
     return ""
 
 
+def busy_frames() -> str:
+    """The innermost serve.py or board.py frame of every other live thread, grouped as `func:line xN` (most common
+    first, at most 6), the watchdog tick thread and the calling thread left out; what the request threads were stuck
+    in when a stall hit (job 2650)."""
+    me, counts = threading.get_ident(), {}
+    for tid, frame in sys._current_frames().items():
+        stack = traceback.extract_stack(frame)
+        if tid == me or any(f.name == "watchdog_loop" for f in stack):
+            continue
+        inner = [f for f in stack if os.path.basename(f.filename) in ("serve.py", "board.py")]
+        if inner:
+            key = f"{inner[-1].name}:{inner[-1].lineno}"
+            counts[key] = counts.get(key, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])[:6]
+    return " ".join(k if n == 1 else f"{k} x{n}" for k, n in ranked)
+
+
 def note_slow_request(path: str, secs: float, calls=None, wait=None) -> None:
     """Handler.do_GET's timing of a /api/machine or /p/<project>/board.json GET (job 2456): over SLOW_REQUEST_S seconds,
     logs one Watchdog `slow request` line with the url `path` and rounded `secs`. With calls (the request's SLOW_CALLS,
     job 2477) it adds slowest_call's call, n, total and untimed (seconds outside every timed call and the lock wait), and
     `wait` (rounded lock-wait seconds) whenever calls is non-empty or wait is above 0. When SLOW_STALL_PATHS paths have
     gone slow within SLOW_STALL_WINDOW_S seconds (job 2642: one stall held every poll), the last one logs a single
-    `slow stall` line instead (paths, cpu load %, swap used %, tick_stack), and the window starts over. Never raises."""
+    `slow stall` line instead (paths, cpu load %, swap used %, tick_stack, threads count, busy_frames), and the window
+    starts over. Never raises."""
     try:
         if secs <= SLOW_REQUEST_S:
             return
@@ -14466,7 +14484,7 @@ def note_slow_request(path: str, secs: float, calls=None, wait=None) -> None:
             load, swap = board.cpu_load_pct(), board.swap_used_pct()
             board.log_process("Watchdog", "slow stall", paths=paths, secs=round(secs),
                               cpu=None if load is None else round(load), swap=None if swap is None else round(swap),
-                              stack=tick_stack())
+                              stack=tick_stack(), threads=threading.active_count(), busy=busy_frames())
             return
         extra = {}
         if calls:
