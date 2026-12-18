@@ -5951,8 +5951,13 @@ def sweep_items(items) -> tuple:
 def sweep_due(project, root) -> bool:
     """Job 2661: auto_continue_tick would try a run-all for this project this tick, before its machine, finish-first
     and allowance gates: opted in, no run-all running, a claimable line, not SWEEP_HELD on the same claimable items as
-    SWEEP_SEEN, and not at the heavy cap with only heavy lines. watchdog_tick holds a lower project's idle_claim for it."""
+    SWEEP_SEEN, and not at the heavy cap with only heavy lines. watchdog_tick holds a lower project's idle_claim for it.
+    Job 2665: a free disk refusal of its own machine gate (board.machine_ok) is not due either, since
+    auto_continue_tick skips that project without SWEEP_HELD and would otherwise hold lower idle starts for good."""
     if auto_continue(root) is None or running(project, "run-all") or not claimable(root):
+        return False
+    refused = board.machine_ok(root, claim=True)
+    if refused and refused.startswith("free disk"):
         return False
     items = board.backlog_items(root)
     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == sweep_items(items):
