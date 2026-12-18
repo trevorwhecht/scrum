@@ -1766,7 +1766,7 @@ class ContractTest(unittest.TestCase):
         pins = ("   - Before editing text in an agents, lanes or SKILL.md file, read the size-cap and "
                 "adjacency pins in `tests/test_contracts.py` for that file; trim or retarget in the same "
                 "commit and record the test edit as a ruling in build.md.")
-        self.assertIn(handoff + "\n" + b5 + "\n" + b6 + "\n" + pins + "\n   - When code moves", text)
+        self.assertIn(handoff + "\n" + b5 + "\n" + b6 + "\n" + pins + "\n   - Add no `eslint-disable` or `.skip` line", text)
         self.assertIn("\n" + running_app, text)
 
     def test_builder_rules_digest_011_015_026(self):
