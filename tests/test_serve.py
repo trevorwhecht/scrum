@@ -3909,6 +3909,9 @@ class ServeTest(unittest.TestCase):
         for path in ("/p/repo/board.json", "/api/p/repo/backlog", "/api/machine", f"/p/repo/jobs/{job}/routing.log"):
             with self.subTest(path=path):
                 code, tag, _, body = self.get_raw(path)
+                if path.endswith("board.json"):
+                    self.settle_activity()  # job 2674: the first GET queued activity; the tag is taken once it is stored
+                    code, tag, _, body = self.get_raw(path)
                 self.assertEqual(code, 200)
                 self.assertRegex(tag, r'^"[0-9a-f]{16}"$')
                 self.assertEqual(tag, '"%s"' % __import__("hashlib").sha1(body).hexdigest()[:16])
@@ -3938,6 +3941,8 @@ class ServeTest(unittest.TestCase):
             decision.write_text("APPROVE\n")
             later = time.time() + 60  # a coarse mtime can trail the job's updatedAt, so the newest event is set, not raced
             os.utime(decision, (later, later))
+            self.serve.board_with_activity(self.root, "repo")  # job 2674: queues the compute
+            self.settle_activity()
             second = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
         self.assertEqual(parses, 1, "edit_job just rewrote board.json")
         self.assertEqual(sum(1 for c in loads.call_args_list if c.args and c.args[0] == text), parses,
@@ -3954,17 +3959,17 @@ class ServeTest(unittest.TestCase):
         self.serve.ACTIVITY_CACHE.clear()
         with mock.patch.object(self.serve, "last_commit", return_value=(1, "c")) as lc, \
                 mock.patch.object(self.serve, "worktree_mtime", return_value=2e9) as wm:
-            first = self.serve.activity(self.root, job)
+            first = self.activity_now(job)
             first["text"] = "mutated by a caller"
             lc.reset_mock(), wm.reset_mock()
             second = self.serve.activity(self.root, job)
             self.assertEqual((lc.call_count, wm.call_count), (0, 0))
             self.assertEqual(second, {"text": "files changed", "at": 2e9})
-            self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
+            self.activity_now({**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
             self.assertEqual((lc.call_count, wm.call_count), (1, 1), "a new updatedAt recomputes")
             later = time.time() + self.serve.ACTIVITY_REUSE_SECS + 1
             with mock.patch.object(self.serve.time, "time", return_value=later):
-                self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
+                self.activity_now({**job, "updatedAt": "2026-12-13T06:00:05+00:00"})
             self.assertEqual(lc.call_count, 2, "after 30 s it recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
@@ -3972,19 +3977,19 @@ class ServeTest(unittest.TestCase):
         job = {"id": "act-wait", "stage": "waiting", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
         self.serve.ACTIVITY_CACHE.clear()
         with mock.patch.object(self.serve, "activity_compute", return_value={"text": "w", "at": 1}) as ac:
-            self.serve.activity(self.root, job)
+            self.activity_now(job)
             with mock.patch.object(self.serve.time, "time", return_value=time.time() + 600):
                 self.serve.activity(self.root, job)
                 self.assertEqual(ac.call_count, 1, "10 minutes later, unchanged waiting job: no recompute")
                 self.serve.activity(self.root, {**job, "stage": "needs-human"})
                 self.assertEqual(ac.call_count, 1)
-                self.serve.activity(self.root, {**job, "updatedAt": "2026-12-13T06:05:00+00:00"})
+                self.activity_now({**job, "updatedAt": "2026-12-13T06:05:00+00:00"})
                 self.assertEqual(ac.call_count, 2, "a new updatedAt recomputes")
         self.serve.ACTIVITY_CACHE.clear()
 
     def test_activity_budget_reuses_expired_cache(self):
-        """job 2553: once one board build has spent ACTIVITY_BUDGET_SECS in activity, later jobs keep their cached
-        activity whatever its age, so 10 slow recomputes never hold board.json for 10 s."""
+        """job 2553, 2674: a board build returns each job's cached activity whatever its age and computes none; the
+        expired jobs are refreshed on activity_bg's thread afterwards."""
         ids = [self.serve.board.cmd_new(self.root, f"Budget {n}") for n in range(10)]
         for job_id in ids:
             self.addCleanup(self.edit_job, job_id, stage="aborted")
@@ -3997,25 +4002,48 @@ class ServeTest(unittest.TestCase):
             j = jobs[job_id]
             self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (
                 old, j.get("updatedAt"), j.get("play_queued"), {"text": f"cached {job_id}", "at": 1})
-        computed = []
 
         def slow(root, job):
             if job.get("id") in ids:
-                computed.append(job["id"])
-                time.sleep(1)
+                time.sleep(0.2)
                 return {"text": "fresh", "at": 2}
+            return None
+
+        with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
+            got = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            for job_id in ids:
+                self.assertEqual(got[job_id]["activity"], {"text": f"cached {job_id}", "at": 1}, job_id)
+            self.settle_activity()
+        for job_id in ids:
+            self.assertEqual(self.serve.ACTIVITY_CACHE[(str(self.root), job_id)][3], {"text": "fresh", "at": 2}, job_id)
+
+    def test_activity_never_computes_in_a_board_build(self):
+        """job 2674: a fake activity_compute sleeping 3 s on one job with an expired entry never holds one
+        board_with_activity call past 1 s; the refreshed result is in ACTIVITY_CACHE once the thread finishes."""
+        job_id = self.serve.board.cmd_new(self.root, "Slow compute")
+        self.addCleanup(self.edit_job, job_id, stage="aborted")
+        self.edit_job(job_id, stage="build")
+        job = next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
+        self.serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(self.serve.ACTIVITY_CACHE.clear)
+        key = (str(self.root), job_id)
+        self.serve.ACTIVITY_CACHE[key] = (time.time() - 3600, job.get("updatedAt"), job.get("play_queued"),
+                                          {"text": "old", "at": 1})
+
+        def slow(root, j):
+            if j.get("id") == job_id:
+                time.sleep(3)
+                return {"text": "new", "at": 3}
             return None
 
         with mock.patch.object(self.serve, "activity_compute", side_effect=slow):
             start = time.monotonic()
             got = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
             spent = time.monotonic() - start
-        self.assertLess(spent, 7, f"one board build spent {spent:.1f} s")
-        self.assertLess(len(computed), 10, "every expired job recomputed")
-        for job_id in ids:
-            want = {"text": "fresh", "at": 2} if job_id in computed else {"text": f"cached {job_id}", "at": 1}
-            self.assertEqual(got[job_id]["activity"], want, job_id)
-        self.assertTrue(any(i not in computed for i in ids))
+            self.assertLess(spent, 1, f"one board build spent {spent:.1f} s")
+            self.assertEqual(got[job_id]["activity"], {"text": "old", "at": 1})
+            self.settle_activity()
+        self.assertEqual(self.serve.ACTIVITY_CACHE[key][3], {"text": "new", "at": 3})
 
     def test_activity_budget_cold_cache(self):
         """job 2572: with a cold ACTIVITY_CACHE, jobs past the budget get no activity and no compute, so one board
@@ -4772,7 +4800,7 @@ class ServeTest(unittest.TestCase):
 
         def act():
             self.serve.WT_MTIME.clear(); self.serve.ACTIVITY_CACHE.clear()
-            return self.serve.activity(self.root, job)
+            return self.activity_now(job)
 
         at(wt / "node_modules" / "skip.js", 900)  # skipped dir never counts
         at(log, 100); at(wt / "src" / "a.py", 50)
@@ -4793,14 +4821,17 @@ class ServeTest(unittest.TestCase):
         (wt / "a.py").write_text("x")
         job_id = self.job("walk", "stage=build", f"worktree={wt}")
         with mock.patch.object(self.serve, "worktree_mtime", return_value=time.time()) as walk:
-            self.serve.activity(self.root, self.stage_of(job_id))
+            self.serve.ACTIVITY_CACHE.clear()
+            self.activity_now(self.stage_of(job_id))
             self.assertEqual(walk.call_count, 1)  # an active job is walked
             for fields in ({"stage": "needs-human"}, {"paused": True}, {"waiting": "Trevor"}, {"stage": "done"}):
                 walk.reset_mock()
-                self.serve.activity(self.root, {**self.stage_of(job_id), **fields})
+                self.serve.ACTIVITY_CACHE.clear()
+                self.activity_now({**self.stage_of(job_id), **fields})
                 self.assertEqual(walk.call_count, 0, fields)
             walk.reset_mock()
-            self.serve.activity(self.root, {**self.stage_of(job_id), "stalled": True})
+            self.serve.ACTIVITY_CACHE.clear()
+            self.activity_now({**self.stage_of(job_id), "stalled": True})
             self.assertEqual(walk.call_count, 0)  # stalled: build is WATCHED, so board.stalled is true
 
     # --- runlog, activity line ---
@@ -5146,8 +5177,21 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(argv[4:11], ["env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM=", self.serve.CLAUDE])
             self.assertEqual(len(argv), 12)
 
+    def settle_activity(self):
+        """Job 2674: activity only queues a compute; wait for activity_bg's thread (30 s deadline) to store it."""
+        settle_activity(self.serve)
+
+    def activity_now(self, job):
+        """serve.activity after its queued compute has run: the first call queues, the second reads the stored result."""
+        self.serve.activity(self.root, job)
+        self.settle_activity()
+        return self.serve.activity(self.root, job)
+
     def activity_of(self, job_id):
         self.serve.ACTIVITY_CACHE.clear()  # these tests edit files between calls inside the 30 s reuse window
+        code, data = self.req("GET", "/p/repo/board.json")
+        self.assertEqual(code, 200)
+        self.settle_activity()
         code, data = self.req("GET", "/p/repo/board.json")
         self.assertEqual(code, 200)
         return next(j for j in data["jobs"] if j["id"] == job_id).get("activity")
@@ -6984,6 +7028,17 @@ class AiResearchTest(unittest.TestCase):
         after = snap()
         self.assertEqual(set(after) - set(before), {self.reg / "scrum" / out["log"]})  # only the run's own log
         self.assertEqual({p: after[p] for p in before}, before)
+
+
+def settle_activity(serve):
+    """Job 2674: wait (30 s deadline) until activity_bg's thread has drained its queue."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        for t in list(serve.ACTIVITY_THREADS):
+            t.join(max(0.0, deadline - time.monotonic()))
+        with serve.ACTIVITY_QUEUE_LOCK:
+            if not serve.ACTIVITY_QUEUE and not serve.ACTIVITY_LOCK.locked():
+                return
 
 
 class DigestTest(unittest.TestCase):
@@ -16861,6 +16916,8 @@ class JobCostTest(unittest.TestCase):
         rows = [{**self.row(j), "ts": t} for t in (live - 5, live) for j in ("1-a", "2-b", "3-c", "4-d")]
         rows.append({**self.row("5-e", project="other"), "ts": live})
         with mock.patch.object(self.serve.board, "transcript_tokens", return_value=rows):
+            self.jobs()  # job 2674: queues the activity computes
+            settle_activity(self.serve)
             jobs = self.jobs()
         self.assertEqual(jobs["1-a"]["activity"], {"text": "storyboard being made", "at": live})
         for j in ("2-b", "3-c", "4-d", "5-e"):
