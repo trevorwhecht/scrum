@@ -11078,25 +11078,51 @@ def gh_api(repo: Path, endpoint: str, *flags: str) -> list | dict:
 def cloud_worktree(repo: Path, job_id: str, ref: str | None = None) -> str | None:
     """`git fetch origin`, then `git worktree add <repo>/.claude/worktrees/scrum-<id> <ref>` (ref defaults to
     scrum/<id>; the PR's head ref can be the short scrum/<number>), as rework does. Returns the path, or None when the
-    add failed."""
+    add failed. A failed or timed-out add that still left a clean worktree on the ref's commit counts as added."""
     repo = Path(repo).resolve()
     path = repo / ".claude" / "worktrees" / f"scrum-{check_id(job_id)}"  # an id starts with a digit, never "-"
     git = ["git", "-C", str(repo)]
+    ref = ref or f"scrum/{job_id}"
+    error = None
     try:
         subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
-        add = git + ["worktree", "add", str(path), ref or f"scrum/{job_id}"]
+        add = git + ["worktree", "add", str(path), ref]
         r = subprocess.run(add, capture_output=True, timeout=60)
         if r.returncode != 0:  # a stale worktree record or an old fetch: prune, fetch, add once more
             subprocess.run(git + ["worktree", "prune"], capture_output=True, timeout=60)
             subprocess.run(git + ["fetch", "origin"], capture_output=True, timeout=120)
             r = subprocess.run(add, capture_output=True, timeout=60)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if r.returncode != 0:
-        lines = r.stderr.decode(errors="replace").strip().splitlines()
-        log_process("Cloud jobs", "worktree failed", job=job_id, error=lines[0] if lines else f"git exited {r.returncode}")
-        return None
-    return str(path)
+        if r.returncode != 0:
+            lines = r.stderr.decode(errors="replace").strip().splitlines()
+            error = lines[0] if lines else f"git exited {r.returncode}"
+    except (subprocess.TimeoutExpired, OSError) as e:
+        error = type(e).__name__  # a loaded Mac: git can finish the add after the 60 s timeout (job 2537)
+    if error is None:
+        return str(path)
+    if _worktree_on_ref(git, path, ref):
+        log_process("Cloud jobs", "worktree reused", job=job_id)
+        return str(path)
+    log_process("Cloud jobs", "worktree failed", job=job_id, error=error)
+    return None
+
+
+def _worktree_on_ref(git: list[str], path: Path, ref: str) -> bool:
+    """True when path is a git worktree whose HEAD is the commit of origin/<ref> (else <ref>) and whose tracked tree
+    is clean; any git failure is False."""
+    if not (path / ".git").exists():
+        return False
+
+    def out(*args: str) -> str | None:
+        try:
+            r = subprocess.run(args, capture_output=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        return r.stdout.decode(errors="replace").strip() if r.returncode == 0 else None
+
+    head = out(*git[:2], str(path), "rev-parse", "HEAD")
+    want = out(*git, "rev-parse", "--verify", "-q", f"origin/{ref}^{{commit}}") or out(*git, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    status = out(*git[:2], str(path), "status", "--porcelain", "--untracked-files=no")
+    return bool(head) and head == want and status == ""
 
 
 def cloud_worktree_remove(repo: Path, path: str) -> None:

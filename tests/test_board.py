@@ -11612,6 +11612,52 @@ class CloudWorktreeTest(unittest.TestCase):
         self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="fatal: already exists")])
 
 
+class CloudWorktreeTimedOutAddTest(unittest.TestCase):
+    """cloud_worktree when `git worktree add` times out after git made the worktree (job 2537)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve() / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "a.txt").write_text("a\n")
+        self.git("add", "a.txt")
+        self.git("commit", "-q", "-m", "base")
+        self.git("branch", "scrum/700-x")
+        (self.repo / "b.txt").write_text("b\n")
+        self.git("add", "b.txt")
+        self.git("commit", "-q", "-m", "next")
+        self.path = self.repo / ".claude" / "worktrees" / "scrum-700-x"
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       check=True, capture_output=True)
+
+    def cloud_worktree_after_timed_out_add(self, made_on):
+        """The add makes the worktree on `made_on`, then raises TimeoutExpired; returns (path, log calls)."""
+        real = subprocess.run
+
+        def run(cmd, **kw):
+            if cmd[3:5] == ["worktree", "add"]:
+                self.git("worktree", "add", "-q", "--detach", str(self.path), made_on)
+                raise subprocess.TimeoutExpired(cmd, 60)
+            return real(cmd, **kw)
+
+        with mock.patch.object(board.subprocess, "run", side_effect=run), mock.patch.object(board, "log_process") as log:
+            return board.cloud_worktree(self.repo, "700-x"), log.call_args_list
+
+    def test_worktree_made_on_the_ref_commit_is_reused(self):
+        path, logs = self.cloud_worktree_after_timed_out_add("scrum/700-x")
+        self.assertEqual(path, str(self.path))
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree reused", job="700-x")])
+
+    def test_worktree_on_another_commit_returns_none_and_logs_failure(self):
+        path, logs = self.cloud_worktree_after_timed_out_add("main")
+        self.assertIsNone(path)
+        self.assertEqual(logs, [mock.call("Cloud jobs", "worktree failed", job="700-x", error="TimeoutExpired")])
+
+
 class ReviewPlanTest(unittest.TestCase):
     """board.py review-plan: SKILL.md Review step 2 (incremental vs full, carried-forward files, UI/UX and security skips)."""
 
