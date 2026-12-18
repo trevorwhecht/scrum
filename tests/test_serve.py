@@ -4089,6 +4089,23 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(seen.count(False), 1, "activity kept running without stale_ok after the budget was spent")
         self.assertTrue(all(seen[1:]) and len(seen) == len(ids))
 
+    def test_board_cache_reparse_stats_only_newly_finished_jobs(self):
+        """A re-parse of a changed board.json copies `routed` for jobs already final, so it stats only the new one."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.addCleanup(self.serve.BOARD_CACHE.pop, str(root), None)
+        jobs = [{"id": f"j{n}", "stage": "done"} for n in range(3)] + [{"id": "j3", "stage": "build"}]
+        (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.serve.cached_board(root)
+        jobs[3]["stage"] = "done"
+        (root / "board.json").write_text(json.dumps({"jobs": jobs, "n": 2}))
+        real = Path.is_file
+        calls = []
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=lambda p: calls.append(p) or real(p)):
+            data = self.serve.cached_board(root)
+        self.assertEqual([p.name for p in calls if p.name == "routing.log"], ["routing.log"])
+        self.assertTrue(all(j["routed"] is False for j in data["jobs"]))
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()

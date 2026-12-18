@@ -11897,7 +11897,7 @@ BOARD_CACHE_LOCK = threading.Lock()
 
 def cached_board(root):
     """board.json parsed, reused while its (inode, mtime, size) is unchanged; an os.replace can land within one mtime
-    tick, so the inode and size count too. Done and aborted jobs get their `routed` flag once per parse. A ValueError
+    tick, so the inode and size count too. Done and aborted jobs get their `routed` flag once, copied on a re-parse for jobs already final. A ValueError
     (malformed or mid-write) caches nothing. Callers never mutate the result: board_with_activity copies each job."""
     with open(root / "board.json", "rb") as f:
         st = os.fstat(f.fileno())
@@ -11907,9 +11907,14 @@ def cached_board(root):
         if hit and hit[0] == key:
             return hit[1]
         data = json.loads(f.read().decode())
+    with BOARD_CACHE_LOCK:
+        prev = BOARD_CACHE.get(str(root))
+    # a job already final in the previous parse keeps its routed flag, so a re-parse stats only newly finished jobs
+    was = {j.get("id"): j["routed"] for j in prev[1].get("jobs", []) if "routed" in j} if prev else {}
     for job in data.get("jobs", []):
         if job.get("stage") in ("done", "aborted"):
-            job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
+            jid = job.get("id")
+            job["routed"] = was[jid] if jid in was else (root / "jobs" / str(jid) / "routing.log").is_file()
     with BOARD_CACHE_LOCK:
         BOARD_CACHE[str(root)] = (key, data)
     return data
