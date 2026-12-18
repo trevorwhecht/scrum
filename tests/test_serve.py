@@ -14135,8 +14135,8 @@ class AutoContinueTest(unittest.TestCase):
                 self.assertEqual(self.tick(), [], (ram, disk))
         self.assertEqual(self.tick(), self.started("a"))
         self.project("b", n=2); self.project("c", n=3)
-        answers = iter([None, "free RAM 14% (< 20%)", None])
-        with mock.patch.object(self.board, "machine_ok", side_effect=lambda path, **kw: next(answers)):
+        answers = {"a": None, "b": "free RAM 14% (< 20%)", "c": None}  # by project: sweep_due also reads the gate (job 2665)
+        with mock.patch.object(self.board, "machine_ok", side_effect=lambda path, **kw: answers[path.parent.name]):
             self.assertEqual(self.tick(), self.started("a"), "b fails the guard: neither b nor c starts")
 
     def test_auto_continue_holds_under_heavy_load_healthy_ram(self):
@@ -14731,6 +14731,15 @@ class ClaimOffLimitTest(unittest.TestCase):
         self.assertNotIn("lo", self.idle_calls)
         self.assertEqual(self.run_alls(calls), self.started("hi"))
         self.assertEqual(self.lo_child(calls), [])
+
+    def test_idle_claim_runs_when_higher_sweep_disk_refused(self):
+        """Job 2665: the higher project's own free disk refusal skips its sweep, so it never holds a lower idle_claim."""
+        self.rank_fixture()
+        refuse = lambda root, **kw: "free disk 1 GB" if root.parent.name == "hi" else None  # noqa: E731
+        calls = self.tick(idle=self.child_start, running=lambda p, j: (p, j) == ("lo", "run-all"),
+                          patches=(mock.patch.object(self.board, "machine_ok", side_effect=refuse),))
+        self.assertIn("lo", self.idle_calls)
+        self.assertEqual(len(self.lo_child(calls)), 1, calls)
 
     def test_idle_claim_runs_when_higher_sweep_not_due(self):
         lo_run = lambda p, j: (p, j) == ("lo", "run-all")  # noqa: E731
