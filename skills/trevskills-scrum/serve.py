@@ -8907,8 +8907,13 @@ def stuck_write_to(path: Path, state: dict, old: dict) -> None:
         board._write_json(path, state, indent=None)
 
 
-def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
-    """Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch."""
+def stuck_kind(why: str) -> str:
+    """A hold's kind: why with its numbers replaced by `#` (free RAM 5%, then 6%, is one kind), as offload_skip_log keys a reason."""
+    return re.sub(r"\d+(?:\.\d+)?", "#", why)
+
+
+def stuck_mark(path: Path, now: float, key: str = "sent", kind: str | None = None) -> None:
+    """Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch. With kind (stuck-alert.json's `sent`), `lsent` = now and `lkind` = kind are written too: they outlive the episode (job 2672)."""
     with STUCK_LOCK:
         if path.name == "shop-unready.json":  # job 1629: key is the worker alias; its entry gets sent = now
             cur = shop_unready_load(path)
@@ -8927,7 +8932,7 @@ def stuck_mark(path: Path, now: float, key: str = "sent") -> None:
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
         if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
-            stuck_write_to(path, {**cur, key: now}, cur)
+            stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {})}, cur)
 
 
 def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent",
@@ -8964,7 +8969,7 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
             restart_notify(f"{argv[-1]} (text not sent: {last})")
         return None
     STUCK_FAILS.pop(fk, None)
-    stuck_mark(path, now, key)
+    stuck_mark(path, now, key, stuck_kind(why) if key == "sent" and path.name == "stuck-alert.json" else None)
     board.log_process("Stuck alert", "sent", reason=why, **fields)
     return argv[-1]
 
@@ -9063,7 +9068,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     board.machine_ok(claim=False) refusal (pulse_tick; never COOLING, never a usage hold). It fires when why is set
     and sessions is 0 on STUCK_ALERT_PULSES pulses in a row, once an episode: STUCK_ALERT_CLEAR clear pulses in a row (no hold, or a live session; job 1539) end it, and a hold still on STUCK_ALERT_REPEAT_S after the last text texts
     once more. The state {"held", "clear", "sent"} (pulse counts in a row, capped at STUCK_ALERT_PULSES and
-    STUCK_ALERT_CLEAR; the last text's time) lives in stuck-alert.json beside pulse.log, so a reload neither repeats
+    STUCK_ALERT_CLEAR; the last text's time; `lsent` and `lkind`, its time and hold kind, survive the episode: job 2672) lives in stuck-alert.json beside pulse.log, so a reload neither repeats
     nor forgets; an unreadable file is no state. It is written (tmp + os.replace, under STUCK_LOCK) only when it
     changed (so a long hold or a quiet day writes nothing). `sent` is written only after a send exits 0 (stuck_deliver),
     so a timed-out or failed text fires again on the next held pulse (job 1458). The one-line text starts `This Mac
@@ -9093,7 +9098,11 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         held = min((num("held") or 0) + 1, STUCK_ALERT_PULSES) if why and why != board.COOLING and sessions == 0 and not stuck_boot_grace(now) else 0
         clear = 0 if held else min((num("clear") or 0) + 1, STUCK_ALERT_CLEAR)
         sent = None if clear >= STUCK_ALERT_CLEAR else num("sent")  # the episode ended
-        fire = held >= STUCK_ALERT_PULSES and (sent is None or now - sent >= STUCK_ALERT_REPEAT_S)
+        kind = stuck_kind(why) if why else None
+        # job 2672: the last text's time and kind outlive the episode: a new episode texts within STUCK_ALERT_REPEAT_S of it only for a different kind
+        last = sent if sent is not None else num("lsent")
+        fire = held >= STUCK_ALERT_PULSES and (last is None or now - last >= STUCK_ALERT_REPEAT_S
+                                               or sent is None and kind != old.get("lkind"))
         # job 1498: the idle trigger: 0 sessions, no `why` and nothing holding or running work, STUCK_IDLE_S in a row
         quiet = not why and sessions == 0 and stuck_idle_ok(now)
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
@@ -9101,7 +9110,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         idle_fire = quiet and not fire and now - idle >= STUCK_IDLE_S and (isent is None or now - isent >= STUCK_IDLE_REPEAT_S)
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent)) if v is not None})
-        state.update({k: old[k] for k in ("dlow", "dclear", "dsent") if k in old})  # disk_alert_tick's keys
+        state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind") if k in old})  # disk_alert_tick's keys
         state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
@@ -9111,7 +9120,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     held = memory_list(why) if fire else ""  # job 1803: the processes.log line names the memory holders too
     fields = {"memory": held} if held else {}
     if missing := alert_missing():
-        stuck_mark(path, now, key)  # nothing to retry: one line per episode, not one per pulse
+        stuck_mark(path, now, key, stuck_kind(why) if fire else None)  # nothing to retry: one line per episode, not one per pulse
         print(f"watchdog: stuck alert: no {missing}, not texted: {why}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "unsent", reason=why, **fields, missing=missing)
         return None

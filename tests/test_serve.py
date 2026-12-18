@@ -21290,6 +21290,8 @@ class StuckAlertTest(unittest.TestCase):
     PS = ("    1     0     0    20000   0.5 /sbin/launchd\n"
           " 4617     1 {uid} 27262976   3.0 next-server (v15.1.0)\n"
           " 4403  4400 {uid}  1048576 145.0 node /Users/x/app/node_modules/.bin/vitest run --reporter dot\n")
+    DISK = "free disk 7.2 GB"
+    DISK_A, DISK_B = "free disk 7.2 GB below the floor", "free disk 9.6 GB below the floor"
     HEAD = "This Mac stopped starting scrum jobs and none are running. Cause: "
     LEFTOVER = (HEAD + "memory pressure warn (kernel level 2). Biggest by memory: leftover dev server next-server "
                 "(v15.1.0), pid 4617, 26.0 GB. Fix: kill 4617")
@@ -21419,8 +21421,8 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1, "five clear pulses: the same episode")
         for i in range(6):
             self.alert(1350 + i * 150, why=None)
-        self.assertIsNone(self.alert(2250))
-        self.assertEqual(self.alert(2400), self.LEFTOVER)
+        self.assertIsNone(self.alert(2250, why=self.DISK))
+        self.assertEqual(self.alert(2400, why=self.DISK), self.HEAD + self.DISK + ".")
         self.assertEqual(len(self.sent), 2)
 
     def test_one_session_pulse_keeps_the_episode(self):
@@ -21435,8 +21437,20 @@ class StuckAlertTest(unittest.TestCase):
         self.alert(0), self.alert(150)
         for i in range(6):
             self.alert(300 + i * 150, sessions=1)
-        self.assertIsNone(self.alert(1200))
-        self.assertEqual(self.alert(1350), self.LEFTOVER)
+        self.assertIsNone(self.alert(1200, why=self.DISK))
+        self.assertEqual(self.alert(1350, why=self.DISK), self.HEAD + self.DISK + ".")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_same_hold_after_six_session_pulses_within_the_repeat_window_sends_nothing(self):
+        """Job 2672: the free disk hold texted 4 times in 5 h (2026-12-10): a new episode of the same kind waits out the repeat window."""
+        self.alert(0, why=self.DISK_A), self.alert(150, why=self.DISK_A)
+        for i in range(6):
+            self.alert(300 + i * 150, sessions=1)
+        self.assertIsNone(self.alert(1200, why=self.DISK_B))
+        self.assertIsNone(self.alert(1350, why=self.DISK_B))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsNone(self.alert(150 + 3 * 3600 - 1, why=self.DISK_B))
+        self.assertIsNotNone(self.alert(150 + 3 * 3600, why=self.DISK_B))
         self.assertEqual(len(self.sent), 2)
 
     def test_still_held_three_hours_after_the_last_text(self):
@@ -21487,7 +21501,7 @@ class StuckAlertTest(unittest.TestCase):
         for t in (300, 450, 600):
             self.alert(t)
         self.assertEqual(state.stat().st_mtime_ns, 1, "an unchanged state is never written again")
-        self.assertEqual(json.loads(before[1]), {"held": 2, "clear": 0, "sent": self.NOW + 150})
+        self.assertEqual(json.loads(before[1]), {"held": 2, "clear": 0, "sent": self.NOW + 150, "lsent": self.NOW + 150, "lkind": "memory pressure warn (kernel level #)"})
 
     def test_cooling_usage_hold_and_running_sessions_never_text(self):
         usage = {"written_at": self.NOW, "rate_limits": {"five_hour": {"used_percentage": 90,
@@ -21714,14 +21728,15 @@ class StuckAlertTest(unittest.TestCase):
             raise OSError("imsg-send.sh: exec format error")
         for i in range(6):
             self.alert(300 + i * 150, sessions=1)
-        self.serve.stuck_alert(self.NOW + 1200, self.MEM, 0, send=broken)
+        later = 3 * 3600  # job 2672: the same hold in a new episode waits out the repeat window
+        self.serve.stuck_alert(self.NOW + later + 1200, self.MEM, 0, send=broken)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertIsNone(self.serve.stuck_alert(self.NOW + 1350, self.MEM, 0, send=broken))
+            self.assertIsNone(self.serve.stuck_alert(self.NOW + later + 1350, self.MEM, 0, send=broken))
         self.assertEqual(err.getvalue(), "watchdog: stuck alert: imsg-send.sh: exec format error\n")
         self.assertEqual(self.logged()[1:], [{"process": "Stuck alert", "result": "failed", "reason": self.MEM,
                                               "error": "imsg-send.sh: exec format error"}])
-        self.assertEqual(self.alert(1500), self.LEFTOVER, "job 1458: a failed send is tried again on the next held pulse")
-        self.assertIsNone(self.alert(1650), "a send that exited 0 ends the episode's text")
+        self.assertEqual(self.alert(later + 1500), self.LEFTOVER, "job 1458: a failed send is tried again on the next held pulse")
+        self.assertIsNone(self.alert(later + 1650), "a send that exited 0 ends the episode's text")
 
     def test_log_line_names_the_memory_holders(self):
         """Job 1803: a memory hold's Stuck alert processes.log line (sent, failed or unsent) carries memory_clause's
@@ -21733,12 +21748,13 @@ class StuckAlertTest(unittest.TestCase):
             self.alert(150)
             for i in range(6):
                 self.alert(300 + i * 150, sessions=1)
-            self.alert(1200)
+            later = 3 * 3600  # job 2672: the same hold in a new episode waits out the repeat window
+            self.alert(later + 1200)
             with contextlib.redirect_stderr(io.StringIO()):
-                self.serve.stuck_alert(self.NOW + 1350, self.MEM, 0, send=lambda argv: subprocess.CompletedProcess(
+                self.serve.stuck_alert(self.NOW + later + 1350, self.MEM, 0, send=lambda argv: subprocess.CompletedProcess(
                     argv, 1, stdout="", stderr="no"))
                 (self.base / "alert-to.txt").unlink()
-                self.alert(1500)
+                self.alert(later + 1500)
         mem = "Chrome 13.9 GB, claude chats 4.5 GB, Docker VM 2.0 GB"
         self.assertEqual(self.logged(), [
             {"process": "Stuck alert", "result": "sent", "reason": self.MEM, "memory": mem},
