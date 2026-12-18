@@ -488,5 +488,79 @@ class PulseGapsTest(unittest.TestCase):
         self.assertEqual(self.main(self.SINCE + 3600)[0], 75)
 
 
+class ClaimOffSweepsCheckTest(unittest.TestCase):
+    """Job 2661: live/claim_off_sweeps.py fails when an opted-in project with claimable lines sits over 2 h with no
+    run-all start while its only gates are claim_off holds."""
+    SINCE = 1_000_000
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("claim_off_sweeps", SKILL / "live" / "claim_off_sweeps.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.pulse = self.dir / "pulse.log"
+        p = mock.patch.dict(os.environ, SCRUM_PULSE=str(self.pulse), LIVE_CHECK_SINCE=str(self.SINCE))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def line(t, starved=True, started=()):
+        boise = {"auto": True, "claimable": 40, "busy": False,
+                 "gates": ["held:claim_off:105-x", "held:claim_off"] if starved else ["held:ram"]}
+        return {"t": t, "projects": {"boise": boise, "bill": {"auto": True, "claimable": 3, "busy": True, "gates": []}},
+                "started": [{"project": p, "job": j, "cpu": 1} for p, j in started]}
+
+    def write(self, lines):
+        self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
+
+    def main(self, now):
+        with mock.patch("sys.stdout", new=__import__("io").StringIO()) as out:
+            code = self.mod.main(now=now)
+        return code, out.getvalue()
+
+    def test_starved_span_fails(self):
+        start = self.SINCE + 3600
+        self.write([self.line(t) for t in range(start, start + 3 * 3600, 60)])
+        code, out = self.main(self.SINCE + 6 * 3600)
+        self.assertEqual(code, 1, "a 3 h starved span fails before the 24 h are up")
+        self.assertIn("boise", out)
+        self.assertNotIn("bill", out)
+        self.assertIn("10740 s", out)
+
+    def test_not_yet(self):
+        start = self.SINCE + 3600
+        lines = [self.line(t) for t in range(start, start + 3 * 3600, 60)]
+        for i in range(0, len(lines), 90):  # a run-all start every 90 min breaks each span under 2 h
+            lines[i]["started"] = [{"project": "boise", "job": "run-all", "cpu": 1}]
+        self.write(lines)
+        self.assertEqual(self.main(self.SINCE + 6 * 3600)[0], 75)
+
+    def test_clean(self):
+        lines = [self.line(t, starved=(t // 3600) % 2 == 0) for t in range(self.SINCE, self.SINCE + 86400, 60)]
+        lines.append(self.line(self.SINCE + 86400 + 600))  # after the window: never read
+        self.write(lines)
+        code, out = self.main(self.SINCE + 86400 + 60)
+        self.assertEqual(code, 0, out)
+
+    def test_other_start_or_gate_does_not_break_span(self):
+        start = self.SINCE + 3600
+        lines = [self.line(t, started=[("boise", "001-kid"), ("bill", "run-all")])
+                 for t in range(start, start + 3 * 3600, 60)]
+        self.write(lines)
+        self.assertEqual(self.main(self.SINCE + 86400 + 60)[0], 1, "a child start or another project's run-all is no sweep")
+
+    def test_span_breaks_on_each_condition(self):
+        start = self.SINCE + 3600
+        for name, change in (("auto off", {"auto": False}), ("nothing claimable", {"claimable": 0}),
+                             ("busy", {"busy": True}), ("another gate", {"gates": ["held:claim_off", "held:ram"]}),
+                             ("no gates", {"gates": []})):
+            with self.subTest(name):
+                lines = [self.line(t) for t in range(start, start + 3 * 3600, 60)]
+                lines[len(lines) // 2]["projects"]["boise"].update(change)
+                self.write(lines)
+                self.assertEqual(self.main(self.SINCE + 86400 + 60)[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

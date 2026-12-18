@@ -14532,6 +14532,233 @@ class WatchdogIdleClaimableTest(unittest.TestCase):
         self.assertIn("held:run_all_running", self.gates())
 
 
+class ClaimOffLimitTest(unittest.TestCase):
+    """Job 2661: a job that waits on a slot for days (billmeez 105, 713, 958) turned every tick's claim off, so no
+    opted-in project got an auto-continue sweep. Past CLAIM_OFF_LIMIT_SECS of unbroken claim-off ticks, a tick that
+    launched nothing runs auto_continue_tick for the projects that did not wait themselves, and a higher-ranked due
+    sweep goes before a lower project's idle_claim."""
+
+    project = AutoContinueTest.project
+    started = AutoContinueTest.started
+
+    def setUp(self):
+        import board
+        hc = mock.patch.object(board, "HEAVY_PER_MAC", 99)
+        hc.start(); self.addCleanup(hc.stop)
+        import serve
+        self.serve, self.board = serve, serve.board
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.base / "usage.json"),
+                              SCRUM_REGISTRY=str(self.base / "projects.json"))
+        env.start(); self.addCleanup(env.stop)
+        self.projects = {}
+        s = serve
+        s.SWEEP_SEEN.clear(); s.SWEEP_HELD.clear(); s.PULSE_HOLDS.clear(); s.AUTO_RESUME.clear()
+        self.addCleanup(s.SWEEP_SEEN.clear); self.addCleanup(s.SWEEP_HELD.clear); self.addCleanup(s.PULSE_HOLDS.clear)
+        self.addCleanup(s.AUTO_RESUME.clear)
+        self.addCleanup(setattr, s, "CLAIM_OFF_SINCE", None)
+        self.addCleanup(lambda: [s.RUNS.pop(k, None) for k in list(s.RUNS) if k.split("/")[0] in self.projects])
+        self.idle_calls = []
+
+    def stalled_a(self, opted=False):
+        """Project a (rank 1): one stalled job, 001-stuck. Opted in with a claimable line when `opted`."""
+        return self.project("a", n=1 if opted else None, backlog="- [ ] A item\n" if opted else "",
+                            jobs=[{"id": "001-stuck", "stage": "build", "stalled": True,
+                                   "reason": "stalled: no live session"}])
+
+    def waits(self, *names, launch=False):
+        """auto_resume for each project in names keeps 001-stuck as the claim's cause and returns True: it waits on room,
+        or, with launch, records a RUNS start as a real resume does."""
+        def fake(project, root, jobs):
+            if project not in names:
+                return False
+            self.serve.claim_cause("001-stuck")
+            if launch:
+                self.record(project, "001-stuck")
+            return True
+        return fake
+
+    def record(self, project, job_id):
+        proc = mock.Mock(); proc.poll.return_value = None
+        self.serve.RUNS[f"{project}/{job_id}"] = {"action": "resume", "started": time.time(), "proc": proc}
+
+    def overdue(self):
+        self.serve.CLAIM_OFF_SINCE = time.time() - self.serve.CLAIM_OFF_LIMIT_SECS - 60
+
+    def tick(self, resume=lambda p, r, j: False, idle=None, running=lambda p, j: False, patches=()):
+        s, b = self.serve, self.board
+
+        def idle_claim(project, root, jobs):
+            self.idle_calls.append(project)
+            return idle(project, root, jobs) if idle else False
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(b, "projects", return_value=self.projects))
+            st.enter_context(mock.patch.object(b, "session_alive_fn", return_value=lambda job: False))
+            st.enter_context(mock.patch.object(s, "running", side_effect=running))
+            st.enter_context(mock.patch.object(s, "auto_resume", side_effect=resume))
+            st.enter_context(mock.patch.object(s, "idle_claim", side_effect=idle_claim))
+            st.enter_context(mock.patch.object(s, "sweep_parents"))  # a Run-all child starts here only through idle_claim
+            for p in patches:
+                st.enter_context(p)
+            spawn = st.enter_context(mock.patch.object(s, "spawn", return_value="runs/x.log"))
+            s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
+        return [c.args for c in spawn.call_args_list]
+
+    def run_alls(self, calls):
+        return [c for c in calls if c[2] == "run-all"]
+
+    def test_overdue_wait_runs_other_projects_sweep(self):
+        self.stalled_a()
+        self.project("b", n=1)
+        self.overdue()
+        self.assertEqual(self.run_alls(self.tick(resume=self.waits("a"))), self.started("b"))
+        with self.subTest("the waiting project gets no sweep of its own"):
+            self.projects.clear(); shutil.rmtree(self.base / "a"); shutil.rmtree(self.base / "b")
+            self.serve.SWEEP_SEEN.clear(); self.serve.SWEEP_HELD.clear()
+            self.stalled_a(opted=True)
+            self.project("b", n=1)
+            self.overdue()
+            self.assertEqual(self.run_alls(self.tick(resume=self.waits("a"))), self.started("b"))
+
+    def test_wait_inside_limit_holds_sweep(self):
+        self.stalled_a()
+        self.project("b", n=1)
+        self.serve.CLAIM_OFF_SINCE = time.time() - 60
+        self.assertEqual(self.run_alls(self.tick(resume=self.waits("a"))), [])
+
+    def test_timer_starts_and_resets(self):
+        self.stalled_a()
+        self.project("b", n=1, backlog="")
+        self.serve.CLAIM_OFF_SINCE = None
+        t0 = time.time()
+        self.tick(resume=self.waits("a"))
+        t1 = time.time()
+        since = self.serve.CLAIM_OFF_SINCE
+        self.assertIsNotNone(since, "a claim-off tick starts the timer")
+        self.assertTrue(t0 <= since <= t1, (t0, since, t1))
+        self.tick(resume=self.waits("a"))
+        self.assertEqual(self.serve.CLAIM_OFF_SINCE, since, "a second claim-off tick keeps the first start")
+        self.tick()
+        self.assertIsNone(self.serve.CLAIM_OFF_SINCE, "a claim tick resets it")
+
+    def test_overdue_tick_with_a_launch_starts_no_sweep(self):
+        with self.subTest("a resume launched"):
+            self.stalled_a()
+            self.project("b", n=1)
+            self.overdue()
+            calls = self.tick(resume=self.waits("a", launch=True))
+            self.assertEqual(self.run_alls(calls), [])
+        with self.subTest("an idle_claim start"):
+            self.projects.clear(); shutil.rmtree(self.base / "a"); shutil.rmtree(self.base / "b")
+            self.stalled_a()
+            self.project("c", jobs=[{"id": "1-parent", "stage": "running", "lane": "runall", "children": ["2-kid"]},
+                                    {"id": "2-kid", "stage": "waiting", "parent": "1-parent"}])
+            self.project("b", n=1)
+            self.projects = {"c": self.projects["c"], "a": self.projects["a"], "b": self.projects["b"]}
+            self.overdue()
+
+            def start(project, root, jobs):
+                if project != "c":
+                    return False
+                self.record("c", "2-kid")
+                return True
+            calls = self.tick(resume=self.waits("a"), idle=start)
+            self.assertIn("c", self.idle_calls)
+            self.assertEqual(self.run_alls(calls), [])
+
+    def test_overdue_sweep_keeps_gates(self):
+        b = self.board
+        ram = "free RAM 12% (< 20%)"
+        cases = (
+            ("machine_ok", mock.patch.object(b, "machine_ok", side_effect=lambda *a, **kw: ram if kw.get("claim") else None),
+             "held:ram"),
+            ("finish_first", mock.patch.object(b, "finish_first", return_value=b.FINISH_FIRST + ": 9-x is in check"),
+             "held:finish_first"),
+            ("pick_account", mock.patch.object(b, "pick_account", return_value=("main", b.Allowance(0, "usage 99%"))),
+             "held:usage_allowance"),
+        )
+        for name, patch, token in cases:
+            with self.subTest(name):
+                self.projects.clear(); shutil.rmtree(self.base, ignore_errors=True)
+                self.serve.PULSE_HOLDS.clear(); self.serve.SWEEP_HELD.clear(); self.serve.SWEEP_SEEN.clear()
+                self.stalled_a()
+                root = self.project("b", n=1)
+                self.overdue()
+                self.assertEqual(self.run_alls(self.tick(resume=self.waits("a"), patches=(patch,))), [])
+                holds = self.serve.PULSE_HOLDS.get(root.resolve(), {})
+                self.assertIn(token.removeprefix("held:"), holds)
+
+    def test_overdue_sweep_leaves_stall_handling(self):
+        """The real auto_resume: a limit-hit stall in plan with no resume room waits (busy) without spending a try."""
+        s = self.serve
+        root = self.project("a", jobs=[{"id": "001-stuck", "stage": "needs-human", "runlog": "runs/001-stuck.log"}])
+        data = json.loads((root / "board.json").read_text())  # project() blanks each reason
+        data["jobs"][0]["reason"] = "stalled in plan: no live session"
+        (root / "board.json").write_text(json.dumps(data))
+        (root / "runs").mkdir(); (root / "jobs" / "001-stuck").mkdir()
+        (root / "runs" / "001-stuck.log").write_text("rate_limit: rejected (five_hour) resets_at=1700000000")
+        self.project("b", n=1)
+        s.AUTO_RESUME["a/001-stuck"] = [2, 1000.0]
+        before = json.loads((root / "board.json").read_text())["jobs"][0]["reason"]
+        self.overdue()
+        calls = self.tick(resume=s.auto_resume, patches=(mock.patch.object(s, "resume_budget", return_value=0),))
+        self.assertEqual(self.run_alls(calls), self.started("b"))
+        self.assertNotIn("001-stuck", [c[2] for c in calls])
+        self.assertEqual(s.AUTO_RESUME["a/001-stuck"], [2, 1000.0])
+        self.assertEqual(json.loads((root / "board.json").read_text())["jobs"][0]["reason"], before)
+        self.assertIn("resume_room", (root / "jobs" / "001-stuck" / "stall-holds.txt").read_text())
+
+    def rank_fixture(self, hi_n=1, hi_backlog="- [ ] Hi item\n"):
+        self.project("hi", n=hi_n, backlog=hi_backlog)
+        self.project("lo", backlog="", jobs=[{"id": "1-parent", "stage": "running", "lane": "runall", "children": ["2-kid"]},
+                                             {"id": "2-kid", "stage": "waiting", "parent": "1-parent"}])
+
+    def child_start(self, project, root, jobs):
+        if project != "lo":
+            return False
+        self.serve.spawn(project, root, "2-kid", "start", "/trevskills-scrum start 2-kid")
+        return True
+
+    def lo_child(self, calls):
+        return [c for c in calls if c[0] == "lo" and c[2] == "2-kid"]
+
+    def test_higher_rank_sweep_goes_before_lower_idle_claim(self):
+        self.rank_fixture()
+        calls = self.tick(idle=self.child_start, running=lambda p, j: (p, j) == ("lo", "run-all"))
+        self.assertNotIn("lo", self.idle_calls)
+        self.assertEqual(self.run_alls(calls), self.started("hi"))
+        self.assertEqual(self.lo_child(calls), [])
+
+    def test_idle_claim_runs_when_higher_sweep_not_due(self):
+        lo_run = lambda p, j: (p, j) == ("lo", "run-all")  # noqa: E731
+        cases = (
+            ("no claimable line", dict(hi_backlog=""), lo_run, None),
+            ("no Auto continue line", dict(hi_n=None), lo_run, None),
+            ("hi run-all running", {}, lambda p, j: j == "run-all", None),
+            ("hi sweep held", {}, lo_run, "held"),
+            ("claim off inside the limit", {}, lo_run, "wait"),
+        )
+        for name, kw, running, extra in cases:
+            with self.subTest(name):
+                self.projects.clear(); shutil.rmtree(self.base, ignore_errors=True)
+                s = self.serve
+                s.SWEEP_SEEN.clear(); s.SWEEP_HELD.clear(); self.idle_calls.clear(); s.CLAIM_OFF_SINCE = None
+                self.rank_fixture(**kw)
+                resume = lambda p, r, j: False  # noqa: E731
+                if extra == "held":
+                    s.SWEEP_HELD.add("hi"); s.SWEEP_SEEN["hi"] = ("Hi item",)
+                if extra == "wait":
+                    self.stalled_a()
+                    s.CLAIM_OFF_SINCE = time.time() - 60
+                    resume = self.waits("a")
+                calls = self.tick(resume=resume, idle=self.child_start, running=running)
+                self.assertIn("lo", self.idle_calls)
+                self.assertEqual(len(self.lo_child(calls)), 1, calls)
+
+
 class MainFocusMigrationTest(unittest.TestCase):
     def test_main_migrates_focus_before_watchdog(self):
         import serve
