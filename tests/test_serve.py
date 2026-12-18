@@ -25797,8 +25797,35 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             mock.call("Watchdog", "slow request", path="/api/machine", secs=15),
             mock.call("Watchdog", "slow request", path="/p/a/board.json", secs=16),
             mock.call("Watchdog", "slow stall", paths="/api/machine,/p/a/board.json,/p/b/board.json", secs=19, cpu=413,
-                      swap=97, stack="watchdog_loop:1 > mem_alert:2"),
+                      swap=97, stack="watchdog_loop:1 > mem_alert:2", threads=mock.ANY, busy=mock.ANY),
             mock.call("Watchdog", "slow request", path="/p/c/board.json", secs=8)])
+
+    def test_stall_line_names_cached_board_when_a_request_thread_is_parked_in_it(self):
+        """Job 2650: the stall line's busy= names the function each other thread is in, here cached_board."""
+        release, started = threading.Event(), threading.Event()
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "board.json").write_text('{"jobs": []}')
+
+        def parked(_text):
+            started.set()
+            release.wait(10)
+            return {"jobs": []}
+        with mock.patch.object(self.serve.json, "loads", side_effect=parked):
+            t = threading.Thread(target=self.serve.cached_board, args=(root,))
+            t.start()
+            self.addCleanup(t.join)
+            self.addCleanup(release.set)
+            self.assertTrue(started.wait(10))
+            clock = [1000.0]
+            with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]):
+                for p in ("/api/machine", "/p/a/board.json", "/p/b/board.json"):
+                    self.serve.note_slow_request(p, 15)
+                    clock[0] += 1
+        stall = self.log.call_args_list[-1]
+        self.assertEqual(stall.args[1], "slow stall")
+        self.assertIn("cached_board:", stall.kwargs["busy"])
+        self.assertGreaterEqual(stall.kwargs["threads"], 2)
 
     def test_tick_stack_names_the_watchdog_thread(self):
         release = threading.Event()
