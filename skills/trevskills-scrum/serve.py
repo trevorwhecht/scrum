@@ -11518,23 +11518,56 @@ ACTIVITY_REUSE_SECS = 30
 ACTIVITY_BUDGET_SECS = 2  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553); 3 s under SLOW_REQUEST_S for the build's other 2 to 4 s of calls (job 2654)
 
 
+ACTIVITY_LOCK = threading.Lock()  # held while activity_bg's thread runs; non-blocking, like SLOW_TICKS_LOCK
+ACTIVITY_QUEUE: dict = {}  # (root, job id) -> (root, job) waiting for the thread; guarded by ACTIVITY_QUEUE_LOCK
+ACTIVITY_QUEUE_LOCK = threading.Lock()
+ACTIVITY_THREADS: list[threading.Thread] = []  # activity_bg's threads still alive at the last start (tests join them)
+
+
+def activity_bg(key, root, job) -> bool:
+    """Queue (root, job) for one daemon thread called `activity` that runs activity_compute and stores ACTIVITY_CACHE,
+    one job at a time. One thread at a time (ACTIVITY_LOCK, non-blocking): while it runs, a queued job waits for its
+    next pass of the queue. A compute that raises is printed and skipped, so the next job still runs."""
+    with ACTIVITY_QUEUE_LOCK:
+        ACTIVITY_QUEUE[key] = (root, dict(job))
+    if not ACTIVITY_LOCK.acquire(blocking=False):
+        return False
+
+    def run():
+        try:
+            while True:
+                with ACTIVITY_QUEUE_LOCK:
+                    if not ACTIVITY_QUEUE:
+                        ACTIVITY_LOCK.release()  # under the queue lock, so a job queued after this sees the lock free
+                        return
+                    k, (r, j) = next(iter(ACTIVITY_QUEUE.items()))
+                    del ACTIVITY_QUEUE[k]
+                try:
+                    ACTIVITY_CACHE[k] = (time.time(), j.get("updatedAt"), j.get("play_queued"), activity_compute(r, j))
+                except (Exception, SystemExit) as e:
+                    print(f"activity: {j.get('id')}: {e}", file=sys.stderr, flush=True)
+        except BaseException:
+            if ACTIVITY_LOCK.locked():
+                ACTIVITY_LOCK.release()
+            raise
+    return start_bg(ACTIVITY_LOCK, ACTIVITY_THREADS, "activity", run)
+
+
 def activity(root, job, stale_ok=False):
-    """activity_compute's result, reused for 30 s while the job's `updatedAt` and `play_queued` are unchanged, so one
-    board.json build does no round glob, stat walk or git call for an unchanged job. A `waiting` or `needs-human` job
-    reuses it with no time limit (billmeez's 71 such jobs expired together every 30 s), and so does any job when
-    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS): then the cached result of any age or
-    `updatedAt` is returned, and a job with none returns None without computing, so the next poll fills it within its
-    own budget (job 2572). Each call gets its own copy."""
+    """The cached activity_compute result of any age, or None when there is none; never computes (job 2674, so one
+    board.json build does no round glob, stat walk or git call). A `waiting` or `needs-human` job whose `updatedAt` and
+    `play_queued` are unchanged, or any job within ACTIVITY_REUSE_SECS of its compute, is fresh. Otherwise (expired, a new
+    `updatedAt`, or no entry) the job is queued with activity_bg, which refreshes ACTIVITY_CACHE for the next poll.
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing.
+    Each call gets its own copy."""
     key, now = (str(root), job.get("id")), time.time()
     hit = ACTIVITY_CACHE.get(key)
-    if stale_ok:
-        return (dict(hit[3]) if hit[3] else hit[3]) if hit else None
-    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
-    if hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")):
-        return dict(hit[3]) if hit[3] else hit[3]
-    result = activity_compute(root, job)
-    ACTIVITY_CACHE[key] = (now, job.get("updatedAt"), job.get("play_queued"), result)
-    return dict(result) if result else result
+    if not stale_ok:
+        parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+        fresh = hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued"))
+        if not fresh:
+            activity_bg(key, root, job)
+    return (dict(hit[3]) if hit[3] else hit[3]) if hit else None
 
 
 def activity_compute(root, job):
