@@ -13533,7 +13533,7 @@ def digest_mark_applied(root, digest_id, pids, from_status="pending", companions
 
 def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | None = None, feature: str | None = None,
                  mark_applied: bool = True, from_status: str = "pending", ask: bool = True,
-                 from_reason: str | None = None) -> tuple[list[dict], list[dict], str | None]:
+                 from_reason: str | None = None, expect: dict[str, str] | None = None) -> tuple[list[dict], list[dict], str | None]:
     """Apply one repo's edit proposals in a temporary detached worktree at origin/<branch>, running the contract tests
     there after each, commit the ones that passed under one lilguy board job in that repo's scrum/, push that commit to
     origin/<branch> and fast-forward the main checkout, which is never written to directly. Refuses (queues everything)
@@ -13547,8 +13547,11 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
     tests/*.py file first, which must hold the old text once, whether or not the tests would fail without it.
     A failed push is retried once after DIGEST_PUSH_RETRY_WAIT seconds. A commit or push failure parks the job with a
     DIGEST question offering only Abort and Remove (a lilguy bookkeeping job has no pipeline to resume); ask=False
-    aborts the job instead, for a retry that has more tries left."""
+    aborts the job instead, for a retry that has more tries left. expect (repo-relative target -> sha256 of that file's
+    text at origin, the replay gate's baseline) is checked in the worktree before the first edit to each target in it:
+    a mismatch queues that target's proposals with `replay stale: origin changed` and writes nothing of them."""
     repo = repo_of(props[0]["target"])[0]
+    fresh = {}  # expected target -> its origin text still hashes to expect (checked once, before its first edit)
     staged = {}  # companion path as recorded -> the resolved file git must stage
     comp = {}  # proposal id -> repo-relative companion test file
     entry = lambda p, why=None: ({k: p[k] for k in ("id", "target", "why")} | ({"reason": why} if why else {})
@@ -13580,6 +13583,12 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
                 text = orig.decode()
             except (OSError, UnicodeDecodeError):
                 orig, text = b"", ""
+            if expect and rel in expect:
+                if rel not in fresh:
+                    fresh[rel] = replay.sha(text) == expect[rel]
+                if not fresh[rel]:
+                    queued.append(entry(p, f"replay stale: origin changed since the gate replayed {rel}"))
+                    continue
             if (n := text.count(p["old"])) != 1:
                 queued.append(entry(p, f"old text found {n} times"))
                 continue
@@ -14068,17 +14077,23 @@ def replay_settle(root: Path, digest_id: str, ids, why: str) -> None:
         digest_set_statuses(root, digest_id, {p["id"]: ("queued", why) for p in props}, from_status="queued", from_reason=REPLAY_PENDING)
 
 
-def replay_pass(root: Path, digest_id: str, ids, timed) -> None:
+def replay_pass(root: Path, digest_id: str, ids, timed, expect: dict[str, str] | None = None) -> None:
     """A passed replay: digest_apply(from_status="queued") on the proposals still held, then what digest_auto does with
     each one not applied (stale old text skipped; `uncommitted changes` and `push failed` held for _digest_retry with no
-    backlog item; any other reason a backlog item)."""
+    backlog item; any other reason a backlog item). expect is the gate's recorded baseline, passed on to digest_apply;
+    a `replay stale` result changes nothing about the proposal and drops that target's replay.json entry (gated again)."""
     with DIGEST_LOCK:
         props = replay_still_held(root, digest_id, ids)
     if not props:
         return
-    _, not_applied, job_id = timed("digest_apply", digest_apply, root, digest_id, props, from_status="queued", from_reason=REPLAY_PENDING)
+    _, not_applied, job_id = timed("digest_apply", digest_apply, root, digest_id, props, from_status="queued", from_reason=REPLAY_PENDING,
+                                   expect=expect)
     by_id, updates = {p["id"]: p for p in props}, {}
     for q in not_applied:
+        if q["reason"].startswith("replay stale"):
+            for rel in expect or {}:
+                replay_drop_result(root / "digests" / digest_id / "replay.json", rel)
+            continue
         if q["reason"].startswith("old text found"):
             updates[q["id"]] = ("skipped", q["reason"])
             continue
@@ -14154,7 +14169,7 @@ def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | Non
                 if props and now != (res.get("baseline"), res.get("candidate")):
                     replay_drop_result(d / "replay.json", rel)  # origin or the proposals changed since the gate (or an old result)
                     continue
-                replay_pass(root, d.name, done, timed)
+                replay_pass(root, d.name, done, timed, expect={rel: res.get("baseline")} if props else None)
             elif done and res.get("verdict") == "fail":
                 with DIGEST_LOCK:
                     digest_set_statuses(root, d.name, {i: ("skipped", why or "replay: failed") for i in done},

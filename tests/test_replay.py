@@ -510,10 +510,55 @@ class CostCapTest(CaseBase):
 
 
 class GateTest(CaseBase):
+    def add_origin(self):
+        """Commit the checkout and push it to a bare origin, so the gate can read origin/main."""
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "agent")
+        bare = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True)
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", "main")
+
+    def held_agent(self, text="keep\nold rule\n"):
+        agent = self.repo / "agents" / "scrum-review-code.md"
+        agent.parent.mkdir()
+        agent.write_text(text)
+        d = self.scrum / "digests" / "002"
+        d.mkdir(parents=True)
+        (d / "proposals.json").write_text(json.dumps({"proposals": [{
+            "id": "p1", "target": str(agent), "why": "w", "old": "old rule", "new": "new rule",
+            "status": "queued", "reason": "replay pending"}]}))
+        return agent, d
+
+    def test_gate_reads_origin_not_checkout(self):
+        agent, d = self.held_agent()
+        self.make_case("reg-1")
+        self.add_origin()
+        agent.write_text("keep\nold rule\nlocal only\n")  # edited, unpushed
+        run = lambda argv, cwd, timeout: subprocess.CompletedProcess(argv, 1, "", "stop")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(replay.gate(d, run=run), 0)
+        res = json.loads((d / "replay.json").read_text())["agents/scrum-review-code.md"]
+        self.assertEqual(res["baseline"], hashlib.sha256(b"keep\nold rule\n").hexdigest())
+        self.assertEqual(res["candidate"], hashlib.sha256(b"keep\nnew rule\n").hexdigest())
+
+    def test_gate_inconclusive_when_origin_unreadable(self):
+        agent, d = self.held_agent()
+        self.make_case("reg-1")  # no origin remote: the fetch fails
+        run = lambda argv, cwd, timeout: subprocess.CompletedProcess(argv, 1, "", "stop")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(replay.gate(d, run=run), 0)
+        res = json.loads((d / "replay.json").read_text())["agents/scrum-review-code.md"]
+        self.assertEqual(res["verdict"], "inconclusive")
+        self.assertTrue(res["reason"].startswith("replay inconclusive: agents/scrum-review-code.md unreadable at origin: "), res["reason"])
+        self.assertNotIn("baseline", res)
+        self.assertNotIn("candidate", res)
+
     def test_gate_writes_verdict_for_held_target(self):
         agent = self.repo / "agents" / "scrum-review-code.md"
         agent.parent.mkdir()
         agent.write_text("keep\nold rule\n")
+        self.add_origin()
         self.make_case("reg-1")
         d = self.scrum / "digests" / "002"
         d.mkdir(parents=True)
