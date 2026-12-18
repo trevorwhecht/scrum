@@ -10986,10 +10986,12 @@ BUILD_NO_RENDER_RE = re.compile(r"\bno\s+(?:browser\s+walkthrough|render)\s+run\
 
 def _skipped_unrendered(d, round_dir):
     """Whether the last round's review-ui.md and review-ux.md both read `Skipped by orchestrator:` and build.md says
-    no render or browser walkthrough ran."""
+    no render or browser walkthrough ran. A skip that says there is nothing to render (no UI files, a deletion diff, no
+    markup, styling or copy change) never counts."""
     for r in ("ui", "ux"):
         f = round_dir / f"review-{r}.md"
-        if not f.is_file() or "Skipped by orchestrator:" not in f.read_text(encoding="utf-8", errors="replace"):
+        text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        if "Skipped by orchestrator:" not in text or any(k.splitlines()[1] in text for k in (UI_SKIP, DELETION_SKIP, NOMARKUP_SKIP)):
             return False
     b = d / "build.md"
     return b.is_file() and bool(BUILD_NO_RENDER_RE.search(b.read_text(encoding="utf-8", errors="replace")))

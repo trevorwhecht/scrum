@@ -4962,6 +4962,15 @@ class BoardTest(unittest.TestCase):
         self.write(f"{job_id}/round-1/review-ux.md", "VERDICT: PASS\nRendered: yes\n")
         self.assertEqual(board.cmd_sync(self.root, job_id)["unrendered"], [])
 
+    def test_sync_unrendered_nothing_to_render_skips_stay_pass(self):
+        job_id = board.cmd_new(self.root, "x")
+        self.write(f"{job_id}/build.md", "STATUS: DONE\n- no render run\n")
+        for skip in (board.UI_SKIP, board.DELETION_SKIP, board.NOMARKUP_SKIP):
+            for r in board.REVIEWERS:
+                self.write(f"{job_id}/round-1/review-{r}.md", skip if r in ("ui", "ux") else "VERDICT: PASS\n")
+            status = board.cmd_sync(self.root, job_id)
+            self.assertEqual((status["verdict"], status["unrendered"]), ("PASS", []))
+
     def test_sync_e2e_changes_overrides_pass(self):
         job_id = board.cmd_new(self.root, "x")
         for r in board.REVIEWERS:
