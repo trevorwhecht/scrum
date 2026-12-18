@@ -251,7 +251,7 @@
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
 from the files. --dir points at the project's scrum/ folder (default ./scrum).
 """
-import argparse, fcntl, fnmatch, functools, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -7427,7 +7427,15 @@ def _grep_printed(line, wt):
     if len(cmds) != 1 or GREP_UNSAFE_RE.search(cmds[0]):
         return None
     try:
-        out = subprocess.run(shlex.split(cmds[0]), cwd=wt, capture_output=True, text=True, errors="replace", timeout=60).stdout
+        lex = shlex.shlex(cmds[0], posix=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        args = []
+        for tok in lex:  # no shell runs the grep, so expand an unquoted glob argument here, relative to the worktree
+            quoted = tok not in cmds[0].split()
+            hits = [] if quoted or not re.search(r"[*?\[]", tok) or tok.startswith("-") else sorted(glob.glob(tok, root_dir=wt))
+            args += hits or [tok]
+        out = subprocess.run(args, cwd=wt, capture_output=True, text=True, errors="replace", timeout=60).stdout
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
     return len([x for x in out.splitlines() if x.strip()])
