@@ -11331,7 +11331,7 @@ def last_commit(wt, branch):
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
 ACTIVITY_REUSE_SECS = 30
-ACTIVITY_BUDGET_SECS = 5  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553)
+ACTIVITY_BUDGET_SECS = 2  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553); 3 s under SLOW_REQUEST_S for the build's other 2 to 4 s of calls (job 2654)
 
 
 def activity(root, job, stale_ok=False):
