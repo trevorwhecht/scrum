@@ -1754,7 +1754,7 @@ def _append_manual(root, texts):
     return added
 
 
-FROM_JOB_RE = re.compile(r"\(from (\d{3,}-[a-z0-9-]+)\)\s*$")
+FROM_JOB_END_RE = re.compile(r"\(from (\d{3,}-[a-z0-9-]+)\)\s*$")
 
 
 def build_claude_edits(root, job_id):
@@ -1774,7 +1774,7 @@ def cmd_manual_add(root, items):
     with locked_board(root) as board:
         rest, sound_due = [], False
         for t in items:
-            m = FROM_JOB_RE.search(t or "")
+            m = FROM_JOB_END_RE.search(t or "")
             job = next((j for j in board["jobs"] if m and j["id"] == m[1]), None)
             body, paths = build_claude_edits(root, m[1]) if job and CLAUDE_DIR_RE.search(t) else ("", [])
             if paths:
