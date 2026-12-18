@@ -4032,8 +4032,11 @@ def cloud_tick(project, root, jobs, now=None):
 
     try:
         if not cooling:  # homes held through the cool-down start on the first poll after it
-            for job_id, fetchable in (COOL_HOMES.pop(project, None) or {}).items():
-                home(job_id, fetchable)
+            held = COOL_HOMES.get(project) or {}
+            while held:  # one at a time: a raising spawn leaves the ids after it held for the next poll
+                job_id = next(iter(held))
+                home(job_id, held.pop(job_id))
+            COOL_HOMES.pop(project, None)
         ended, api_gone = {}, []
         if probe:
             ended = timed("shop.ended", lambda: {

@@ -11508,6 +11508,18 @@ class CloudPollTest(unittest.TestCase):
         cs, sp = self.tick(self.cloud, now=10_002)
         sp.assert_not_called()
 
+    def test_raising_home_spawn_keeps_the_rest_held(self):
+        """Job 2677: ids held through a cool down start one at a time; a raising spawn leaves the later ids held."""
+        s = self.serve
+        s.COOL_HOMES["p"] = {"001-a": True, "002-b": False, "003-c": True}
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "spawn", side_effect=[None, RuntimeError("boom")]) as sp, \
+                mock.patch.object(s.board, "cloud_pending_clear"), mock.patch("sys.stderr", new=io.StringIO()):
+            s.cloud_tick("p", self.root, self.cloud, now=10_000)
+        self.assertEqual(sp.call_count, 2)
+        self.assertEqual(s.COOL_HOMES, {"p": {"003-c": True}})
+
     def test_cloud_poll_runs_only_when_cloud_job_exists(self):
         cs, _ = self.tick([{"id": "002-b", "stage": "build"}, {"id": "003-c", "stage": "done"}], now=10_000)
         cs.assert_not_called()
