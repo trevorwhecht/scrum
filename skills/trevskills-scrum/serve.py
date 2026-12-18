@@ -3919,6 +3919,7 @@ CLOUD_EVERY = 600  # seconds between one project's cloud-sync polls; fixed, not 
 SHOP_ENDED_EVERY = 60  # seconds between one project's shop.ended probes between cloud-sync polls; fixed
 SHOP_PROBE_LAST = {}  # project -> time of its last shop.ended probe
 CLOUD_LAST = {}  # project -> time of its last cloud-sync poll (0 = never, so the first one runs at once)
+COOL_HOMES = {}  # project -> {job id: its artifacts branch is fetchable}: cloud-home spawns cloud_tick held while this Mac cooled down
 CLOUD_HOME = ("Hard stop: schema",)  # moved jobs whose Sync tail needs a session
 
 
@@ -3980,8 +3981,10 @@ def cloud_tick(project, root, jobs, now=None):
     each moved job with an artifacts branch or a schema / agent-rules hard stop, and each job whose artifacts arrived
     late. Once spawn returns for an id whose artifacts branch exists (arrived, or moved with artifacts), clear its
     artifactsPending mark (board.cloud_pending_clear); a hard-stop move without the branch, a skipped or a failed
-    spawn keeps the mark, so a later poll reports the id again. Held during cool-down (no sync, no spawn, CLOUD_LAST
-    unstamped, so the first tick after it polls at once). Errors are printed, never raised.
+    spawn keeps the mark, so a later poll reports the id again. During cool-down the sync, the shop.ended probe and the
+    aborts still run (plain Python, no session), but no cloud-home spawns: its ids wait in COOL_HOMES[project], with
+    the sync's artifactsPending mark left in place, and the first poll after cool-down spawns them. Errors are
+    printed, never raised.
     Between polls, a stage-cloud `shop` job is probed with shop.ended at most every SHOP_ENDED_EVERY seconds, and a
     session that has ended runs the sync at once (it runs on cloud_tick_bg's thread, job 2307, so shop_tick refills the
     slot on the first shop pass that starts after the sync's board write).
@@ -4010,16 +4013,27 @@ def cloud_tick(project, root, jobs, now=None):
     over all probed shop jobs; artifacts_pushed, one call over all candidate API jobs; cmd_cloud_sync, read_board,
     _cloud_abort, _cloud_retry, shop_pr_close, spawn) is logged as a Watchdog `slow step` with step=cloud_tick, its
     project and seconds, as idle_claim does (job 2248)."""
-    if board.cooling_down() or board.no_git(root):
+    if board.no_git(root):
         return
     now = time.time() if now is None else now
-    if not any(j.get("stage") == "cloud" or j.get("artifactsPending") for j in jobs):
+    cooling = board.cooling_down()
+    if not any(j.get("stage") == "cloud" or j.get("artifactsPending") for j in jobs) \
+            and not (COOL_HOMES.get(project) and not cooling):
         return
     due = now - CLOUD_LAST.get(project, 0) >= CLOUD_EVERY
     probe = due or now - SHOP_PROBE_LAST.get(project, 0) >= SHOP_ENDED_EVERY
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     started, timed = time.monotonic(), step_timer(calls, project)
+    def home(job_id, fetchable):
+        if not running(project, job_id):
+            timed("spawn", spawn, project, root, job_id, "cloud-home", f"/trevskills-scrum cloud-home {job_id}")
+            if fetchable:
+                board.cloud_pending_clear(root, job_id)
+
     try:
+        if not cooling:  # homes held through the cool-down start on the first poll after it
+            for job_id, fetchable in (COOL_HOMES.pop(project, None) or {}).items():
+                home(job_id, fetchable)
         ended, api_gone = {}, []
         if probe:
             ended = timed("shop.ended", lambda: {
@@ -4078,10 +4092,10 @@ def cloud_tick(project, root, jobs, now=None):
         # only these can fetch scrum-artifacts/<id> now; a hard-stop move without it keeps its fresh mark
         fetchable = {m["id"] for m in out["moved"] if m.get("artifacts")} | set(out.get("arrived") or [])
         for job_id in dict.fromkeys(homes):
-            if not running(project, job_id):
-                timed("spawn", spawn, project, root, job_id, "cloud-home", f"/trevskills-scrum cloud-home {job_id}")
-                if job_id in fetchable:
-                    board.cloud_pending_clear(root, job_id)
+            if cooling:
+                COOL_HOMES.setdefault(project, {})[job_id] = job_id in fetchable
+            else:
+                home(job_id, job_id in fetchable)
     except (Exception, SystemExit) as e:
         print(f"cloud-sync: {project}: {e}", file=sys.stderr, flush=True)
     finally:
