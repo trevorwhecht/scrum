@@ -134,17 +134,51 @@ class LaunchCpuGate(ServeBase):
                  "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}} for i, lane, at, g, extra in jobs]}))
             return base / name
 
-        repos = {"a": project("a", ("1-new", "fast", "2026-11-16T05:00:00+00:00", "cpu", {}),
+        repos = {"b": None, "a": project("a", ("1-new", "fast", "2026-11-16T05:00:00+00:00", "cpu", {}),
                               ("2-manual", "fast", "2026-11-16T00:00:00+00:00", "cpu", {"play_queued_manual": True}),
                               ("3-std", "standard", "2026-11-15T00:00:00+00:00", "cpu", {})),
-                 "b": project("b", ("4-old", "lilguy", "2026-11-16T03:00:00+00:00", "cpu", {}),
-                              ("5-ram", "fast", "2026-11-16T01:00:00+00:00", "ram", {}))}
+                 }
+        repos["b"] = project("b", ("4-old", "lilguy", "2026-11-16T03:00:00+00:00", "cpu", {}),
+                             ("5-ram", "fast", "2026-11-16T01:00:00+00:00", "ram", {}))
+        repos = {"b": repos["b"], "a": repos["a"]}  # job 2662: b ranks first, so its light job leads
         with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1):
             self.assertEqual(tuple(self.serve.cpu_first()), ("b", "4-old"))
         with mock.patch.object(b, "projects", return_value={"a": repos["a"]}), mock.patch.object(b, "ram_room", return_value=1):
             self.assertEqual(tuple(self.serve.cpu_first()), ("a", "1-new"))
         with mock.patch.object(b, "projects", return_value={}):
             self.assertIsNone(self.serve.cpu_first())
+
+    def ranked_projects(self, hand=False):
+        """Two projects (high ranked first), each with one waiting-weight fast job queued in the same state; low's is older."""
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        for name, at, extra in (("high", "2026-11-16T05:00:00+00:00", {}),
+                                ("low", "2026-11-16T00:00:00+00:00", {"started_by": "hand"} if hand else {})):
+            root = base / name / "scrum"
+            (root / "jobs" / f"{name}-1").mkdir(parents=True)
+            (root / "jobs" / f"{name}-1" / "queue-gates.txt").write_text("cpu_load(600%)\n")
+            (root / "board.json").write_text(json.dumps({"jobs": [
+                {"id": f"{name}-1", "stage": "spec", "lane": "fast", "play_queued": at, **extra,
+                 "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}}]}))
+        return {"high": base / "high", "low": base / "low"}
+
+    def test_cpu_first_higher_ranked_project_leads_an_older_lower_ranked_one(self):
+        """Job 2662: same weight, the lower ranked project's job is older; rank decides."""
+        b = self.serve.board
+        with mock.patch.object(b, "projects", return_value=self.ranked_projects()), mock.patch.object(b, "ram_room", return_value=1):
+            self.assertEqual(tuple(self.serve.cpu_first()), ("high", "high-1"))
+
+    def test_cpu_first_hand_queued_start_leads_a_higher_ranked_project(self):
+        b = self.serve.board
+        with mock.patch.object(b, "projects", return_value=self.ranked_projects(hand=True)), mock.patch.object(b, "ram_room", return_value=1):
+            self.assertEqual(tuple(self.serve.cpu_first()), ("low", "low-1"))
+
+    def test_cpu_first_skips_a_higher_ranked_job_already_running(self):
+        b = self.serve.board
+        with mock.patch.object(b, "projects", return_value=self.ranked_projects()), \
+                mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(self.serve, "running", side_effect=lambda p, j: j == "high-1"):
+            self.assertEqual(tuple(self.serve.cpu_first()), ("low", "low-1"))
 
     def test_play_queue_tick_reads_cpu_first_once_for_held_launches(self):
         """Job 2396: 3 held launches in 2 projects scan the boards for cpu_first once, and finish_first runs once."""
@@ -168,7 +202,7 @@ class LaunchCpuGate(ServeBase):
 
         (repo_a, root_a), (repo_b, _) = project("a", [2, 3]), project("b", [1])
         jobs = json.loads((root_a / "board.json").read_text())["jobs"]
-        with mock.patch.object(b, "projects", return_value={"a": repo_a, "b": repo_b}), mock.patch.object(b, "ram_room", return_value=1), \
+        with mock.patch.object(b, "projects", return_value={"b": repo_b, "a": repo_a}), mock.patch.object(b, "ram_room", return_value=1), \
                 mock.patch.object(b, "finish_first", return_value=None) as ff, mock.patch.object(s, "take_room", return_value=True), \
                 mock.patch.object(s, "cpu_first", wraps=s.cpu_first) as scans:
             out, spawn = self.launch(400, "2-a", lambda: s.play_queue_tick("a", root_a, jobs))

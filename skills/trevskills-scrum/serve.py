@@ -452,6 +452,12 @@ def held_order(root, job):
     return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
+def project_rank(project):
+    """Job 2662: the index of project in board.projects() (rank order); past the end when it is not listed."""
+    names = list(board.projects())
+    return names.index(project) if project in names else len(names)
+
+
 CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap")  # gate heads a CPU-only start cannot clear
 
 
@@ -468,7 +474,7 @@ def cpu_first():
     def solo_held():
         solo or solo.append(board.solo_hold(waiting=False))
         return bool(solo[0])
-    for project, repo in board.projects().items():
+    for rank, (project, repo) in enumerate(board.projects().items()):
         root = repo / "scrum"
         try:
             jobs = cached_board(root).get("jobs", [])
@@ -484,7 +490,8 @@ def cpu_first():
                     fin.append(board.finish_first(root) or "") if not fin else None  # job 2396: one read per call, any project
                     if fin[0]:
                         continue
-                key = held_order(root, job)
+                # job 2662: Trevor's own hand starts first (oldest first, job 1454), then project rank, then held_order
+                key = (-1, False, False, job.get("play_queued") or "") if board.hand_queued(root, job) else (rank, *held_order(root, job))
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
     return best and best[1:]
@@ -1037,10 +1044,14 @@ SOLO_HOLDER: str | None = None  # job 2197: id of the solo run holder resume_bud
 CLAIM_OFF_BY: list[str] | None = None  # job 1638: inside a tick, the id of the first job whose resume or Play wait, auto_play start, hand_queue_tick start, main_ff_tick resume or idle_claim start turned the claim off ([] until then); None outside a tick
 
 
-def claim_cause(job_id) -> None:
-    """Keep job_id as the first job that turned this tick's claim off (CLAIM_OFF_BY); a no-op outside a tick or once one is kept."""
+CLAIM_OFF_PROJECT: list[str] = []  # job 2662: the project of CLAIM_OFF_BY[0] when its caller named one, else empty
+
+
+def claim_cause(job_id, project=None) -> None:
+    """Keep job_id (and its project, job 2662, when the caller has it) as the first job that turned this tick's claim off (CLAIM_OFF_BY); a no-op outside a tick or once one is kept."""
     if CLAIM_OFF_BY is not None and not CLAIM_OFF_BY and job_id:
         CLAIM_OFF_BY.append(str(job_id))
+        CLAIM_OFF_PROJECT[:] = [project] if project else []
 
 
 MACHINE_WHY: str | None = None  # job 1540: the board.machine_ok refusal that zeroed this tick's RESUME_ROOM, None when clear
@@ -1292,7 +1303,7 @@ def hand_queue_pass(calls, timers) -> set[str]:
             pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
         elif result in ("started", "waits", "stop"):
             pending.add(project)
-            claim_cause(job_id)  # job 1640: the first one names this tick's claim_off
+            claim_cause(job_id, project)  # job 1640: the first one names this tick's claim_off
         if result == "stop":
             note_hand_queued_behind(ordered[n + 1:], MACHINE_WHY)
             break
@@ -1425,7 +1436,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
                     continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
                 if result in ("stop", "waits", "started"):
-                    claim_cause(job["id"])
+                    claim_cause(job["id"], project)
                 if result == "stop":
                     note_left_queued(root, order[n + 1:])  # job 2297
                     return True
@@ -1447,11 +1458,11 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue
             room = take_room()
             if not room or not timed("resume_job", resume_job, project, root, job, jobs, manual=manual):
-                claim_cause(job["id"])
+                claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
                 return True
             timed("unqueue", unqueue, root, job)
-            claim_cause(job["id"])
+            claim_cause(job["id"], project)
             started = True
         return started or waits
     finally:
@@ -1654,13 +1665,13 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
         started = timed("spawn", spawn, project, root, pick["id"], launch["action"], launch["prompt"],
                         manual=bool(pick.get("play_queued_manual")), idle=True) is not None
         if started:
-            claim_cause(pick["id"])  # job 1640
+            claim_cause(pick["id"], project)  # job 1640
         return started
     out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
     started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
                                                      idle=True) is not None]
     if started:
-        claim_cause(started[0])  # job 1640
+        claim_cause(started[0], project)  # job 1640
     return bool(started)
 
 
@@ -3562,7 +3573,7 @@ def auto_resume(project, root, jobs):
     for job in jobs:
         if busy and not caused:  # the previous job turned the claim off (job 1638)
             caused = True
-            claim_cause(prev_id)
+            claim_cause(prev_id, project)
         prev_id = job.get("id")
         if job.get("paused") or board.no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
@@ -3749,7 +3760,7 @@ def auto_resume(project, root, jobs):
         AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
         resume_job(project, root, job, jobs)
     if busy and not caused:
-        claim_cause(prev_id)
+        claim_cause(prev_id, project)
     return busy
 
 
@@ -3846,7 +3857,7 @@ def main_ff_tick(project, repo, root, jobs) -> bool:
         MAIN_READY.pop((str(repo), branch), None)  # job 2656: one recorded pull is spent by one resume; the next parent waits for a new pull
         resume_job(project, root, job, jobs)
         spawned = True
-        claim_cause(job["id"])  # job 1640
+        claim_cause(job["id"], project)  # job 1640
     return spawned
 
 
@@ -7808,7 +7819,7 @@ def auto_play(candidates: list[tuple[str, Path, dict, list[dict]]]) -> bool:
         if refusal:
             continue
         mark_auto_played(root, job)
-        claim_cause(job.get("id"))
+        claim_cause(job.get("id"), project)
         resume_job(project, root, job, jobs)
         if job.get("children") and not board.find(board.read_board(root), job["id"]).get("reason"):
             board.cmd_set(root, job["id"], [f"reason={AUTO_PLAYED}"], expect="running")
@@ -8249,6 +8260,7 @@ def watchdog_tick():
     overdue = not claim and not played and time.time() - CLAIM_OFF_SINCE > CLAIM_OFF_LIMIT_SECS \
         and not any(launched_since(p, tick_began) for p in busy)
     cause = CLAIM_OFF_BY[0] if CLAIM_OFF_BY else None
+    cause_rank = project_rank(CLAIM_OFF_PROJECT[0]) if cause and CLAIM_OFF_PROJECT else None  # job 2662
     CLAIM_OFF_BY = None
     shops = []  # job 1794: (project, repo, root) for shop_tick_bg, after the loop
     clouds = []  # job 2307: (project, root, jobs) for cloud_tick_bg, after the loop
@@ -8259,7 +8271,9 @@ def watchdog_tick():
     slows = []  # job 2574: (project, repo, root) for slow_ticks_bg, after the loop
     for project, repo, root, jobs, flagged in seen:
         try:
-            if claim:  # a flagged child frees its Run-all/BigBoy slot
+            # job 2662: a claim_off whose cause is a lower ranked project's job never holds this higher ranked project's children
+            pclaim = claim or (cause_rank is not None and project_rank(project) < cause_rank)
+            if pclaim:  # a flagged child frees its Run-all/BigBoy slot
                 for parent in dict.fromkeys(j["parent"] for j in jobs if j["id"] in flagged and j.get("parent")):
                     start_ready(project, root, parent)
                 try:  # its own guard: a wake failure must not skip sweep_parents
@@ -8272,7 +8286,7 @@ def watchdog_tick():
                 except (Exception, SystemExit) as e:
                     print(f"watchdog: {project}: queue ready waiting: {e}", file=sys.stderr, flush=True)
             try:  # its own guard: a sweep failure must not skip the cloud poll
-                sweep_parents(project, root, jobs, alive, claim=claim, cause=cause)
+                sweep_parents(project, root, jobs, alive, claim=pclaim, cause=cause)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
             clouds.append((project, root, jobs))  # job 2307: cloud_tick runs on cloud_tick_bg's thread
