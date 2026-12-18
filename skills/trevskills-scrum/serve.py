@@ -5602,6 +5602,9 @@ def claim_off_overheld(root, parent_id) -> bool:
 
 SWEEP_TURN_MAX = 3  # start_ready calls per project per sweep_parents pass: 3 x cmd_ready's 3 to 5 s stays under SLOW_STEP_S (job 2289)
 SWEEP_TURN: dict[str, str] = {}  # project -> the last parent a capped pass ran start_ready for; the next pass starts after it
+BLOCKED_RECHECK_SECS = 3600  # a needs-human blocked parent gets cmd_ready's re-check at most this often (job 2660)
+BLOCKED_PARENT_REASONS = (board.BLOCKED, board.RUNALL_BLOCKED, board.CHAIN_LOCKED)  # the reasons cmd_ready treats as a legacy parent
+BLOCKED_RECHECKED: dict[tuple[str, str], float] = {}  # (project, parent id) -> time.time() of its last re-check; memory only
 
 
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
@@ -5633,6 +5636,8 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     children (note_held, text the full reason), so their held minutes keep running under GATE_HELD_GAP_SECS (job 1584).
     A claim=False tick counts as claim=True for a runall or bigboy parent (job 2449) once one of its ready waiting children has been held over
     WAIT_CLAIM_SECS in all by claim_off heads (claim_off_overheld, job 1961); start_ready still applies its own gates.
+    A needs-human, unpaused runall/bigboy parent whose reason starts BLOCKED_PARENT_REASONS gets one ready() (cmd_ready
+    re-evaluates it) per BLOCKED_RECHECK_SECS on a claim tick, counted in the SWEEP_TURN_MAX cap (job 2660).
     A claim=False note names `cause`, the first job whose wait or start turned the claim off, as claim_off:<id> (job 1638).
     That fresh gate is read once per pass for every machine-waiting parent (job 2274: 10 parents took 35 to 54 s a tick);
     while it holds, the parent skips start_ready (cmd_ready reads the same gate and refuses) and takes MACHINE_WAIT plus
@@ -5685,6 +5690,17 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         return None
 
     for p in order:
+        if p.get("stage") == "needs-human" and p.get("lane") in ("runall", "bigboy") and p.get("children") \
+                and not p.get("paused") and (p.get("reason") or "").startswith(BLOCKED_PARENT_REASONS):
+            # job 2660: cmd_ready re-evaluates a legacy blocked parent, but nothing called it; once an hour, on a claim tick
+            key, now = (project, p["id"]), time.time()
+            if claim_all and now - BLOCKED_RECHECKED.get(key, 0) >= BLOCKED_RECHECK_SECS \
+                    and not board.chain_lock_live(root, p["id"]):
+                before = len(turns)
+                ready(p, p.get("reason") or "", None)
+                if len(turns) > before:  # a pass the turn cap passed over tries again next tick
+                    BLOCKED_RECHECKED[key] = now
+            continue
         if p.get("stage") != "running" or p.get("lane") not in ("runall", "bigboy") or not p.get("children") \
                 or p.get("paused"):
             continue

@@ -13830,8 +13830,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assert_no_start()
 
     def test_skips_parent_not_running(self):
-        for stage, reason in (("needs-human", "bigboy blocked: x. Fix: y"),
-                              ("needs-human", "stalled in running: paused by Trevor")):
+        for stage, reason in (("needs-human", "stalled in running: paused by Trevor"),):  # a `bigboy blocked` one is re-checked hourly (job 2660)
             with self.subTest(reason=reason):
                 self.write(stage, {"002-done": "done", "003-wait": "waiting"})
                 data = json.loads((self.root / "board.json").read_text()); data["jobs"][0]["reason"] = reason
@@ -13864,7 +13863,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         """job 2660: a needs-human run-all parent whose reason starts `bigboy blocked` and whose only open child is parked
         with a future wake_at goes back to running with WAITING_ON, and a second pass inside the hour skips cmd_ready."""
         self.calm_machine(live_sessions=False)
-        getattr(self.serve, "BLOCKED_RECHECKED", {}).clear()
+        self.serve.BLOCKED_RECHECKED.clear()
         self.write("needs-human", {"002-done": "done", "003-wait": "waiting"})
         data = json.loads((self.root / "board.json").read_text())
         wake_at = time.time() + 5 * 86400
