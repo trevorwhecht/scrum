@@ -11530,6 +11530,20 @@ def last_commit(wt, branch):
     return result
 
 
+RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None); no lock, a race only reads twice
+
+
+def cached_runs_on(root, job):
+    """board.stored_runs_on, re-reading feature.md only when its file_key changed (job 2681: the slowest call of a 63-job
+    board.json build). The board `runs_on` fallback is applied after the cache, so a board edit shows at once."""
+    ck = (str(root), job.get("id"))
+    key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
+    hit = RUNS_ON_CACHE.get(ck)
+    if hit is None or hit[0] != key:
+        RUNS_ON_CACHE[ck] = hit = (key, board.stored_runs_on(root, {"id": job.get("id")}))  # no `runs_on`: the header alone
+    return hit[1] or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
+
+
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
 ACTIVITY_REUSE_SECS = 30
 ACTIVITY_BUDGET_SECS = 2  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553); 3 s under SLOW_REQUEST_S for the build's other 2 to 4 s of calls (job 2654)
@@ -12342,7 +12356,7 @@ def board_with_activity(root, project):
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
             if "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                 job["fable"] = True  # the card's Fable chip
-            job["runsOn"] = timed("stored_runs_on", board.stored_runs_on, root, job)  # the card's Runs on chip
+            job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job)  # the card's Runs on chip
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
