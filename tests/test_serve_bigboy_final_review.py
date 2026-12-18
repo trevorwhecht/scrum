@@ -25,7 +25,7 @@ class FinishedBigBoyReproTest(unittest.TestCase):
 
     def run_tick(self, refusal=None):
         s = self.serve
-        with mock.patch.object(s, "main_ready", return_value=True), \
+        with mock.patch.object(s, "main_ff_ready", return_value=True), \
                 mock.patch.object(self.board, "cooling_down", return_value=False), \
                 mock.patch.object(self.board, "machine_ok", return_value=refusal), \
                 mock.patch.object(self.board, "ram_room", return_value=4), \
@@ -74,7 +74,7 @@ class FamilyLiveFinalReviewTest(unittest.TestCase):
 
     def run_ticks(self, n, alive=lambda job: False, running=None):
         spawns = []
-        with mock.patch.object(self.serve, "main_ready", return_value=True), \
+        with mock.patch.object(self.serve, "main_ff_ready", return_value=True), \
                 mock.patch.object(self.board, "cooling_down", return_value=False), \
                 mock.patch.object(self.board, "machine_ok", return_value=None), \
                 mock.patch.object(self.board, "ram_room", return_value=4), mock.patch.object(self.board, "play"):
