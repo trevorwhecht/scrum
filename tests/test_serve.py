@@ -23438,7 +23438,8 @@ class ReinstallBackgroundTest(unittest.TestCase):
         for p in (mock.patch.object(serve.board, "ram_room", return_value=5),
                   mock.patch.object(serve.board, "cpu_load_pct", return_value=0.0),
                   mock.patch.object(serve.board, "caller_claude_pid", return_value=None),
-                  mock.patch.object(serve, "net_down", return_value=False)):
+                  mock.patch.object(serve, "net_down", return_value=False),
+                  mock.patch.dict(serve.RUNS)):  # a started session's RUNS entry (Mock proc) never reaches a later test
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(serve.REINSTALL_THREADS.clear)
