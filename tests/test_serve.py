@@ -23514,6 +23514,19 @@ class ReinstallBackgroundTest(unittest.TestCase):
         self.assertEqual(self.order, ["install", "install", "spawn"])
         self.assertEqual(seen, [True])
 
+    def test_prune_keeps_node_modules_of_a_queued_launch(self):
+        """A later tick's prune, whose board read shows the queued launch, keeps the install for it: a tick longer than
+        the install never prunes and reinstalls the same worktree tick after tick."""
+        self.release.set()
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            serve.prune_worktrees(self.repo, [self.job()], alive=lambda: (lambda _job: False))
+            self.assertTrue((self.wt / "node_modules").is_dir())
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "started")
+        self.assertEqual(self.order, ["install", "spawn"])
+
     def test_failed_background_install_still_starts_once(self):
         with mock.patch.object(serve.board, "cmd_install", return_value=3), \
                 mock.patch.object(serve.board, "spawn", side_effect=self.bspawn), mock.patch("sys.stderr", new=io.StringIO()):

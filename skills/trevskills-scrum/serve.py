@@ -6109,7 +6109,8 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
     paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
     `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
-    REINSTALLING (a launch in flight) is skipped. Only under
+    REINSTALLING (a launch in flight) is skipped, as is a parked job with a queued launch (queued_launch), which
+    play_queue_tick starts in that worktree (a background install for it never pruned and redone each tick). Only under
     repo/.claude/worktrees/ (never a lilguy job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
@@ -6121,7 +6122,7 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
         if job.get("stage") in ("done", "aborted"):
             names = ("node_modules", ".next")
         elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
-              and not (project and running(project, job["id"])) and not alive()(job)):
+              and not job.get("queued_launch") and not (project and running(project, job["id"])) and not alive()(job)):
             names = ("node_modules", ".next")
         else:
             continue
