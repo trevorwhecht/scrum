@@ -14263,6 +14263,16 @@ def digest_recommend(p, keys):
     return None
 
 
+def weekly_build_safe(scrum, job_id, question, rec) -> bool:
+    """True when Jev's safe-pick gate (auto_answer_gate, the one auto_answer_tick asks) names job `job_id`'s Build it pick
+    (`rec`, digest_recommend's (key, why), or None for no build pick) as safe to take unasked (job 2649)."""
+    if not rec:
+        return False
+    flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
+    block = "\n".join([job_id, flat(question, 800), f"Build it | resume {job_id}", flat(rec[1], 800)])
+    return job_id in auto_answer_gate(scrum, block)
+
+
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
     """Turn each pending proposal of weekly digest NNN (board.weekly_dir()) into one needs-human job; no target file is
     written. An edit to a registered repo's file goes on that repo's board with a pre-written spec and Build it / Skip it;
@@ -14321,8 +14331,16 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
             (d / "spec.md").write_text(digest_item_spec(f"{word.split()[0].lower()}-{digest_id}", p, rel, repo=repo), encoding="utf-8")
             tail = f" (from {job_id})"  # the backlog item must fit board.ITEM_MAX with this; double quotes would break the command shape
             fix = board.clean(f"{title}: {p['why']}".replace('"', "'"), board.ITEM_MAX - len(tail))
-            board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
-                          "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.",
+            question = (f"{word} {digest_id} {p['id']} proposes an edit to {stem} in {project}. "
+                        "The reason and the exact edit are in the stop.md tab. Build it runs it as a job, Add to backlog files it, Skip it drops it.")
+            if not root and weekly_build_safe(scrum, job_id, question, digest_recommend(p, {"build": "a"}) if p.get("pick") == "build" else None):
+                with board.locked_board(scrum) as b:  # as queue_ready_waiting queues a start: play_queue_tick launches it past every gate
+                    board.find(b, job_id).update(stage="spec", reason=None, updatedAt=board.now(), play_queued=board.now(), queued_launch={
+                        "action": "start", "prompt": f"/trevskills-scrum start {job_id}", "stage": "spec"})
+                out["asked"].append({"id": p["id"], "project": project, "job": job_id, "auto": True})
+                weekly_set_status(path, p["id"], "queued", f"built: {project} {job_id}")
+                continue
+            board.cmd_ask(scrum, job_id, question,
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
                           recommend=digest_recommend(p, {"build": "a", "backlog": "b", "skip": "c"}), title="DIGEST")
         else:

@@ -16827,6 +16827,9 @@ class WeeklyTest(unittest.TestCase):
         patcher = mock.patch.object(self.serve, "spawn")
         self.spawn = patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(self.serve, "auto_answer_gate", return_value=set())  # no Jev: every pick asks, as before
+        self.gate = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def use(self, five=10, seven=10, left=86400, age=0, owa=False):
         """usage.json (owa's when `owa`, else main's): 7d window resetting `left` seconds from now, written `age` seconds ago."""
@@ -17025,6 +17028,37 @@ class WeeklyTest(unittest.TestCase):
             self.serve.weekly_ask(f"10{n}")
             [job] = [j for j in self.board.read_board(self.scrum)["jobs"] if f"digest 10{n} " in j["title"]]
             self.assertEqual(job["recommend"], {"key": key, "why": f"why {pick}"})
+
+    def build_pick(self, target, jev):
+        """weekly_ask on one Build it pick with auto_answer_gate answering `jev` (True: names the job): (out, job)."""
+        self.weekly_digest([self.prop("p1", target, pick="build", pickWhy="small doc fix")])
+        self.gate.side_effect = lambda root, text: {text.split("\n")[0]} if jev else set()
+        out = self.serve.weekly_ask("001")
+        return out, self.board.read_board(self.scrum)["jobs"][0]
+
+    def test_ask_build_pick_jev_yes_queues_the_job_with_no_question(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        out, job = self.build_pick(self.reg / "CLAUDE.md", True)
+        self.assertEqual(out["asked"], [{"id": "p1", "project": "reg", "job": job["id"], "auto": True}])
+        self.assertEqual((job["stage"], job.get("options"), job.get("stopTitle")), ("spec", None, None))
+        self.assertTrue(job["play_queued"])
+        self.assertEqual(job["queued_launch"], {"action": "start", "prompt": f"/trevskills-scrum start {job['id']}", "stage": "spec"})
+        self.assertTrue((self.scrum / "jobs" / job["id"] / "spec.md").exists())
+        self.assertIn("Build it | resume", self.gate.call_args[0][1])
+
+    def test_ask_build_pick_jev_no_still_asks(self):
+        (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
+        out, job = self.build_pick(self.reg / "CLAUDE.md", False)
+        self.assertEqual(out["asked"], [{"id": "p1", "project": "reg", "job": job["id"]}])
+        self.assertEqual((job["stage"], job["recommend"]["key"]), ("needs-human", "a"))
+        self.assertIsNone(job.get("play_queued"))
+
+    def test_ask_global_edit_never_goes_to_jev(self):
+        rule = self.rule()
+        self.weekly_digest([self.prop("p1", rule, pick="build", pickWhy="x")])
+        self.serve.weekly_ask("001")
+        self.gate.assert_not_called()
+        self.assertEqual(self.board.read_board(self.scrum)["jobs"][0]["stage"], "needs-human")
 
     def test_ask_without_a_known_pick_has_no_recommend(self):
         (self.reg / "CLAUDE.md").write_text("keep\nold line\n")
