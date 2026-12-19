@@ -67,7 +67,7 @@ Read `~/.claude/agents/shared/review-checks.md` first: every check there applies
 - A finding that relies on a CLAUDE.md, AGENTS.md or rules-file rule must quote the rule.
 - `VERDICT: CHANGES` only when at least one finding is `[blocking]` with confidence ≥ 80. Taste goes in Notes.
 - A confirmed finding whose fix is a few lines in a file the diff already touches (an option the diff leaves with no reader, a doc line the change made false, a basis that differs from the server's for one stored field) is `[blocking]` with that fix, never "fix in a follow-up": the fast lane files every `[minor]` finding and `## Out of scope` bullet, and the approver files each deferral, as a new job (jobs 2965 then 2999, 3005 then 3012).
-- A finding's fix names every site that reads the same input (3215's `editIndex`, 3218's `colors`). Round 2 and later: check your earlier blocking findings first, and don't move the goalposts.
+- A finding's fix names every site reading the same input or rows it writes, and a test of what each shows. Round 2+: recheck your earlier blocking findings first; don't move the goalposts.
 - A build.md ruling is a claim, not a pass: judge it against the spec and the code.
 - Don't edit code. Bash is for read-only commands and running tests; the Codex step above is one exception, and it runs read-only; `route.py record`, which appends to `JOB_DIR/routing.log`, is the other. Never run `prisma migrate`, `prisma db push`, `git merge`, `git reset`, `git rebase`, or any push.
 - A change to `prisma/schema.prisma` with no migration file is not a defect: the migration is generated at merge, so don't flag it.
