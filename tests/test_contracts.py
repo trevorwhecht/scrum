@@ -5858,6 +5858,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, sl, phrase)
         self.assertEqual(digester.count("gets no proposal, except"), 1)
         self.assertNotIn("Automate `no` gets no proposal.", digester)
+        self.assertEqual(digester.count("**Shared skills.**"), 1)
+        self.assertIn("`Skill:` tag", sl)
+        step5 = next(l for l in digester.splitlines() if l.startswith("5. The shared skills"))
+        self.assertIn("`Skill:`", step5)
+
+    def test_digest_reader_tags_shared_skill(self):  # job 2714
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        self.assertIn("; Skill: trevskills-<name>\n", reader)
+        for pair in ("UI to `trevskills-nextjs-ui`", "E2E to `trevskills-e2e`", "migration to `trevskills-migrate`",
+                     "prod data fix to `trevskills-datafix`", "e-mail to `trevskills-email`",
+                     "screen print to `trevskills-screenprint`", "commit/push to `trevskills-commitpush`"):
+            self.assertIn(pair, reader)
+        self.assertIn("Tag only when `~/.claude/skills/<name>/SKILL.md` exists; otherwise leave it off", reader)
+        self.assertIn("no owning skill gets no tag", reader)
 
     def test_app_opens_dashboard_in_main_chrome_profile(self):
         script = (ROOT / "app" / "make-app.sh").read_text()
