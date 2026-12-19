@@ -1,6 +1,7 @@
 """Job 1750: in a `- Git: none` project an automatic claim takes only `Kind: knowledge` items."""
 import json, os, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
@@ -17,6 +18,14 @@ KNOW = "Kind: knowledge. Note the transcript"
 
 
 class NoGitAutoClaimTest(unittest.TestCase):
+    def setUp(self):
+        # an empty registry keeps finish_first off this Mac's real projects' live jobs (the shop Mac returned none)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": os.path.join(tmp.name, "projects.json")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def make(self, git_none, items):
         root = Path(tempfile.mkdtemp()) / "scrum"
         (root / "jobs").mkdir(parents=True)
