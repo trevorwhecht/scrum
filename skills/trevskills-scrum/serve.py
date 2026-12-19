@@ -8999,8 +8999,12 @@ def stuck_kind(why: str) -> str:
     return re.sub(r"\d+(?:\.\d+)?", "#", why)
 
 
-def stuck_mark(path: Path, now: float, key: str = "sent", kind: str | None = None) -> None:
-    """Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch. With kind (stuck-alert.json's `sent`), `lsent` = now and `lkind` = kind are written too: they outlive the episode (job 2672)."""
+def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | None = None) -> None:
+    """A tuple key marks each key in turn (starved_alert's one text for several projects). Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch. With kind (stuck-alert.json's `sent`), `lsent` = now and `lkind` = kind are written too: they outlive the episode (job 2672)."""
+    if isinstance(key, tuple):
+        for k in key:
+            stuck_mark(path, now, k, kind)
+        return
     with STUCK_LOCK:
         if path.name == "shop-unready.json":  # job 1629: key is the worker alias; its entry gets sent = now
             cur = shop_unready_load(path)
@@ -9308,18 +9312,22 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
                 due.append(project)
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    sent_texts = []
+    if not due or busy:
+        return []
+    lines = []
     for project in due:
-        if busy:
-            break
         n, gates = hits[project]
         hours = int((now - state[f"stv:{project}"]) // 3600)
-        text = (f"{project} has {n} claimable items and nothing has started for {hours} hours. "
-                f"Gates: {', '.join(gates) or 'none shown'}.")
-        if sent_text := alert_dispatch(path, now, f"{project} starved", text, f"stvsent:{project}", send, background):
-            sent_texts.append(sent_text)
-        busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    return sent_texts
+        lines.append((project, n, hours, ', '.join(gates) or 'none shown'))
+    if len(lines) == 1:
+        project, n, hours, gates = lines[0]
+        text = f"{project} has {n} claimable items and nothing has started for {hours} hours. Gates: {gates}."
+    else:  # one text for every project due in this pulse, never one per project
+        text = f"{len(lines)} projects have claimable items and nothing has started: " + " ".join(
+            f"{p}: {n} claimable, {h} hours, gates {g}." for p, n, h, g in lines)
+    keys = tuple(f"stvsent:{p}" for p in due)
+    sent_text = alert_dispatch(path, now, f"{', '.join(due)} starved", text, keys[0] if len(keys) == 1 else keys, send, background)
+    return [sent_text] if sent_text else []
 
 
 def largest_process() -> str:
