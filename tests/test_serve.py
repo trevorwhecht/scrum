@@ -18538,6 +18538,7 @@ class RestartBlockersTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "SCRUM_IDLE_CLEANUP"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(s.RESTART_BLOCKERS, clear=True), \
                 mock.patch.object(s, "restart_blockers", side_effect=slow), \
+                mock.patch.object(s, "memory_holders_cached", return_value=[]), \
                 mock.patch.object(s, "shop_stats", return_value=[]):
             start = time.monotonic()
             out = s.machine_status()
