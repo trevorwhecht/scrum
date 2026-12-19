@@ -2562,6 +2562,39 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.tick(), (False, "", ""), "only items the shop never takes are left")
         self.sh.start.assert_not_called()
 
+    def pulse(self, guards, ago):
+        """A pulse.log under self.base: one line a minute, `ago` seconds back to now, each with the guard text in `guards` (a str or None)."""
+        path = self.base / "pulse.log"
+        now = time.time()
+        lines = [{"t": int(now - ago + 60 * i), "guard": g} for i, g in enumerate(guards)]
+        path.write_text("".join(json.dumps(d) + "\n" for d in lines))
+        env = mock.patch.dict(os.environ, SCRUM_PULSE=str(path))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_new_work_lilguy_item_waits_for_this_macs_hold(self):
+        """Job 2691: a `Lane: lilguy` item is the shop's only once this Mac's guard has held its claim over SHOP_LILGUY_HELD_SECS."""
+        for name, ago, n, guard, taken in (("under", 300, 6, "CPU busy", False), ("over", 1200, 21, "CPU busy", True),
+                                          ("cleared", 1200, 21, None, False)):
+            with self.subTest(name):
+                self.clear_holds()
+                self.sh.reset_mock()
+                self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
+                self.pulse(["CPU busy"] * (n - 1) + [guard], ago)
+                root = self.project("mm", [], AUTO)
+                self.backlog(root, "Lane: lilguy, fix the typo {p:5}", "Fix the gadget {p:3}")
+                got = self.tick()
+                self.assertEqual(got[0], True)
+                want = "- [x] Lane: lilguy, fix the typo {p:5} → 001-lane-lilguy-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
+                    else "- [ ] Lane: lilguy, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
+                self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + want)
+
+    def test_new_work_non_lilguy_item_unchanged_by_long_hold(self):
+        self.pulse(["CPU busy"] * 21, 1200)
+        root = self.project("mm", [], AUTO)
+        self.backlog(root, "Fix the gadget {p:3}")
+        self.assertEqual(self.tick()[1], "shop: mm: 001-fix-the-gadget: started on shopmac (pid 4242, account owa)\n")
+
     def test_new_work_skips_items_overlapping_busy_jobs(self):
         root = self.project("mm", [self.holder("cloud")], AUTO)  # 060-o holds src/a.py
         held = ["Touch a {p:5}", "Touch `src/a.py` again {p:4}", "Vague fix {p:4}"]

@@ -7097,7 +7097,32 @@ def shop_room(root) -> bool:
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
 SHOP_LILGUY_HELD_SECS = 900  # seconds this Mac's gates hold a lilguy job before the shop may take it (job 1246; 2 h until job 2246)
 SHOP_LILGUY_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
+PULSE_FRESH_SECS = 600  # lilguy_item_held: a pulse.log newer than this still shows the guard now
 SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_LILGUY_MEM_HELD_SECS applies to
+
+
+def lilguy_item_held(now=None) -> bool:
+    """Job 2691: this Mac's own auto claim has been held by its guard long enough for the shop to take a lilguy backlog
+    ITEM, as shop_excluded does for a lilguy job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
+    a non-empty `guard` (what item-status prints); the hold began at the first line of the unbroken run of guarded lines
+    ending there, and counts once over SHOP_LILGUY_HELD_SECS, or SHOP_LILGUY_MEM_HELD_SECS when the newest guard names
+    a SHOP_MEM_GATES head (swap or vm_pressure). A missing, empty or stale log, or a clear newest line: False."""
+    now = time.time() if now is None else now
+    since = last = None
+    for d in reversed(_json_lines(pulse_path())):
+        t = d.get("t")
+        if type(t) not in (int, float):
+            continue
+        guard = d.get("guard")
+        if not (isinstance(guard, str) and guard):
+            break
+        if last is None:
+            last = d
+        since = t
+    if last is None or now - last["t"] > PULSE_FRESH_SECS:
+        return False
+    mem = any(g in last["guard"] for g in SHOP_MEM_GATES)
+    return now - since > (SHOP_LILGUY_MEM_HELD_SECS if mem else SHOP_LILGUY_HELD_SECS)
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
