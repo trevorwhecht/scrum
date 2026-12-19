@@ -6396,16 +6396,18 @@ def auto_answer_blocked(root, job):
     if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":
         return True
     title = job.get("stopTitle")
+    current = title or job.get("question")
     asked, picked = None, []  # the stopTitle (else question text) of the ask each of this job's auto-answer picks followed
     for q in board._json_lines(Path(root) / "questions.log"):
         if q.get("job") != job.get("id"):
             continue
         if "pick" in q:
             if q.get("by") == "auto-answer":
-                picked.append(asked)
+                picked.append(current if asked is None else asked)  # no ask line since the last pick: the current stop (castatsea job 129)
+            asked = None
         elif q.get("options") and isinstance(q.get("question"), str):
             asked = q.get("stopTitle") or q["question"] if title else q["question"]
-    return len(picked) >= 2 and picked[-2:] == [title or job.get("question")] * 2
+    return len(picked) >= 2 and picked[-2:] == [current] * 2
 
 
 def auto_answer_gate(root, text):

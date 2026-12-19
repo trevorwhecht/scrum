@@ -144,6 +144,7 @@ Rules for each proposal:
 - `new` is the whole replacement for `old`. No no-ops: `old == new` is never allowed.
 - Before you target a file under the trevskills-scrum repo's `agents/` or `skills/trevskills-scrum/`, Grep `/Users/trevorhecht/Developer/repos/trevskills-scrum/tests/test_contracts.py` for the lines in and next to `old`: keep every pinned phrase, never put a new line between two lines one assert pins as adjacent, and in a file a test caps by length (SKILL.md, `lanes/newjob.md`, the approver, triager, spec-writer, review-ui and review-ux agents) make `new` no longer than `old`.
 - A proposal never removes or loosens a safety rule, hard stop, permission, git or migrate rule, except a `"for_trevor": true` proposal: the Digest step puts it to Trevor as Build it / Skip it and never applies it.
+- A new review check (an `a diff that ...` line or a P2 trigger) targets `~/.claude/agents/shared/review-checks.md`, which `scrum-builder` and `scrum-review-code` both read, never `scrum-review-code.md` alone.
 - Follow the convention files: no helper-text paragraphs, plain words, one rule per line.
 - Every proposal has `"pick"` (`build`, `backlog` or `skip`; a global-file proposal: `apply` or `skip`) and `"pickWhy"` (one plain line). Pick skip when the edit would add stops, cost or a check that duplicates one already in place; backlog when it is right but should wait on other work; otherwise build or apply.
 - When there is nothing worth proposing, write `{"proposals": []}`.

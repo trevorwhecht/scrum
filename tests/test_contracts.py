@@ -28,6 +28,12 @@ MOVED = ("setup", "commands", "newjob", "review", "merge", "routing")  # lanes/ 
 POINTER = re.compile(r"^Read `\$HOME/\.claude/skills/trevskills-scrum/lanes/(\w+)\.md` when this section runs\.$", re.M)
 
 
+def review_code_text():
+    """scrum-review-code.md plus the checks it moved to agents/shared/review-checks.md."""
+    return ((ROOT / "agents" / "scrum-review-code.md").read_text()
+            + (ROOT / "agents" / "shared" / "review-checks.md").read_text())
+
+
 def skill_text():
     text = (SKILL_DIR / "SKILL.md").read_text()
 
@@ -807,7 +813,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("`DEV_URL` is absent", s)
 
     def test_review_code_blocks_unjustified_not_run(self):
-        text = (ROOT / "agents" / "scrum-review-code.md").read_text()
+        text = review_code_text()
         lines = [l for l in text.splitlines() if "NOT RUN" in l]
         rule = [l for l in lines if l.startswith("- every acceptance criterion")]
         self.assertEqual(len(rule), 1)
@@ -827,7 +833,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, rule[0], phrase)
 
     def test_review_code_has_security_checklist(self):
-        text = (ROOT / "agents" / "scrum-review-code.md").read_text()
+        text = review_code_text()
         for phrase in ("injection", "secrets", "dangerouslySetInnerHTML"):
             self.assertIn(phrase, text, phrase)
 
@@ -2008,7 +2014,7 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("Skip the Codex step entirely", text)
 
     def test_review_code_blocks_weakened_tests(self):
-        text = (ROOT / "agents" / "scrum-review-code.md").read_text()
+        text = review_code_text()
         bullet = next(l for l in text.splitlines() if l.startswith("- a weakened test:"))
         for phrase in ("`.skip`", "`.only`", "`xit`", "a loosened assertion",
                        "a test deleted while the behaviour stays", "`[blocking]`", "the diff"):
