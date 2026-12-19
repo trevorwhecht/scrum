@@ -112,7 +112,7 @@ class AgentModelClampTest(unittest.TestCase):
         tool_input = {"subagent_type": "scrum-builder", "prompt": f"JOB_DIR={d}\nBuild it."}
         for answer, model in (("sonnet", "sonnet"), ("opus", None)):
             with mock.patch.object(clamp.subprocess, "run", return_value=mock.Mock(stdout=answer + "\n")) as run:
-                new = clamp.builder_model(tool_input)
+                new = clamp.sonnet_override(tool_input, "model")
             self.assertEqual(run.call_args.args[0][2:], ["model", str(d)])
             self.assertEqual(new and new["model"], model)
 
