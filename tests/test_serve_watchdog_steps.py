@@ -575,3 +575,71 @@ class PlayQueueTickLaunchCallsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdleClaimCpuFirstOncePerTickTest(unittest.TestCase):
+    """Job 2737: two idle projects reaching the claim in one watchdog tick scan the boards (cpu_first) once."""
+
+    def run_tick(self, started):
+        import tempfile
+        from pathlib import Path
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, base)
+        repos = {}
+        for name in ("one", "two"):
+            (base / name / "scrum").mkdir(parents=True)
+            (base / name / "scrum" / "board.json").write_text('{"jobs": []}')
+            repos[name] = base / name
+        scans = []
+
+        def scan():
+            scans.append(1)
+            return None
+
+        def claim(project, root, jobs):
+            serve.cpu_first_pass()
+            return started
+        with mock.patch.object(serve.board, "projects", return_value=repos), \
+                mock.patch.object(serve, "cpu_first", side_effect=scan), \
+                mock.patch.object(serve, "idle_claim", side_effect=claim), \
+                mock.patch.object(serve, "sweep_parents"), mock.patch.object(serve, "start_ready"), \
+                mock.patch.object(serve, "wake_waiting"), mock.patch.object(serve, "queue_ready_waiting"), \
+                mock.patch.object(serve, "api_merge_tick"), mock.patch.object(serve, "prod_errors_tick"), \
+                mock.patch.multiple(serve, window_tick=mock.DEFAULT, weekly_tick=mock.DEFAULT, cooldown_chime=mock.DEFAULT,
+                                    idle_cleanup=mock.DEFAULT, stop_leftovers=mock.DEFAULT, stop_two_sessions=mock.DEFAULT,
+                                    stop_same_tests=mock.DEFAULT, report_hogs=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
+                                    write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT, e2e_runaway_tick=mock.DEFAULT,
+                                    hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT, cloud_tick_bg=mock.DEFAULT,
+                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT,
+                                    prune_worktrees_bg=mock.DEFAULT, auto_answer_bg=mock.DEFAULT, slow_ticks_bg=mock.DEFAULT,
+                                    publish_busy=mock.DEFAULT), \
+                mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):
+            serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS): t.join(30)
+        return len(scans)
+
+    def test_two_idle_projects_scan_once(self):
+        self.assertEqual(self.run_tick(started=False), 1)
+
+    def test_pass_memo_is_gone_after_the_tick(self):
+        self.run_tick(started=False)
+        self.assertNotIn(threading.get_ident(), serve.PASS_CPU_FIRST)
+
+    def test_idle_claim_clears_memo_when_its_claim_starts(self):
+        memo = [("p", "1")]
+        serve.PASS_CPU_FIRST[threading.get_ident()] = memo
+        self.addCleanup(serve.PASS_CPU_FIRST.pop, threading.get_ident(), None)
+        jobs = [{"id": "2", "parent": "1"}]
+        with mock.patch.object(serve, "held_work", return_value=jobs), \
+                mock.patch.object(serve.board, "stored_runs_on", return_value=None), \
+                mock.patch.object(serve.board, "heavy_cap_reason", return_value=None), \
+                mock.patch.object(serve, "shop_may_send", return_value=False), \
+                mock.patch.object(serve.board, "finish_first", return_value=False), \
+                mock.patch.object(serve.board, "live_sessions", return_value=0), \
+                mock.patch.object(serve.board, "machine_ok", return_value=None), \
+                mock.patch.object(serve, "launched_since", return_value=False), \
+                mock.patch.object(serve, "busy_jobs", return_value=[]), \
+                mock.patch.object(serve.board, "child_files", return_value=[]), \
+                mock.patch.object(serve, "claim_picked", return_value=True):
+            self.assertIs(serve.idle_claim("p", "/tmp/scrum-2737", jobs), True)
+        self.assertEqual(memo, [])

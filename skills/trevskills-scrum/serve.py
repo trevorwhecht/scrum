@@ -1679,13 +1679,16 @@ def idle_claim(project, root, jobs) -> bool:
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
-        head = timed("cpu_first", cpu_first)  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
+        head = timed("cpu_first", cpu_first_pass)  # job 2737: one scan per watchdog tick's idle pass; spawn holds every other start behind it, so it must be a job some path starts (job 1222)
         if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
             pick = lead
         if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
-            return claim_picked(project, root, pick, timed, ok)
+            if claimed := claim_picked(project, root, pick, timed, ok):
+                if memo := PASS_CPU_FIRST.get(threading.get_ident()):
+                    memo.clear()  # job 2737: a job started, so who leads may have changed
+            return claimed
         finally:
             if pick.get("queued_launch"):
                 release_launch(root, pick["id"])  # job 1932
@@ -8351,6 +8354,7 @@ def watchdog_tick():
                     print(f"watchdog: {p}: sweep due: {e}", file=sys.stderr, flush=True)
                     due[p] = False
             return due[p]
+        PASS_CPU_FIRST[threading.get_ident()] = []  # job 2737: the idle claims below share one cpu_first() scan, popped in the finally
         for project, root, jobs in idle:
             try:
                 # job 2661: a higher-ranked project's due sweep goes first, while that sweep may run this tick
@@ -8363,6 +8367,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: idle claim: {e}", file=sys.stderr, flush=True)
     finally:
+        PASS_CPU_FIRST.pop(threading.get_ident(), None)
         RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY = None, None, None, None, None
     played = False
     if not pending and candidates and board.live_sessions() == 0:
@@ -9032,8 +9037,12 @@ def stuck_kind(why: str) -> str:
     return re.sub(r"\d+(?:\.\d+)?", "#", why)
 
 
-def stuck_mark(path: Path, now: float, key: str = "sent", kind: str | None = None) -> None:
-    """Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch. With kind (stuck-alert.json's `sent`), `lsent` = now and `lkind` = kind are written too: they outlive the episode (job 2672)."""
+def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | None = None) -> None:
+    """A tuple key marks each key in turn (starved_alert's one text for several projects). Write `sent` = now to stuck-alert.json, when its episode is still live (fewer than STUCK_ALERT_CLEAR clear pulses; a send that outlived it marks nothing). key="isent" (the idle text) is written without that check: its episode is the quiet stretch. With kind (stuck-alert.json's `sent`), `lsent` = now and `lkind` = kind are written too: they outlive the episode (job 2672)."""
+    if isinstance(key, tuple):
+        for k in key:
+            stuck_mark(path, now, k, kind)
+        return
     with STUCK_LOCK:
         if path.name == "shop-unready.json":  # job 1629: key is the worker alias; its entry gets sent = now
             cur = shop_unready_load(path)
@@ -9341,18 +9350,22 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
                 due.append(project)
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    sent_texts = []
+    if not due or busy:
+        return []
+    lines = []
     for project in due:
-        if busy:
-            break
         n, gates = hits[project]
         hours = int((now - state[f"stv:{project}"]) // 3600)
-        text = (f"{project} has {n} claimable items and nothing has started for {hours} hours. "
-                f"Gates: {', '.join(gates) or 'none shown'}.")
-        if sent_text := alert_dispatch(path, now, f"{project} starved", text, f"stvsent:{project}", send, background):
-            sent_texts.append(sent_text)
-        busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    return sent_texts
+        lines.append((project, n, hours, ', '.join(gates) or 'none shown'))
+    if len(lines) == 1:
+        project, n, hours, gates = lines[0]
+        text = f"{project} has {n} claimable items and nothing has started for {hours} hours. Gates: {gates}."
+    else:  # one text for every project due in this pulse, never one per project
+        text = f"{len(lines)} projects have claimable items and nothing has started: " + " ".join(
+            f"{p}: {n} claimable, {h} hours, gates {g}." for p, n, h, g in lines)
+    keys = tuple(f"stvsent:{p}" for p in due)
+    sent_text = alert_dispatch(path, now, f"{', '.join(due)} starved", text, keys[0] if len(keys) == 1 else keys, send, background)
+    return [sent_text] if sent_text else []
 
 
 def largest_process() -> str:

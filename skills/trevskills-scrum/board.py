@@ -139,8 +139,10 @@
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
                                    skip files, print {"spawn","since"} (since null = full review)
-  board.py dev-migrate-safe <id>   print {"ok": true}, or {"ok": false, "hits": [{"path","line"}]} when a migration.sql the diff
-                                   adds renames or drops a column or table (Check gate Dev migrate; only Merge's Migrate may)
+  board.py dev-migrate-safe <id> [--sql <file>]  print {"ok": true}, or {"ok": false, "hits": [{"path","line"}]} when a
+                                   migration.sql the diff adds (or, for a schema-only diff, the --sql file) renames or drops a
+                                   column or table; {"ok": false, "needs_sql": true} for a schema-only diff with no --sql
+                                   (Check gate Dev migrate; only Merge's Migrate may)
   board.py e2e-specs <id> | --worktree <dir> --base <ref> --project <file>  print {"mode","command","specs",
                                    "uncovered","trigger"}: the E2E specs the diff's UI files map to (full, scoped or none;
                                    lanes/newjob.md Check gate step 2); the <id> form adds a 10 min
@@ -5748,18 +5750,36 @@ def cmd_e2e_specs(root, job_id) -> dict:
 DEV_MIGRATE_UNSAFE = re.compile(r"RENAME\s+COLUMN|DROP\s+COLUMN|DROP\s+TABLE|ALTER\s+TABLE\b.*\bRENAME\s+TO\b", re.I)
 
 
-def dev_migrate_safe(wt, base: str) -> dict:
+def dev_migrate_safe(wt, base: str, sql=None) -> dict:
     """{"ok": true}, or {"ok": false, "hits": [{"path","line"}]} for each line of a prisma/migrations/*/migration.sql
     file that base...HEAD adds and that renames or drops a column or table: only Merge's Migrate may do that on the shared
-    dev DB (job 2704). DROP DEFAULT and DROP NOT NULL do not match. An unreadable diff is SystemExit, never ok."""
+    dev DB (job 2704). DROP DEFAULT and DROP NOT NULL do not match. An unreadable diff is SystemExit, never ok.
+    A diff that adds no migration.sql but changes prisma/schema.prisma needs the generated SQL: with `sql` (a file path)
+    that file is scanned and its hits carry that path; without it, {"ok": false, "needs_sql": true}."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     r = subprocess.run(["git", "-C", str(wt), "diff", "--diff-filter=A", "--name-only", "-z", f"{base}...HEAD", "--",
                         "prisma/migrations"], capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"git diff failed in {wt}: {r.stderr.strip()}")
+    added = sorted(p for p in r.stdout.split("\0") if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p))
+    if not added:
+        g = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", f"{base}...HEAD", "--", "prisma/schema.prisma"],
+                           capture_output=True, text=True)
+        if g.returncode != 0:
+            raise SystemExit(f"git diff failed in {wt}: {g.stderr.strip()}")
+        if g.stdout.strip():
+            if sql is None:
+                return {"ok": False, "needs_sql": True}
+            try:
+                text = Path(sql).read_text()
+            except OSError as e:
+                raise SystemExit(f"cannot read sql file {sql}: {e}")
+            hits = [{"path": str(sql), "line": n} for n, line in enumerate(text.splitlines(), 1)
+                    if DEV_MIGRATE_UNSAFE.search(line)]
+            return {"ok": False, "hits": hits} if hits else {"ok": True}
     hits = []
-    for path in sorted(p for p in r.stdout.split("\0") if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p)):
+    for path in added:
         f = subprocess.run(["git", "-C", str(wt), "show", f"HEAD:{path}"], capture_output=True, text=True)
         if f.returncode != 0:
             raise SystemExit(f"git show {path} failed: {f.stderr.strip()}")
@@ -5768,10 +5788,10 @@ def dev_migrate_safe(wt, base: str) -> dict:
     return {"ok": False, "hits": hits} if hits else {"ok": True}
 
 
-def cmd_dev_migrate_safe(root, job_id) -> dict:
+def cmd_dev_migrate_safe(root, job_id, sql=None) -> dict:
     """dev_migrate_safe for the job's worktree and base on the board."""
     job = worktree_job(root, job_id)
-    return dev_migrate_safe(job["worktree"], job["base"])
+    return dev_migrate_safe(job["worktree"], job["base"], sql)
 
 
 def related_tests(wt, base: str) -> list:
@@ -9645,26 +9665,17 @@ def heavy_ids(root, skip=None) -> list[str]:
     return [j["id"] for j in heavy_jobs(root, skip)]
 
 
-def heavy_interactive(jobs) -> int:
-    """How many of the heavy job dicts `jobs` (heavy_jobs' own, so no board.json is read again; job 2544) run in an
-    interactive session (job 1392): the job has a non-empty `tty` (a headless spawn clears it) and session_alive_fn()
-    says its session is alive. live_sessions() counts headless only."""
-    cands = {j["id"]: j for j in jobs if j.get("tty")}
-    if not cands:  # no interactive job: no ps scan (the watchdog tests count scans)
-        return 0
-    alive = session_alive_fn()
-    return sum(1 for j in cands.values() if alive(j))
-
-
 def heavy_counted(root, skip=None) -> tuple[list[str], int]:
-    """(heavy_ids(root, skip), how many of them count): at most live_sessions() headless sessions plus the alive
-    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot).
+    """(heavy_ids(root, skip), how many of them count): the heavy jobs whose own session is alive, headless or
+    interactive, by session_alive_fn() (jobs 1381, 1392: a WATCHED job with no running session fills no slot; job 2689:
+    live_sessions() counts every headless session, light ones and other projects' included, so it never bounds this).
     One heavy_jobs read feeds both, so each board.json is parsed once per call (job 2544)."""
     jobs = heavy_jobs(root, skip)
     ids = [j["id"] for j in jobs]
-    if not ids:
+    if not ids:  # no heavy job: no ps scan (the watchdog tests count scans)
         return ids, 0
-    return ids, min(len(ids), live_sessions() + heavy_interactive(jobs))
+    alive = session_alive_fn()
+    return ids, sum(1 for j in jobs if alive(j))
 
 
 def heavy_count(root, skip=None) -> int:
@@ -10570,6 +10581,10 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "lilguy" \
+                and _health_file(d / "lilguy-fit.json", dict).get("fit") is True:
+            raise SystemExit(f"lilguy-fit says fit: true for {job_id}: run it in the Lilguy lane "
+                             f"(B set {job_id} lane=lilguy first; a Promotion then sets lane=fast)")  # job 2511 ran fast
         if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
             print(FAST_SIZED_MSG)  # job 2502: a refusal left the lane unset, so the job ran as standard
             given["lane"] = "fast"
@@ -13402,6 +13417,7 @@ def main(argv=None):
     es.add_argument("--project")
     dm = sub.add_parser("dev-migrate-safe")
     dm.add_argument("id")
+    dm.add_argument("--sql")
     eb = sub.add_parser("e2e-budget")
     eb.add_argument("id")
     eb.add_argument("log")
@@ -13603,7 +13619,7 @@ def main(argv=None):
         else:
             raise SystemExit("e2e-specs needs <id>, or --worktree, --base and --project")
     elif a.cmd == "dev-migrate-safe":
-        print(json.dumps(cmd_dev_migrate_safe(a.dir, a.id)))
+        print(json.dumps(cmd_dev_migrate_safe(a.dir, a.id, a.sql)))
     elif a.cmd == "e2e-budget":
         print(json.dumps(cmd_e2e_budget(a.dir, a.id, a.log)))
     elif a.cmd == "e2e-stopped":
