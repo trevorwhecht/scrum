@@ -697,7 +697,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a click installs inline).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
-    launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
+    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
+    stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
     niced = {} if nice is None else {"nice": nice}
@@ -715,17 +716,17 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             # a non-manual launch installs on a daemon thread and queues (reinstalling gate); a click installs inline
             installing = None if manual else reinstall_async(root, job)
             if installing is None:
-                reinstall_pruned(root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
+                timed("launch_queued.spawn.reinstall_pruned", reinstall_pruned, root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
             reinstall_short = installing == "wait"
-            net_short = not manual and not reinstall_short and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
+            net_short = not manual and not reinstall_short and timed("launch_queued.spawn.net_down", net_down)  # job 1675: read before the lock, a failing lookup can take seconds
             timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
         except BaseException:
             reinstall_hold.close()
             raise
         try:
-            cpu = None if manual else board.cpu_load_pct()
+            cpu = None if manual else timed("launch_queued.spawn.cpu_load_pct", board.cpu_load_pct)
             light = board.light_job(root, job)
-            ram_short = not idle and board.ram_room(floor=0, light=light) < 1
+            ram_short = not idle and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
             exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
                       and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
@@ -747,9 +748,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     hold = ram_hold_text()
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
-                    stop_live_idle(project, job)
+                    timed("launch_queued.spawn.stop_live_idle", stop_live_idle, project, job)
                 try:
-                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action,
+                                     timed("launch_queued.spawn.slim_prompt", slim_prompt, root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
