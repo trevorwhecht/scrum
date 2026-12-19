@@ -81,11 +81,11 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         self.order.append(("spawn", action, (self.wt / "node_modules" / "dep").is_dir()))
         return mock.Mock(pid=1, account=None), f"runs/{job_id}-{action}.log"
 
-    def launch(self, job_id, action, rc=0):
+    def launch(self, job_id, action, rc=0, manual=True):  # a click installs inline; reinstall_async covers the rest
         err = io.StringIO()
         with mock.patch.object(board, "cmd_install", side_effect=self.install(rc)), \
                 mock.patch.object(board, "spawn", side_effect=self.bspawn), mock.patch("sys.stderr", new=err):
-            out = serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}")
+            out = serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}", manual=manual)
         return out, err.getvalue()
 
     def test_resume_reinstalls_before_session(self):
@@ -152,7 +152,7 @@ class ReinstallOnLaunchTest(unittest.TestCase):
 
         with mock.patch.object(board, "cmd_install", side_effect=install_checked), \
                 mock.patch.object(board, "spawn", side_effect=spawn_checked), mock.patch("sys.stderr", new=io.StringIO()):
-            serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+            serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}", manual=True)
         self.assertEqual(seen, [("install", False, True), ("spawn", True, True)])
         self.assertFalse(serve.LAUNCH_LOCK.locked())
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
@@ -266,7 +266,7 @@ class ReinstallOnLaunchTest(unittest.TestCase):
         with mock.patch.object(board, "cmd_install", side_effect=install_then_prune), \
                 mock.patch.object(board, "spawn", side_effect=spawn_after_prune), \
                 mock.patch("sys.stderr", new=io.StringIO()):
-            out = serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
+            out = serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}", manual=True)
         self.assertEqual(out, f"runs/{job_id}-resume.log")
         self.assertEqual(self.order, [("install", self.root, self.wt), ("pruned", job_id, True), ("pruned", job_id, True),
                                       ("spawn", "resume", True)])

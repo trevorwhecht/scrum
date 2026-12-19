@@ -23418,6 +23418,125 @@ class StartBgTest(unittest.TestCase):
         self.assertEqual(len(threads), 1)
 
 
+class ReinstallBackgroundTest(unittest.TestCase):
+    """A non-manual launch of a job whose node_modules was pruned installs on a daemon thread and queues with the
+    `reinstalling` gate; a click still installs inline (the watchdog thread never waits on npm)."""
+    def setUp(self):
+        global serve
+        import serve  # noqa: E402
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(os.path.realpath(tmp.name))
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "project.md").write_text("- Install: npm ci\n")
+        self.wt = self.repo / ".claude" / "worktrees" / "scrum-x"
+        (self.wt / "src").mkdir(parents=True)
+        (self.wt / "package.json").write_text("{}\n")
+        self.release, self.entered, self.order = threading.Event(), threading.Event(), []
+        self.addCleanup(self.release.set)
+        for p in (mock.patch.object(serve.board, "ram_room", return_value=5),
+                  mock.patch.object(serve.board, "cpu_load_pct", return_value=0.0),
+                  mock.patch.object(serve.board, "caller_claude_pid", return_value=None),
+                  mock.patch.object(serve, "net_down", return_value=False),
+                  mock.patch.dict(serve.RUNS)):  # a started session's RUNS entry (Mock proc) never reaches a later test
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(serve.REINSTALL_THREADS.clear)
+        self.addCleanup(serve.REINSTALL_TRIED.clear)
+        self.job_id = serve.board.cmd_new(self.root, "a job", started_by="serve")
+        with serve.board.locked_board(self.root) as b:
+            serve.board.find(b, self.job_id).update(stage="check", stalled=True, worktree=str(self.wt))
+
+    def slow_install(self, root, target, home=None):
+        self.order.append("install")
+        self.entered.set()
+        self.assertTrue(self.release.wait(30))
+        (Path(target) / "node_modules").mkdir()
+        return 0
+
+    def bspawn(self, root, job_id, action, *a, **kw):
+        self.order.append("spawn")
+        return mock.Mock(pid=1, account=None), f"runs/{job_id}-{action}.log"
+
+    def job(self):
+        return serve.board.find(serve.board.read_board(self.root), self.job_id)
+
+    def test_auto_resume_returns_at_once_and_queues_while_install_runs(self):
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            t0 = time.monotonic()
+            self.assertIsNone(serve.resume_job("repo", self.root, self.job(), [self.job()]))
+            self.assertLess(time.monotonic() - t0, 5)
+            self.assertTrue(self.entered.wait(30))
+            job = self.job()
+            self.assertTrue(job.get("play_queued"))
+            self.assertEqual(job["queued_launch"]["action"], "resume")
+            self.assertIn("reinstalling", (self.root / "jobs" / self.job_id / "queue-gates.txt").read_text())
+            self.assertIn(self.wt.resolve(), serve.REINSTALLING)
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))  # still installing: queued again
+            self.assertEqual(self.order, ["install"])
+            self.release.set()
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
+            out = serve.launch_queued("repo", self.root, self.job(), [self.job()])  # play_queue_tick's retry
+        self.assertEqual(out, "started")
+        self.assertEqual(self.order, ["install", "spawn"])
+
+    def test_manual_start_installs_inline_before_launching(self):
+        self.release.set()
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            out = serve.spawn("repo", self.root, self.job_id, "resume", "/x", manual=True)
+        self.assertEqual(out, f"runs/{self.job_id}-resume.log")
+        self.assertEqual(self.order, ["install", "spawn"])
+        self.assertEqual(serve.REINSTALL_THREADS, {})
+
+    def test_prune_after_install_ends_installs_again_before_launch(self):
+        """A prune between the background install's end and the queued launch (that tick's prune reads the board from
+        before the launch queued) never lets the launch start without node_modules: it waits for a second install."""
+        self.release.set()
+        seen = []
+
+        def bspawn(root, job_id, action, *a, **kw):
+            seen.append((self.wt / "node_modules").is_dir())
+            return self.bspawn(root, job_id, action, *a, **kw)
+
+        tick_start = self.job()  # the tick's board read, from before the launch queued
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=bspawn):
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            serve.prune_worktrees(self.repo, [tick_start], alive=lambda: (lambda _job: False))
+            self.assertFalse((self.wt / "node_modules").exists())
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "waits")
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "started")
+        self.assertEqual(self.order, ["install", "install", "spawn"])
+        self.assertEqual(seen, [True])
+
+    def test_prune_keeps_node_modules_of_a_queued_launch(self):
+        """A later tick's prune, whose board read shows the queued launch, keeps the install for it: a tick longer than
+        the install never prunes and reinstalls the same worktree tick after tick."""
+        self.release.set()
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            serve.prune_worktrees(self.repo, [self.job()], alive=lambda: (lambda _job: False))
+            self.assertTrue((self.wt / "node_modules").is_dir())
+            self.assertEqual(serve.launch_queued("repo", self.root, self.job(), [self.job()]), "started")
+        self.assertEqual(self.order, ["install", "spawn"])
+
+    def test_failed_background_install_still_starts_once(self):
+        with mock.patch.object(serve.board, "cmd_install", return_value=3), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn), mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+            self.assertIsNotNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
+        self.assertEqual(self.order, ["spawn"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
