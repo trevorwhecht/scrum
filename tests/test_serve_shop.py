@@ -2942,11 +2942,13 @@ class ShopTickTest(unittest.TestCase):
                           "060-x": ("any", None)})
 
     # --- job 1314: this Mac's heavy cap and the shop worker's heavy limit ---
-    STARTED = [{"id": "001-a", "stage": "build"}, {"id": "002-b", "stage": "check"}]  # two started heavy jobs: this Mac is at its cap
+    STARTED = [{"id": "001-a", "stage": "build", "likely": ["src/started-a.py"]},
+               {"id": "002-b", "stage": "check", "likely": ["src/started-b.py"]}]  # two started heavy jobs: this Mac is at its cap
+    # (job 2689: their session is alive, so their files are busy: known ones keep every other launch from being held)
 
     def two_live(self):
-        """Job 1381: heavy_count stops at live_sessions(); two live sessions let STARTED fill the cap."""
-        live = mock.patch.object(self.board, "live_sessions", return_value=2)
+        """Jobs 1381, 2689: heavy_count counts heavy jobs with a live session; both STARTED jobs have one."""
+        live = mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: job["id"] in ("001-a", "002-b"))
         live.start()
         self.addCleanup(live.stop)
 
@@ -2956,7 +2958,8 @@ class ShopTickTest(unittest.TestCase):
         for name, started, want in (("at the cap", self.STARTED, "060-h"), ("below the cap", self.STARTED[:1], "070-f")):
             with self.subTest(name):
                 self.sh.reset_mock()
-                root = self.project("mm", [*started, self.queued("060-h"), self.queued("070-f", lane="fast")])
+                root = self.project("mm", [*started, self.queued("060-h", likely=["src/a.py"]),
+                                           self.queued("070-f", lane="fast", likely=["src/b.py"])])
                 got, out, err = self.tick()
                 self.assertEqual((got, out, err), (True, f"shop: mm: {want}: started on shopmac (pid 4242, account owa)\n", ""))
                 self.assertEqual(self.job(root, want)["stage"], "cloud")
@@ -2984,7 +2987,8 @@ class ShopTickTest(unittest.TestCase):
         serve, board = self.serve, self.board
         with self.subTest("idle_claim"):
             serve.IDLE_SINCE.clear()
-            root = self.project("mm", [*self.STARTED, self.queued("050-q"), self.queued("051-r", lane="fast")])
+            root = self.project("mm", [*self.STARTED, self.queued("050-q", likely=["src/q.py"]),
+                                           self.queued("051-r", lane="fast", likely=["src/r.py"])])
             with mock.patch.object(serve, "spawn", return_value="runs/x.log") as spawn:
                 self.assertIs(serve.idle_claim("mm", root, board.read_board(root)["jobs"]), True)
             self.assertEqual([c.args[2] for c in spawn.call_args_list], ["051-r"], "the heavy start waits for the shop")
@@ -3009,7 +3013,7 @@ class ShopTickTest(unittest.TestCase):
                 root = self.project("mm", list(self.STARTED), AUTO)
                 self.backlog(root, line)
                 with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(board, "machine_ok", return_value=None), \
-                        mock.patch.object(board, "live_sessions", return_value=2), mock.patch.object(serve, "running", return_value=False), \
+                        mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] in ("001-a", "002-b")), mock.patch.object(serve, "running", return_value=False), \
                         mock.patch.object(board, "pick_account", return_value=(None, None)):
                     serve.auto_continue_tick({"mm": False})
                 self.assertEqual(spawn.call_count, 1 if started else 0)
