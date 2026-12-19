@@ -6561,10 +6561,23 @@ def stuck_tick(project, root, jobs, now=None):
     session start per project per tick. A start that refuses (the
     unblock cap, or `stuck` already used) escalated at once and the loop goes on; a spawn that returns None or raises
     runs board.cmd_stuck_escalate, so the job never sits stuck with no pass and no backlog item. Each start or
-    escalation logs one `Stuck stops` processes line."""
+    escalation logs one `Stuck stops` processes line. A stuck job whose pass ended with no verdict (no running session,
+    none ps sees, `stuck` in unblockKinds, no `stuckFiled`) gets board.cmd_stuck_escalate once, so it never sits in the
+    Stuck column with no pass and no backlog item."""
     now = time.time() if now is None else now
     last = board._health_file(Path(root) / "auto-answer.json", dict).get("lastSweep")
     alive = None
+    for j in jobs:
+        if isinstance(j, dict) and j.get("stage") == "needs-human" and j.get("stuck") and not j.get("stuckFiled") \
+                and board.STUCK_KIND in (j.get("unblockKinds") or []) and not running(project, j.get("id")):
+            alive = alive or board.session_alive_fn()
+            if alive(j):  # the pass is still working
+                continue
+            try:
+                board.cmd_stuck_escalate(root, j["id"])
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"], why="pass ended")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: stuck escalate {j['id']}: {e}", file=sys.stderr, flush=True)
     for j in jobs:
         if not stuck_eligible(root, j, now, project, last):
             continue
@@ -11697,6 +11710,7 @@ def ai_settings_undo(item_id, version):
 STAGE_TEXT = {"spec": "spec writer working", "build": "builder working", "check": "check running",
               "review": "reviewers working", "approve": "approver deciding", "merging": "merging",
               "deploying": "checking production", "needs-human": "waiting on you", "cloud": "running in a cloud session"}
+STUCK_TEXT = "Claude clearing it"  # activity text of a needs-human job with `stuck` (job 2761)
 
 
 WT_MTIME = {}  # worktree path -> (checked_at, newest file mtime or None); the 2 s poll re-walks at most every 10 s
@@ -11884,6 +11898,8 @@ def activity_compute(root, job):
         text = "CI running" if job["stage"] == "merging" else "PR ready"
     if job.get("play_queued"):  # Trevor already clicked Play: beats the stage text and "PR ready"
         text = PLAY_QUEUED
+    elif job["stage"] == "needs-human" and job.get("stuck"):  # job 2761: the Stuck column waits on Claude, not Trevor
+        text = STUCK_TEXT
     try:
         events.append((datetime.fromisoformat(job["updatedAt"]).timestamp(), text))
     except (KeyError, TypeError, ValueError):

@@ -19755,6 +19755,13 @@ class StuckEscalateTest(_StuckBase):
         self.assertEqual((job["stage"], job["stuck"], job["question"]),
                          ("needs-human", True, "Dev database drifted from main. Try again?"))
 
+    def test_escalate_marks_filed_and_start_does_not(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        self.assertNotIn("stuckFiled", self.job(job_id))
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIs(self.job(job_id)["stuckFiled"], True)
+
     def test_item_cuts_question_to_120_chars(self):
         job_id = self.parked(question="w" * 200)
         board.cmd_stuck_escalate(self.root, job_id)
@@ -19784,35 +19791,41 @@ class StuckClearTest(_StuckBase):
     def stuck(self):
         job_id = self.parked()
         board.cmd_stuck_start(self.root, job_id)
-        self.assertTrue(self.job(job_id)["stuck"])
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertEqual((self.job(job_id)["stuck"], self.job(job_id)["stuckFiled"]), (True, True))
         return job_id
+
+    def cleared(self, job_id):
+        job = self.job(job_id)
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("stuckFiled", job)
 
     def test_answer_clears(self):
         job_id = self.stuck()
         board.cmd_answer(self.root, job_id, "a")
-        self.assertNotIn("stuck", self.job(job_id))
+        self.cleared(job_id)
 
     def test_set_stage_clears(self):
         for pairs in (["stage=build", "reason="], ["stage=spec", "reason="]):  # REWORK, RESPEC (lanes/unblock.md)
             with self.subTest(pairs=pairs):
                 job_id = self.stuck()
                 board.cmd_set(self.root, job_id, pairs)
-                self.assertNotIn("stuck", self.job(job_id))
+                self.cleared(job_id)
 
     def test_rework_clears(self):
         job_id = self.stuck()
         board.cmd_set(self.root, job_id, ["stage=build", "reason=", "limit=5"], unpause=True)
-        self.assertNotIn("stuck", self.job(job_id))
+        self.cleared(job_id)
 
     def test_abort_clears(self):
         job_id = self.stuck()
         board.cmd_abort(self.root, job_id, False, reason="gone")
-        self.assertNotIn("stuck", self.job(job_id))
+        self.cleared(job_id)
 
     def test_new_ask_clears(self):
         job_id = self.stuck()
         board.cmd_ask(self.root, job_id, "Which wording?", [f"A=resume {job_id}", f"B=abort {job_id}"], title="SPEC_QUESTION")
-        self.assertNotIn("stuck", self.job(job_id))
+        self.cleared(job_id)
 
     def test_edit_lane_never_stuck(self):
         job_id = self.parked(title="CHECKS_FAILING", lane="edit")

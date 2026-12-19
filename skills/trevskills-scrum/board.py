@@ -449,6 +449,7 @@ def locked_board(root):
                 job.pop("recommend", None)
                 job.pop("stopTitle", None)
                 job.pop("stuck", None)  # job 2761: the Stuck column holds only a parked job
+                job.pop("stuckFiled", None)
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
         os.replace(tmp, path)
@@ -10717,6 +10718,7 @@ def park(root, job, question, parsed, title, recommend=None, auto=False):
     job.pop("stalled", None)  # a question, not a stall: a later `set --unpause stage=` must not bring the flag back
     job.pop("limitResetAt", None)
     job.pop("stuck", None)  # job 2761: a new stop is not the one the stuck pass gave up on
+    job.pop("stuckFiled", None)
     entry = {"date": now(), "project": Path(root).resolve().parent.name, "job": job["id"],
              "question": question, "options": parsed, "reason": question, "stopTitle": title,
              "kind": "bigboy" if question.startswith(("bigboy review: main not updated", BLOCKED)) else "ask"}
@@ -11236,7 +11238,8 @@ def cmd_stuck_start(root, job_id, expect=None):
 
 def cmd_stuck_escalate(root, job_id):
     """`stuck-escalate <id>` (job 2761): the stuck pass could not clear the stop (ESCALATE, INVALID, the unblock cap or a
-    session that never started). Sets `stuck` on the needs-human job (its question stays open) and adds one --top backlog
+    session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
+    second time) on the needs-human job (its question stays open) and adds one --top backlog
     item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
     the repo files it changes` to the trevskills-scrum board (add_target; this board when none is registered), skipped
     while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
@@ -11246,7 +11249,7 @@ def cmd_stuck_escalate(root, job_id):
         _stuck_refusal(job, job_id, "stuck-escalate")
         if job["stage"] != "needs-human":
             raise SystemExit(f"stuck-escalate: job {job_id} is {job['stage']}, not needs-human; left alone")
-        job.update(stuck=True, updatedAt=now())
+        job.update(stuck=True, stuckFiled=True, updatedAt=now())
         title = job.get("stopTitle") or "UNTITLED"
         question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
         question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
@@ -11275,6 +11278,7 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
         if by:
             entry["by"] = by
         job.pop("stuck", None)  # job 2761: an answered stop leaves the Stuck column
+        job.pop("stuckFiled", None)
         questions_log(root, entry)
     return option
 

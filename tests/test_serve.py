@@ -26586,7 +26586,7 @@ class StuckTickTest(unittest.TestCase):
         sp.assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
         job = self.job(jid)
         self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"]), ("needs-human", True, 1, ["stuck"]))
-        self.tick().assert_not_called()
+        self.tick(running={jid}).assert_not_called()  # the pass is still running
         self.assertEqual(self.job(jid)["unblocks"], 1)
         self.assertEqual(self.items(), [])
         shown = {j["id"]: j for j in self.serve.board_with_activity(self.root, "reg")["jobs"]}
@@ -26600,6 +26600,42 @@ class StuckTickTest(unittest.TestCase):
                 sp = self.tick()
                 sp.assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
                 self.assertTrue(self.job(jid)["stuck"])
+
+    def test_ended_pass_with_no_verdict_escalates_once(self):
+        """A pass that dies before its verdict (usage limit, restart) files the one --top item; later ticks file none,
+        even once that item is claimed."""
+        jid = self.ask(recommend=None)
+        self.tick()
+        self.assertEqual(self.items(), [])
+        self.tick().assert_not_called()  # the session is gone: no running, no live ps session
+        job = self.job(jid)
+        self.assertEqual((job["stage"], job["stuck"], job["stuckFiled"]), ("needs-human", True, True))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"on job {jid} parked as stuck", self.items()[0])
+        p = self.root / "backlog.md"
+        p.write_text(p.read_text().replace("- [ ] Fix at its source", "- [x] Fix at its source"))
+        with mock.patch.object(self.serve.board, "cmd_stuck_escalate") as esc:
+            self.tick().assert_not_called()
+        esc.assert_not_called()
+        self.assertEqual(len(self.items()), 1)
+
+    def test_live_pass_is_left_alone(self):
+        jid = self.ask(recommend=None)
+        self.tick()
+        with mock.patch.object(self.serve.board, "cmd_stuck_escalate") as esc:
+            self.tick(running={jid}).assert_not_called()
+            with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: job["id"] == jid):
+                self.tick().assert_not_called()
+        esc.assert_not_called()
+        self.assertNotIn("stuckFiled", self.job(jid))
+        self.assertEqual(self.items(), [])
+
+    def test_stuck_activity_names_claude_not_you(self):
+        jid = self.ask(recommend=None)
+        self.tick()
+        self.assertEqual(self.serve.activity_compute(self.root, self.job(jid))["text"], "Claude clearing it")
+        other = self.ask(recommend=None, title="SPEC_QUESTION")
+        self.assertEqual(self.serve.activity_compute(self.root, self.job(other))["text"], "waiting on you")
 
     def test_human_titles_skipped(self):
         ids = [self.ask(title=t, recommend=None) for t in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES)]
