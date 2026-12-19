@@ -4741,7 +4741,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertNotIn("Build exactly the approved storyboard", animation)
         # Job 1398: before each VIDEO_REVIEW ask the lane lists the files the phone shows in the stop box.
         for step, end, files in (("3. **Storyboard.**", "\n4. **", "the desktop and phone screenshots"),
-                                 ("6. **Version round.**", "\n7. **", "the master clip, then its contact sheet")):
+                                 ("6. **Version round.**", "\n7. **", "for the master clip alone")):
             body = self.section(animation, step, end)
             for phrase in ("`$F/jobs/$ID/preview.md`", "`- <absolute path>`", files, "replacing any older preview.md"):
                 self.assertIn(phrase, body, (step, phrase))
