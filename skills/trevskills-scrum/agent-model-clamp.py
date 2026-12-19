@@ -41,28 +41,18 @@ def last_decision(job, step):
     return last
 
 
-def spec_writer_model(tool_input):
-    """The updatedInput for a model-less scrum-spec-writer call whose job's spec-model says sonnet, else None."""
+MODEL_STEP = {"scrum-builder": "model", "scrum-spec-writer": "spec-model"}  # subagent_type -> jev step
+
+
+def sonnet_override(tool_input, step):
+    """The updatedInput for a model-less call whose job's jev `step` says sonnet, else None."""
     job = job_dir(tool_input)
     if job is None:
         return None
-    last = last_decision(job, "spec-model")
+    last = last_decision(job, step)
     if last is None:
         gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jev-gate.py")
-        last = subprocess.run([sys.executable, gate, "spec-model", str(job)], capture_output=True, text=True,
-                              timeout=30, check=True).stdout.strip()
-    return {**tool_input, "model": "sonnet"} if last == "sonnet" else None
-
-
-def builder_model(tool_input):
-    """The updatedInput for a model-less scrum-builder call whose job says sonnet, else None."""
-    job = job_dir(tool_input)
-    if job is None:
-        return None
-    last = last_decision(job, "model")
-    if last is None:
-        gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jev-gate.py")
-        last = subprocess.run([sys.executable, gate, "model", str(job)], capture_output=True, text=True,
+        last = subprocess.run([sys.executable, gate, step, str(job)], capture_output=True, text=True,
                               timeout=30, check=True).stdout.strip()
     return {**tool_input, "model": "sonnet"} if last == "sonnet" else None
 
@@ -71,12 +61,8 @@ def clamp(event):
     """The hook output for one PreToolUse event, or None to leave the call alone."""
     tool_input = event["tool_input"]
     kind, model = tool_input.get("subagent_type"), tool_input.get("model")
-    if event.get("tool_name") in ("Agent", "Task") and kind == "scrum-builder" and not model:
-        new = builder_model(tool_input)
-        return new and {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-                                               "updatedInput": new}}
-    if event.get("tool_name") in ("Agent", "Task") and kind == "scrum-spec-writer" and not model:
-        new = spec_writer_model(tool_input)
+    if event.get("tool_name") in ("Agent", "Task") and kind in MODEL_STEP and not model:
+        new = sonnet_override(tool_input, MODEL_STEP[kind])
         return new and {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                "updatedInput": new}}
     if event.get("tool_name") not in ("Agent", "Task") or not isinstance(model, str) or not model \
