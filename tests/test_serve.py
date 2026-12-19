@@ -14584,6 +14584,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "004-check", "stage": "check", "worktree": str(wt("check"))},
             {"id": "005-live", "stage": "needs-human", "worktree": str(wt("live"))},
             {"id": "006-term", "stage": "needs-human", "worktree": str(wt("term"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick(running=lambda p, j: (p, j) == ("a", "005-live"), alive=lambda job: job["id"] == "006-term")
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
@@ -14611,6 +14612,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "001-human", "stage": "needs-human", "worktree": str(wt("human"))},
             {"id": "002-done", "stage": "done", "worktree": str(wt("done"))},
             {"id": "003-check", "stage": "check", "worktree": str(wt("check"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick()
         for name in ("human", "done"):
             for n in (1, 2):
