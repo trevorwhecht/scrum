@@ -21509,6 +21509,23 @@ class StuckAlertTest(unittest.TestCase):
         self.starved(2 * 3600 + 2 * step, claimable=0)  # idle: episode over
         self.assertFalse([k for k in json.loads((self.base / "stuck-alert.json").read_text()) if k.startswith("stv")])
 
+    def test_three_due_projects_get_one_text_naming_all(self):
+        def pulse(t):
+            es = {p: {"claimable": n, "busy": False, "auto": True, "gates": ["held:claim_off"]}
+                  for p, n in (("alpha", 1), ("beta", 2), ("gamma", 3))}
+            return self.serve.starved_alert(self.NOW + t, es, [], send=self.sent.append)
+        for t in range(0, 2 * 3600, 600):
+            pulse(t)
+        got = pulse(2 * 3600)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(self.sent, [[str(self.script), "alert-handle", got[0]]])
+        for name, n in (("alpha", 1), ("beta", 2), ("gamma", 3)):
+            self.assertIn(f"{name}: {n} claimable, 2 hours, gates held:claim_off.", got[0])
+        state = json.loads((self.base / "stuck-alert.json").read_text())
+        self.assertTrue(all(f"stvsent:{p}" in state for p in ("alpha", "beta", "gamma")))
+        self.assertEqual(pulse(2 * 3600 + 600), [], "next pulse sends none")
+        self.assertEqual(len(self.sent), 1)
+
     def test_project_that_started_within_two_hours_texts_nothing(self):
         for t in range(0, 3 * 3600 + 1, 600):
             began = [{"project": "box", "job": "7-x", "cpu": 1}] if t == 3600 else []
