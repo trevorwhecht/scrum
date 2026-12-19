@@ -20244,6 +20244,17 @@ class ShopLilguyRouteGuardTest(unittest.TestCase):
         board.cmd_set(self.root, self.id, ["lane=standard"])
         self.assertEqual(self.lane(self.id), "standard")
 
+    def test_fit_true_refuses_fast_and_standard_until_lilguy_lane(self):
+        (self.root / "jobs" / self.id / "lilguy-fit.json").write_text('{"fit": true}')
+        for lane in ("fast", "standard"):
+            with self.assertRaises(SystemExit) as e:
+                board.cmd_set(self.root, self.id, [f"lane={lane}"])
+            self.assertIn("Lilguy lane", str(e.exception))
+            self.assertIsNone(self.lane(self.id))
+        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        board.cmd_set(self.root, self.id, ["lane=fast"])  # a Lilguy-lane Promotion
+        self.assertEqual(self.lane(self.id), "fast")
+
     def test_other_lanes_and_non_shop_runs_pass(self):
         board.cmd_set(self.root, self.id, ["lane=lilguy"])
         board.cmd_set(self.root, self.id, ["lane=debug"])
