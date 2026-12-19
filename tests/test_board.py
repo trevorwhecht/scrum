@@ -8901,6 +8901,47 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_watchdog(self.root), [job_id])
         self.assertIs(next(j for j in self.jobs() if j["id"] == job_id)["stalled"], True)
 
+    def test_session_alive_matches_short_job_number(self):
+        """Job 2706: a session started by hand with the short number (`rework 029`) is the job's live session."""
+        line = "29336 ttys001 claude -p /trevskills-scrum rework 029 fix the photos\n"
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=line, returncode=0)):
+            self.assertTrue(board.session_alive_fn()({"id": "029-foo-bar", "tty": None}))
+
+    def test_session_alive_short_number_is_whole_token(self):
+        line = "29336 ttys001 claude -p /trevskills-scrum rework 029 fix the photos\n"
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=line, returncode=0)):
+            alive = board.session_alive_fn()
+            self.assertFalse(alive({"id": "0290-other", "tty": None}))
+            self.assertFalse(alive({"id": "2029-other", "tty": None}))
+        other = "29337 ttys002 claude -p /trevskills-scrum start 030\n"
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=other, returncode=0)):
+            self.assertFalse(board.session_alive_fn()({"id": "029-foo-bar", "tty": None}))
+
+    def test_watchdog_dead_net_spares_short_number_session(self):
+        """Job 2706: the board pid of a hand-started `rework 029` session is live, so the 24 h net never flags it."""
+        job_id = self.aged("Hand-run rework", 25 * 60, stage="build", lane="lilguy", pid=29336, tty="ttys001")
+        line = "29336 ttys001 claude -p /trevskills-scrum rework 029\n"
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=line, returncode=0)):
+            self.assertTrue(board.session_alive_fn()({"id": "999-mismatch", "pid": 29336, "tty": None}))
+            self.assertEqual(board.cmd_watchdog(self.root), [])
+        self.assertNotIn("stalled", self.get(job_id))
+        with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout="1 ?? /sbin/launchd\n", returncode=0)):
+            self.assertEqual(board.cmd_watchdog(self.root), [job_id])  # the same job with no live session is flagged
+
+    def test_watchdog_clears_billing_hold_without_reset(self):
+        """Job 2706: a billingHold with no numeric limitResetAt holds a job no resume path picks up; the watchdog clears it."""
+        stuck = self.aged("Stuck billing", 5, stage="build", billingHold=True)
+        held = self.aged("Held billing", 5, stage="build", billingHold=True, limitResetAt=4_000_000_000)
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: True), [])
+        saved = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+        self.assertNotIn("billingHold", saved[stuck])
+        self.assertEqual((saved[held]["billingHold"], saved[held]["limitResetAt"]), (True, 4_000_000_000))
+        stale = self.aged("Stale billing", 45, stage="build", billingHold=True)
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [stale])
+        self.assertNotIn("billingHold", self.get(stale))
+        self.assertIs(self.get(stale)["stalled"], True)
+        self.assertIs(self.get(held)["billingHold"], True)
+
     def test_watchdog_cli_prints_flagged(self):
         run = lambda: run_board("--dir", str(self.root), "watchdog")
         fresh = self.aged("Fresh one", 1, stage="build")
