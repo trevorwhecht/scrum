@@ -1590,6 +1590,28 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="resume_refusal",
                                           project="repo", secs=40, n=1, total=40)])
 
+    def test_play_queue_tick_slow_reinstall_pruned_logs_slow_step(self):
+        """Job 2711: spawn's reinstall_pruned runs through timed, so a 40 s one names itself as
+        call=launch_queued.spawn.reinstall_pruned and leaves no `untimed` second behind. A fake clock advances by its cost."""
+        s, b, now = self.serve, self.serve.board, [1000.0]
+        job_id = self.queued_launch_job("Slow reinstall", 1)
+
+        def reinstall(*a, **kw):
+            now[0] += 40.0
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]
+        with mock.patch.object(s, "play_queue_tick", getattr(s.play_queue_tick, "__wrapped__", s.play_queue_tick)), \
+                mock.patch.object(s, "reinstall_async", return_value=None), \
+                mock.patch.object(s, "reinstall_pruned", side_effect=reinstall), \
+                mock.patch.object(b, "stored_runs_on", return_value=None), \
+                mock.patch.object(b, "log_process") as log, mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            with mock.patch.object(b, "session_ages", return_value=[500] * 14), mock.patch.object(b, "free_ram_pct", return_value=12.0), \
+                    mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "take_room", return_value=True), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                s.play_queue_tick("repo", self.root, jobs)
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="launch_queued.spawn.reinstall_pruned",
+                                          project="repo", secs=40, n=1, total=40)])
+
     def test_play_queue_tick_starts_only_solo_holder_launch(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, play_queue_tick skips (never unqueues) every other
         queued launch, even one that sorts first, and still starts the holder's."""
