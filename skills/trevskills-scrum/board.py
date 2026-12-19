@@ -18,11 +18,11 @@
                                    park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
                                    number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
                                    for one blocker, a list for several); one bad blocker changes nothing.
+                                   With --then the worktree is kept and the wake goes to needs-human with Try again, and
+                                   serve.py spawns approve (SKILL.md Migrate step 2)
   board.py dev-orphans <id>        print [{"folder","job"}]: the migration folders the dev database holds that the job's
                                    worktree lacks (npx prisma migrate status) and the open job whose branch has each (null
                                    when none); any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
-                                   With --then the worktree is kept and the wake goes to needs-human with Try again, and
-                                   serve.py spawns approve (SKILL.md Migrate step 2)
   board.py wait-until <id> <UTC ISO time>
                                    park a job at stage waiting with wake_at (epoch) and wake="approve <id>"; wake_waiting
                                    sends it to needs-human with Try again once that time passes, print {"id","wake_at"}
@@ -10919,18 +10919,19 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
     return {"id": job_id, "waiting_on": dep_ids if many and len(dep_ids) > 1 else dep_ids[0]}
 
 
-MISSING_LOCALLY = "applied to the database but missing from the local migrations directory"
+MISSING_LOCALLY = ("from the database are not found locally in",
+                   "applied to the database but missing from the local migrations directory")
 MIGRATE_STATUS_MARKERS = ("migrations found in", "Database schema is up to date", "have not yet been applied",
                           "following migration", "Datasource")
 
 
 def parse_missing_migrations(text) -> list:
-    """The folders `prisma migrate status` lists under "The following migration(s) are applied to the database but
-    missing from the local migrations directory:", one per line, in order."""
+    """The folders `prisma migrate status` lists under "The migration(s) from the database are not found locally in
+    prisma/migrations:" (Prisma 5.22 and 6.19, printed when local and dev histories diverge), one per line, in order."""
     out, on = [], False
     for line in (text or "").splitlines():
         t = line.strip()
-        if MISSING_LOCALLY in t:
+        if any(h in t for h in MISSING_LOCALLY):
             on = True
         elif on and re.fullmatch(r"\w+", t):
             out.append(t)
@@ -10939,16 +10940,30 @@ def parse_missing_migrations(text) -> list:
     return out
 
 
+DEV_ORPHANS_PROBE = "99999999999999_scrum_dev_orphans_probe"
+
+
 def migrate_status_text(wt, timeout=120):
-    """`npx prisma migrate status` run in the worktree with the dev env (.env.local, as /trevskills-migrate Step 0b:
-    `npx dotenv -e .env.local --` when the worktree has one), its combined output (a non-zero exit is normal
-    for drift), or None on a spawn failure or timeout. Never prints env values."""
-    cmd = ["npx", "prisma", "migrate", "status"]
-    if (Path(wt) / ".env.local").exists():
-        cmd = ["npx", "dotenv", "-e", ".env.local", "--"] + cmd
+    """`npx prisma migrate status` run from the worktree with the dev env (.env.local, as /trevskills-migrate Step 0b:
+    `npx dotenv -e .env.local --` when the worktree has one) against a temp copy of its prisma/ folder plus one
+    unapplied probe folder: Prisma 5.22 and 6.19 list the dev-only folders only when local also holds a folder dev
+    lacks, and print "Database schema is up to date!" otherwise. Status only reads the database. Returns the combined
+    output (a non-zero exit is normal for drift), or None with no prisma/schema.prisma, a failed copy, a spawn failure
+    or a timeout. Never prints env values."""
+    src = Path(wt) / "prisma"
+    if not (src / "schema.prisma").is_file():
+        return None
+    env = ["npx", "dotenv", "-e", ".env.local", "--"] if (Path(wt) / ".env.local").exists() else []
     try:
-        r = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
+        with tempfile.TemporaryDirectory(prefix="dev-orphans-") as tmp:
+            copy = Path(tmp) / "prisma"
+            shutil.copytree(src, copy)
+            probe = copy / "migrations" / DEV_ORPHANS_PROBE
+            probe.mkdir(parents=True)
+            (probe / "migration.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            r = subprocess.run(env + ["npx", "prisma", "migrate", "status", "--schema", str(copy / "schema.prisma")],
+                               cwd=wt, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, shutil.Error):
         return None
     return (r.stdout or "") + (r.stderr or "")
 
@@ -10972,6 +10987,8 @@ def cmd_dev_orphans(root, job_id) -> list:
     folders = parse_missing_migrations(text)
     if not folders and not (text and any(m in text for m in MIGRATE_STATUS_MARKERS)):
         raise SystemExit("prisma migrate status gave no recognisable output")
+    if not folders and any(h in text for h in MISSING_LOCALLY):
+        raise SystemExit("prisma migrate status listed dev-only migrations but no folder name could be read")
     open_ids = [j["id"] for j in read_board(root)["jobs"] if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
     trees, out = {}, []
     for f in folders:

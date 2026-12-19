@@ -19454,17 +19454,34 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
 
 
 
+# Captured from billmeez dev (Prisma 5.22, `prisma migrate status`, stdout then stderr as migrate_status_text joins
+# them) with one unapplied local folder; the Datasource values are blanked and two of the four listed folders kept.
 STATUS_MISSING = """Prisma schema loaded from prisma/schema.prisma
-Datasource "db": PostgreSQL database "x_dev", schema "public" at "127.0.0.1:5434"
+Datasource "db": PostgreSQL database "x", schema "public" at "x"
 
-200 migrations found in prisma/migrations
+202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
 
-The following migration(s) are applied to the database but missing from the local migrations directory:
+The last common migration is: 20270102000000_add_order_state_account_title
 
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migrations from the database are not found locally in prisma/migrations:
 20261218000000_shop_notes_order_target
 20270102000000_add_blank_cost_history
+"""
+# The one-folder form of the same message (prisma/build/index.js: `The migration${n>1?"s":""} from the database ...`).
+STATUS_MISSING_ONE = """202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
 
-To fix this, restore the folders.
+The last common migration is: 20270102000000_add_order_state_account_title
+
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migration from the database are not found locally in prisma/migrations:
+20261218000000_shop_notes_order_target
 """
 
 
@@ -19498,7 +19515,12 @@ class DevOrphansTest(ScratchBoardCase):
     def test_parse_missing_migrations(self):
         self.assertEqual(board.parse_missing_migrations(STATUS_MISSING),
                          ["20261218000000_shop_notes_order_target", "20270102000000_add_blank_cost_history"])
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING_ONE), ["20261218000000_shop_notes_order_target"])
         self.assertEqual(board.parse_missing_migrations("Database schema is up to date!"), [])
+
+    def test_single_folder_owner(self):
+        out = self.run_orphans(STATUS_MISSING_ONE, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"}])
 
     def test_owner_and_none(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
@@ -19522,6 +19544,44 @@ class DevOrphansTest(ScratchBoardCase):
                         with self.assertRaises(SystemExit) as e:
                             board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
                 self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+
+    def test_heading_without_folder_is_an_error(self):
+        text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target\n", "odd-name folder\n")
+        with self.assertRaises(SystemExit):
+            self.run_orphans(text, {})
+
+    def make_wt(self):
+        wt = self.root / "wt"
+        (wt / "prisma" / "migrations" / "20260101000000_a").mkdir(parents=True)
+        (wt / "prisma" / "migrations" / "20260101000000_a" / "migration.sql").write_text("SELECT 1;")
+        (wt / "prisma" / "schema.prisma").write_text("// schema")
+        (wt / ".env.local").write_text("X=1")
+        return wt
+
+    def test_status_runs_on_a_probe_copy(self):
+        # Prisma lists dev-only folders only when local also holds one dev lacks, so status runs on a copy plus a probe.
+        wt, seen = self.make_wt(), {}
+
+        def fake_run(cmd, **kw):
+            schema = Path(cmd[cmd.index("--schema") + 1])
+            mig = schema.parent / "migrations"
+            seen.update(cmd=cmd[:9], cwd=kw["cwd"], schema=schema, folders=sorted(p.name for p in mig.iterdir()),
+                        probe_sql=(mig / "99999999999999_scrum_dev_orphans_probe" / "migration.sql").is_file())
+            return subprocess.CompletedProcess(cmd, 1, "out\n", "err\n")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(board.migrate_status_text(wt), "out\nerr\n")
+        self.assertEqual(seen["cmd"], ["npx", "dotenv", "-e", ".env.local", "--", "npx", "prisma", "migrate", "status"])
+        self.assertEqual(seen["cwd"], wt)
+        self.assertEqual(seen["folders"], ["20260101000000_a", "99999999999999_scrum_dev_orphans_probe"])
+        self.assertTrue(seen["probe_sql"])
+        self.assertFalse(seen["schema"].exists())  # the copy is gone afterwards
+        self.assertEqual([p.name for p in (wt / "prisma" / "migrations").iterdir()], ["20260101000000_a"])
+
+    def test_status_without_schema_or_spawn_is_none(self):
+        self.assertIsNone(board.migrate_status_text(self.root / "nowhere"))
+        wt = self.make_wt()
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("npx", 120)):
+            self.assertIsNone(board.migrate_status_text(wt))
 
     def test_up_to_date_prints_empty_list_and_exits_zero(self):
         self.assertEqual(self.run_orphans("Database schema is up to date!", {}), [])
@@ -19565,6 +19625,10 @@ class WaitOnManyTest(ScratchBoardCase):
         self.assertEqual(json.loads(buf.getvalue()), {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
         self.assertIn("wait-on <id> <blocker> [<blocker> ...]", board.__doc__)
         self.assertIn("dev-orphans <id>", board.__doc__)
+
+    def test_usage_keeps_then_lines_under_wait_on(self):
+        doc = board.__doc__
+        self.assertLess(doc.index("With --then the worktree is kept"), doc.index("board.py dev-orphans <id>"))
 
     def test_bad_blocker_changes_nothing(self):
         for bad in ("999", "003-me", "004-done", "005-gone", "006-loop", "007-kid"):
