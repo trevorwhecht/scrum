@@ -41,13 +41,15 @@ In `questions.log`, count only lines dated within 7 days of its newest `date` (a
 
 Each non-`none` `## Diverged` bullet counts as a finding under `## Recurring findings` (`Source: Diverged note`), grouped with the same mistake in other words; it needs the same 2 different jobs.
 
+Tag each recurring finding with `Skill: trevskills-<name>` on its `Source:` line when its area has an owning shared skill: UI to `trevskills-nextjs-ui`, E2E to `trevskills-e2e`, migration to `trevskills-migrate`, prod data fix to `trevskills-datafix`, e-mail to `trevskills-email`, screen print to `trevskills-screenprint`, commit/push to `trevskills-commitpush`. Tag only when `~/.claude/skills/<name>/SKILL.md` exists; otherwise leave it off, and a finding with no owning skill gets no tag.
+
 **Output:** write exactly one file, `DIGEST_DIR/notes.md`. Its first line is exactly `DIGEST NOTES`. Then:
 
     DIGEST NOTES
     Jobs read: <n>
     ## Recurring findings
     - <count> × <one-line finding, naming the rule or file it concerns> — jobs: <id>, <id>, ...
-      Source: <reviewer, check, or approver>; example: "<a short quote from one of the files>"
+      Source: <reviewer, check, or approver>; example: "<a short quote from one of the files>"; Skill: trevskills-<name>
     ## Worked around
     - <job id> — project: <repo folder name> — missing item: <backlog id or one line> — "<bullet quote>"
     ## Recurring rulings
