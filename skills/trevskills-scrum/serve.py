@@ -2083,6 +2083,7 @@ BILLING_RE = re.compile(r"^\W*Claude Code can['’]t use your Claude subscriptio
 # Job 2471: a serve.py that lost Keychain access has every session print only "Not logged in · Please run /login". Held
 # through the same BILLING machinery; billing_hold picks its own text and the one self-restart.
 LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)
+SERVE_STARTED = time.time()  # job 2699: a login log last written before this is from an earlier serve.py: no text, no exit
 LOGIN_MARKER_MAX_AGE = 6 * 3600  # a login-restart marker older than this no longer blocks a second self-restart
 BILLING_RETRY_EVERY = 10 * 60  # a billing-held job's hold, and the gap between two probe resumes
 BILLING_PROBE_OK = 120  # a probe run alive this long with no refusal line has got past the refusal
@@ -5330,10 +5331,16 @@ def billing_hold(project, root, job, stage=None):
     if probe and (probe[0], probe[2]) == (project, job["id"]):  # the probe met the refusal again: re-arm
         BILLING.update(probe=None, probe_at=now + BILLING_RETRY_EVERY)
     if not BILLING["alerted"]:
-        BILLING["alerted"] = True  # before the send: one text per episode, sent or not
-        if LOGIN_RE.search(run_log_tail(Path(root), job)[0]):
-            login_hold_alert(now)
+        tail, mtime = run_log_tail(Path(root), job)
+        if LOGIN_RE.search(tail):
+            if mtime is not None and mtime.timestamp() >= SERVE_STARTED:
+                BILLING["alerted"] = True  # before the send: one text per episode, sent or not
+                login_hold_alert(now)
+            else:  # an earlier serve.py's log says nothing about this one's sign in: held, alerted stays False
+                print(f"watchdog: {job['id']} held on a login log older than this serve.py: no text, no restart",
+                      file=sys.stderr, flush=True)
         else:
+            BILLING["alerted"] = True  # before the send: one text per episode, sent or not
             alert_dispatch(board.pulse_path().with_name("billing-alert.json"), now, "Claude subscription refused",
                            BILLING_TEXT, "sent")
     return True

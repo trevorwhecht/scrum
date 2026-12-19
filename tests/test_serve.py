@@ -12166,6 +12166,21 @@ class BillingHoldTest(unittest.TestCase):
         self.assertNotRegex(self.sent[0], r"^\w+: ")
         self.assertEqual([self.job(j)["limitResetAt"] for j in "abc"], [self.T0 + 600] * 3)
 
+    def test_billing_old_log_still_texts(self):
+        """Job 2699: only the login text waits for a fresh log; a subscription refusal from before the start still texts."""
+        s = self.serve
+        log = self.root / "runs" / "old.log"
+        log.write_text(self.REFUSAL)
+        os.utime(log, (1_000_000, 1_000_000))
+        self.write([{"id": "old", "stage": "build", "stalled": True, "runlog": "runs/old.log",
+                     "reason": "stalled: no board update for 30 min and no live session"}])
+        with mock.patch.object(s, "SERVE_STARTED", 2_000_000), \
+                mock.patch.object(s.board, "pulse_path", return_value=self.repo / "pulse.json"):
+            self.assertEqual(self.sweep(self.T0), [])
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.assertIn("claude.ai/settings/billing", self.sent[0])
+        self.assertTrue(s.BILLING["alerted"])
+
     LOGIN = "Not logged in \u00b7 Please run /login\n"
 
     def die_on_login(self, ids, at, marker=None):
@@ -12214,6 +12229,32 @@ class BillingHoldTest(unittest.TestCase):
         self.assertNotIn("stalled", live)
         self.assertFalse(str(live.get("reason") or "").startswith("auto-resume spent"), live.get("reason"))
         self.assertNotIn("p/sp", s.AUTO_RESUME)
+
+    def test_login_hold_old_log_sends_nothing(self):
+        """Job 2699: a 'Not logged in' log last written before this serve.py started holds the job but sends no text,
+        writes no login-restart marker and does not exit; a later fresh failure still texts and exits once."""
+        s = self.serve
+        pulse = self.repo / "pulse.json"
+        log = self.root / "runs" / "old.log"
+        log.write_text("Writing spec.md\n" + self.LOGIN)
+        os.utime(log, (1_000_000, 1_000_000))
+        self.write([{"id": "old", "stage": "build", "stalled": True, "runlog": "runs/old.log",
+                     "reason": "stalled: no board update for 30 min and no live session"}])
+        with mock.patch.object(s, "SERVE_STARTED", 2_000_000), \
+                mock.patch.object(s.board, "pulse_path", return_value=pulse), \
+                mock.patch.object(s, "login_exit") as ex:
+            self.assertEqual(self.sweep(self.T0), [])
+            live = self.job("old")
+            self.assertEqual((live["stage"], live["limitResetAt"], live["billingHold"]), ("build", self.T0 + 600, True))
+            self.assertEqual(self.sent, [])
+            self.assertFalse((self.repo / "login-restart.json").exists())
+            ex.assert_not_called()
+            self.assertFalse(s.BILLING["alerted"])
+            _, _, ex2 = self.die_on_login(["fresh"], self.T0 + 5)  # its log is written now, after SERVE_STARTED
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.assertIn("restarts itself once", self.sent[0])
+        ex2.assert_called_once_with()
+        self.assertTrue((self.repo / "login-restart.json").exists())
 
     def test_login_phrase_mid_sentence_is_no_hold(self):
         b = self.serve.billing_in
