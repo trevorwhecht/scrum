@@ -7706,7 +7706,7 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(out["skipped"], [])
         self.assertEqual(self.statuses()[0], "queued")  # the mocked digest_apply sets no status for the rest
         self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
-                         ["Apply digest 001 p1 to agents/scrum-big.md"])
+                         ["Apply digest 001 p1 to agents/scrum-big.md (agent file over 25,000 bytes"])
 
     def test_revert_route_unknown_proposal_is_404(self):
         rule = self.rule("keep A\nnew line\nkeep B\n")
