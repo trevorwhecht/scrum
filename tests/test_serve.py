@@ -14175,6 +14175,8 @@ class AutoContinueTest(unittest.TestCase):
     beside a live, paused or stalled tree (job 751); n orders nothing.
     Usage pace gates nothing; starts stop at the first failed machine_ok (RAM or disk)."""
 
+    calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
+
     def setUp(self):
         import board  # not sys.modules["board"]: a filtered run of this module loads nothing else
         hc = mock.patch.object(board, "HEAVY_PER_MAC", 99)  # job 1314: these fixtures start many default-lane jobs; HeavyCap tests keep the real cap
@@ -14610,6 +14612,7 @@ class AutoContinueTest(unittest.TestCase):
         bad = self.project("bad", n=1)
         (bad / "board.json").write_text("{not json")
         self.project("good", n=2)
+        self.calm_machine()  # job 2698: machine_ok read the loaded machine and refused the good project's start
         with mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             self.assertEqual(self.tick(), self.started("good"))
             # Background watchdog threads (offload, cloud, prune) also print here, so the bad project's line is not
