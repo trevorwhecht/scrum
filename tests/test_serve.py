@@ -1590,6 +1590,28 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="resume_refusal",
                                           project="repo", secs=40, n=1, total=40)])
 
+    def test_play_queue_tick_slow_reinstall_pruned_logs_slow_step(self):
+        """Job 2711: spawn's reinstall_pruned runs through timed, so a 40 s one names itself as
+        call=launch_queued.spawn.reinstall_pruned and leaves no `untimed` second behind. A fake clock advances by its cost."""
+        s, b, now = self.serve, self.serve.board, [1000.0]
+        job_id = self.queued_launch_job("Slow reinstall", 1)
+
+        def reinstall(*a, **kw):
+            now[0] += 40.0
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]
+        with mock.patch.object(s, "play_queue_tick", getattr(s.play_queue_tick, "__wrapped__", s.play_queue_tick)), \
+                mock.patch.object(s, "reinstall_async", return_value=None), \
+                mock.patch.object(s, "reinstall_pruned", side_effect=reinstall), \
+                mock.patch.object(b, "stored_runs_on", return_value=None), \
+                mock.patch.object(b, "log_process") as log, mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            with mock.patch.object(b, "session_ages", return_value=[500] * 14), mock.patch.object(b, "free_ram_pct", return_value=12.0), \
+                    mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "take_room", return_value=True), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                s.play_queue_tick("repo", self.root, jobs)
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="launch_queued.spawn.reinstall_pruned",
+                                          project="repo", secs=40, n=1, total=40)])
+
     def test_play_queue_tick_starts_only_solo_holder_launch(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, play_queue_tick skips (never unqueues) every other
         queued launch, even one that sorts first, and still starts the holder's."""
@@ -5470,6 +5492,51 @@ class ServeTest(unittest.TestCase):
 
 
 SECRET = "sk-planted-secret-123"
+
+
+class ActivityStaleRotationTest(unittest.TestCase):
+    """Job 2749: past ACTIVITY_BUDGET_SECS board_with_activity queues one stale job's refresh per build, the first in list order."""
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.jobs = [{"id": f"{n}-job", "stage": "build", "updatedAt": "2026-12-13T06:00:00+00:00"} for n in range(1, 4)]
+        serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(serve.ACTIVITY_CACHE.clear)
+        self.queued = []
+        for p in (mock.patch.object(serve, "cached_board", return_value={"jobs": self.jobs}),
+                  mock.patch.object(serve, "job_costs", return_value={}),
+                  mock.patch.object(serve, "ACTIVITY_BUDGET_SECS", -1),  # spent before the first job
+                  mock.patch.object(serve, "activity_bg", side_effect=lambda key, root, job: self.queued.append(key[1]) or True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def build(self):
+        self.serve.board_with_activity(self.root, "repo")
+
+    def land(self, job_id):
+        job = next(j for j in self.jobs if j["id"] == job_id)
+        self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (time.time(), job["updatedAt"], None, {"text": "t", "at": 1})
+
+    def test_one_stale_job_queued_per_build_in_list_order(self):
+        self.build()
+        self.assertEqual(self.queued, ["1-job"])
+        self.land("1-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job"])
+        self.land("2-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job", "3-job"])
+
+    def test_fresh_caches_queue_nothing_and_stale_ok_returns_cache(self):
+        for j in self.jobs:
+            self.land(j["id"])
+        with mock.patch.object(self.serve, "activity_compute") as ac:
+            data = self.serve.board_with_activity(self.root, "repo")
+        self.assertEqual(self.queued, [])
+        ac.assert_not_called()
+        self.assertEqual([j["activity"] for j in data["jobs"]], [{"text": "t", "at": 1}] * 3)
 
 
 class HeavyWaitGoneTest(unittest.TestCase):
@@ -14539,6 +14606,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "004-check", "stage": "check", "worktree": str(wt("check"))},
             {"id": "005-live", "stage": "needs-human", "worktree": str(wt("live"))},
             {"id": "006-term", "stage": "needs-human", "worktree": str(wt("term"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick(running=lambda p, j: (p, j) == ("a", "005-live"), alive=lambda job: job["id"] == "006-term")
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
@@ -14566,6 +14634,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "001-human", "stage": "needs-human", "worktree": str(wt("human"))},
             {"id": "002-done", "stage": "done", "worktree": str(wt("done"))},
             {"id": "003-check", "stage": "check", "worktree": str(wt("check"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick()
         for name in ("human", "done"):
             for n in (1, 2):

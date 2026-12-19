@@ -20860,3 +20860,133 @@ class PlanDriftTest(unittest.TestCase):
         self.assertTrue((self.root / "digests" / "001" / "processes.md").exists())
         self.assertTrue((self.root / "digests" / "001" / "tokens.md").exists())
         self.assertFalse((self.root / "digests" / "001" / "drift.md").exists())
+
+
+class MainHealTest(unittest.TestCase):
+    """Job 2758: board.py main-heal saves a stale stray edit on main as a patch instead of asking Trevor."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "backlog.md").write_text("")
+        for a in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            self.git(*a)
+        (self.repo / ".git" / "info" / "exclude").write_text("scrum/\n")  # the real repo excludes scrum/ too
+        (self.repo / "a.txt").write_text("one\n")
+        (self.repo / "b.bin").write_bytes(bytes(range(256)))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", str(self.repo), *a], capture_output=True, text=True)
+
+    def heal(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = board.cmd_main_heal(str(self.root), "2758-x")
+        return code, out.getvalue().strip()
+
+    def age(self, name, secs=3600):
+        t = time.time() - secs
+        os.utime(self.repo / name, (t, t))
+
+    def dirty(self):
+        return self.git("status", "--porcelain", "--untracked-files=no").stdout
+
+    def test_stale_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        patches = list((self.root / "attachments").glob("stray-*-2758-x.patch"))
+        self.assertEqual(len(patches), 1)
+        self.assertRegex(patches[0].name, r"^stray-\d{8}-\d{4}-2758-x\.patch$")
+        self.assertRegex(out, r"^HEALED \S+stray-\d{8}-\d{4}-2758-x\.patch [a-z0-9]{4}$")
+        self.assertEqual(self.dirty(), "")
+        self.assertEqual(self.git("apply", "--check", str(patches[0])).returncode, 0)
+        first = (self.root / "backlog.md").read_text().splitlines()[0]
+        for want in ("{p:5}", "Lane: lilguy", patches[0].name, "a.txt"):
+            self.assertIn(want, first)
+
+    def test_fresh_edit_waits(self):
+        (self.repo / "a.txt").write_text("two\n")
+        code, out = self.heal()
+        self.assertEqual((code, out), (0, "WAIT a.txt"))
+        self.assertEqual((self.repo / "a.txt").read_text(), "two\n")
+        self.assertFalse((self.root / "attachments").exists())
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+
+    def test_binary_round_trip(self):
+        edited = bytes(reversed(range(256)))
+        (self.repo / "b.bin").write_bytes(edited)
+        self.age("b.bin")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.repo / "b.bin").read_bytes(), bytes(range(256)))
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(self.git("apply", str(patch)).returncode, 0)
+        self.assertEqual((self.repo / "b.bin").read_bytes(), edited)
+
+    def test_failed_check_restores_tree(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        real = subprocess.run
+
+        def fake(cmd, *a, **k):
+            if "apply" in cmd and "--check" in cmd and "-R" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(board.subprocess, "run", fake):
+            code, out = self.heal()
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "FAIL patch does not apply to the clean tree: boom")
+        self.assertEqual((self.repo / "a.txt").read_text(), "two\n")
+        self.assertEqual(list((self.root / "attachments").glob("*.patch")), [])
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+
+    def test_restore_failure_keeps_patch(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        real = subprocess.run
+
+        def fake(cmd, *a, **k):
+            if "apply" in cmd and "-R" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(board.subprocess, "run", fake):
+            code, out = self.heal()
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"^FAIL patch does not apply to the clean tree: boom; edit not restored, saved at .*\.patch$")
+        self.assertIn("+two", patch.read_text())
+
+    def test_staged_and_unstaged_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        (self.repo / "a.txt").write_text("three\n")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(self.git("apply", "--check", str(patch)).returncode, 0)
+        self.git("apply", str(patch))
+        self.assertEqual((self.repo / "a.txt").read_text(), "three\n")
+
+    def test_staged_only_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+
+    def test_clean_tree(self):
+        self.assertEqual(self.heal(), (0, "CLEAN"))
+        self.assertFalse((self.root / "attachments").exists())
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+

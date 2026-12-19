@@ -3902,6 +3902,10 @@ class ContractTest(unittest.TestCase):
                        "Only the Throw away the changes option Trevor picks throws anything away."):
             self.assertIn(phrase, guard, phrase)
         dirty = next(l for l in guard.splitlines() if "**Uncommitted changes (self-heal):**" in l)
+        for phrase in ("first run `B main-heal $ID`: HEALED", "re-run this guard and go on", "WAIT (an edit under 30 minutes old)",
+                       "`B wait-until $ID <now + 30 min as UTC ISO>` and stop, never asking",
+                       "FAIL: put its reason in stop.md and ask as follows"):
+            self.assertIn(phrase, dirty, phrase)
         dirty_q = self.ask_question(re.search(r"`(B ask [^`]+)`", dirty).group(1))
         wrong = next(l for l in guard.splitlines() if "**Wrong branch:**" in l)
         wrong_q = self.ask_question(re.search(r"`(B ask [^`]+)`", wrong).group(1))
