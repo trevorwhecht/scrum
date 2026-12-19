@@ -113,6 +113,21 @@ class E2eWeeklyTest(unittest.TestCase):
                                       "after 0 runs, no review-e2e jobs")
         self.assertNotIn("$0.00", out["line"])
 
+    def test_frozen_before_week_reads_no_transcripts(self):
+        frozen = {"start": "S", "end": "E", "e2e_runs": 49, "review_e2e_jobs": 10, "review_e2e_usd_per_job": 0.38,
+                  "line": "49 runs, $0.38 a review-e2e job over 10 jobs"}
+        since = board.FAST_E2E_SINCE
+        calls = []
+
+        def tokens(start, end):
+            calls.append((start, end))
+            return []
+        with mock.patch.object(board, "E2E_BEFORE", frozen), mock.patch.object(board, "transcript_tokens", side_effect=tokens):
+            out = board.cmd_e2e_weekly(now=since + 10 * DAY, since=since)
+        self.assertEqual(out["before"], {k: v for k, v in frozen.items() if k != "line"})
+        self.assertEqual(calls, [(since + 3 * DAY, since + 10 * DAY)])  # only the live after week
+        self.assertIn("before 49 runs, $0.38 a review-e2e job over 10 jobs; after 0 runs", out["line"])
+
     def test_waits_for_a_week(self):
         with mock.patch.object(board, "transcript_tokens") as tt:
             out = board.cmd_e2e_weekly(now=SINCE + 7 * DAY - 1, since=SINCE)

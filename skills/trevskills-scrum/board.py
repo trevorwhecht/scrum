@@ -8143,6 +8143,10 @@ def transcript_tokens(start, end, projects_dir=None, keep=False):
 
 FAST_E2E_SINCE = 1796800938  # job 2334 (#1578) merge: fast jobs replay scoped E2E
 E2E_WEEK_S = 7 * 86400
+# The week before FAST_E2E_SINCE is over, so its numbers are frozen (measured 2026-12-15 with
+# _e2e_week(FAST_E2E_SINCE - E2E_WEEK_S, FAST_E2E_SINCE)): the mac cleanup may archive those transcripts.
+E2E_BEFORE = {"start": "2026-12-02T07:22Z", "end": "2026-12-09T07:22Z", "e2e_runs": 49, "review_e2e_jobs": 10,
+              "review_e2e_usd_per_job": 0.38, "line": "49 runs, $0.38 a review-e2e job over 10 jobs"}
 E2E_LINE_RE = re.compile(r"(?m)(?:^|\s)E2E:[ \t]*(.*)$")
 E2E_NOT_RUN_RE = re.compile(r"(?i)skipped|not run")
 
@@ -8192,13 +8196,16 @@ def cmd_e2e_weekly(now=None, since=FAST_E2E_SINCE) -> dict:
     """{"since", "ready", "before", "after", "line"}: Check gate E2E runs (_e2e_runs) and the scrum-review-e2e cost per
     job (transcript_tokens rows priced by row_cost) across every registered project, for [since - 7d, since) and
     [now - 7d, now). Until since + 7d it reads no transcripts: ready False, before and after None, a wait line.
-    A week whose transcript_tokens returned no rows shows `cost unknown (no transcripts)`, never $0.00. Read-only."""
+    With since == FAST_E2E_SINCE the before week is the frozen E2E_BEFORE, no transcripts read. A week whose transcript_tokens returned no rows shows `cost unknown (no transcripts)`, never $0.00. Read-only."""
     now = time.time() if now is None else now
     head = "E2E before/after fast-lane E2E: "
     if now < since + E2E_WEEK_S:
         until = datetime.fromtimestamp(since + E2E_WEEK_S, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         return {"since": since, "ready": False, "before": None, "after": None, "line": f"{head}waits until {until}"}
-    before, b = _e2e_week(since - E2E_WEEK_S, since)
+    if since == FAST_E2E_SINCE and E2E_BEFORE:
+        before, b = {k: v for k, v in E2E_BEFORE.items() if k != "line"}, E2E_BEFORE["line"]
+    else:
+        before, b = _e2e_week(since - E2E_WEEK_S, since)
     after, a = _e2e_week(now - E2E_WEEK_S, now)
     return {"since": since, "ready": True, "before": before, "after": after, "line": f"{head}before {b}; after {a}"}
 
