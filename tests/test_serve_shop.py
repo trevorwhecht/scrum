@@ -1478,6 +1478,26 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual((got, err), (True, ""))
                 self.assertEqual((root / "jobs" / "043-a" / "feature.md").read_text(), want)
 
+    def test_queued_launch_pins_lilguy_only_when_fit_and_unlaned(self):
+        """job 2695: a held queued `start` launch (not a child) gets Lane: lilguy when fit and it has no Lane line;
+        a Lane line already there (heavy, so its own test: one heavy job per worker) stays."""
+        cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: lilguy\n"),
+                 ("nn", False, "Reword src/a.py label\n", "Reword src/a.py label\n"))
+        self.queued_launch_feature(cases)
+
+    def test_queued_launch_keeps_its_lane_line(self):
+        feature = "Reword src/a.py label\nLane: standard\n"
+        self.queued_launch_feature((("pp", True, feature, feature),))
+
+    def queued_launch_feature(self, cases):
+        for name, fit, feature, want in cases:
+            with self.subTest(name=name, fit=fit):
+                root = self.project(name, [self.queued("050-q", feature=feature)])
+                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                    got, out, err = self.tick(name)
+                self.assertEqual((got, err), (True, ""))
+                self.assertEqual((root / "jobs" / "050-q" / "feature.md").read_text(), want)
+
     def test_new_work_claim_fit_error_never_stops_dispatch(self):
         for exc in (RuntimeError("boom"), SystemExit("no such job")):
             with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_lilguy_fit", side_effect=exc):
