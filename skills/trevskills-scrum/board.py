@@ -2692,7 +2692,7 @@ PROCESSES = (
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
     ("Backlog ranking", ("cmd_rank_backlog",), ("jev.log",)),
-    ("Watchdog", ("timed_step", "watchdog_loop"), ()),
+    ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
@@ -2859,7 +2859,7 @@ def write_pulse(root, digest_id):
     unregistered one); no filter when it is empty."""
     since = _pulse_since_any(root, digest_id)
     lines = sorted((l for l in _json_lines(pulse_path()) if is_num(l.get("t")) and "orphan_killed" not in l
-                    and "idle_release" not in l and "login_gone" not in l
+                    and "idle_release" not in l and "login_session_gone" not in l
                     and (since is None or l["t"] >= since)),  # serve.py stop_orphans' kill lines are no tick
                    key=lambda l: l["t"])  # in time order, so no total passes the window when two writers interleave
     out = [f"# Pulse: digest {digest_id}", ""]

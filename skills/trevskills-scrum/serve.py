@@ -8020,10 +8020,9 @@ def publish_busy(busy):
         PULSE_BUSY.update(busy)
 
 
-def login_pid() -> int | None:
-    """The loginwindow pid of this Mac login session (pgrep -x loginwindow, newest), or None when there is none or
-    pgrep fails. Job 2692: a serve.py started in a session that was torn down (WindowServer restart) keeps running
-    with no Keychain, so every run it starts dies "Not logged in"."""
+def loginwindow_pid() -> int | None:
+    """The int pid from pgrep -x loginwindow (the newest when several), or None when pgrep finds nothing or fails.
+    Job 2692: a serve.py left in a torn-down login session has no Keychain, so every run it starts dies "Not logged in"."""
     try:
         out = subprocess.run(["pgrep", "-x", "loginwindow"], capture_output=True, text=True, timeout=5).stdout.split()
         return int(out[-1]) if out else None
@@ -8034,35 +8033,28 @@ def login_pid() -> int | None:
 LOGIN_PID = None  # set once in main(); None skips the check
 
 
-def login_session_check(pid=None, kill=os.kill, exit=os._exit) -> bool:
-    """Job 2692: once the loginwindow pid recorded at start is gone, write one `login_gone` pulse line and exit cleanly,
-    so the continue LaunchAgent starts a fresh serve.py inside the new login session. No recorded pid: no check."""
-    pid = LOGIN_PID if pid is None else pid
-    if not pid:
-        return False
+def login_session_tick(pid, kill=os.kill, exit=None):
+    """Job 2692: once the loginwindow pid recorded at start is gone, write one pulse.log line and exit through
+    login_exit, so the continue LaunchAgent starts a fresh serve.py. No pid: no check; a PermissionError means alive."""
+    if pid is None:
+        return
     try:
         kill(pid, 0)
-        return False
+        return
     except PermissionError:
-        return False  # the pid is alive, only not ours to signal
+        return
     except ProcessLookupError:
         pass
-    path = board.pulse_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
-        f.write(json.dumps({"t": int(time.time()), "login_gone": pid}) + "\n")
-    print(f"login session {pid} is gone: exiting so launchd starts a fresh serve.py", file=sys.stderr, flush=True)
-    exit(0)
-    return True
+    board._append_log(board.pulse_path(), {"t": int(time.time()), "login_session_gone": pid,
+                                           "reason": "loginwindow pid is gone"}, "login session")
+    (exit or login_exit)()
 
 
 def pulse_loop():
     """Run pulse_tick every 60 s from its own thread, so its stuck_alert never waits on a slow watchdog_tick step.
-    One bad pulse never ends the thread. PULSE_BUSY is copied under PULSE_LOCK, so the copy is never a half publish.
-    Each round first runs login_session_check (job 2692)."""
+    One bad pulse never ends the thread. PULSE_BUSY is copied under PULSE_LOCK, so the copy is never a half publish."""
     while True:
         try:
-            login_session_check()
             with PULSE_LOCK:
                 busy = dict(PULSE_BUSY)
             pulse_tick(busy)
@@ -10791,6 +10783,10 @@ def watchdog_loop(clock=None):
                 watchdog_tick()
             except Exception as e:  # one bad tick never ends the watchdog thread
                 print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+            try:
+                login_session_tick(LOGIN_PID)
+            except Exception as e:  # a failed check never ends the loop (job 2692)
+                print(f"watchdog: login session: {e}", file=sys.stderr, flush=True)
             took = clock() - start
             if took > SLOW_TICK_S:
                 board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
@@ -15530,7 +15526,7 @@ def main():
     threading.Thread(target=watchdog_loop, daemon=True).start()
     restart_state_load()  # Restart when safe stays armed across a serve.py restart
     global LOGIN_PID
-    LOGIN_PID = login_pid()  # job 2692: gone later means this session is dead
+    LOGIN_PID = loginwindow_pid()  # job 2692: gone later means this session is dead
     threading.Thread(target=pulse_loop, daemon=True).start()  # stuck_alert on its own timer (job 1429)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)
