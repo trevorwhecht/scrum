@@ -8736,6 +8736,9 @@ TOP_MEM_RE = re.compile(r"^\s*(\d+)\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?(?:\s+(.*?))?
 MEMORY_HOLDERS_TTL = 30  # seconds between background memory_holders reads; /api/machine never waits on top
 MEMORY_HOLDERS_LOCK = threading.Lock()
 MEMORY_HOLDERS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last read ended
+RESTART_BLOCKERS_TTL = 30  # seconds between background restart_blockers reads per Mac; /api/machine never waits on them
+RESTART_BLOCKERS_LOCK = threading.Lock()
+RESTART_BLOCKERS = {}  # worker alias (None: this Mac) -> {"at": monotonic the last read ended, "busy": bool, "value": list}
 MEMORY_HOLDER_PIDS = 10  # memory_holders: "pids" keeps this many of the other group's top program's (or claude chats') largest processes
 DOCKER_VM_MARKS = ("com.apple.Virtua", "com.docker.", "Docker.app", "qemu-system")  # memory_holders' Docker VM group
 
@@ -8897,6 +8900,31 @@ def memory_holders_cached() -> list[dict]:
             MEMORY_HOLDERS["busy"] = True
             threading.Thread(target=refresh_memory_holders, daemon=True).start()
         return MEMORY_HOLDERS["value"]
+
+
+def refresh_restart_blockers(worker=None):
+    """restart_blockers_cached's background read for one Mac: stores restart_blockers' list and when it ended."""
+    value = []
+    try:
+        value = restart_blockers(worker=worker) if worker else restart_blockers()
+    except Exception:  # noqa: BLE001 - a failed read keeps the empty list until the next refresh, and says so
+        print(f"restart_blockers refresh failed for {worker or 'this Mac'}: {traceback.format_exc()}", file=sys.stderr, flush=True)
+    finally:
+        with RESTART_BLOCKERS_LOCK:
+            RESTART_BLOCKERS.setdefault(worker, {}).update(at=time.monotonic(), busy=False, value=value)
+
+
+def restart_blockers_cached(worker=None) -> list[str]:
+    """GET /api/machine "restart_waiting" (job 2739): the last refresh_restart_blockers list for that Mac ([] before the
+    first read). Starts one background read per Mac when none runs and the last ended RESTART_BLOCKERS_TTL ago or more,
+    so a poll never calls restart_blockers (its ssh to each shop Mac took 7 s). SCRUM_IDLE_CLEANUP=0 starts none."""
+    with RESTART_BLOCKERS_LOCK:
+        e = RESTART_BLOCKERS.setdefault(worker, {"at": None, "busy": False, "value": []})
+        due = e["at"] is None or time.monotonic() - e["at"] >= RESTART_BLOCKERS_TTL
+        if due and not e["busy"] and os.environ.get("SCRUM_IDLE_CLEANUP") != "0":
+            e["busy"] = True
+            threading.Thread(target=refresh_restart_blockers, args=(worker,), daemon=True).start()
+        return list(e["value"])
 
 
 def holder_text(h: dict) -> str:
@@ -10936,7 +10964,7 @@ def machine_status():
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
     entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one. "eta_at", here and on each
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
-    "restart_waiting" is restart_blockers(worker=<its alias>).
+    "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
     list (top runs in the background, never on this poll); "credits" is credit_status(). Each read is timed into the
     GET's SLOW_CALLS (request_timer, project "machine"; job 2477)."""
@@ -10952,10 +10980,10 @@ def machine_status():
             "cpu_busy_pct": r(timed("cpu_busy_pct", board.cpu_busy_pct)),
             "max_cpu_busy_pct": board.MAX_CPU_BUSY_PCT, "cpu_load_pct": cpu,
             "cpu_cores": os.cpu_count(), "max_cpu_load_pct": board.MAX_CPU_LOAD_PCT,
-            "restart_waiting": timed("restart_blockers", restart_blockers), "history": machine_history("mac", ram, cpu, now),
+            "restart_waiting": timed("restart_blockers_cached", restart_blockers_cached), "history": machine_history("mac", ram, cpu, now),
             "shop": [{**s, "cooldown": timed("cooling_down", board.cooling_down, s["name"]),
                       "eta_at": COOLDOWN_ETA.get(s["name"]),
-                      "restart_waiting": timed("restart_blockers", restart_blockers, worker=s["name"]),
+                      "restart_waiting": timed("restart_blockers_cached", restart_blockers_cached, s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
                       **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
                      for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
