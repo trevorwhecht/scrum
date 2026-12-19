@@ -8020,6 +8020,36 @@ def publish_busy(busy):
         PULSE_BUSY.update(busy)
 
 
+def loginwindow_pid() -> int | None:
+    """The int pid from pgrep -x loginwindow (the newest when several), or None when pgrep finds nothing or fails.
+    Job 2692: a serve.py left in a torn-down login session has no Keychain, so every run it starts dies "Not logged in"."""
+    try:
+        out = subprocess.run(["pgrep", "-x", "loginwindow"], capture_output=True, text=True, timeout=5).stdout.split()
+        return int(out[-1]) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+LOGIN_PID = None  # set once in main(); None skips the check
+
+
+def login_session_tick(pid, kill=os.kill, exit=None):
+    """Job 2692: once the loginwindow pid recorded at start is gone, write one pulse.log line and exit through
+    login_exit, so the continue LaunchAgent starts a fresh serve.py. No pid: no check; a PermissionError means alive."""
+    if pid is None:
+        return
+    try:
+        kill(pid, 0)
+        return
+    except PermissionError:
+        return
+    except ProcessLookupError:
+        pass
+    board._append_log(board.pulse_path(), {"t": int(time.time()), "login_session_gone": pid,
+                                           "reason": "loginwindow pid is gone"}, "login session")
+    (exit or login_exit)()
+
+
 def pulse_loop():
     """Run pulse_tick every 60 s from its own thread, so its stuck_alert never waits on a slow watchdog_tick step.
     One bad pulse never ends the thread. PULSE_BUSY is copied under PULSE_LOCK, so the copy is never a half publish."""
@@ -10781,6 +10811,10 @@ def watchdog_loop(clock=None):
                 watchdog_tick()
             except Exception as e:  # one bad tick never ends the watchdog thread
                 print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+            try:
+                login_session_tick(LOGIN_PID)
+            except Exception as e:  # a failed check never ends the loop (job 2692)
+                print(f"watchdog: login session: {e}", file=sys.stderr, flush=True)
             took = clock() - start
             if took > SLOW_TICK_S:
                 board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
@@ -15519,6 +15553,8 @@ def main():
     threading.Thread(target=drain_all_spools, daemon=True).start()  # async backlog adds a restart left in a spool
     threading.Thread(target=watchdog_loop, daemon=True).start()
     restart_state_load()  # Restart when safe stays armed across a serve.py restart
+    global LOGIN_PID
+    LOGIN_PID = loginwindow_pid()  # job 2692: gone later means this session is dead
     threading.Thread(target=pulse_loop, daemon=True).start()  # stuck_alert on its own timer (job 1429)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)
