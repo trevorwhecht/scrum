@@ -19,6 +19,10 @@
                                    number like 001); serve.py starts it once that job is done, print {"id","waiting_on"}.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
+  board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
+                                   attachments/stray-<time>-<id>.patch, undo it there and backlog a --top lilguy item to
+                                   apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
+                                   or FAIL <why> (exit 1, the tree restored)
   board.py wait-until <id> <UTC ISO time>
                                    park a job at stage waiting with wake_at (epoch) and wake="approve <id>"; wake_waiting
                                    sends it to needs-human with Try again once that time passes, print {"id","wake_at"}
@@ -10919,6 +10923,90 @@ def cmd_wait_until(root, job_id, when) -> dict:
     return {"id": job_id, "wake_at": at}
 
 
+STRAY_FRESH_S = 30 * 60  # an edit on main touched within this long may still be another chat's live work
+
+
+def cmd_main_heal(root, job_id) -> int:
+    """Merge guard (job 2758): the main checkout (parent of root) holds uncommitted edits to tracked files. None listed:
+    print CLEAN. Any listed file modified within STRAY_FRESH_S: print WAIT <file> and change nothing (a deleted file has no
+    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch,
+    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top lilguy backlog
+    item that applies the patch; print HEALED <patch> <item id>. A failing check restores the tree and deletes the patch:
+    print FAIL <why>, return 1. The job's worktree is never touched."""
+    check_id(job_id)
+    repo = Path(root).resolve().parent
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=60)
+
+    def err(r):
+        return r.stderr.decode(errors="replace").strip()[:200]
+
+    st = git("status", "--porcelain", "-z", "--untracked-files=no")
+    if st.returncode:
+        print(f"FAIL git status failed: {err(st)}")
+        return 1
+    files, parts, i = [], st.stdout.decode(errors="replace").split("\0"), 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) > 3:
+            files.append(e[3:])
+            if e[0] in "RC":
+                i += 1  # a rename lists its old path as the next entry
+    if not files:
+        print("CLEAN")
+        return 0
+    for f in files:
+        try:
+            fresh = time.time() - (repo / f).stat().st_mtime < STRAY_FRESH_S
+        except OSError:
+            fresh = False  # deleted: no mtime
+        if fresh:
+            print(f"WAIT {f}")
+            return 0
+    name = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}.patch"
+    patch = Path(root) / "attachments" / name
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    d = git("diff", "--binary", "--", *files)
+    if d.returncode or not d.stdout:
+        print(f"FAIL git diff gave no patch: {err(d)}")
+        return 1
+    patch.write_bytes(d.stdout)
+    cleaned = False
+
+    def fail(why):
+        if cleaned:  # the checkout ran: put the edit back
+            git("apply", str(patch))
+        patch.unlink(missing_ok=True)
+        print(f"FAIL {why}")
+        return 1
+
+    r = git("apply", "--check", "-R", str(patch))
+    if r.returncode:
+        return fail(f"patch does not reverse: {err(r)}")
+    r = git("checkout", "--", *files)
+    if r.returncode:
+        return fail(f"git checkout failed: {err(r)}")
+    cleaned = True
+    r = git("apply", "--check", str(patch))
+    if r.returncode:
+        return fail(f"patch does not apply to the clean tree: {err(r)}")
+    item = (f"Lane: lilguy — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
+            f"edit to {', '.join(files)}, saved by job {job_id}'s merge guard; land it as is (a conflict: rework the patch "
+            f"onto main).")
+    try:
+        added = cmd_backlog_add(root, [item], top=True)
+    except BaseException as e:  # SystemExit from a refused item too
+        return fail(f"backlog add failed: {e}")
+    if not added:
+        return fail("backlog add stored nothing")
+    first = next((l for l in (Path(root) / "backlog.md").read_text().splitlines() if l.startswith("- [ ]")), "")
+    m = re.search(r" \{#([a-z0-9]{4})\}", first)
+    print(f"HEALED {patch} {m[1] if m else clean(item, 40)}")
+    return 0
+
+
 def parked_waiting(job) -> bool:
     """A job wake_waiting may claim or park: waiting on depends_on or on a wake_at (cmd_wait_until) that has passed, with
     no parent (cmd_ready's) unless it has `wake`, and no Human setup or pause."""
@@ -13333,6 +13421,7 @@ def main(argv=None):
     ak.add_argument("--kind")
     ak.add_argument("--title")
     ak.add_argument("--recommend", nargs=2, metavar=("KEY", "WHY"))
+    sub.add_parser("main-heal").add_argument("id")
     wu = sub.add_parser("wait-until")
     wu.add_argument("id")
     wu.add_argument("when")
@@ -13543,6 +13632,8 @@ def main(argv=None):
                       a.recommend, title=a.title)
         if a.kind is not None:
             print(json.dumps(out if isinstance(out, dict) else {"unblock": False}))
+    elif a.cmd == "main-heal":
+        sys.exit(cmd_main_heal(a.dir, a.id))
     elif a.cmd == "wait-until":
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
