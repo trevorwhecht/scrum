@@ -12651,6 +12651,47 @@ class DevMigrateSafeTest(unittest.TestCase):
         out = board.dev_migrate_safe(self.repo, "main")
         self.assertEqual([h["line"] for h in out["hits"]], [1, 2])
 
+    def schema_only(self):
+        (self.repo / "prisma").mkdir()
+        (self.repo / "prisma/schema.prisma").write_text("model Order { id Int }\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "schema")
+
+    def test_dev_migrate_safe_schema_only_needs_sql(self):
+        self.schema_only()
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main"), {"ok": False, "needs_sql": True})
+
+    def test_dev_migrate_safe_schema_only_sql_rename_hits(self):
+        self.schema_only()
+        f = Path(self.tmp.name) / "dev-migrate.sql"
+        f.write_text('-- x\nALTER TABLE "Order" RENAME COLUMN "a" TO "b";\n')
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main", str(f)),
+                         {"ok": False, "hits": [{"path": str(f), "line": 2}]})
+
+    def test_dev_migrate_safe_schema_only_sql_add_column_passes(self):
+        self.schema_only()
+        f = Path(self.tmp.name) / "dev-migrate.sql"
+        f.write_text('ALTER TABLE "Order" ADD COLUMN "c" INTEGER;\nALTER TABLE "Order" ALTER COLUMN "a" DROP DEFAULT;\n')
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main", str(f)), {"ok": True})
+
+    def test_dev_migrate_safe_added_migration_ignores_sql(self):
+        self.add_migration('ALTER TABLE "Order" ADD COLUMN "c" INTEGER;\n')
+        (self.repo / "prisma/schema.prisma").write_text("model Order { id Int }\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "schema")
+        f = Path(self.tmp.name) / "dev-migrate.sql"
+        f.write_text('DROP TABLE "A";\n')
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main", str(f)), {"ok": True})
+
+    def test_dev_migrate_safe_cli_sql_option(self):
+        with mock.patch.object(board, "worktree_job", return_value={"worktree": self.repo, "base": "main"}):
+            self.schema_only()
+            f = Path(self.tmp.name) / "dev-migrate.sql"
+            f.write_text('DROP TABLE "A";\n')
+            self.assertEqual(board.cmd_dev_migrate_safe("root", "1", str(f)),
+                             {"ok": False, "hits": [{"path": str(f), "line": 1}]})
+            self.assertEqual(board.cmd_dev_migrate_safe("root", "1"), {"ok": False, "needs_sql": True})
+
 
 class E2eSpecsTest(unittest.TestCase):
     """board.py e2e-specs: the diff's UI files mapped to the E2E specs that cover their routes (job 613)."""
