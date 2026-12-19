@@ -3755,7 +3755,9 @@ class ContractTest(unittest.TestCase):
         self.assertIn("`B dev-orphans $ID`", migrate)
         self.assertIn(wait, migrate)
         self.assertIn("with no `B ask`", migrate)
-        self.assertIn("a folder whose job is null, or a non-zero exit, fall through", migrate)
+        # job 2760 round 2: wait-on refuses a cycle (two jobs each holding a dev migration the other lacks), so only its exit 0 stops
+        self.assertIn(wait + " and stop on exit 0, keeping the worktree", migrate)
+        self.assertIn("a folder whose job is null, a non-zero `dev-orphans` exit or a non-zero `wait-on` exit, fall through", migrate)
         self.assertNotIn("take the first folder", migrate)
         self.assertLess(migrate.index("`B dev-orphans $ID`"), migrate.index(wait))
         self.assertLess(migrate.index(wait), migrate.index("On any other stop"))
