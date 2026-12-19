@@ -93,6 +93,8 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Every `not needed` line becomes a proposal whose `why` starts `Token sinks:` and names the cause, its job ids and their cost: an exact edit to the agent or lane that caused it, otherwise the **Backlog fallback** (`"kind": "backlog"`). Lines that share a cause share one proposal. A `needed` line gets none.
 - A `None` section gets no proposal. Every proposal counts toward the at-most-8 cap.
 
+**Worked around.** From `notes.md`'s `## Worked around` section: each line becomes exactly one **Backlog fallback** proposal (`"kind": "backlog"`) whose `why` starts `Worked around:` and names the job, on that job's own project, with a `backlog` line proposing the missing item or a needs link to it, even from 1 job. A `None` section gets no proposal. Every proposal counts toward the at-most-8 cap.
+
 **Backlog fallback.** When no agent, lane or `SKILL.md` text edit would fix an entry's cause, or `notes.md` shows the finding 2 or more times:
 - Write `{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}` with no `target`, `old` or `new`.
 - A finding seen 2 or more times first gets `{"id": "pN", "kind": "check", "why": "...", "backlog": "<one line>"}`: its `backlog` line names the test, lint rule, Check gate grep or hook with its test that fails when the finding recurs; a kind `edit` for it carries `"no_check": "<why no check can catch it>"` and is written only when no check can catch it.
