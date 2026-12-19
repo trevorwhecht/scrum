@@ -9657,7 +9657,7 @@ class BoardTest(unittest.TestCase):
             board.main(["--dir", str(self.root), "wait-on", "002-second", "001", "--then", "approve 002-second"])
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertEqual(self.jobs()[1]["wake"], "approve 002-second")
-        self.assertIn('wait-on <id> <blocker> [--then "approve <id>"]', board.__doc__)
+        self.assertIn('wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]', board.__doc__)
 
     def test_wait_on_then_rejects_other_command(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "approve", "worktree": "/w"})
@@ -19451,6 +19451,142 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
         board.cmd_set(self.root, self.id, ["lane=fast"])
         board.cmd_set(self.root, self.id, ["lane=standard"])
         self.assertEqual(self.lane(), "standard")
+
+
+
+STATUS_MISSING = """Prisma schema loaded from prisma/schema.prisma
+Datasource "db": PostgreSQL database "x_dev", schema "public" at "127.0.0.1:5434"
+
+200 migrations found in prisma/migrations
+
+The following migration(s) are applied to the database but missing from the local migrations directory:
+
+20261218000000_shop_notes_order_target
+20270102000000_add_blank_cost_history
+
+To fix this, restore the folders.
+"""
+
+
+class ScratchBoardCase(unittest.TestCase):
+    """A scratch board.json under a temp dir, for the dev-orphans and many-blocker wait-on tests."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def put(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"updatedAt": "2026-01-01T00:00:00+00:00", **j} for j in jobs]}))
+        for j in jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+
+    def jobs(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"]
+
+
+class DevOrphansTest(ScratchBoardCase):
+    def run_orphans(self, text, trees):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done"},
+                 {"id": "040-gone", "stage": "aborted"})
+        with mock.patch.object(board, "migrate_status_text", return_value=text), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)):
+            return board.cmd_dev_orphans(self.root, "010-me")
+
+    def test_parse_missing_migrations(self):
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING),
+                         ["20261218000000_shop_notes_order_target", "20270102000000_add_blank_cost_history"])
+        self.assertEqual(board.parse_missing_migrations("Database schema is up to date!"), [])
+
+    def test_owner_and_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None}])
+
+    def test_done_owner_is_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"030-done": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": ["prisma/migrations/20270102000000_add_blank_cost_history/migration.sql"]})
+        self.assertEqual([o["job"] for o in out], [None, None])
+
+    def test_error_prints_empty(self):
+        for text in (None, "", "npm ERR! something unrelated"):
+            with self.subTest(text=text):
+                self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"})
+                with mock.patch.object(board, "migrate_status_text", return_value=text):
+                    with self.assertRaises(SystemExit):
+                        board.cmd_dev_orphans(self.root, "010-me")
+                    buf, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(buf), mock.patch.object(sys, "stderr", err):
+                        with self.assertRaises(SystemExit) as e:
+                            board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
+                self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+
+    def test_up_to_date_prints_empty_list_and_exits_zero(self):
+        self.assertEqual(self.run_orphans("Database schema is up to date!", {}), [])
+
+    def test_substring_folder_is_not_matched(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out[0]["job"], None)
+
+
+class WaitOnManyTest(ScratchBoardCase):
+    def board_two(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w", "branch": "scrum/003-me"})
+
+    def test_two_blockers_wake_after_both(self):
+        self.board_two()
+        out = board.cmd_wait_on(self.root, "003-me", ["001-a", "002"], then="approve 003-me")
+        self.assertEqual(out, {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["depends_on"], job["wake"]), ("waiting", ["001-a", "002-b"], "approve 003-me"))
+        waits = (self.root / "jobs" / "003-me" / "dep-waits.txt").read_text().splitlines()
+        self.assertEqual([l.split()[1] for l in waits], ["001-a", "002-b"])
+        gates = (self.root / "jobs" / "003-me" / "queue-gates.txt").read_text()
+        self.assertIn("depends_on:001-a", gates)
+        self.assertIn("depends_on:002-b", gates)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        jobs = self.jobs()
+        jobs[0]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[2]["stage"], "waiting")
+        jobs[1]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["003-me"]})
+
+    def test_cli_two_blockers(self):
+        self.board_two()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "wait-on", "003-me", "001", "002", "--then", "approve 003-me"])
+        self.assertEqual(json.loads(buf.getvalue()), {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        self.assertIn("wait-on <id> <blocker> [<blocker> ...]", board.__doc__)
+        self.assertIn("dev-orphans <id>", board.__doc__)
+
+    def test_bad_blocker_changes_nothing(self):
+        for bad in ("999", "003-me", "004-done", "005-gone", "006-loop", "007-kid"):
+            with self.subTest(bad=bad):
+                self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                         {"id": "003-me", "stage": "approve", "worktree": "/w", "parent": "007-kid"},
+                         {"id": "004-done", "stage": "done"}, {"id": "005-gone", "stage": "aborted"},
+                         {"id": "006-loop", "stage": "waiting", "depends_on": ["003-me"]}, {"id": "007-kid", "stage": "running"})
+                before = (self.root / "board.json").read_text()
+                with self.assertRaises(SystemExit):
+                    board.cmd_wait_on(self.root, "003-me", ["001-a", bad])
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertFalse((self.root / "jobs" / "003-me" / "dep-waits.txt").exists())
+                self.assertFalse((self.root / "jobs" / "003-me" / "queue-gates.txt").exists())
+
+    def test_ambiguous_blocker_changes_nothing(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-x", "stage": "review"}, {"id": "002-y", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w"})
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_on(self.root, "003-me", ["001-a", "002"])
+        self.assertEqual((self.root / "board.json").read_text(), before)
 
 
 if __name__ == "__main__":

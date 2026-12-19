@@ -3751,9 +3751,13 @@ class ContractTest(unittest.TestCase):
 
     def test_migrate_waits_on_owning_job(self):
         migrate = self.section(skill_text(), "## Migrate", "## Merge")
-        wait = '`B wait-on $ID <that id> --then "approve $ID"`'
+        wait = '`B wait-on $ID <every job> --then "approve $ID"`'
+        self.assertIn("`B dev-orphans $ID`", migrate)
         self.assertIn(wait, migrate)
-        self.assertIn('git -C "$REPO" ls-tree -r --name-only "scrum/<id>"', migrate)
+        self.assertIn("with no `B ask`", migrate)
+        self.assertIn("a folder whose job is null, or a non-zero exit, fall through", migrate)
+        self.assertNotIn("take the first folder", migrate)
+        self.assertLess(migrate.index("`B dev-orphans $ID`"), migrate.index(wait))
         self.assertLess(migrate.index(wait), migrate.index("On any other stop"))
         self.assertIn("`B ask $ID 'migrate stopped: the database update stopped; we should <what to change> because <why>.' "
                       "--a \"Try again=approve $ID\" "

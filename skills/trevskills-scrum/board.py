@@ -14,9 +14,13 @@
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
                                    {"unblock": true, "n": N} is printed; else it parks and prints {"unblock": false}
                                    (lanes/unblock.md)
-  board.py wait-on <id> <blocker> [--then "approve <id>"]
-                                   park a builder-blocked job at stage waiting with depends_on=[blocker] (a full id or a
-                                   number like 001); serve.py starts it once that job is done, print {"id","waiting_on"}.
+  board.py wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]
+                                   park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
+                                   number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
+                                   for one blocker, a list for several); one bad blocker changes nothing.
+  board.py dev-orphans <id>        print [{"folder","job"}]: the migration folders the dev database holds that the job's
+                                   worktree lacks (npx prisma migrate status) and the open job whose branch has each (null
+                                   when none); any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
   board.py wait-until <id> <UTC ISO time>
@@ -10863,44 +10867,125 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
 
 
 def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
-    """Park a builder-blocked job at stage waiting on another job on this board (SKILL.md New job step 5), so
-    wake_waiting restarts it once that job merges. blocker is a full id or a number matching one id's NNN- start.
-    then="approve <job_id>" (SKILL.md Migrate step 2) keeps the worktree and records it as `wake`: wake_waiting then
+    """Park a builder-blocked job at stage waiting on other jobs on this board (SKILL.md New job step 5), so
+    wake_waiting restarts it once all have merged. blocker is a full id or a number matching one id's NNN- start, or a
+    list of them (lanes/merge.md Migrate step 2): every blocker passes every check before anything changes.
+    then="approve <job_id>" keeps the worktree and records it as `wake`: wake_waiting then
     parks the job at needs-human with Try again, and serve.py spawns approve. Appends `<epoch> <blocker>` to
-    dep-waits.txt and a `depends_on:<blocker>` queue gate, for timing.md."""
+    dep-waits.txt and a `depends_on:<blocker>` queue gate per blocker, for timing.md. Returns waiting_on as the id
+    for one blocker, a list for several."""
     if then is not None and then != f"approve {job_id}":
         raise SystemExit(f"bad --then {then!r}; expected \"approve {job_id}\"")
+    many = not isinstance(blocker, str)
+    blockers = list(blocker) if many else [blocker]
+    if not blockers:
+        raise SystemExit("wait-on needs at least one blocker")
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         ids = [j["id"] for j in board["jobs"]]
-        hits = [blocker] if blocker in ids else [i for i in ids if blocker.isdigit() and i.startswith(blocker + "-")]
-        if len(hits) != 1:
-            raise SystemExit(f"blocker {blocker!r} matches {len(hits)} jobs on the board; expected one")
-        dep = find(board, hits[0])
-        if dep["id"] == job_id:
-            raise SystemExit(f"job {job_id} cannot wait on itself")
-        if dep["id"] == job.get("parent"):
-            raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
-        if dep["stage"] in ("done", "aborted"):
-            raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
-        seen, todo = set(), [dep["id"]]
-        while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
-            i = todo.pop()
-            if i == job_id:
-                raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
-            if i not in seen:
-                seen.add(i)
-                todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
-        job.update(stage="waiting", depends_on=[dep["id"]], reason=f"waiting on {dep['id']}", updatedAt=now(),
+        dep_ids = []
+        for b in blockers:
+            hits = [b] if b in ids else [i for i in ids if b.isdigit() and i.startswith(b + "-")]
+            if len(hits) != 1:
+                raise SystemExit(f"blocker {b!r} matches {len(hits)} jobs on the board; expected one")
+            dep = find(board, hits[0])
+            if dep["id"] == job_id:
+                raise SystemExit(f"job {job_id} cannot wait on itself")
+            if dep["id"] == job.get("parent"):
+                raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
+            if dep["stage"] in ("done", "aborted"):
+                raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
+            seen, todo = set(), [dep["id"]]
+            while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
+                i = todo.pop()
+                if i == job_id:
+                    raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
+                if i not in seen:
+                    seen.add(i)
+                    todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
+            if dep["id"] not in dep_ids:
+                dep_ids.append(dep["id"])
+        job.update(stage="waiting", depends_on=dep_ids, reason=f"waiting on {', '.join(dep_ids)}", updatedAt=now(),
                    **({"wake": then} if then else {"worktree": None}))
         job.pop("wake_at", None)  # an old cmd_wait_until time must not hold this wait
     try:  # timing.md: _timing_row moves this wait from Spec to Queue
         with (Path(root) / "jobs" / job_id / "dep-waits.txt").open("a", encoding="utf-8") as f:
-            f.write(f"{int(time.time())} {dep['id']}\n")
+            for d in dep_ids:
+                f.write(f"{int(time.time())} {d}\n")
     except OSError:
         pass
-    note_queue_gate(root, job_id, f"depends_on:{dep['id']}")
-    return {"id": job_id, "waiting_on": dep["id"]}
+    for d in dep_ids:
+        note_queue_gate(root, job_id, f"depends_on:{d}")
+    return {"id": job_id, "waiting_on": dep_ids if many and len(dep_ids) > 1 else dep_ids[0]}
+
+
+MISSING_LOCALLY = "applied to the database but missing from the local migrations directory"
+MIGRATE_STATUS_MARKERS = ("migrations found in", "Database schema is up to date", "have not yet been applied",
+                          "following migration", "Datasource")
+
+
+def parse_missing_migrations(text) -> list:
+    """The folders `prisma migrate status` lists under "The following migration(s) are applied to the database but
+    missing from the local migrations directory:", one per line, in order."""
+    out, on = [], False
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if MISSING_LOCALLY in t:
+            on = True
+        elif on and re.fullmatch(r"\w+", t):
+            out.append(t)
+        elif on and out:
+            on = False  # the list ended
+    return out
+
+
+def migrate_status_text(wt, timeout=120):
+    """`npx prisma migrate status` run in the worktree with the dev env (.env.local, as /trevskills-migrate Step 0b:
+    `npx dotenv -e .env.local --` when the worktree has one), its combined output (a non-zero exit is normal
+    for drift), or None on a spawn failure or timeout. Never prints env values."""
+    cmd = ["npx", "prisma", "migrate", "status"]
+    if (Path(wt) / ".env.local").exists():
+        cmd = ["npx", "dotenv", "-e", ".env.local", "--"] + cmd
+    try:
+        r = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (r.stdout or "") + (r.stderr or "")
+
+
+def branch_paths(wt, job_id):
+    """Every path on branch scrum/<job_id> (`git ls-tree -r --name-only`), or None when git fails."""
+    try:
+        r = subprocess.run(["git", "-C", str(wt), "ls-tree", "-r", "--name-only", f"scrum/{job_id}", "--"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.splitlines() if r.returncode == 0 else None
+
+
+def cmd_dev_orphans(root, job_id) -> list:
+    """[{"folder", "job"}] for each migration folder dev holds that the job's worktree lacks (parsed from `prisma
+    migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
+    `/<folder>/`, else None. Raises SystemExit (main prints [] and exits 1) when status fails or is unrecognisable."""
+    job = worktree_job(root, job_id)
+    text = migrate_status_text(job["worktree"])
+    folders = parse_missing_migrations(text)
+    if not folders and not (text and any(m in text for m in MIGRATE_STATUS_MARKERS)):
+        raise SystemExit("prisma migrate status gave no recognisable output")
+    open_ids = [j["id"] for j in read_board(root)["jobs"] if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    trees, out = {}, []
+    for f in folders:
+        owner = None
+        for i in open_ids:
+            if i not in trees:
+                trees[i] = branch_paths(job["worktree"], i)
+                if trees[i] is None:
+                    print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
+            if any(f"/{f}/" in "/" + p for p in trees[i] or []):
+                owner = i
+                break
+        out.append({"folder": f, "job": owner})
+    return out
 
 
 def cmd_wait_until(root, job_id, when) -> dict:
@@ -13339,8 +13424,9 @@ def main(argv=None):
     wu.add_argument("when")
     wo = sub.add_parser("wait-on")
     wo.add_argument("id")
-    wo.add_argument("blocker")
+    wo.add_argument("blocker", nargs="+")
     wo.add_argument("--then")
+    sub.add_parser("dev-orphans").add_argument("id")
     sub.add_parser("unblock-log").add_argument("id")
     an = sub.add_parser("answer")
     an.add_argument("id")
@@ -13547,7 +13633,14 @@ def main(argv=None):
     elif a.cmd == "wait-until":
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
-        print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker, a.then)))
+        print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker if len(a.blocker) > 1 else a.blocker[0], a.then)))
+    elif a.cmd == "dev-orphans":
+        try:
+            print(json.dumps(cmd_dev_orphans(a.dir, a.id)))
+        except SystemExit as e:
+            print("[]")
+            print(e, file=sys.stderr)
+            raise SystemExit(1)
     elif a.cmd == "unblock-log":
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
     elif a.cmd == "answer":
