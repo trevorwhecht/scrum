@@ -10579,6 +10579,45 @@ class AutoResumeTest(unittest.TestCase):
             resume, _ = self.quiet_sweep(196)
             resume.assert_not_called()
 
+    def quiet_age_sweep(self, hours_old, live):
+        s = self.serve
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=hours_old)).isoformat(timespec="seconds")
+        self.jobs = [{"id": "chk", "stage": "check", "stalled": True, "reason": self.QUIETWAIT, "loadWaits": 1,
+                      "updatedAt": stamp}]
+        board_job = dict(self.jobs[0])
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="250"), mock.patch.object(s, "note_stall_hold") as hold, \
+                mock.patch.object(s.board, "mark_solo_run") as mark, mock.patch.object(s.board, "live_sessions", return_value=live), \
+                mock.patch.object(s.board, "locked_board") as lock, mock.patch.object(s.board, "find", return_value=board_job):
+            lock.return_value.__enter__.return_value = {}
+            resume = self.load_sweep(None)
+        return resume, hold, mark, board_job
+
+    def test_auto_resume_quiet_check_wait_over_6h_runs_solo(self):
+        """Job 2705: a quiet wait older than 6 h at load 250% becomes a LOAD_SOLO_WAIT stall and runs as a solo run."""
+        s = self.serve
+        resume, hold, mark, board_job = self.quiet_age_sweep(7, 0)
+        self.assertEqual(self.jobs[0]["reason"], s.board.STALL + s.board.LOAD_SOLO_WAIT)
+        self.assertEqual(board_job["reason"], s.board.STALL + s.board.LOAD_SOLO_WAIT)
+        mark.assert_called_once_with(self.root, "chk")
+        resume.assert_called_once()
+        hold.assert_not_called()
+
+    def test_auto_resume_quiet_check_wait_over_6h_waits_for_a_solo_slot(self):
+        s = self.serve
+        resume, hold, mark, _ = self.quiet_age_sweep(7, 2)
+        self.assertEqual(self.jobs[0]["reason"], s.board.STALL + s.board.LOAD_SOLO_WAIT)
+        resume.assert_not_called()
+        mark.assert_not_called()
+        hold.assert_called_once_with(self.root, "chk", "solo_wait")
+
+    def test_auto_resume_quiet_check_wait_under_6h_stays_quiet_wait(self):
+        resume, hold, mark, board_job = self.quiet_age_sweep(5, 0)
+        self.assertEqual(self.jobs[0]["reason"], self.QUIETWAIT)
+        self.assertEqual(board_job["reason"], self.QUIETWAIT)
+        resume.assert_not_called()
+        mark.assert_not_called()
+        hold.assert_called_once_with(self.root, "chk", "quiet_wait")
+
     def test_auto_resume_quiet_check_wait_holds_on_gate_refusal(self):
         resume, _ = self.quiet_sweep(40, self.serve.board.MACHINE_WAIT + "free RAM 1 GB")
         resume.assert_not_called()
