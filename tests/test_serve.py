@@ -18521,7 +18521,34 @@ class RestartBlockersTest(unittest.TestCase):
 
     def test_machine_status_lists_them(self):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "618-a", "stage": "check"}]}))
-        self.assertEqual(self.serve.machine_status()["restart_waiting"], ["proj/618"])
+        with mock.patch.dict(self.serve.RESTART_BLOCKERS, clear=True):
+            self.serve.refresh_restart_blockers()  # the background read, run here
+            self.assertEqual(self.serve.machine_status()["restart_waiting"], ["proj/618"])
+
+    def test_machine_status_never_calls_restart_blockers(self):
+        """Job 2739: a 3 s restart_blockers never slows machine_status: it returns the last list at once, starts one
+        background refresh, and the refreshed list lands once that thread ends."""
+        s = self.serve
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        calls, release = [], threading.Event()
+        def slow(only=None, worker=None):
+            calls.append(worker)
+            time.sleep(3)
+            return ["proj/9"]
+        env = {k: v for k, v in os.environ.items() if k != "SCRUM_IDLE_CLEANUP"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(s.RESTART_BLOCKERS, clear=True), \
+                mock.patch.object(s, "restart_blockers", side_effect=slow), \
+                mock.patch.object(s, "shop_stats", return_value=[]):
+            start = time.monotonic()
+            out = s.machine_status()
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual(out["restart_waiting"], [])  # nothing read yet
+            deadline = time.monotonic() + 30
+            while s.RESTART_BLOCKERS[None]["busy"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(calls, [None])
+            self.assertEqual(s.machine_status()["restart_waiting"], ["proj/9"])  # TTL not over: no second read
+            self.assertEqual(calls, [None])
 
     def test_machine_status_eta_fields(self):
         """Job 1994: machine_status carries "eta_at" for this Mac and each shop entry from COOLDOWN_ETA (the watchdog's
@@ -18537,9 +18564,12 @@ class RestartBlockersTest(unittest.TestCase):
         stats = [{"name": n, "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "at": 1000.0}
                  for n in ("shopmac", "mac2")]
         with mock.patch.object(s, "shop_stats", return_value=stats), \
+                mock.patch.dict(s.RESTART_BLOCKERS, clear=True), \
                 mock.patch.dict(s.COOLDOWN_ETA, {None: 12345.0, "mac2": 23456.0}, clear=True), \
                 mock.patch.object(b, "stage_medians", side_effect=AssertionError("stage medians read in the request")), \
                 mock.patch.object(b, "cooldown_eta", side_effect=AssertionError("an ETA computed in the request")):
+            for w in (None, "shopmac", "mac2"):
+                s.refresh_restart_blockers(w)  # the background read, run here
             out = s.machine_status()
         self.assertEqual((out["eta_at"], out["restart_waiting"]), (12345.0, ["proj/620"]))
         self.assertEqual([(e["name"], e["eta_at"], e["restart_waiting"]) for e in out["shop"]],
@@ -26830,7 +26860,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         with mock.patch.multiple(b, free_ram_pct=mock.DEFAULT, cpu_load_pct=mock.DEFAULT, swap_used_pct=mock.DEFAULT,
                                  free_disk_gb=mock.DEFAULT, machine_ok=mock.DEFAULT, cooling_down=mock.DEFAULT,
                                  live_sessions=mock.DEFAULT, cpu_busy_pct=mock.DEFAULT) as m, \
-                mock.patch.multiple(s, machine_usage=mock.DEFAULT, restart_blockers=mock.DEFAULT,
+                mock.patch.multiple(s, machine_usage=mock.DEFAULT, restart_blockers_cached=mock.DEFAULT,
                                     memory_holders_cached=mock.DEFAULT, ttd_status=mock.DEFAULT,
                                     credit_status=mock.DEFAULT), \
                 mock.patch.object(s, "shop_stats", return_value=[]), \
@@ -26840,5 +26870,5 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             s.machine_status()
         self.assertEqual(sorted(n for _, n, _ in s.SLOW_CALLS.calls), sorted([
             "free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "machine_ok", "machine_usage", "cooling_down",
-            "live_sessions", "cpu_busy_pct", "restart_blockers", "shop_stats", "memory_holders_cached", "ttd_status",
+            "live_sessions", "cpu_busy_pct", "restart_blockers_cached", "shop_stats", "memory_holders_cached", "ttd_status",
             "credit_status"]))
