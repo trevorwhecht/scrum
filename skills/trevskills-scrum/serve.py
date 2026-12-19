@@ -3570,7 +3570,8 @@ def auto_resume(project, root, jobs):
     in this call (noted solo_run), nor, inside a tick, in any later project (RESUME_ROOM = 0). A check that failed at
     load5 over cores (board.QUIET_CHECK_WAIT, job 1536) re-runs, spending no try, once board.cpu_load_pct() is at
     most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
-    for an hour), and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
+    for an hour), and nothing refuses it; until then it is noted quiet_wait, and once its updatedAt is over 6 h old
+    (board.quiet_to_solo, job 2705) it becomes a LOAD_SOLO_WAIT stall and takes that path. Job 1541: first billing_release ends the billing
     hold when its probe passed; a stall in a WATCHED stage whose log tail holds the subscription refusal (billing_in) is
     held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent. A stalled
     job at review or later whose decision.md says APPROVE (board.approved_stall) is tried first and skips the CPU load
@@ -3698,6 +3699,7 @@ def auto_resume(project, root, jobs):
             else:
                 note_stall_hold(root, job["id"], "main_wait")
             continue
+        board.quiet_to_solo(root, job)  # quiet_wait over 6 h: the solo branch below runs it (job 2705)
         if str(job.get("reason") or "").startswith(board.STALL + board.QUIET_CHECK_WAIT):  # job 1536: no try spent, never spent
             load = board.cpu_load_pct() or 0  # the gates pass up to MAX_CPU_LOAD_PCT; these checks failed above the cores
             if load > 100 and not (load <= 200 and board.live_sessions() == 0):  # job 1696: no session running, so the load is not ours

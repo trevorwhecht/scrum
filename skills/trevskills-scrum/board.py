@@ -12118,6 +12118,7 @@ LOAD_BLOCK_RE = re.compile(r"CPU load|machine load|overload|load average|\bload 
 LOAD_BLOCK_WAIT = "failed under machine load; retrying on a quiet machine"  # serve.py auto_resume re-runs the stage
 LOAD_WAITS_MAX = 3  # load waits per job; the next load ask waits for a solo run, the one after parks at needs-human
 LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # serve.py auto_resume resumes when live_sessions() == 0
+QUIET_SOLO_AFTER_S = 6 * 3600  # a QUIET_CHECK_WAIT stall older than this (updatedAt) becomes a LOAD_SOLO_WAIT stall: quiet_to_solo
 SOLO_RUN_MAX_S = 3 * 3600  # a solo run (soloRun/soloAt, mark_solo_run) holds the Mac at most this long: solo_hold
 LOAD_ASK_TITLES = ("CHECKS_FAILING", "BUILDER_BLOCKED", "REVIEW_ESCALATED")
 QUIET_PREFIX = "waiting on a quiet machine"  # a lane asks it on purpose
@@ -12197,6 +12198,25 @@ def resume_waits(job: dict, by_id: dict) -> bool:
     p = by_id.get(job.get("parent")) if job.get("parent") else None
     return not job.get("parent") or bool(p) and p.get("stage") == "running" and not p.get("paused") \
         and p.get("lane") in ("runall", "bigboy")
+
+
+def quiet_to_solo(root, job) -> bool:
+    """True when job is stalled on QUIET_CHECK_WAIT and its updatedAt is over QUIET_SOLO_AFTER_S old (a load that never
+    drops, billmeez 105 and 704 sat 2.7 days): its board reason becomes STALL + LOAD_SOLO_WAIT, so serve.py auto_resume
+    runs it through the solo path (mark_solo_run, solo_hold, SOLO_RUN_MAX_S), and job["reason"] is updated to match."""
+    if not str(job.get("reason") or "").startswith(STALL + QUIET_CHECK_WAIT):
+        return False
+    since = _epoch(job.get("updatedAt"))
+    if since is None or time.time() - since <= QUIET_SOLO_AFTER_S:
+        return False
+    reason = STALL + LOAD_SOLO_WAIT
+    with locked_board(root) as b:
+        live = find(b, job["id"])
+        if not str(live.get("reason") or "").startswith(STALL + QUIET_CHECK_WAIT):
+            return False
+        live.update(reason=reason, loadSolo=1)
+    job["reason"] = reason
+    return True
 
 
 def mark_solo_run(root, job_id) -> None:
