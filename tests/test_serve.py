@@ -26632,6 +26632,16 @@ class StuckTickTest(unittest.TestCase):
         for jid in (stalled, played, queued, paused, live):
             self.assertNotIn("stuck", self.job(jid))
 
+    def test_parent_and_ops_jobs_skipped(self):
+        """A Run-all/BigBoy parent has no worktree or builder (serve.py re-checks a blocked one itself), and an ops job
+        none either (board.no_pr_job): the unblocker's REWORK and RESPEC have nothing to act on."""
+        parent, ops = self.ask(recommend=None), self.ask(title="DATA_RUN", command="datafix {id}", recommend=None)
+        self.edit(parent, lane="runall", children=["999-kid"])
+        self.edit(ops, lane="ops")
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick().assert_not_called()
+        start.assert_not_called()
+
     def test_candidate_waits_for_sweep(self):
         jid = self.ask()  # recommend a: resume, a candidate auto-answer has not blocked
         self.assertTrue(self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg"))

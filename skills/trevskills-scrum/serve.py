@@ -6527,7 +6527,8 @@ def auto_answer_bg(answers) -> bool:
 def stuck_eligible(root, job, now, project=None, last_sweep=None):
     """True when needs-human `job` gets stuck_tick's `stuck` unblocker pass (job 2761): an open closed question (options)
     whose stopTitle is outside AUTO_ANSWER_HUMAN_TITLES, not yet `stuck`, lane not edit, not a `Digest <id>` DIGEST
-    proposal, not paused, stalled, play_queued or queued_launch, no running session (given project), and not a
+    proposal, not paused, stalled, play_queued or queued_launch, not a parent (children) or ops job (board.no_pr_job),
+    no running session (given project), and not a
     BUILD_CHECK_STOP auto_resume has not retried yet. A stop auto-answer may still answer (auto_answer_candidate, not
     auto_answer_blocked) waits until its sweep has offered it and left it open: `last_sweep` (auto-answer.json
     lastSweep) at or after the job's updatedAt, no sweep in flight (AUTO_ANSWER_LOCK) and not auto_answer_limited."""
@@ -6538,6 +6539,8 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
     if job.get("stopTitle") == "DIGEST" and str(job.get("title") or "").startswith("Digest "):
         return False
     if job.get("paused") or board.stalled(job) or job.get("play_queued") or job.get("queued_launch"):
+        return False
+    if job.get("children") or board.no_pr_job(job):  # a parent or ops job: no worktree or builder to rework
         return False
     if str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) and f"{project}/{job.get('id')}" not in BUILD_CHECK_RETRIED:
         return False
