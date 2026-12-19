@@ -439,7 +439,7 @@ class ProcessCoverageTest(unittest.TestCase):
 class WatchdogProcessTest(unittest.TestCase):
     def test_watchdog_entry_names_timed_step_and_loop(self):
         entry = [e for e in board.PROCESSES if e[0] == "Watchdog"]
-        self.assertEqual(entry, [("Watchdog", ("timed_step", "watchdog_loop"), ())])
+        self.assertEqual(entry, [("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ())])
 
 
 if __name__ == "__main__":

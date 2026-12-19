@@ -14175,6 +14175,8 @@ class AutoContinueTest(unittest.TestCase):
     beside a live, paused or stalled tree (job 751); n orders nothing.
     Usage pace gates nothing; starts stop at the first failed machine_ok (RAM or disk)."""
 
+    calm_machine = ServeTest.calm_machine  # the pinned machine readings; one copy (job 2558)
+
     def setUp(self):
         import board  # not sys.modules["board"]: a filtered run of this module loads nothing else
         hc = mock.patch.object(board, "HEAVY_PER_MAC", 99)  # job 1314: these fixtures start many default-lane jobs; HeavyCap tests keep the real cap
@@ -14610,6 +14612,7 @@ class AutoContinueTest(unittest.TestCase):
         bad = self.project("bad", n=1)
         (bad / "board.json").write_text("{not json")
         self.project("good", n=2)
+        self.calm_machine()  # job 2698: machine_ok read the loaded machine and refused the good project's start
         with mock.patch("sys.stderr", new=__import__("io").StringIO()) as e:
             self.assertEqual(self.tick(), self.started("good"))
             # Background watchdog threads (offload, cloud, prune) also print here, so the bad project's line is not
@@ -22061,6 +22064,17 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(episode(2100, 0, "", ""), (self.LEFTOVER, ""))
         self.assertEqual(self.logged()[4:], [{"process": "Stuck alert", "result": "sent", "reason": self.MEM}])
 
+    def test_alert_text_is_applescript_safe(self):
+        """Job 2701: -2741 came from a quote, backslash, newline or curly quote in the text; the argv and the notification
+        carry plain ASCII with none of them, and the reasons 'shop shopmac down' and 'idle' pass unchanged."""
+        safe = self.serve.applescript_safe
+        self.assertEqual(safe("shop shopmac down"), "shop shopmac down")
+        self.assertEqual(safe("idle"), "idle")
+        self.assertEqual(safe('a "b"\\c\n\u201cd\u201d \u2014 e\u00e9'), "a 'b' c 'd' - e")
+        with mock.patch.object(self.serve, "alert_missing", return_value=None), \
+                mock.patch.object(self.serve, "alert_handle", return_value="+1555"):
+            self.assertEqual(self.serve.alert_argv('Cause: "x"\nshop shopmac down')[-1], "Cause: 'x' shop shopmac down")
+
     def test_failed_send_notifies_once_and_retries_every_10_min(self):
         """Job 2472: a nonzero exit shows on this Mac once per reason and error; the same error twice waits 10 min."""
         calls = []
@@ -26130,6 +26144,15 @@ class AutoAnswerTest(unittest.TestCase):
         self.log_picks(mixed, "worded 1", 1, title="CHECKS_FAILING")
         gate, ans = self.tick(yes={reworded, mixed})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {mixed})
+
+    def test_picks_with_no_ask_line_wait_for_trevor(self):
+        """Castatsea job 129: a REVIEW_ESCALATED stop with 2 auto-answer picks and no ask line between them is blocked; one pick is not."""
+        twice, once = self.ask("REVIEW_ESCALATED"), self.ask("REVIEW_ESCALATED")
+        for jid, n in ((twice, 2), (once, 1)):
+            for _ in range(n):
+                self.board.questions_log(self.root, {"job": jid, "pick": "Try again", "by": "auto-answer"})
+        self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(twice)))
+        self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(once)))
 
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
