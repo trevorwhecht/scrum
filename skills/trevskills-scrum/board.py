@@ -2682,6 +2682,7 @@ PROCESSES = (
     ("UI sweep", ("ui_sweep_tick", "cmd_ui_sweep_record", "hot_stop_tick"), ("ui-sweep.json", "ui-sweep/*/review.md")),
     ("Prod error sweep", ("prod_errors_tick",), ("prod-errors.json",)),
     ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
+    ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert",), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
