@@ -12927,10 +12927,11 @@ class WatchdogIdleParentTest(unittest.TestCase):
         return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
 
     def tick(self, alive=lambda job: False, running=None):
-        s = self.serve
+        s = self.serve  # job 2689: heavy_counted is pinned out below, so ps counts only the watchdog's own scans
         run = mock.patch.object(s, "running", side_effect=running) if running else mock.patch.object(s, "running", return_value=False)
         with mock.patch.object(self.board, "projects", return_value={"idle": self.repo}), \
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive) as ps, \
+                mock.patch.object(self.board, "heavy_counted", return_value=([], 0)), \
                 mock.patch.object(s, "spawn") as spawn, run, \
                 mock.patch.object(self.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}), \
                 mock.patch.object(s, "start_ready", wraps=s.start_ready) as ready:
@@ -14202,9 +14203,10 @@ class AutoContinueTest(unittest.TestCase):
         return root
 
     def tick(self, running=lambda p, j: False, alive=lambda job: False):
-        s = self.serve
+        s = self.serve  # job 2689: heavy_counted is pinned out below, so scan counts only the watchdog's own scans
         with mock.patch.object(self.board, "projects", return_value=self.projects), \
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive) as scan, \
+                mock.patch.object(self.board, "heavy_counted", return_value=([], 0)), \
                 mock.patch.object(s, "running", side_effect=running), mock.patch.object(s, "spawn") as spawn:
             s.watchdog_tick()
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
