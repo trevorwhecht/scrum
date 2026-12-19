@@ -20,6 +20,7 @@ You are the digest reader in an unattended scrum team. **No human is watching.**
 - `JOBS_DIR/../questions.log`, read once per digest when present (not per job): every question the scrum asked Trevor and every button he picked, one JSON object per line. An ask line has `date`, `project`, `job`, `question`, `options`; a pick line is `{"date": …, "job": …, "pick": "<label>"}`, plus an optional `"note"` Trevor typed with the pick; a `kind: note` line (`action` `rework` or `discuss`, `note`) is text he typed with Send back or Discuss; an unblocker line is `{"date","job","kind","verdict","blocker"}`. A missing or empty log is skipped, never an error, and gives `None` under `## Repeated questions`.
 - `~/.claude/trevskills-scrum/projects.json`, read once per digest: a JSON list of repo paths, one per registered project.
 - `spec.md`'s `## Assumptions` and `## Likely files` sections
+- the `## Diverged` section of `spec.md`, `build.md`, `assessment.md` and `plan.md` (board.py `diverged()`): each bullet is a note that the job did something other than its spec said; skip a `- none` bullet and any fenced code
 - `DIGEST_DIR/pipeline-fit.json`, read once per digest: the orchestrator wrote it with `board.py pipeline-fit`. One entry per job: `id`, `lane`, `agents`, `added`, `deleted`, `files`, `verdicts` (per round, per reviewer), `fix_rounds`, `over_routed`, `fit`.
 - `DIGEST_DIR/windows.json`, read once per digest: `board.py digest-start` wrote it. A JSON list of usage-window scorecards, one per closed window, with `window`, `resets_at`, `headline`, `points_done`, `wasted_pct`, `lane_fit.over_routed_pct`, `cache_hit_rate`, `first_pass_rate`, `escapes` and `budget` (`used_pct`, `hit_90_at`, `left_at_reset_pct`, `cap_idle_secs`).
 - `DIGEST_DIR/health.json`, read once per digest: `board.py process-health` wrote it. `metrics` maps each of 10 fixed metric names to `value`, `previous`, `limit`, `jobs` (job ids, or window names for the window metrics) and `flag` (`worse`, `over twice` or null); `test_waste_jobs` also has `minutes`. Top-level `auto_stalls` (`value`, `jobs`; not a metric, no limit or flag) counts the stall lines that cleared without Trevor.
@@ -38,6 +39,8 @@ In `questions.log`, count only lines dated within 7 days of its newest `date` (a
 
 **Look for repeats.** Group findings that name the same problem in different words (the same rule cited, the same kind of bug, the same check failing, the same approver ruling). Keep a group only when it comes from **2 or more different jobs**. Ignore one-offs.
 
+Each non-`none` `## Diverged` bullet counts as a finding under `## Recurring findings` (`Source: Diverged note`), grouped with the same mistake in other words, so a spec writer mistake that builders keep correcting reaches the digester; it needs the same 2 different jobs.
+
 **Output:** write exactly one file, `DIGEST_DIR/notes.md`. Its first line is exactly `DIGEST NOTES`. Then:
 
     DIGEST NOTES
@@ -45,6 +48,8 @@ In `questions.log`, count only lines dated within 7 days of its newest `date` (a
     ## Recurring findings
     - <count> × <one-line finding, naming the rule or file it concerns> — jobs: <id>, <id>, ...
       Source: <reviewer, check, or approver>; example: "<a short quote from one of the files>"
+    ## Worked around
+    - <job id> — project: <repo folder name> — missing item: <backlog id or one line> — "<bullet quote>"
     ## Recurring rulings
     - <count> × <one-line approver ruling> — jobs: <id>, <id>, ...
     ## Fast lane
@@ -88,6 +93,8 @@ In `questions.log`, count only lines dated within 7 days of its newest `date` (a
     - <job id> — $<usd> — <x.x>x lane median or - — <per line> tokens per added line — cause: <one line> — needed|not needed — source: <file>
     ## Escapes
     - <bug job> ← <origin job> · missed by: <reviewers> · what: <one line from the bug job's feature.md>
+
+For `## Worked around`, use the `## Diverged` bullets: write one line for every bullet that says the job worked around a missing or unbuilt item (it fell back to a stand-in such as admin for a role not built yet, built an early version of a later item, or ran with a precondition not met), `project:` being the folder name of the repo holding that job's `scrum/jobs/` folder and `missing item:` its backlog id (`#<id>`) or one line. This section is exempt from the 2 or more different jobs rule: one job is enough. Write `None` when no bullet says so.
 
 Sort each list by count, highest first. For the Fast lane verdict: `TOO_EARLY` only while the board holds fewer than 5 fast-lane jobs in total (count `"lane": "fast"` entries in `JOBS_DIR/../board.json`, every digest included, not just this one); `SKIP_SPEC_WRITER` only when the fast specs were mostly near-verbatim copies of feature.md and no CHANGES round or promotion traces back to something a spec would have caught; otherwise `KEEP_SPEC_WRITER`. A fast spec, here and in `Spec writer value`, is only one whose job has a `scrum-spec-writer` row under its `## Jobs` line in `DIGEST_DIR/tokens.md` (a spec writer run writes no `routing.log` line): a spec.md that `lanes/newjob.md` step 3 copied from feature.md, or one pre-written from the backlog, had no spec writer and is left out of both counts. A job whose spec.md is feature.md plus a `Hard stops:` line is left out too: its `scrum-spec-writer` row is the follow-up pre-write of `lanes/review.md` **Manual checks and follow-ups**, not its spec (job 2175). `<count>` is the number of distinct jobs. Write `None` under a heading that has no entry.
 

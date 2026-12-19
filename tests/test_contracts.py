@@ -2043,6 +2043,30 @@ class ContractTest(unittest.TestCase):
                       "one job, as a scheduling bug (`not needed`), never as normal cost.", rule)
         self.assertEqual(reader.count("flag is always written under `## Token sinks`"), 1)
 
+    def test_digest_reader_reads_diverged(self):  # job 2700
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        bullet = reader[reader.index("- the `## Diverged` section of"):]
+        bullet = bullet[:bullet.index("\n")]
+        for phrase in ("`spec.md`, `build.md`, `assessment.md` and `plan.md`", "skip a `- none` bullet and any fenced code"):
+            self.assertIn(phrase, bullet, phrase)
+        self.assertIn("counts as a finding under `## Recurring findings`", reader)
+        self.assertIn("it needs the same 2 different jobs", reader)
+        self.assertEqual(reader.count("    ## Worked around\n"), 1)
+        rule = reader[reader.index("For `## Worked around`"):]
+        rule = rule[:rule.index("\n")]
+        self.assertIn("exempt from the 2 or more different jobs rule", rule)
+        self.assertIn("Write `None`", rule)
+        self.assertEqual(reader.count("For `## Worked around`"), 1)
+
+    def test_digester_proposes_worked_around(self):  # job 2700
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        rule = digester[digester.index("**Worked around.**"):]
+        rule = rule[:rule.index("\n")]
+        for phrase in ("`\"kind\": \"backlog\"`", "`why` starts `Worked around:`", "on that job's own project",
+                       "even from 1 job", "at-most-8 cap"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertEqual(digester.count("**Worked around.**"), 1)
+
     def test_digest_reader_reads_pulse(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         for phrase in ("`DIGEST_DIR/pulse.md`", "For `## Pulse`, use `DIGEST_DIR/pulse.md`", "says `No pulse lines`",
