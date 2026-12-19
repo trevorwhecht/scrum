@@ -22061,6 +22061,17 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(episode(2100, 0, "", ""), (self.LEFTOVER, ""))
         self.assertEqual(self.logged()[4:], [{"process": "Stuck alert", "result": "sent", "reason": self.MEM}])
 
+    def test_alert_text_is_applescript_safe(self):
+        """Job 2701: -2741 came from a quote, backslash, newline or curly quote in the text; the argv and the notification
+        carry plain ASCII with none of them, and the reasons 'shop shopmac down' and 'idle' pass unchanged."""
+        safe = self.serve.applescript_safe
+        self.assertEqual(safe("shop shopmac down"), "shop shopmac down")
+        self.assertEqual(safe("idle"), "idle")
+        self.assertEqual(safe('a "b"\\c\n\u201cd\u201d \u2014 e\u00e9'), "a 'b' c 'd' - e")
+        with mock.patch.object(self.serve, "alert_missing", return_value=None), \
+                mock.patch.object(self.serve, "alert_handle", return_value="+1555"):
+            self.assertEqual(self.serve.alert_argv('Cause: "x"\nshop shopmac down')[-1], "Cause: 'x' shop shopmac down")
+
     def test_failed_send_notifies_once_and_retries_every_10_min(self):
         """Job 2472: a nonzero exit shows on this Mac once per reason and error; the same error twice waits 10 min."""
         calls = []

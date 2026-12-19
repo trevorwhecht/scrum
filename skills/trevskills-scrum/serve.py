@@ -9141,10 +9141,18 @@ def alert_missing() -> str | None:
     return "alert-to.txt" if not alert_handle() else None if alert_script().is_file() else "imsg-send.sh"
 
 
+def applescript_safe(text: str) -> str:
+    """text as plain printable ASCII with no `"` or `\\`, so any AppleScript string literal built from it parses
+    (job 2701: error -2741 on a reason or item name holding a quote, a backslash, a newline or a curly quote)."""
+    text = text.translate(str.maketrans({"\u201c": "'", "\u201d": "'", "\u2018": "'", "\u2019": "'", "\u2013": "-",
+                                         "\u2014": "-", "\u2026": "...", '"': "'", "\\": " "}))
+    return " ".join("".join(c if c.isprintable() else " " for c in text.encode("ascii", "ignore").decode()).split())
+
+
 def alert_argv(text: str) -> list | None:
     """The imsg-send.sh argv that texts text to alert-to.txt's handle (stuck_alert, live_check_fail), or None when
     alert_missing names a missing piece. text never starts `<word>: `: messageManager reads those self-texts as commands."""
-    return None if alert_missing() else [str(alert_script()), alert_handle(), text]
+    return None if alert_missing() else [str(alert_script()), alert_handle(), applescript_safe(text)]
 
 
 def stuck_idle_ok(now: float) -> bool:
@@ -10011,7 +10019,7 @@ def restart_mac(worker=None) -> tuple[bool, str]:
 def restart_notify(text: str) -> None:
     """A macOS notification on this Mac (also for a shop Mac's countdown); never raises."""
     try:
-        subprocess.run(["osascript", "-e", f"display notification {json.dumps(text)} with title \"Scrum\""],
+        subprocess.run(["osascript", "-e", f"display notification \"{applescript_safe(text)}\" with title \"Scrum\""],
                        capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         pass
