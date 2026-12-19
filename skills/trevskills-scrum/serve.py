@@ -6557,14 +6557,19 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
 def stuck_tick(project, root, jobs, now=None):
     """Job 2761: start one headless scrum-unblocker pass (lanes/unblock.md Stuck stops) on the first stuck_eligible job:
     board.cmd_stuck_start (expecting the updatedAt read here) and, on {"unblock": true, "n": N}, spawn(..., "unblock",
-    "/trevskills-scrum unblock <id> <N>"). At most one session start per project per tick. A start that refuses (the
+    "/trevskills-scrum unblock <id> <N>"). A job whose session board.session_alive_fn still sees is skipped. At most one
+    session start per project per tick. A start that refuses (the
     unblock cap, or `stuck` already used) escalated at once and the loop goes on; a spawn that returns None or raises
     runs board.cmd_stuck_escalate, so the job never sits stuck with no pass and no backlog item. Each start or
     escalation logs one `Stuck stops` processes line."""
     now = time.time() if now is None else now
     last = board._health_file(Path(root) / "auto-answer.json", dict).get("lastSweep")
+    alive = None
     for j in jobs:
         if not stuck_eligible(root, j, now, project, last):
+            continue
+        alive = alive or board.session_alive_fn()  # one ps scan, only once a job is eligible
+        if alive(j):  # a live session (a Discuss, a hand-off): board.spawn would refuse the pass
             continue
         try:
             started = board.cmd_stuck_start(root, j["id"], expect=j.get("updatedAt"))

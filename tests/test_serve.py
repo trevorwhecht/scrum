@@ -26632,6 +26632,15 @@ class StuckTickTest(unittest.TestCase):
         for jid in (stalled, played, queued, paused, live):
             self.assertNotIn("stuck", self.job(jid))
 
+    def test_live_session_skipped(self):
+        """A job whose session ps still sees (Trevor's Discuss or a hand-off) is left alone: board.spawn would refuse it."""
+        jid = self.ask(recommend=None)
+        with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: job["id"] == jid), \
+                mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick().assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.items(), [])
+
     def test_parent_and_ops_jobs_skipped(self):
         """A Run-all/BigBoy parent has no worktree or builder (serve.py re-checks a blocked one itself), and an ops job
         none either (board.no_pr_job): the unblocker's REWORK and RESPEC have nothing to act on."""
