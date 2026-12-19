@@ -82,12 +82,12 @@
 
 ## Dev migrate (Check gate)
 
-Applies in the Check gate, step 2, before the E2E run, when `git -C "$WT" diff --name-only "$BASE"...HEAD` lists a path under `prisma/migrations/` or `prisma/schema.prisma`, `project.md` has an `E2E:` line that isn't `none`, and this is not a **Cloud lane** session. Dev lacks the job's new columns until Merge's migrate step, so browser specs that read them would fail on the code's behalf.
+Applies in the Check gate, step 2, before the E2E run, when `git -C "$WT" diff --name-only "$BASE"...HEAD` lists a path under `prisma/migrations/` or `prisma/schema.prisma`, `project.md` has an `E2E:` line that isn't `none`, and this is not a **Cloud lane** session. Dev lacks the new columns until Merge's migrate step, so specs that read them would fail on the code's behalf.
 
-1. `cd "$WT"` and invoke `/trevskills-migrate` (Skill tool) with args `base=$BASE dev-only`, running its Steps 0-7 only: never Step 8 (prod), and never `prod-approved=`. Every question it would put to Trevor is a stop: never answer one yourself.
-2. On success, run the E2E command as usual. Commit any migration it generated (`git -C "$WT" add prisma && git -C "$WT" commit -m "Add migration"`, skipped when nothing changed).
-3. On a stop, or when it cannot reach dev: skip only the E2E specs that need the new columns (name each in check.md as `E2E: skipped, needs migration: <spec>`), run the rest, and re-run the skipped specs after Merge's **Migrate** step succeeds. A skip never makes `CHECK: FAIL`.
-4. Dev migrate never writes `migrated.md`: it is Merge's prod marker, so a dev run that wrote it would make the schema guard skip the prod deploy. If a dev marker is needed, write `dev-migrated.md`. Only Migrate step 3, after Step 8 succeeded on prod, writes `migrated.md`.
+1. Run `B dev-migrate-safe $ID` first; on `"ok": false` take step 3's path, never `/trevskills-migrate` on the shared dev. Else `cd "$WT"` and invoke `/trevskills-migrate` (Skill tool) with args `base=$BASE dev-only`, Steps 0-7 only: never Step 8 (prod), never `prod-approved=`. Any question it would put to Trevor is a stop.
+2. On success, run the E2E command. Commit any migration it generated (`git -C "$WT" add prisma && git -C "$WT" commit -m "Add migration"`, skipped when nothing changed).
+3. On a stop or no dev: skip only the E2E specs that need the new columns (check.md: `E2E: skipped, needs migration: <spec>`), run the rest, then re-run the skipped ones after Merge's **Migrate** step succeeds. A skip is never `CHECK: FAIL`.
+4. Dev migrate never writes `migrated.md`, Merge's prod marker (writing it makes the schema guard skip the prod deploy); write `dev-migrated.md` if a dev marker is needed. Only Migrate step 3, after Step 8 succeeded on prod, writes `migrated.md`.
 
 ## Resuming the builder
 

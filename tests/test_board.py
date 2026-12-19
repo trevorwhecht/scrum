@@ -12564,6 +12564,53 @@ class E2eDuplicateTest(unittest.TestCase):
                 self.assertEqual(board.e2e_full_duplicate(data, self.root / "jobs", item, "002-y"), twin)
 
 
+class DevMigrateSafeTest(unittest.TestCase):
+    """board.py dev-migrate-safe: a migration the diff adds that renames or drops a column is not run on the shared dev DB."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "a.txt").write_text("a\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "job")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                       capture_output=True)
+
+    def add_migration(self, sql):
+        d = self.repo / "prisma/migrations/20260101000000_x"
+        d.mkdir(parents=True)
+        (d / "migration.sql").write_text(sql)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "migration")
+
+    def test_dev_migrate_safe_rename_column_hits(self):
+        self.add_migration('-- x\nALTER TABLE "Order" RENAME COLUMN "amountPaid" TO "amountPaidCents";\n')
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main"),
+                         {"ok": False, "hits": [{"path": "prisma/migrations/20260101000000_x/migration.sql", "line": 2}]})
+
+    def test_dev_migrate_safe_drop_default_passes(self):
+        self.add_migration('ALTER TABLE "Order" ALTER COLUMN "a" DROP DEFAULT;\nALTER TABLE "Order" ALTER COLUMN "b" DROP NOT NULL;\n')
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main"), {"ok": True})
+
+    def test_dev_migrate_safe_no_migration_passes(self):
+        (self.repo / "a.txt").write_text("b\n")
+        self.git("commit", "-q", "-am", "edit")
+        self.assertEqual(board.dev_migrate_safe(self.repo, "main"), {"ok": True})
+
+    def test_dev_migrate_safe_drop_table_and_rename_to_hit(self):
+        self.add_migration('DROP TABLE "A";\nalter table "B" rename to "C";\n')
+        out = board.dev_migrate_safe(self.repo, "main")
+        self.assertEqual([h["line"] for h in out["hits"]], [1, 2])
+
+
 class E2eSpecsTest(unittest.TestCase):
     """board.py e2e-specs: the diff's UI files mapped to the E2E specs that cover their routes (job 613)."""
 
