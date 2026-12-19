@@ -7885,7 +7885,8 @@ def resume_first(jobs: list[dict]) -> int:
 # The Claude accounts automated sessions may run on, in order: (name, config dir, reserve) where reserve is
 # (5h used %, 7d used %) at which a backup account is kept for Trevor (None for a window it never holds on), or None.
 # The primary account (primary_account) is held only at its PRIMARY_RESERVE. SCRUM_ACCOUNTS (JSON) replaces ACCOUNTS.
-ACCOUNTS = (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 90)))
+# Trevor 2026-12-19: OWA as backup runs scrum to 97% 7d too ("we should allow to get to 97%"; main spent, owa held at 90).
+ACCOUNTS = (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 97)))
 # (5h, 7d) used % at which an account is held while it is primary_account; an unlisted account has no primary cap.
 # Trevor 2026-11-18 (job 1208): OWA as primary hands new work to main at 97% 7d, keeping room for messageManager and his chats.
 # Trevor 2026-11-19 (job 1228): main as primary keeps 1% so a Trevor-run job (grocery run) can still start.
