@@ -8017,11 +8017,49 @@ def publish_busy(busy):
         PULSE_BUSY.update(busy)
 
 
+def login_pid() -> int | None:
+    """The loginwindow pid of this Mac login session (pgrep -x loginwindow, newest), or None when there is none or
+    pgrep fails. Job 2692: a serve.py started in a session that was torn down (WindowServer restart) keeps running
+    with no Keychain, so every run it starts dies "Not logged in"."""
+    try:
+        out = subprocess.run(["pgrep", "-x", "loginwindow"], capture_output=True, text=True, timeout=5).stdout.split()
+        return int(out[-1]) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+LOGIN_PID = None  # set once in main(); None skips the check
+
+
+def login_session_check(pid=None, kill=os.kill, exit=os._exit) -> bool:
+    """Job 2692: once the loginwindow pid recorded at start is gone, write one `login_gone` pulse line and exit cleanly,
+    so the continue LaunchAgent starts a fresh serve.py inside the new login session. No recorded pid: no check."""
+    pid = LOGIN_PID if pid is None else pid
+    if not pid:
+        return False
+    try:
+        kill(pid, 0)
+        return False
+    except PermissionError:
+        return False  # the pid is alive, only not ours to signal
+    except ProcessLookupError:
+        pass
+    path = board.pulse_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps({"t": int(time.time()), "login_gone": pid}) + "\n")
+    print(f"login session {pid} is gone: exiting so launchd starts a fresh serve.py", file=sys.stderr, flush=True)
+    exit(0)
+    return True
+
+
 def pulse_loop():
     """Run pulse_tick every 60 s from its own thread, so its stuck_alert never waits on a slow watchdog_tick step.
-    One bad pulse never ends the thread. PULSE_BUSY is copied under PULSE_LOCK, so the copy is never a half publish."""
+    One bad pulse never ends the thread. PULSE_BUSY is copied under PULSE_LOCK, so the copy is never a half publish.
+    Each round first runs login_session_check (job 2692)."""
     while True:
         try:
+            login_session_check()
             with PULSE_LOCK:
                 busy = dict(PULSE_BUSY)
             pulse_tick(busy)
@@ -15478,6 +15516,8 @@ def main():
     threading.Thread(target=drain_all_spools, daemon=True).start()  # async backlog adds a restart left in a spool
     threading.Thread(target=watchdog_loop, daemon=True).start()
     restart_state_load()  # Restart when safe stays armed across a serve.py restart
+    global LOGIN_PID
+    LOGIN_PID = login_pid()  # job 2692: gone later means this session is dead
     threading.Thread(target=pulse_loop, daemon=True).start()  # stuck_alert on its own timer (job 1429)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)

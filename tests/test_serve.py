@@ -21098,6 +21098,24 @@ class PulseTest(unittest.TestCase):
     def lines(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()]
 
+    def test_login_session_gone_writes_one_line_and_exits(self):
+        """Job 2692: with the loginwindow pid stubbed, a live pid and no pid leave serve.py running; a gone pid writes one
+        `login_gone` pulse line and exits 0."""
+        s, exits = self.serve, []
+        with mock.patch.object(s, "LOGIN_PID", None):
+            self.assertFalse(s.login_session_check(exit=exits.append))  # no loginwindow found: skip the check
+        self.assertFalse(s.login_session_check(pid=4242, kill=lambda p, sig: None, exit=exits.append))  # alive
+        self.assertFalse(s.login_session_check(pid=4242, kill=mock.Mock(side_effect=PermissionError), exit=exits.append))
+        self.assertEqual((exits, self.log.exists()), ([], False))
+        with contextlib.redirect_stderr(io.StringIO()):
+            s.login_session_check(pid=4242, kill=mock.Mock(side_effect=ProcessLookupError), exit=exits.append)
+        self.assertEqual(exits, [0])
+        self.assertEqual([(l["login_gone"], l["t"] > 0) for l in self.lines()], [(4242, True)])
+        with mock.patch.object(s.subprocess, "run", return_value=mock.Mock(stdout="311\n955\n")):
+            self.assertEqual(s.login_pid(), 955)
+        with mock.patch.object(s.subprocess, "run", return_value=mock.Mock(stdout="")):
+            self.assertIsNone(s.login_pid())
+
     def test_pulse_refuses_real_path_under_unittest(self):
         """Job 903: under unittest a tick never writes the real default ~/.claude/trevskills-scrum/pulse.log."""
         home = self.base / "home"
