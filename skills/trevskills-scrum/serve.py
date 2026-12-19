@@ -1679,13 +1679,16 @@ def idle_claim(project, root, jobs) -> bool:
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
-        head = timed("cpu_first", cpu_first)  # spawn holds every other start behind it, so it must be a job some path starts (job 1222)
+        head = timed("cpu_first", cpu_first_pass)  # job 2737: one scan per watchdog tick's idle pass; spawn holds every other start behind it, so it must be a job some path starts (job 1222)
         if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
             pick = lead
         if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
-            return claim_picked(project, root, pick, timed, ok)
+            if started := claim_picked(project, root, pick, timed, ok):
+                if memo := PASS_CPU_FIRST.get(threading.get_ident()):
+                    memo.clear()  # job 2737: a job started, so who leads may have changed
+            return started
         finally:
             if pick.get("queued_launch"):
                 release_launch(root, pick["id"])  # job 1932
@@ -8313,6 +8316,7 @@ def watchdog_tick():
                     print(f"watchdog: {p}: sweep due: {e}", file=sys.stderr, flush=True)
                     due[p] = False
             return due[p]
+        PASS_CPU_FIRST[threading.get_ident()] = []  # job 2737: the idle claims below share one cpu_first() scan, popped in the finally
         for project, root, jobs in idle:
             try:
                 # job 2661: a higher-ranked project's due sweep goes first, while that sweep may run this tick
@@ -8325,6 +8329,7 @@ def watchdog_tick():
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: idle claim: {e}", file=sys.stderr, flush=True)
     finally:
+        PASS_CPU_FIRST.pop(threading.get_ident(), None)
         RESUME_ROOM, E2E_RESUMED, RESUME_ONLY, SOLO_HOLDER, MACHINE_WHY = None, None, None, None, None
     played = False
     if not pending and candidates and board.live_sessions() == 0:
