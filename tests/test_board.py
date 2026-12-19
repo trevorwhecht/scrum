@@ -9657,7 +9657,7 @@ class BoardTest(unittest.TestCase):
             board.main(["--dir", str(self.root), "wait-on", "002-second", "001", "--then", "approve 002-second"])
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertEqual(self.jobs()[1]["wake"], "approve 002-second")
-        self.assertIn('wait-on <id> <blocker> [--then "approve <id>"]', board.__doc__)
+        self.assertIn('wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]', board.__doc__)
 
     def test_wait_on_then_rejects_other_command(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "approve", "worktree": "/w"})
@@ -19451,6 +19451,206 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
         board.cmd_set(self.root, self.id, ["lane=fast"])
         board.cmd_set(self.root, self.id, ["lane=standard"])
         self.assertEqual(self.lane(), "standard")
+
+
+
+# Captured from billmeez dev (Prisma 5.22, `prisma migrate status`, stdout then stderr as migrate_status_text joins
+# them) with one unapplied local folder; the Datasource values are blanked and two of the four listed folders kept.
+STATUS_MISSING = """Prisma schema loaded from prisma/schema.prisma
+Datasource "db": PostgreSQL database "x", schema "public" at "x"
+
+202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
+
+The last common migration is: 20270102000000_add_order_state_account_title
+
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migrations from the database are not found locally in prisma/migrations:
+20261218000000_shop_notes_order_target
+20270102000000_add_blank_cost_history
+"""
+# The one-folder form of the same message (prisma/build/index.js: `The migration${n>1?"s":""} from the database ...`).
+STATUS_MISSING_ONE = """202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
+
+The last common migration is: 20270102000000_add_order_state_account_title
+
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migration from the database are not found locally in prisma/migrations:
+20261218000000_shop_notes_order_target
+"""
+
+
+class ScratchBoardCase(unittest.TestCase):
+    """A scratch board.json under a temp dir, for the dev-orphans and many-blocker wait-on tests."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def put(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"updatedAt": "2026-01-01T00:00:00+00:00", **j} for j in jobs]}))
+        for j in jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+
+    def jobs(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"]
+
+
+class DevOrphansTest(ScratchBoardCase):
+    def run_orphans(self, text, trees):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done"},
+                 {"id": "040-gone", "stage": "aborted"})
+        with mock.patch.object(board, "migrate_status_text", return_value=text), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)):
+            return board.cmd_dev_orphans(self.root, "010-me")
+
+    def test_parse_missing_migrations(self):
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING),
+                         ["20261218000000_shop_notes_order_target", "20270102000000_add_blank_cost_history"])
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING_ONE), ["20261218000000_shop_notes_order_target"])
+        self.assertEqual(board.parse_missing_migrations("Database schema is up to date!"), [])
+
+    def test_single_folder_owner(self):
+        out = self.run_orphans(STATUS_MISSING_ONE, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"}])
+
+    def test_owner_and_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None}])
+
+    def test_done_owner_is_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"030-done": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": ["prisma/migrations/20270102000000_add_blank_cost_history/migration.sql"]})
+        self.assertEqual([o["job"] for o in out], [None, None])
+
+    def test_error_prints_empty(self):
+        for text in (None, "", "npm ERR! something unrelated"):
+            with self.subTest(text=text):
+                self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"})
+                with mock.patch.object(board, "migrate_status_text", return_value=text):
+                    with self.assertRaises(SystemExit):
+                        board.cmd_dev_orphans(self.root, "010-me")
+                    buf, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(buf), mock.patch.object(sys, "stderr", err):
+                        with self.assertRaises(SystemExit) as e:
+                            board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
+                self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+
+    def test_heading_without_folder_is_an_error(self):
+        text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target\n", "odd-name folder\n")
+        with self.assertRaises(SystemExit):
+            self.run_orphans(text, {})
+
+    def make_wt(self):
+        wt = self.root / "wt"
+        (wt / "prisma" / "migrations" / "20260101000000_a").mkdir(parents=True)
+        (wt / "prisma" / "migrations" / "20260101000000_a" / "migration.sql").write_text("SELECT 1;")
+        (wt / "prisma" / "schema.prisma").write_text("// schema")
+        (wt / ".env.local").write_text("X=1")
+        return wt
+
+    def test_status_runs_on_a_probe_copy(self):
+        # Prisma lists dev-only folders only when local also holds one dev lacks, so status runs on a copy plus a probe.
+        wt, seen = self.make_wt(), {}
+
+        def fake_run(cmd, **kw):
+            schema = Path(cmd[cmd.index("--schema") + 1])
+            mig = schema.parent / "migrations"
+            seen.update(cmd=cmd[:9], cwd=kw["cwd"], schema=schema, folders=sorted(p.name for p in mig.iterdir()),
+                        probe_sql=(mig / "99999999999999_scrum_dev_orphans_probe" / "migration.sql").is_file())
+            return subprocess.CompletedProcess(cmd, 1, "out\n", "err\n")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(board.migrate_status_text(wt), "out\nerr\n")
+        self.assertEqual(seen["cmd"], ["npx", "dotenv", "-e", ".env.local", "--", "npx", "prisma", "migrate", "status"])
+        self.assertEqual(seen["cwd"], wt)
+        self.assertEqual(seen["folders"], ["20260101000000_a", "99999999999999_scrum_dev_orphans_probe"])
+        self.assertTrue(seen["probe_sql"])
+        self.assertFalse(seen["schema"].exists())  # the copy is gone afterwards
+        self.assertEqual([p.name for p in (wt / "prisma" / "migrations").iterdir()], ["20260101000000_a"])
+
+    def test_status_without_schema_or_spawn_is_none(self):
+        self.assertIsNone(board.migrate_status_text(self.root / "nowhere"))
+        wt = self.make_wt()
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("npx", 120)):
+            self.assertIsNone(board.migrate_status_text(wt))
+
+    def test_up_to_date_prints_empty_list_and_exits_zero(self):
+        self.assertEqual(self.run_orphans("Database schema is up to date!", {}), [])
+
+    def test_substring_folder_is_not_matched(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out[0]["job"], None)
+
+
+class WaitOnManyTest(ScratchBoardCase):
+    def board_two(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w", "branch": "scrum/003-me"})
+
+    def test_two_blockers_wake_after_both(self):
+        self.board_two()
+        out = board.cmd_wait_on(self.root, "003-me", ["001-a", "002"], then="approve 003-me")
+        self.assertEqual(out, {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["depends_on"], job["wake"]), ("waiting", ["001-a", "002-b"], "approve 003-me"))
+        waits = (self.root / "jobs" / "003-me" / "dep-waits.txt").read_text().splitlines()
+        self.assertEqual([l.split()[1] for l in waits], ["001-a", "002-b"])
+        gates = (self.root / "jobs" / "003-me" / "queue-gates.txt").read_text()
+        self.assertIn("depends_on:001-a", gates)
+        self.assertIn("depends_on:002-b", gates)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        jobs = self.jobs()
+        jobs[0]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[2]["stage"], "waiting")
+        jobs[1]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["003-me"]})
+
+    def test_cli_two_blockers(self):
+        self.board_two()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "wait-on", "003-me", "001", "002", "--then", "approve 003-me"])
+        self.assertEqual(json.loads(buf.getvalue()), {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        self.assertIn("wait-on <id> <blocker> [<blocker> ...]", board.__doc__)
+        self.assertIn("dev-orphans <id>", board.__doc__)
+
+    def test_usage_keeps_then_lines_under_wait_on(self):
+        doc = board.__doc__
+        self.assertLess(doc.index("With --then the worktree is kept"), doc.index("board.py dev-orphans <id>"))
+
+    def test_bad_blocker_changes_nothing(self):
+        for bad in ("999", "003-me", "004-done", "005-gone", "006-loop", "007-kid"):
+            with self.subTest(bad=bad):
+                self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                         {"id": "003-me", "stage": "approve", "worktree": "/w", "parent": "007-kid"},
+                         {"id": "004-done", "stage": "done"}, {"id": "005-gone", "stage": "aborted"},
+                         {"id": "006-loop", "stage": "waiting", "depends_on": ["003-me"]}, {"id": "007-kid", "stage": "running"})
+                before = (self.root / "board.json").read_text()
+                with self.assertRaises(SystemExit):
+                    board.cmd_wait_on(self.root, "003-me", ["001-a", bad])
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertFalse((self.root / "jobs" / "003-me" / "dep-waits.txt").exists())
+                self.assertFalse((self.root / "jobs" / "003-me" / "queue-gates.txt").exists())
+
+    def test_ambiguous_blocker_changes_nothing(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-x", "stage": "review"}, {"id": "002-y", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w"})
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_on(self.root, "003-me", ["001-a", "002"])
+        self.assertEqual((self.root / "board.json").read_text(), before)
 
 
 if __name__ == "__main__":
