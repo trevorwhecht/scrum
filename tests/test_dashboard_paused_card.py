@@ -23,7 +23,7 @@ class PausedCard(unittest.TestCase):
         self.assertIn('${hold ? " paused" : ""}', card)
         self.assertIn('${hold ? \'<span class="badge">paused</span>\' : ""}', card)
         self.assertIn("!hold && !held", card)  # a paused card is never stale
-        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : isStalled(job) || limitHeld(job) ? "stalled"'
+        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : isStuck(job) ? "stuck" : isStalled(job) || limitHeld(job) ? "stalled"'
                       ' : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;', DASHBOARD.read_text())
 
     def test_play_branch_in_panel(self):

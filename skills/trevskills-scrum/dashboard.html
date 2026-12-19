@@ -395,7 +395,10 @@ const STAGES = ["spec", "build", "review", "shipping", "stalled", "needs-human",
 const GROUPED = {check: "review", review: "review", approve: "review", merging: "shipping", deploying: "shipping", cloud: "build"};
 // Aborted jobs are finished too: they sit, dimmed, in the done column rather than a column of their own.
 // A stalled or limit-held job (queued Play included) waits on its retry in the stalled column.
-const colOf = job => job.stage === "aborted" ? "done" : isStalled(job) || limitHeld(job) ? "stalled" : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;
+// A stuck job (serve.py stuck_tick, job 2761) waits on Claude, so it sits apart from Waiting on you (needs-human).
+const colOf = job => job.stage === "aborted" ? "done" : isStuck(job) ? "stuck" : isStalled(job) || limitHeld(job) ? "stalled" : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;
+const COL_LABELS = {stuck: "Stuck: Claude clears"};
+const colLabel = s => COL_LABELS[s] || s;
 const REVIEWERS = [["security", "sec"], ["ux", "ux"], ["ui", "ui"], ["code", "code"]];
 const STALE_MS = 30 * 60 * 1000; // ponytail: fixed threshold; make it a URL param if long builds trip it
 const PTS = [null, 1, 2, 3, 5, 8, 13];
@@ -561,6 +564,8 @@ const isStalled = job => !job.paused && (job.stalled ? WATCHED.includes(job.stag
 const limitHeld = job => !!job.limitResetAt && WATCHED.includes(job.stage) && !job.paused;
 // A stalled job whose Resume the machine guard queued (serve.py play_queued): nothing left for Trevor to do.
 const playQueued = job => (job.stage === "needs-human" || !!job.stalled) && !!job.play_queued;
+// board.py stuck-start/stuck-escalate (job 2761): a needs-human stop Claude's stuck pass owns, never Trevor's.
+const isStuck = job => job.stage === "needs-human" && !!job.stuck;
 // A stop's catalog title (board.py STOP_TITLES, e.g. MERGE_CONFLICT) as shown: "MERGE CONFLICT"; "" for an untitled stop.
 const stopTitleText = job => job.stopTitle ? String(job.stopTitle).replace(/_/g, " ") : "";
 const kidOf = (job, id) => jobs.find(j => j.key === `${job.project}/${id}`);
@@ -576,7 +581,7 @@ const kidRows = job => {
   return {ids: ordered.slice(0, n), hidden: Math.max(0, ordered.length - n)};
 };
 const kidsMore = job => kidRows(job).hidden ? `<button class="btn tall more" type="button" data-kids-more="${esc(job.key)}">Load more</button>` : "";
-const needsYou = kid => !!kid && ((kid.stage === "needs-human" && !playQueued(kid) && !isStalled(kid)) || heldByTrevor(kid) || setupWait(kid));
+const needsYou = kid => !!kid && ((kid.stage === "needs-human" && !playQueued(kid) && !isStalled(kid) && !isStuck(kid)) || heldByTrevor(kid) || setupWait(kid));
 // board.py WAITING_ON: a running parent whose children wait on Trevor. Only ids still waiting on him are kept.
 const WAITING_ON = "waiting on you in: ";
 const waitingOn = job => job.stage === "running" && (job.reason || "").startsWith(WAITING_ON)
@@ -679,8 +684,8 @@ function card(job) {
   const runsOn = !(job.runsOn === "shop" && shop) && {any: "Any", main: "Main", shop: "Shop"}[job.runsOn];
   // A stalled or limit-held job waits on its retry, not on Trevor: no red, a stalled badge, never stale.
   const stall = isStalled(job), held = limitHeld(job), hold = heldByTrevor(job);
-  const asked = job.stage === "needs-human" && !playQueued(job) && !stall && !answering(job);
-  const human = asked || paused(job), titled = asked && stopTitleText(job), setup = setupWait(job), run = runs[job.key], act = job.activity, pct = progress(job);
+  const asked = job.stage === "needs-human" && !playQueued(job) && !stall && !answering(job) && !isStuck(job);
+  const human = asked || paused(job), titled = (asked || isStuck(job)) && stopTitleText(job), setup = setupWait(job), run = runs[job.key], act = job.activity, pct = progress(job);
   // waiting/plan/running sit idle by design (a BigBoy parent or a child waiting its turn), as does a queued job, and cloud runs elsewhere, so they never go stale.
   const stale = !human && !hold && !held && !stall && !job.play_queued && !["done", "needs-human", "aborted", "waiting", "plan", "running", "cloud"].includes(job.stage) && Date.now() - staleAt(job) > STALE_MS;
   const staleText = `<span class="stale">stale since ${esc(new Date(staleAt(job)).toLocaleString())}</span>`;
@@ -783,7 +788,7 @@ function render() {
   // On a phone only the picked column shows: the stored pick while it is still a column, else needs-human when it holds a
   // card, else the first column holding one, else the first column. Options rebuild only when a label changes.
   const pick = cols.includes(colPick) ? colPick : count("needs-human") ? "needs-human" : cols.find(count) || cols[0];
-  const sel = $("colPick"), labels = cols.map(s => `${s} (${count(s)})`);
+  const sel = $("colPick"), labels = cols.map(s => `${colLabel(s)} (${count(s)})`);
   if (sel) {
     if (sel.dataset.list !== labels.join("\n")) {
       sel.dataset.list = labels.join("\n");
@@ -801,7 +806,7 @@ function render() {
       ? `<button class="btn tall more" type="button" data-more${done.busy === "more" ? ' disabled aria-busy="true"' : ""}>Load more</button>` : "";
     // Done's first page is still on its way while the count says it holds jobs.
     const wait = stage === "done" && !inCol.length && !done.loaded && count(stage) > rIn(stage).length ? '<p class="empty">Loading…</p>' : "";
-    return `<section class="col${stage === "needs-human" ? " human" : ""}${stage === pick ? " pick" : ""}" data-col="${esc(stage)}"><h2><span>${esc(stage)}</span> <span>· ${count(stage)}</span></h2>
+    return `<section class="col${stage === "needs-human" ? " human" : ""}${stage === pick ? " pick" : ""}" data-col="${esc(stage)}"><h2><span>${esc(colLabel(stage))}</span> <span>· ${count(stage)}</span></h2>
       ${rIn(stage).join("") + inCol.map(j => card(j) + kidsMore(j)).join("") + more + wait || '<p class="empty">—</p>'}</section>`;
   }).join("");
   loadFinalRoutes(doneCards);
@@ -1588,6 +1593,7 @@ const statusLine = job => !job.waitingOn && job.play_queued && job.ram_hold && !
   : isStalled(job) ? `Stalled: ${stopIssue(job.reason)}`
   : limitHeld(job) ? "Stalled: usage limit"
   : answering(job) ? runLine(runs[job.key])
+  : isStuck(job) ? `Stuck, Claude clears it: ${stopIssue(job.question || job.reason)}`
   : job.stage === "needs-human" ? `Waiting on you: ${stopIssue(job.question || job.reason)}`
   : paused(job) ? `Waiting on you: ${job.waiting}`
   : setupWait(job) ? "Waiting on you: setup"
@@ -1647,6 +1653,9 @@ function stopBox(job) {
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
     <b>Waiting on you</b><p>${linkify(job.waiting)}</p><p>Answer it in the job's terminal.</p></div>`;
   if (job.stage !== "needs-human" || playQueued(job) || isStalled(job) || answering(job)) return "";
+  if (isStuck(job)) return `<div class="stop" role="status"
+    data-agent-hint="Claude's stuck pass owns this stop (job 2761): no answer is needed from Trevor.">
+    <b>${esc(COL_LABELS.stuck)}</b><p>${linkify(job.question || stopIssue(job.reason))}</p></div>`;
   const st = answerState[job.key] || {}, run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss");
   const rec = job.recommend, dis = off ? " disabled" : "";
   // An EDIT_APPROVE edit job with a View line (serve.py `view`) opens its file in the right app: View sits first in the box, beside Approve.
