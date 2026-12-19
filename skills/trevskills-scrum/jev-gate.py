@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind small-tweak)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -31,14 +31,14 @@ STEPS = {
                    "script reported and worked around (skipped, kept, retried)?", 0.3, "real"),  # prints real or handled
     "safe-pick": ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
                   "Trevor's name?", 0.5, ""),
+    "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
+                    "minor changes, not a new direction, a redo or a new piece)?", 0.5,
+                    "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
     "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
     "kind": ("Does this job only run an existing data script against production, with no code change", 0.7,
              "code"),  # prints ops-data, ops-content or code (board.jev_ops_kind); the content question is KIND_CONTENT_Q
-    "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
-                    "minor changes, not a new direction, a redo or a new piece)?", 0.5,
-                    "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
 }
 KIND_CONTENT_Q = "Does this job only write content for Trevor to publish, with no code change"
 LEVELS = ["trivial edit", "small contained change", "multi-file change with new logic", "cross-cutting or risky change"]
