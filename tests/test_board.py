@@ -20747,6 +20747,44 @@ class MainHealTest(unittest.TestCase):
         self.assertEqual(list((self.root / "attachments").glob("*.patch")), [])
         self.assertEqual((self.root / "backlog.md").read_text(), "")
 
+    def test_restore_failure_keeps_patch(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        real = subprocess.run
+
+        def fake(cmd, *a, **k):
+            if "apply" in cmd and "-R" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(board.subprocess, "run", fake):
+            code, out = self.heal()
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"^FAIL patch does not apply to the clean tree: boom; edit not restored, saved at .*\.patch$")
+        self.assertIn("+two", patch.read_text())
+
+    def test_staged_and_unstaged_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        (self.repo / "a.txt").write_text("three\n")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(self.git("apply", "--check", str(patch)).returncode, 0)
+        self.git("apply", str(patch))
+        self.assertEqual((self.repo / "a.txt").read_text(), "three\n")
+
+    def test_staged_only_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+
     def test_clean_tree(self):
         self.assertEqual(self.heal(), (0, "CLEAN"))
         self.assertFalse((self.root / "attachments").exists())

@@ -10968,7 +10968,7 @@ def cmd_main_heal(root, job_id) -> int:
     name = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}.patch"
     patch = Path(root) / "attachments" / name
     patch.parent.mkdir(parents=True, exist_ok=True)
-    d = git("diff", "--binary", "--", *files)
+    d = git("diff", "--binary", "HEAD", "--", *files)
     if d.returncode or not d.stdout:
         print(f"FAIL git diff gave no patch: {err(d)}")
         return 1
@@ -10977,7 +10977,9 @@ def cmd_main_heal(root, job_id) -> int:
 
     def fail(why):
         if cleaned:  # the checkout ran: put the edit back
-            git("apply", str(patch))
+            if git("apply", str(patch)).returncode:  # the patch is the only copy of the edit: keep it
+                print(f"FAIL {why}; edit not restored, saved at {patch}")
+                return 1
         patch.unlink(missing_ok=True)
         print(f"FAIL {why}")
         return 1
@@ -10985,7 +10987,7 @@ def cmd_main_heal(root, job_id) -> int:
     r = git("apply", "--check", "-R", str(patch))
     if r.returncode:
         return fail(f"patch does not reverse: {err(r)}")
-    r = git("checkout", "--", *files)
+    r = git("checkout", "HEAD", "--", *files)
     if r.returncode:
         return fail(f"git checkout failed: {err(r)}")
     cleaned = True
