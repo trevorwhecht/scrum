@@ -278,10 +278,10 @@ class StopBox(unittest.TestCase):
                                "Waiting on 221-a Add the orders table (not merged yet)", "Waiting on 221-a (runs alone)",
                                ""])
         text = DASHBOARD.read_text()
-        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : isStalled(job) || limitHeld(job) ? "stalled"'
+        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : isStuck(job) ? "stuck" : isStalled(job) || limitHeld(job) ? "stalled"'
                       ' : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;', text)
         card = text[text.index("function card(job)"):text.index("function render(")]
-        self.assertIn('const asked = job.stage === "needs-human" && !playQueued(job) && !stall && !answering(job);', card)
+        self.assertIn('const asked = job.stage === "needs-human" && !playQueued(job) && !stall && !answering(job) && !isStuck(job);', card)
         self.assertIn("const human = asked || paused(job)", card)
 
     def test_stalled_status_line(self):

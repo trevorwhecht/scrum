@@ -6524,6 +6524,91 @@ def auto_answer_bg(answers) -> bool:
     return start_bg(AUTO_ANSWER_LOCK, AUTO_ANSWER_THREADS, "auto-answer", run)
 
 
+def stuck_eligible(root, job, now, project=None, last_sweep=None):
+    """True when needs-human `job` gets stuck_tick's `stuck` unblocker pass (job 2761): an open closed question (options)
+    whose stopTitle is outside AUTO_ANSWER_HUMAN_TITLES, not yet `stuck`, lane not edit, not a `Digest <id>` DIGEST
+    proposal, not paused, stalled, play_queued or queued_launch, not a parent (children) or ops job (board.no_pr_job),
+    no running session (given project), and not a
+    BUILD_CHECK_STOP auto_resume has not retried yet. A stop auto-answer may still answer (auto_answer_candidate, not
+    auto_answer_blocked) waits until its sweep has offered it and left it open: `last_sweep` (auto-answer.json
+    lastSweep) at or after the job's updatedAt, no sweep in flight (AUTO_ANSWER_LOCK) and not auto_answer_limited."""
+    if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit" or job.get("stuck"):
+        return False
+    if not job.get("options") or job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES:
+        return False
+    if job.get("stopTitle") == "DIGEST" and str(job.get("title") or "").startswith("Digest "):
+        return False
+    if job.get("paused") or board.stalled(job) or job.get("play_queued") or job.get("queued_launch"):
+        return False
+    if job.get("children") or board.no_pr_job(job):  # a parent or ops job: no worktree or builder to rework
+        return False
+    if str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) and f"{project}/{job.get('id')}" not in BUILD_CHECK_RETRIED:
+        return False
+    if project is not None and running(project, job.get("id")):
+        return False
+    if auto_answer_candidate(job, now, project) and not auto_answer_blocked(root, job):
+        at = board._epoch(job.get("updatedAt"))
+        swept = board.is_num(last_sweep) and at is not None and last_sweep >= at
+        if not swept or AUTO_ANSWER_LOCK.locked() or auto_answer_limited(root, job, now):
+            return False
+    return True
+
+
+def stuck_tick(project, root, jobs, now=None):
+    """Job 2761: start one headless scrum-unblocker pass (lanes/unblock.md Stuck stops) on the first stuck_eligible job:
+    board.cmd_stuck_start (expecting the updatedAt read here) and, on {"unblock": true, "n": N}, spawn(..., "unblock",
+    "/trevskills-scrum unblock <id> <N>"). A job whose session board.session_alive_fn still sees is skipped. At most one
+    session start per project per tick. A start that refuses (the
+    unblock cap, or `stuck` already used) escalated at once and the loop goes on; a spawn that returns None or raises
+    runs board.cmd_stuck_escalate, so the job never sits stuck with no pass and no backlog item. Each start or
+    escalation logs one `Stuck stops` processes line. A stuck job whose pass ended with no verdict (no running session,
+    none ps sees, `stuck` in unblockKinds, no `stuckFiled`) gets board.cmd_stuck_escalate once, so it never sits in the
+    Stuck column with no pass and no backlog item."""
+    now = time.time() if now is None else now
+    last = board._health_file(Path(root) / "auto-answer.json", dict).get("lastSweep")
+    alive = None
+    for j in jobs:
+        if isinstance(j, dict) and j.get("stage") == "needs-human" and j.get("stuck") and not j.get("stuckFiled") \
+                and board.STUCK_KIND in (j.get("unblockKinds") or []) and not running(project, j.get("id")):
+            alive = alive or board.session_alive_fn()
+            if alive(j):  # the pass is still working
+                continue
+            try:
+                board.cmd_stuck_escalate(root, j["id"])
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"], why="pass ended")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: stuck escalate {j['id']}: {e}", file=sys.stderr, flush=True)
+    for j in jobs:
+        if not stuck_eligible(root, j, now, project, last):
+            continue
+        alive = alive or board.session_alive_fn()  # one ps scan, only once a job is eligible
+        if alive(j):  # a live session (a Discuss, a hand-off): board.spawn would refuse the pass
+            continue
+        try:
+            started = board.cmd_stuck_start(root, j["id"], expect=j.get("updatedAt"))
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck start {j['id']}: {e}", file=sys.stderr, flush=True)
+            continue
+        if not started.get("unblock"):
+            if next((x for x in board.read_board(root)["jobs"] if x.get("id") == j["id"]), {}).get("stuck"):
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"])
+            continue
+        try:
+            log = spawn(project, root, j["id"], "unblock", f"/trevskills-scrum unblock {j['id']} {started['n']}")
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck spawn {j['id']}: {e}", file=sys.stderr, flush=True)
+            log = None
+        if log:
+            board.log_process("Stuck stops", "started", project=project, job=j["id"], n=started["n"])
+        else:
+            try:
+                board.cmd_stuck_escalate(root, j["id"])
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"], why="no session")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: stuck escalate {j['id']}: {e}", file=sys.stderr, flush=True)
+        return
+
+
 def prod_errors_tick(project, repo, root, now=None) -> None:
     """Once a day per project with `- Prod errors: yes` and a linked repo/.vercel/project.json, while board.machine_ok
     allows: fetch production errors (prod_errors_fetch), record each signature in root/prod-errors.json and add one
@@ -8466,6 +8551,11 @@ def watchdog_tick():
         auto_answer_bg(answers)  # job 2328: every project's auto_answer_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: auto answer: {e}", file=sys.stderr, flush=True)
+    for project, repo, root, jobs, flagged in seen:  # job 2761: after auto-answer's sweep, one stuck pass per project
+        try:
+            stuck_tick(project, root, jobs)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
@@ -9189,7 +9279,7 @@ def stuck_idle_ok(now: float) -> bool:
 
 
 def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
-    """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs, then setup items), the
+    """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs not `stuck`, then setup items), the
     recorded gates, auto project count) read from every registered board; the gates the calling pulse recorded come from PULSE_SNAPSHOT."""
     claim, names, autos = 0, [], 0
     for project, repo in board.projects().items():
@@ -9210,7 +9300,7 @@ def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
             n = sum(not i["done"] and bool(ids.intersection(i["needs"])) for i in items)
             return n + sum(j.get("id") in (k.get("depends_on") or []) and k.get("stage") not in ("done", "aborted") for k in jobs)
 
-        held = [(holds(j), j) for j in jobs if j.get("stage") == "needs-human"]
+        held = [(holds(j), j) for j in jobs if j.get("stage") == "needs-human" and not j.get("stuck")]  # job 2761: stuck waits on Claude
         names += [short(j) + f" (holds {n})" for n, j in held if n] + [short(j) for n, j in held if not n]
         names += [short(j) for j in jobs if j.get("setup") == "pending" and j.get("stage") not in ("needs-human", "done", "aborted")]
     gates = []
@@ -11620,6 +11710,7 @@ def ai_settings_undo(item_id, version):
 STAGE_TEXT = {"spec": "spec writer working", "build": "builder working", "check": "check running",
               "review": "reviewers working", "approve": "approver deciding", "merging": "merging",
               "deploying": "checking production", "needs-human": "waiting on you", "cloud": "running in a cloud session"}
+STUCK_TEXT = "Claude clearing it"  # activity text of a needs-human job with `stuck` (job 2761)
 
 
 WT_MTIME = {}  # worktree path -> (checked_at, newest file mtime or None); the 2 s poll re-walks at most every 10 s
@@ -11761,7 +11852,7 @@ def activity(root, job, stale_ok=False):
     `updatedAt`, or no entry) the job is queued with activity_bg, which refreshes ACTIVITY_CACHE for the next poll.
     `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing (board_with_activity queues one stale job per build itself).
     Each call gets its own copy."""
-    key, now = (str(root), job.get("id")), time.time()
+    key = (str(root), job.get("id"))
     hit = ACTIVITY_CACHE.get(key)
     if not stale_ok:
         if not activity_fresh(root, job):
@@ -11807,6 +11898,8 @@ def activity_compute(root, job):
         text = "CI running" if job["stage"] == "merging" else "PR ready"
     if job.get("play_queued"):  # Trevor already clicked Play: beats the stage text and "PR ready"
         text = PLAY_QUEUED
+    elif job["stage"] == "needs-human" and job.get("stuck"):  # job 2761: the Stuck column waits on Claude, not Trevor
+        text = STUCK_TEXT
     try:
         events.append((datetime.fromisoformat(job["updatedAt"]).timestamp(), text))
     except (KeyError, TypeError, ValueError):
@@ -12500,7 +12593,8 @@ def board_with_activity(root, project):
     cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
-    A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
+    A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). A stuck job keeps
+    its board `stuck` (job 2761: the dashboard's Stuck: Claude clears column). board.json comes from cached_board, and each job is a fresh shallow copy, so
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
     (request_timer; job 2477)."""
     timed = request_timer(project)
@@ -12712,7 +12806,7 @@ JOB_STATES_MAX = 200  # ids one GET /api/p/<project>/job-states may ask for
 
 
 def job_states(root, ids):
-    """GET /api/p/<project>/job-states: {id, title, stage, reason, heldBy, pr, lane, paused, stalled, play_queued, question, options} per job, in board order,
+    """GET /api/p/<project>/job-states: {id, title, stage, reason, heldBy, pr, lane, paused, stalled, play_queued, question, options, stuck} per job, in board order,
     read from cached_board only (no activity, refusal, lock or session work). ids (exact strings) picks those jobs and
     leaves unknown ids out; None or empty gives every job not done or aborted."""
     jobs = cached_board(root).get("jobs", [])
@@ -12725,7 +12819,8 @@ def job_states(root, ids):
     return [{"id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "reason": j.get("reason"),
              "heldBy": held_by(root, j, stage),
              "pr": j.get("pr"), "lane": j.get("lane"), "paused": bool(j.get("paused")), "stalled": board.stalled(j),
-             "play_queued": bool(j.get("play_queued")), "question": j.get("question"), "options": j.get("options")}
+             "play_queued": bool(j.get("play_queued")), "question": j.get("question"), "options": j.get("options"),
+             "stuck": bool(j.get("stuck"))}
             for j in jobs]
 
 

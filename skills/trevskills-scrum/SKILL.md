@@ -101,7 +101,7 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/commands.md` when this section
 
 For a BigBoy child (the job has a `parent`), every time this run runs `B ask` for the child, also run **BigBoy lane** step 6, so independent children still start. Every time this run runs `B ask` for a job, also apply the **Roadmap lane** stop rule (`B roadmap-stop` only when that job, or its `parent`, is a roadmap step's `job`).
 
-**Unblock.** When a `B ask` run with `--kind` prints `"unblock": true`, the job was not parked, so don't stop: read `$HOME/.claude/skills/trevskills-scrum/lanes/unblock.md` and follow it (it spawns `scrum-unblocker`); the two side steps above then wait until an ask actually parks.
+**Unblock.** When a `B ask` run with `--kind` prints `"unblock": true`, the job was not parked, so don't stop: read `$HOME/.claude/skills/trevskills-scrum/lanes/unblock.md` and follow it (it spawns `scrum-unblocker`; `unblock <id> <N>` runs its **Stuck stops**); the side steps above wait until an ask parks.
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/newjob.md` when this section runs.
 

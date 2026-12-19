@@ -32,6 +32,14 @@
                                    sends it to needs-human with Try again once that time passes, print {"id","wake_at"}
   board.py unblock-log <id>        read jobs/<id>/unblock-<unblocks>.md, log its verdict line to questions.log, print
                                    {"verdict","blocker","kind","n"} (verdict INVALID when missing or unreadable)
+  board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
+                                   `stuck`, count a `stuck` unblock, set `stuck` (dashboard Stuck: Claude clears column),
+                                   print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
+                                   {"unblock": false} (not needs-human: no write; edit lane: refused)
+  board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
+                                   `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
+                                   parked as stuck (...)" to trevskills-scrum (none while that one is open), print
+                                   {"stuck","added"}
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
@@ -440,6 +448,8 @@ def locked_board(root):
                 job.pop("options", None)
                 job.pop("recommend", None)
                 job.pop("stopTitle", None)
+                job.pop("stuck", None)  # job 2761: the Stuck column holds only a parked job
+                job.pop("stuckFiled", None)
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
         os.replace(tmp, path)
@@ -2673,6 +2683,7 @@ PROCESSES = (
     ("UI sweep", ("ui_sweep_tick", "cmd_ui_sweep_record", "hot_stop_tick"), ("ui-sweep.json", "ui-sweep/*/review.md")),
     ("Prod error sweep", ("prod_errors_tick",), ("prod-errors.json",)),
     ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
+    ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert",), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
@@ -10683,7 +10694,7 @@ def log_stop(root, job_id, kind, reason, auto=False, **extra):
                          "reason": reason, **({"auto": True} if auto else {}), **extra})
 
 
-UNBLOCK_KINDS = ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render")
+UNBLOCK_KINDS = ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render", "stuck")
 UNBLOCK_MAX = 2  # unblocks per job, ever; a kind is unblocked at most once (the loop guard compares kinds, not text)
 
 
@@ -10706,6 +10717,8 @@ def park(root, job, question, parsed, title, recommend=None, auto=False):
                updatedAt=now())
     job.pop("stalled", None)  # a question, not a stall: a later `set --unpause stage=` must not bring the flag back
     job.pop("limitResetAt", None)
+    job.pop("stuck", None)  # job 2761: a new stop is not the one the stuck pass gave up on
+    job.pop("stuckFiled", None)
     entry = {"date": now(), "project": Path(root).resolve().parent.name, "job": job["id"],
              "question": question, "options": parsed, "reason": question, "stopTitle": title,
              "kind": "bigboy" if question.startswith(("bigboy review: main not updated", BLOCKED)) else "ask"}
@@ -11190,6 +11203,62 @@ def cmd_unblock_log(root, job_id):
     return {"verdict": verdict, "blocker": blocker, "kind": kind, "n": n}
 
 
+STUCK_KIND = "stuck"  # job 2761: the unblock kind of serve.py stuck_tick's pass on a stop auto-answer left open
+STUCK_QUESTION_MAX = 120  # characters of the stop's question quoted in the stuck backlog item
+
+
+def _stuck_refusal(job, job_id, cmd):
+    """Raise SystemExit when `job` may never be marked stuck: an edit-lane job keeps its own approval path (job 2761)."""
+    if job.get("lane") == "edit":
+        raise SystemExit(f"{cmd}: job {job_id} is an edit-lane job; it keeps its own approval path and is never stuck")
+
+
+def cmd_stuck_start(root, job_id, expect=None):
+    """`stuck-start <id>` (job 2761, serve.py stuck_tick): start one `stuck` unblock on a needs-human job. While its
+    unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the dashboard's
+    Stuck: Claude clears column), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
+    question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
+    A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
+    and no write. An edit-lane job is refused (SystemExit)."""
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        _stuck_refusal(job, job_id, "stuck-start")
+        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect):
+            return {"unblock": False}
+        kinds = job.get("unblockKinds", [])
+        if job.get("unblocks", 0) < UNBLOCK_MAX and STUCK_KIND not in kinds:
+            n = job.get("unblocks", 0) + 1
+            job.update(unblocks=n, unblockKinds=[*kinds, STUCK_KIND], stuck=True, updatedAt=now())
+            questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job_id,
+                                 "kind": STUCK_KIND, "unblock": n, "question": job.get("question") or job.get("reason") or ""})
+            return {"unblock": True, "n": n}
+    cmd_stuck_escalate(root, job_id)
+    return {"unblock": False}
+
+
+def cmd_stuck_escalate(root, job_id):
+    """`stuck-escalate <id>` (job 2761): the stuck pass could not clear the stop (ESCALATE, INVALID, the unblock cap or a
+    session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
+    second time) on the needs-human job (its question stays open) and adds one --top backlog
+    item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
+    the repo files it changes` to the trevskills-scrum board (add_target; this board when none is registered), skipped
+    while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
+    Refuses (SystemExit) a job not at needs-human or in the edit lane. Returns {"stuck": True, "added": [texts]}."""
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        _stuck_refusal(job, job_id, "stuck-escalate")
+        if job["stage"] != "needs-human":
+            raise SystemExit(f"stuck-escalate: job {job_id} is {job['stage']}, not needs-human; left alone")
+        job.update(stuck=True, stuckFiled=True, updatedAt=now())
+        title = job.get("stopTitle") or "UNTITLED"
+        question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
+        question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
+    key = f"stop {title} on job {job_id} parked as stuck"
+    item = f"Fix at its source: {key} ({question}); name the repo files it changes"
+    target = add_target(root, "trevskills-scrum") or Path(root)
+    return {"stuck": True, "added": cmd_backlog_add(target, [item], top=True, unless_open=key)}
+
+
 def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
     """Log Trevor's pick on the job's open question and return that option; the stage is left to the command it names.
     A non-blank note he typed with the pick goes on the same line; auto (the scrum picked it) adds "auto": true;
@@ -11208,6 +11277,8 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
             entry["auto"] = True
         if by:
             entry["by"] = by
+        job.pop("stuck", None)  # job 2761: an answered stop leaves the Stuck column
+        job.pop("stuckFiled", None)
         questions_log(root, entry)
     return option
 
@@ -13543,6 +13614,8 @@ def main(argv=None):
     wo.add_argument("--then")
     sub.add_parser("dev-orphans").add_argument("id")
     sub.add_parser("unblock-log").add_argument("id")
+    sub.add_parser("stuck-start").add_argument("id")
+    sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
@@ -13760,6 +13833,10 @@ def main(argv=None):
             raise SystemExit(1)
     elif a.cmd == "unblock-log":
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
+    elif a.cmd == "stuck-start":
+        print(json.dumps(cmd_stuck_start(a.dir, a.id)))
+    elif a.cmd == "stuck-escalate":
+        print(json.dumps(cmd_stuck_escalate(a.dir, a.id)))
     elif a.cmd == "answer":
         print(json.dumps(cmd_answer(a.dir, a.id, a.key)))
     elif a.cmd == "followup":

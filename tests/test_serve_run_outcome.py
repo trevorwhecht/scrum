@@ -73,7 +73,8 @@ class RunOutcomeTest(unittest.TestCase):
         self.assertIsNone(self.job(job_id).get("outcome"), "a new run never shows the old run's outcome")
         run["proc"].wait(10)
         os.utime(self.root / run["log"], (AT_4_21_PM, AT_4_21_PM))
-        serve.watchdog_tick()
+        with mock.patch.object(serve, "stuck_tick"):  # job 2761: its pass would start on this open stop (StuckTickTest)
+            serve.watchdog_tick()
         for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         job = self.job(job_id)
         self.assertEqual(job["outcome"],
