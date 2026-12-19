@@ -19809,6 +19809,16 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.assertEqual(board.heavy_cap_reason(self.root, {"id": "001-a", "stage": "build", "lane": "standard"}),
                          "heavy_cap(2/2): 2 heavy jobs on this Mac (002-b, 003-c)")
 
+    def test_light_sessions_fill_no_heavy_slot(self):
+        """Job 2689: two heavy jobs in a WATCHED stage with no session of their own, plus two live light sessions
+        (live_sessions() counts every headless session): heavy_count is 0, so no heavy_cap holds a claim."""
+        self.live.return_value = 2
+        self.jobs({"id": "001-a", "stage": "check", "lane": "standard"}, {"id": "002-b", "stage": "build", "lane": "standard"})
+        self.assertEqual(board.heavy_count(self.root), 0)
+        self.assertIsNone(board.heavy_cap_reason(self.root))
+        with mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] == "001-a"):
+            self.assertEqual(board.heavy_count(self.root), 1)
+
     def test_no_git_project_job_is_never_heavy(self):
         """An edit job has no lane before its Route; it neither waits on the heavy cap nor fills it."""
         job = {"id": "001-a", "stage": "spec"}
