@@ -139,6 +139,8 @@
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
                                    skip files, print {"spawn","since"} (since null = full review)
+  board.py dev-migrate-safe <id>   print {"ok": true}, or {"ok": false, "hits": [{"path","line"}]} when a migration.sql the diff
+                                   adds renames or drops a column or table (Check gate Dev migrate; only Merge's Migrate may)
   board.py e2e-specs <id> | --worktree <dir> --base <ref> --project <file>  print {"mode","command","specs",
                                    "uncovered","trigger"}: the E2E specs the diff's UI files map to (full, scoped or none;
                                    lanes/newjob.md Check gate step 2); the <id> form adds a 10 min
@@ -5741,6 +5743,35 @@ def cmd_e2e_specs(root, job_id) -> dict:
         whole = e2e_specs(job["worktree"], job["base"], Path(root) / "project.md", budget=True)
         out["uncovered"] = sorted(set(out["uncovered"]) | set(whole["uncovered"]))
     return out
+
+
+DEV_MIGRATE_UNSAFE = re.compile(r"RENAME\s+COLUMN|DROP\s+COLUMN|DROP\s+TABLE|ALTER\s+TABLE\b.*\bRENAME\s+TO\b", re.I)
+
+
+def dev_migrate_safe(wt, base: str) -> dict:
+    """{"ok": true}, or {"ok": false, "hits": [{"path","line"}]} for each line of a prisma/migrations/*/migration.sql
+    file that base...HEAD adds and that renames or drops a column or table: only Merge's Migrate may do that on the shared
+    dev DB (job 2704). DROP DEFAULT and DROP NOT NULL do not match. An unreadable diff is SystemExit, never ok."""
+    if base.startswith("-"):
+        raise SystemExit(f"base {base!r} starts with '-'")
+    r = subprocess.run(["git", "-C", str(wt), "diff", "--diff-filter=A", "--name-only", "-z", f"{base}...HEAD", "--",
+                        "prisma/migrations"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"git diff failed in {wt}: {r.stderr.strip()}")
+    hits = []
+    for path in sorted(p for p in r.stdout.split("\0") if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p)):
+        f = subprocess.run(["git", "-C", str(wt), "show", f"HEAD:{path}"], capture_output=True, text=True)
+        if f.returncode != 0:
+            raise SystemExit(f"git show {path} failed: {f.stderr.strip()}")
+        hits += [{"path": path, "line": n} for n, text in enumerate(f.stdout.splitlines(), 1)
+                 if DEV_MIGRATE_UNSAFE.search(text)]
+    return {"ok": False, "hits": hits} if hits else {"ok": True}
+
+
+def cmd_dev_migrate_safe(root, job_id) -> dict:
+    """dev_migrate_safe for the job's worktree and base on the board."""
+    job = worktree_job(root, job_id)
+    return dev_migrate_safe(job["worktree"], job["base"])
 
 
 def related_tests(wt, base: str) -> list:
@@ -13361,6 +13392,8 @@ def main(argv=None):
     es.add_argument("--worktree")
     es.add_argument("--base")
     es.add_argument("--project")
+    dm = sub.add_parser("dev-migrate-safe")
+    dm.add_argument("id")
     eb = sub.add_parser("e2e-budget")
     eb.add_argument("id")
     eb.add_argument("log")
@@ -13561,6 +13594,8 @@ def main(argv=None):
             print(json.dumps(e2e_specs(a.worktree, a.base, a.project)))
         else:
             raise SystemExit("e2e-specs needs <id>, or --worktree, --base and --project")
+    elif a.cmd == "dev-migrate-safe":
+        print(json.dumps(cmd_dev_migrate_safe(a.dir, a.id)))
     elif a.cmd == "e2e-budget":
         print(json.dumps(cmd_e2e_budget(a.dir, a.id, a.log)))
     elif a.cmd == "e2e-stopped":
