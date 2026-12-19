@@ -26083,6 +26083,15 @@ class AutoAnswerTest(unittest.TestCase):
         gate, ans = self.tick(yes={reworded, mixed})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {mixed})
 
+    def test_picks_with_no_ask_line_wait_for_trevor(self):
+        """Castatsea job 129: a REVIEW_ESCALATED stop with 2 auto-answer picks and no ask line between them is blocked; one pick is not."""
+        twice, once = self.ask("REVIEW_ESCALATED"), self.ask("REVIEW_ESCALATED")
+        for jid, n in ((twice, 2), (once, 1)):
+            for _ in range(n):
+                self.board.questions_log(self.root, {"job": jid, "pick": "Try again", "by": "auto-answer"})
+        self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(twice)))
+        self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(once)))
+
     def test_age_gate(self):
         self.assertTrue(self.candidate(self.ask(age=0)))
 
