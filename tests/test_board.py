@@ -10136,8 +10136,8 @@ print("stub err", file=sys.stderr)
     def test_heavy_cap_holds_heavy_start(self):
         """Job 1314: a heavy spec-stage start at the cap queues a start launch and raises HeldStart naming heavy_cap."""
         job_id = self.heavy_board()
-        with mock.patch.object(board, "projects", return_value={}), mock.patch.object(board, "live_sessions", return_value=2), \
-                self.assertRaises(board.HeldStart) as cm:  # job 1381: heavy_count stops at live_sessions()
+        with mock.patch.object(board, "projects", return_value={}), mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] in ("901-a", "902-b")), \
+                self.assertRaises(board.HeldStart) as cm:  # jobs 1381, 2689: heavy_count counts jobs with a live session
             board.spawn(self.root, job_id, "start", "/p start")
         self.assertIn("heavy_cap(2/2): 2 heavy jobs on this Mac (901-a, 902-b)", str(cm.exception))
         row = next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
@@ -19765,13 +19765,14 @@ class HeavyCapBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "repo" / "scrum"
         self.root.mkdir(parents=True)
+        # job 2689: heavy_count counts the heavy jobs whose own session is alive (session_alive_fn), so every fixture job
+        # runs a session unless a test narrows self.alive; live_sessions() (every headless session) never bounds it
+        self.alive = lambda job: True
         for p in (mock.patch.object(board, "projects", return_value={}),
-                  mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)):
+                  mock.patch.object(board, "session_alive_fn", side_effect=lambda *a, **k: (lambda job: self.alive(job)))):
             p.start()
             self.addCleanup(p.stop)
-        # job 1381: heavy_count stops at live_sessions(); 3 counts every job these fixtures start, under MAX_SESSIONS
-        # so no other gate holds
-        live = mock.patch.object(board, "live_sessions", return_value=3)
+        live = mock.patch.object(board, "live_sessions", return_value=0)
         self.live = live.start()
         self.addCleanup(live.stop)
 
@@ -19792,20 +19793,19 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "debug"})
         self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)")
 
-    def test_count_capped_at_live_sessions(self):
-        """Job 1381: a heavy job in a WATCHED stage with no running session never fills HEAVY_PER_MAC."""
-        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "debug"},
-                  {"id": "003-c", "stage": "spec", "lane": "standard"})
-        for live, want in ((0, 0), (1, 1), (2, 2), (5, 3)):
-            with self.subTest(live=live):
-                self.live.return_value = live
+    def test_count_is_heavy_jobs_with_a_live_session(self):
+        """Jobs 1381, 2689: a heavy job in a WATCHED stage with no running session never fills HEAVY_PER_MAC."""
+        jobs = [{"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "debug"},
+                {"id": "003-c", "stage": "spec", "lane": "standard"}]
+        self.jobs(*jobs)
+        for alive, want in (((), 0), (("001-a",), 1), (("001-a", "002-b"), 2), (("001-a", "002-b", "003-c"), 3)):
+            with self.subTest(alive=alive):
+                self.alive = lambda job, alive=alive: job["id"] in alive
                 self.assertEqual(board.heavy_count(self.root), want)
-        for live in (0, 1):
-            with self.subTest(reason_live=live):
-                self.live.return_value = live
-                self.assertIsNone(board.heavy_cap_reason(self.root))
-        self.live.return_value = 2
-        self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)")
+        self.alive = lambda job: job["id"] == "001-a"
+        self.assertIsNone(board.heavy_cap_reason(self.root))
+        self.alive = lambda job: job["id"] != "001-a"
+        self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(2/2): 2 heavy jobs on this Mac"))
         self.assertEqual(board.heavy_cap_reason(self.root, {"id": "001-a", "stage": "build", "lane": "standard"}),
                          "heavy_cap(2/2): 2 heavy jobs on this Mac (002-b, 003-c)")
 
@@ -19813,6 +19813,7 @@ class HeavyCapReasonTest(HeavyCapBase):
         """Job 2689: two heavy jobs in a WATCHED stage with no session of their own, plus two live light sessions
         (live_sessions() counts every headless session): heavy_count is 0, so no heavy_cap holds a claim."""
         self.live.return_value = 2
+        self.alive = lambda job: False
         self.jobs({"id": "001-a", "stage": "check", "lane": "standard"}, {"id": "002-b", "stage": "build", "lane": "standard"})
         self.assertEqual(board.heavy_count(self.root), 0)
         self.assertIsNone(board.heavy_cap_reason(self.root))
@@ -19840,26 +19841,11 @@ class HeavyCapReasonTest(HeavyCapBase):
         with mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
             self.assertEqual(board.heavy_count(self.root), 1)
 
-    def test_interactive_dead_or_no_tty_adds_nothing(self):
-        self.live.return_value = 0
+    def test_dead_session_with_or_without_tty_counts_nothing(self):
+        self.alive = lambda job: False
         self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"},
                   {"id": "002-b", "stage": "check", "lane": "standard"})
-        with self.subTest("dead tty"):
-            self.assertEqual(board.heavy_count(self.root), 0)
-        with self.subTest("no tty, alive"), mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
-            self.assertEqual(board.heavy_count(self.root), 0 + 1)  # only 001-a has a tty
-
-    def test_interactive_not_double_counted(self):
-        self.live.return_value = 1
-        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"},
-                  {"id": "002-b", "stage": "check", "lane": "standard"}, {"id": "003-c", "stage": "spec", "lane": "standard"})
-        with mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
-            self.assertEqual(board.heavy_count(self.root), 2)
-        self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"},
-                  {"id": "002-b", "stage": "check", "lane": "standard", "tty": "ttys002"})
-        self.live.return_value = 5
-        with mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
-            self.assertEqual(board.heavy_count(self.root), 2)
+        self.assertEqual(board.heavy_count(self.root), 0)
 
     def test_interactive_job_leaves_itself_out(self):
         self.live.return_value = 0
@@ -19877,7 +19863,7 @@ class HeavyCapReasonTest(HeavyCapBase):
                   {"id": "011-h", "stage": "waiting", "parent": "010-p", "parallel": True})
         (self.root.parent / "src").mkdir(exist_ok=True)
         (self.root / "jobs" / "011-h" / "spec.md").write_text("# Spec\n## Likely files\n- `src/011-h.py`\n")
-        self.live.return_value = 1
+        self.alive = lambda job: job["id"] == "001-a"
         with mock.patch.object(board, "machine_ok", return_value=None), mock.patch.object(board, "ram_room", return_value=5), \
                 mock.patch.object(board, "pick_account", return_value=(None, None)):
             self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h"])
@@ -19922,7 +19908,7 @@ class HeavyCapReasonTest(HeavyCapBase):
         with mock.patch.object(board, "projects", return_value={"o": other.parent}), \
                 mock.patch.object(board, "read_board", side_effect=counted), \
                 mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
-            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 1))
+            self.assertEqual(board.heavy_counted(self.root), (["001-a", "001-z"], 2))
         self.assertEqual(sorted(map(str, reads)), sorted([str(self.root.resolve()), str(other.resolve())]))
 
     def test_queued_launch_not_counted(self):

@@ -9645,26 +9645,17 @@ def heavy_ids(root, skip=None) -> list[str]:
     return [j["id"] for j in heavy_jobs(root, skip)]
 
 
-def heavy_interactive(jobs) -> int:
-    """How many of the heavy job dicts `jobs` (heavy_jobs' own, so no board.json is read again; job 2544) run in an
-    interactive session (job 1392): the job has a non-empty `tty` (a headless spawn clears it) and session_alive_fn()
-    says its session is alive. live_sessions() counts headless only."""
-    cands = {j["id"]: j for j in jobs if j.get("tty")}
-    if not cands:  # no interactive job: no ps scan (the watchdog tests count scans)
-        return 0
-    alive = session_alive_fn()
-    return sum(1 for j in cands.values() if alive(j))
-
-
 def heavy_counted(root, skip=None) -> tuple[list[str], int]:
-    """(heavy_ids(root, skip), how many of them count): at most live_sessions() headless sessions plus the alive
-    interactive ones, never more than the ids (jobs 1381, 1392: a WATCHED job with no running session fills no slot).
+    """(heavy_ids(root, skip), how many of them count): the heavy jobs whose own session is alive, headless or
+    interactive, by session_alive_fn() (jobs 1381, 1392: a WATCHED job with no running session fills no slot; job 2689:
+    live_sessions() counts every headless session, light ones and other projects' included, so it never bounds this).
     One heavy_jobs read feeds both, so each board.json is parsed once per call (job 2544)."""
     jobs = heavy_jobs(root, skip)
     ids = [j["id"] for j in jobs]
-    if not ids:
+    if not ids:  # no heavy job: no ps scan (the watchdog tests count scans)
         return ids, 0
-    return ids, min(len(ids), live_sessions() + heavy_interactive(jobs))
+    alive = session_alive_fn()
+    return ids, sum(1 for j in jobs if alive(j))
 
 
 def heavy_count(root, skip=None) -> int:
