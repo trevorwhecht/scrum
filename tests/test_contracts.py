@@ -1228,6 +1228,12 @@ class ContractTest(unittest.TestCase):
         for phrase in ("Steps 0-7 only", "never Step 8", "needs migration: <spec>", "not a **Cloud lane** session"):
             self.assertIn(phrase, sec)
 
+    def test_dev_migrate_schema_only_inspects_sql(self):
+        sec = (SKILL_DIR / "lanes" / "merge.md").read_text().split("## Dev migrate (Check gate)")[1].split("\n## ")[0]
+        for phrase in ("\"needs_sql\": true", "prisma migrate diff --from-schema-datasource", "--script", "--sql",
+                       "a failed generation"):
+            self.assertIn(phrase, sec)
+
     # --- job 681: Check gate visual diff ---
     def test_check_gate_visual_diff(self):
         newjob, review = self.lane("newjob"), self.lane("review")
