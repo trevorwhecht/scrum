@@ -1,0 +1,10 @@
+- A needs-human stop auto-answer leaves open gets one headless unblock pass before it reaches Trevor.
+- New "Stuck: Claude clears" dashboard column; stuck cards are not red and offer no answer buttons.
+- ESCALATE or a dead pass files one top backlog item to fix the stop at its source.
+- Docs, processes list and tests updated.
+
+Approved by the scrum approver. Spec, reviews and decision: scrum/jobs/2761-waiting-on-you-holds-only-a-conversation/
+
+Scrum lane: standard
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
