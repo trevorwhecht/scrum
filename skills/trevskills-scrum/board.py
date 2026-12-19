@@ -3183,16 +3183,28 @@ def _costliest_detail(rows):
     mine = [r for r in rows if r["agent"] == agent]
     paths = list(dict.fromkeys(r["transcript"] for r in mine))
     tools, images = {}, 0
+    peak, remote_peaks = max(r["input_tokens"] + r["cache_read_input_tokens"] for r in mine), []
     for p in paths:
-        names, n = transcript_tools(p)
+        if agent == "remote":  # a cost.json: the run's own Mac counted its tools and largest turn (write_cost_json)
+            try:
+                data = json.loads(Path(p).read_text(encoding="utf-8"))
+                got = {k: token_count(v) for k, v in data["tools"].items()}
+                n, one = token_count(data.get("image_reads")), token_count(data["peak_context"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue  # an older cost.json has none: tools none, the summed peak
+            remote_peaks.append(one)
+        else:
+            got, n = transcript_tools(p)
         images += n
-        for k, v in names.items():
+        for k, v in got.items():
             tools[k] = tools.get(k, 0) + v
+    if remote_peaks:
+        peak = max(remote_peaks)
     top = sorted(tools.items(), key=lambda x: (-x[1], x[0]))[:10]
     out = [f"  - costliest: {agent} ${by_agent[agent]:.2f}",
            "  - tools: " + (", ".join(f"{k} {v}" for k, v in top) or "none"),
            f"  - image reads: {images}",
-           f"  - peak context: {max(r['input_tokens'] + r['cache_read_input_tokens'] for r in mine):,} tokens"]
+           f"  - peak context: {peak:,} tokens"]
     if len(paths) > TOKENS_TRANSCRIPTS:
         keep = TOKENS_TRANSCRIPTS - 1
         return out + [f"  - transcript: {p}" for p in paths[:keep]] + [f"  - transcript: +{len(paths) - keep} more"]
@@ -7575,16 +7587,26 @@ def write_cost_json(root, job_id):
     now_ts = time.time()
     sums, repo = {}, Path(root).resolve().parent
     mine = {n for n, p in projects().items() if p.resolve() == repo}
+    tools, images, peak, paths = {}, 0, 0, []
     for r in transcript_tokens(0, now_ts + 1):
         if r["job"] == job_id and r["project"] in mine:
+            peak = max(peak, r["input_tokens"] + r["cache_read_input_tokens"])  # one turn's context, never a sum
+            if r["transcript"] not in paths:
+                paths.append(r["transcript"])
             day = int(r["ts"] // 86400 * 86400)
             row = sums.setdefault((day, r["model"]), {"ts": r["ts"], "model": r["model"], **dict.fromkeys(TOKEN_KEYS, 0)})
             row["ts"] = min(row["ts"], r["ts"])
             for k in TOKEN_KEYS:
                 row[k] += r[k]
+    for p in paths:
+        names, n = transcript_tools(p)
+        images += n
+        for k, v in names.items():
+            tools[k] = tools.get(k, 0) + v
     if sums:
         (Path(root) / "jobs" / job_id / COST_FILE).write_text(
-            json.dumps({"host": this_host(), "rows": list(sums.values())}), encoding="utf-8")
+            json.dumps({"host": this_host(), "rows": list(sums.values()), "tools": tools, "image_reads": images,
+                        "peak_context": peak}), encoding="utf-8")
 
 
 def cmd_artifacts(root, job_id):
