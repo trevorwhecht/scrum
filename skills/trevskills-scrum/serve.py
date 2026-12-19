@@ -591,6 +591,16 @@ def reinstalling(job):
                     REINSTALLING.discard(wt)
 
 
+def install_is_npm(root):
+    """True when project.md under `root` has an Install matching board.NPM_INSTALL_RE (what reinstall_pruned can restore);
+    a missing or unreadable project.md is False."""
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()))
+
+
 def reinstall_target(root, job):
     """The resolved worktree reinstall_pruned may install into (under <repo>/.claude/worktrees/, with a package.json,
     and project.md's Install is `npm ci`/`npm install`), else None."""
@@ -598,13 +608,7 @@ def reinstall_target(root, job):
     if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
             or not (wt / "package.json").is_file():
         return None
-    try:
-        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
-        return None
-    return wt
+    return wt if install_is_npm(root) else None
 
 
 REINSTALL_THREADS: dict[Path, threading.Thread] = {}  # one background install per worktree (reinstall_async)
@@ -6137,7 +6141,7 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
             names = ("node_modules", ".next")
         elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
               and not job.get("queued_launch") and not (project and running(project, job["id"])) and not alive()(job)):
-            names = ("node_modules", ".next")
+            names = ("node_modules", ".next") if install_is_npm(repo / "scrum") else (".next",)  # reinstall_pruned only restores npm
         else:
             continue
         wt = Path(job["worktree"]).resolve()
@@ -11736,19 +11740,24 @@ def activity_bg(key, root, job) -> bool:
     return start_bg(ACTIVITY_LOCK, ACTIVITY_THREADS, "activity", run)
 
 
+def activity_fresh(root, job) -> bool:
+    """True when ACTIVITY_CACHE holds a fresh result for the job (the test `activity` queues a refresh on)."""
+    hit = ACTIVITY_CACHE.get((str(root), job.get("id")))
+    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    return bool(hit and (parked or time.time() - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")))
+
+
 def activity(root, job, stale_ok=False):
     """The cached activity_compute result of any age, or None when there is none; never computes (job 2674, so one
     board.json build does no round glob, stat walk or git call). A `waiting` or `needs-human` job whose `updatedAt` and
     `play_queued` are unchanged, or any job within ACTIVITY_REUSE_SECS of its compute, is fresh. Otherwise (expired, a new
     `updatedAt`, or no entry) the job is queued with activity_bg, which refreshes ACTIVITY_CACHE for the next poll.
-    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing.
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing (board_with_activity queues one stale job per build itself).
     Each call gets its own copy."""
     key, now = (str(root), job.get("id")), time.time()
     hit = ACTIVITY_CACHE.get(key)
     if not stale_ok:
-        parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
-        fresh = hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued"))
-        if not fresh:
+        if not activity_fresh(root, job):
             activity_bg(key, root, job)
     return (dict(hit[3]) if hit[3] else hit[3]) if hit else None
 
@@ -12495,13 +12504,18 @@ def board_with_activity(root, project):
     costs = timed("job_costs", job_costs, project)
     gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
+    stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
             job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
             began = time.monotonic()
-            job["activity"] = act = timed("activity", activity, root, job, stale_ok=activity_secs >= ACTIVITY_BUDGET_SECS)
+            over = activity_secs >= ACTIVITY_BUDGET_SECS
+            if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
+                activity_bg((str(root), job.get("id")), root, job)
+                stale_queued = True
+            job["activity"] = act = timed("activity", activity, root, job, stale_ok=over)
             activity_secs += time.monotonic() - began
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:

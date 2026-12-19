@@ -5472,6 +5472,51 @@ class ServeTest(unittest.TestCase):
 SECRET = "sk-planted-secret-123"
 
 
+class ActivityStaleRotationTest(unittest.TestCase):
+    """Job 2749: past ACTIVITY_BUDGET_SECS board_with_activity queues one stale job's refresh per build, the first in list order."""
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.jobs = [{"id": f"{n}-job", "stage": "build", "updatedAt": "2026-12-13T06:00:00+00:00"} for n in range(1, 4)]
+        serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(serve.ACTIVITY_CACHE.clear)
+        self.queued = []
+        for p in (mock.patch.object(serve, "cached_board", return_value={"jobs": self.jobs}),
+                  mock.patch.object(serve, "job_costs", return_value={}),
+                  mock.patch.object(serve, "ACTIVITY_BUDGET_SECS", -1),  # spent before the first job
+                  mock.patch.object(serve, "activity_bg", side_effect=lambda key, root, job: self.queued.append(key[1]) or True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def build(self):
+        self.serve.board_with_activity(self.root, "repo")
+
+    def land(self, job_id):
+        job = next(j for j in self.jobs if j["id"] == job_id)
+        self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (time.time(), job["updatedAt"], None, {"text": "t", "at": 1})
+
+    def test_one_stale_job_queued_per_build_in_list_order(self):
+        self.build()
+        self.assertEqual(self.queued, ["1-job"])
+        self.land("1-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job"])
+        self.land("2-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job", "3-job"])
+
+    def test_fresh_caches_queue_nothing_and_stale_ok_returns_cache(self):
+        for j in self.jobs:
+            self.land(j["id"])
+        with mock.patch.object(self.serve, "activity_compute") as ac:
+            data = self.serve.board_with_activity(self.root, "repo")
+        self.assertEqual(self.queued, [])
+        ac.assert_not_called()
+        self.assertEqual([j["activity"] for j in data["jobs"]], [{"text": "t", "at": 1}] * 3)
+
+
 class HeavyWaitGoneTest(unittest.TestCase):
     def test_sources_never_set_heavy_jobs_wait(self):
         d = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
