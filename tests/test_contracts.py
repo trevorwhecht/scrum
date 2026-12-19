@@ -5244,6 +5244,18 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for kind in ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render"):  # board.UNBLOCK_KINDS
             self.assertIn(f"`{kind}`", text, kind)
 
+    def test_unblock_lane_covers_stuck(self):
+        """Job 2761: serve.py stuck_tick's headless pass on a stop auto-answer left open, and SKILL.md's pointer to it."""
+        text = self.lane("unblock")
+        stuck = text[text.index("## Stuck stops"):]
+        for phrase in ("`/trevskills-scrum unblock <id> <N>`", "serve.py `stuck_tick`", "`B stuck-start <id>`", "`KIND=stuck`",
+                       "Stuck: Claude clears", "**REWORK:** and **RESPEC:**", "clears `stuck`", "**ESCALATE or INVALID:**",
+                       "run `B stuck-escalate $ID`", "no `B ask`"):
+            self.assertIn(phrase, stuck, phrase)
+        pointer = next(l for l in skill_text().splitlines() if "lanes/unblock.md" in l)
+        self.assertIn("`unblock <id> <N>` runs its **Stuck stops**", pointer)
+        self.assertIn("**`/trevskills-scrum unblock <id> <N>`**", self.lane("commands"))
+
     def test_skill_md_size_budget(self):
         self.assertLess(len((ROOT / "skills" / "trevskills-scrum" / "SKILL.md").read_bytes()), 81000)
 
