@@ -6139,16 +6139,21 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     for job in jobs:
         if not job.get("worktree"):
             continue
+        parked = False
         if job.get("stage") in ("done", "aborted"):
             names = ("node_modules", ".next")
-        elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
-              and not job.get("queued_launch") and not (project and running(project, job["id"])) and not alive()(job)):
+        elif (job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job)) and not job.get("queued_launch"):
+            parked = True
             names = ("node_modules", ".next") if install_is_npm(repo / "scrum") else (".next",)  # reinstall_pruned only restores npm
         else:
             continue
         wt = Path(job["worktree"]).resolve()
         with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
             if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
+                continue
+            # job 2710: running and alive are read inside the lock, so a launch that started and finished before it was
+            # taken (REINSTALLING already cleared) is seen as live and its node_modules is kept
+            if parked and ((project and running(project, job["id"])) or alive()(job)):
                 continue
             for name in names:
                 shutil.rmtree(wt / name, ignore_errors=True)

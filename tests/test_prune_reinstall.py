@@ -87,6 +87,32 @@ class PruneNodeModulesTest(unittest.TestCase):
             self.assertTrue((self.wt(name) / ".next/cache").is_dir(), name)
 
 
+    def test_launch_between_check_and_lock_keeps_node_modules(self):
+        """Job 2710: a launch that starts and finishes after the first look but before REINSTALL_LOCK is taken
+        (REINSTALLING already cleared) is a live session when prune re-reads running inside the lock."""
+        self.project_md("- Install: npm ci\n")
+        jobs = self.parked_jobs()
+        state = {"live": False}
+
+        def alive_fn():
+            return lambda job: state["live"]
+
+        orig = serve.REINSTALL_LOCK
+
+        class Lock:
+            def __enter__(self_):
+                state["live"] = True  # the launch ran while prune waited for the lock
+                return orig.__enter__()
+
+            def __exit__(self_, *a):
+                return orig.__exit__(*a)
+
+        with mock.patch.object(serve, "REINSTALL_LOCK", Lock()):
+            serve.prune_worktrees(self.repo, jobs, "app", alive=alive_fn)
+        for name in ("a", "b"):
+            self.assertTrue((self.wt(name) / "node_modules/pkg").is_dir(), name)
+
+
 class ReinstallOnLaunchTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
