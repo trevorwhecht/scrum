@@ -5050,7 +5050,7 @@ def shop_tick(project, repo, root) -> bool:
         if board.tag_runs_on(root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
-    if child and by_id.get(job.get("parent"), {}).get("lane") == "runall":  # job 2366: a Run-all child's home verdict, as new work
+    if not new and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
         pin_lilguy(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
