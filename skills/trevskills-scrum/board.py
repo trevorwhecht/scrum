@@ -12425,7 +12425,8 @@ ESTIMATE_TOOLS = "--tools Read,Grep,Glob"  # serve.py estimate(): only a backlog
 
 
 def session_alive_fn(skip: int | set | None = None):
-    """One `ps` scan; a job is alive when a claude process line has its id, or when its recorded claude pid is live
+    """One `ps` scan; a job is alive when a claude process line has its id (or `/trevskills-scrum <action> <its short
+    number>`, the id's leading digits as a whole token), or when its recorded claude pid is live
     (a job with no pid: when a claude process runs on its recorded tty). When ps can't be read, every job counts as
     alive, so the watchdog never flags on a guess. `skip` (spawn's caller, job 1275) is a pid or set of pids whose lines
     are left out: the calling session never counts as the job's live session (job 1329: nor its Bash `zsh -c` line)."""
@@ -12441,9 +12442,12 @@ def session_alive_fn(skip: int | set | None = None):
              and ESTIMATE_TOOLS not in l]  # job 2153: an estimate session's prompt can hold a job id (a "(from <id>)" item)
     pids = {int(l.split()[0]) for l in lines if l.split()[0].isdigit()}
     ttys = {l.split()[1] for l in lines if len(l.split()) > 1}
-    # ponytail: a reused tty (pid-less jobs only), a recycled claude pid, or an id inside another command reads as
-    # alive; an accepted miss, never a false flag
-    return lambda job: any(job["id"] in l for l in lines) or (
+    # job 2706: a session started by hand with the short number (`/trevskills-scrum rework 029`) is the job's too
+    shorts = {toks[i + 2] for toks in (l.split() for l in lines)
+              for i, t in enumerate(toks[:-2]) if t == "/trevskills-scrum" and toks[i + 2].isdigit()}
+    # ponytail: a reused tty (pid-less jobs only), a recycled claude pid, an id inside another command, or another
+    # repo's job with the same short number reads as alive; an accepted miss, never a false flag
+    return lambda job: any(job["id"] in l for l in lines) or job["id"].split("-", 1)[0] in shorts or (
         job["pid"] in pids if job.get("pid") else (job.get("tty") or "") in ttys)
 
 
@@ -12520,11 +12524,15 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
     A job whose launch serve.py queued (`play_queued`) is waiting on its own gate and is never flagged.
     A stuck spec job with no feature.md is an orphaned claim instead: aborted and requeued, not flagged.
     A queue wait (queue_waiting) with no update for QUEUE_WAIT_HOURS and no live session is asked once (CHECKS_FAILING).
-    Returns the flagged ids; writes board.json only when it flags something."""
+    A billingHold with no numeric limitResetAt is cleared (job 2706: no resume path picks such a job up).
+    Returns the flagged ids; writes board.json only when it flags, requeues or clears something."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=STALL_MINUTES)
     flagged, requeued = [], []
     try:
         with locked_board(root) as board:
+            cleared = [j for j in board["jobs"] if j.get("billingHold") and not is_num(j.get("limitResetAt"))]
+            for j in cleared:
+                j.pop("billingHold")
             # a lilguy job in the main checkout has no pipeline to resume: no worktree or builder.
             # limitResetAt: serve.py holds the job until its usage limit resets, then auto_resume restarts it.
             # play_queued: serve.py's own CPU/RAM launch gate holds the launch: waiting, not stalled.
@@ -12579,7 +12587,7 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
             queued = [j for j in board["jobs"] if queue_waiting(j) and stalled_since(j, queue_cutoff)]
             alive = alive or (session_alive_fn() if queued else None)  # ps only when something could be stuck
             queued = [j["id"] for j in queued if not alive(j)]
-            if not flagged and not requeued:
+            if not flagged and not requeued and not cleared:
                 raise _Gone
     except _Gone:
         pass
