@@ -1685,10 +1685,10 @@ def idle_claim(project, root, jobs) -> bool:
         if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
-            if started := claim_picked(project, root, pick, timed, ok):
+            if claimed := claim_picked(project, root, pick, timed, ok):
                 if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                     memo.clear()  # job 2737: a job started, so who leads may have changed
-            return started
+            return claimed
         finally:
             if pick.get("queued_launch"):
                 release_launch(root, pick["id"])  # job 1932
