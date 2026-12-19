@@ -3880,6 +3880,12 @@ class BoardTest(unittest.TestCase):
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
+            ("merging falls back to standard", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}],
+             {**med, ("standard", "merging"): [150]}, 10050),
+            ("own merging median wins", [{"stage": "merging", "lane": "fast", "updatedAt": iso(9980)}],
+             {**med, ("standard", "merging"): [150], ("fast", "merging"): [60]}, 10040),
+            ("no merging median anywhere", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
+            ("other stage never falls back", [{"stage": "build", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
@@ -3899,8 +3905,8 @@ class BoardTest(unittest.TestCase):
         """Job 1994, 2416: per (lane, stage) the sorted seconds of the newest done local jobs' stage spans, read from their
         file times as _timing_row does: spec from the sane claim (else feature.md) to spec.md, build from the later of
         the last mark, the build start log and the previous round's newest file to build.md, check to the last round's
-        check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt. A missing
-        file skips its stage and a negative span is dropped; shop, API and unfinished jobs are skipped."""
+        check.md, review to its newest review-*.md, approve to decision.md, merging to the board's updatedAt only when
+        approve ran just before it (job 2688). A missing file skips its stage and a negative span is dropped; shop, API and unfinished jobs are skipped."""
         T = 1_000_000
         jobs = self.root / "jobs"
 
@@ -3932,16 +3938,20 @@ class BoardTest(unittest.TestCase):
         put("b", "build.md", 1400); put("b", "round-2/check.md", 1700); put("b", "round-2/review-code.md", 1750)
         put("b", "decision.md", 1900)
         job("b", 2000, lane="standard")
-        # C: spec 900, build 400, check 400, review 300, no decision.md (no approve), merging 250 from the review
+        # C: spec 900, build 400, check 400, review 300, no decision.md (no approve), so no merging span
         put("c", "feature.md", 0); put("c", "spec.md", 900); put("c", "build.md", 1300); put("c", "round-1/check.md", 1700)
         put("c", "round-1/review-ux.md", 2000)
         job("c", 2250)
         # D, E (fast): spec 60 and 100; D has no build.md and E's is older than its spec.md, so no build span;
-        # check 140 each from the last mark; merging 100 each
+        # check 140 each from the last mark; no decision.md, so no merging span
         put("d", "feature.md", 0); put("d", "spec.md", 60); put("d", "round-1/check.md", 200)
         job("d", 300, lane="fast")
         put("e", "feature.md", 0); put("e", "spec.md", 100); put("e", "build.md", 50); put("e", "round-1/check.md", 240)
         job("e", 340, lane="fast")
+        # L (lilguy): only feature.md and spec.md, so spec 70 and no merging span (no decision.md, so the whole life
+        # to done is not a merge)
+        put("l", "feature.md", 0); put("l", "spec.md", 70)
+        job("l", 5000, lane="lilguy")
         # skipped: a shop job, an API job, a shop pid with no worker field, and a job not done
         for job_id, fields in (("f", {"worker": "shopmac"}), ("h", {"runner": "api"}), ("i", {"shop": "4242"}),
                                ("g", {"stage": "build"})):
@@ -3952,8 +3962,9 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.stage_medians(self.root),
                          {("standard", "spec"): [200, 300, 900], ("standard", "build"): [400, 500, 800],
                           ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
-                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200, 250],
-                          ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140], ("fast", "merging"): [100, 100]})
+                          ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200],
+                          ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140],
+                          ("lilguy", "spec"): [70]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
             self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
