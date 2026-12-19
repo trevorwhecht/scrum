@@ -19653,6 +19653,178 @@ class WaitOnManyTest(ScratchBoardCase):
         self.assertEqual((self.root / "board.json").read_text(), before)
 
 
+class _StuckBase(unittest.TestCase):
+    """Job 2761: a needs-human stop auto-answer leaves gets one `stuck` unblocker pass, then parks in the Stuck column."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        no_claude_pid(self)
+        for name in ("play", "projects"):
+            p = mock.patch.object(board, name, **({"return_value": {}} if name == "projects" else {}))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def parked(self, title="DATABASE_CHANGE", question="Dev database drifted from main. Try again?", lane=None):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"] + ([f"lane={lane}"] if lane else []))
+        board.cmd_ask(self.root, job_id, question, [f"Try again=resume {job_id}", f"Remove this job=abort {job_id}"],
+                      title=title)
+        return job_id
+
+    def job(self, job_id):
+        return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
+
+    def items(self, root=None):
+        p = (root or self.root) / "backlog.md"
+        return [l for l in p.read_text().splitlines() if l.startswith("- [")] if p.exists() else []
+
+    def cli(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), *argv])
+        return json.loads(buf.getvalue())
+
+
+class StuckStartTest(_StuckBase):
+    def test_first_start_unblocks_and_marks_stuck(self):
+        job_id = self.parked()
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": True, "n": 1})
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"], job["stopTitle"]),
+                         ("needs-human", True, 1, ["stuck"], "DATABASE_CHANGE"))
+        self.assertEqual(job["question"], "Dev database drifted from main. Try again?")
+        line = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual((line["job"], line["kind"], line["unblock"]), (job_id, "stuck", 1))
+        self.assertEqual(self.items(), [])
+
+    def test_second_start_refuses_and_escalates(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        self.assertEqual((self.job(job_id)["unblocks"], self.job(job_id)["stuck"]), (1, True))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"stop DATABASE_CHANGE on job {job_id} parked as stuck", self.items()[0])
+
+    def test_refuses_at_unblock_max_and_escalates(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        opts = [f"Try again=resume {job_id}", f"Remove this job=abort {job_id}"]
+        for kind in ("check-fail", "conflict"):
+            board.cmd_ask(self.root, job_id, "Q", opts, kind=kind, title="CHECKS_FAILING")
+        board.cmd_ask(self.root, job_id, "Checks still fail", opts, title="CHECKS_FAILING")
+        self.assertEqual(board.cmd_stuck_start(self.root, job_id), {"unblock": False})
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"]),
+                         ("needs-human", True, 2, ["check-fail", "conflict"]))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"stop CHECKS_FAILING on job {job_id} parked as stuck (Checks still fail)", self.items()[0])
+
+    def test_refuses_job_not_needs_human(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        job = self.job(job_id)
+        self.assertEqual(job["stage"], "build")
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("unblocks", job)
+        self.assertEqual(self.items(), [])
+
+    def test_expect_mismatch_changes_nothing(self):
+        job_id = self.parked()
+        before = (self.root / "board.json").read_bytes()
+        self.assertEqual(board.cmd_stuck_start(self.root, job_id, expect="2000-01-01T00:00:00Z"), {"unblock": False})
+        self.assertEqual((self.root / "board.json").read_bytes(), before)
+        self.assertEqual(self.items(), [])
+
+
+class StuckEscalateTest(_StuckBase):
+    def test_escalate_twice_files_one_top_item(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Older item {p:5}\n")
+        self.assertEqual(self.cli("stuck-escalate", job_id)["stuck"], True)
+        self.cli("stuck-escalate", job_id)
+        items = self.items()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(sum(f"stop DATABASE_CHANGE on job {job_id} parked as stuck" in i for i in items), 1)
+        self.assertTrue(items[0].startswith(f"- [ ] Fix at its source: stop DATABASE_CHANGE on job {job_id} parked as stuck "
+                                            "(Dev database drifted from main. Try again?); name the repo files it changes"), items[0])
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["question"]),
+                         ("needs-human", True, "Dev database drifted from main. Try again?"))
+
+    def test_item_cuts_question_to_120_chars(self):
+        job_id = self.parked(question="w" * 200)
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIn(f"parked as stuck ({'w' * 120}); name the repo files it changes", self.items()[0])
+        self.assertNotIn("w" * 121, self.items()[0])
+
+    def test_item_goes_to_the_trevskills_scrum_board(self):
+        pipe = Path(self.tmp.name) / "pipe"
+        (pipe / "scrum").mkdir(parents=True)
+        job_id = self.parked()
+        with mock.patch.object(board, "projects", return_value={"trevskills-scrum": pipe}):
+            board.cmd_stuck_escalate(self.root, job_id)
+        self.assertEqual(self.items(), [])
+        self.assertEqual(len(self.items(pipe / "scrum")), 1)
+        self.assertIn(f"on job {job_id} parked as stuck", self.items(pipe / "scrum")[0])
+
+    def test_refuses_job_not_needs_human(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        with self.assertRaises(SystemExit):
+            board.cmd_stuck_escalate(self.root, job_id)
+        self.assertNotIn("stuck", self.job(job_id))
+        self.assertEqual(self.items(), [])
+
+
+class StuckClearTest(_StuckBase):
+    def stuck(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        self.assertTrue(self.job(job_id)["stuck"])
+        return job_id
+
+    def test_answer_clears(self):
+        job_id = self.stuck()
+        board.cmd_answer(self.root, job_id, "a")
+        self.assertNotIn("stuck", self.job(job_id))
+
+    def test_set_stage_clears(self):
+        for pairs in (["stage=build", "reason="], ["stage=spec", "reason="]):  # REWORK, RESPEC (lanes/unblock.md)
+            with self.subTest(pairs=pairs):
+                job_id = self.stuck()
+                board.cmd_set(self.root, job_id, pairs)
+                self.assertNotIn("stuck", self.job(job_id))
+
+    def test_rework_clears(self):
+        job_id = self.stuck()
+        board.cmd_set(self.root, job_id, ["stage=build", "reason=", "limit=5"], unpause=True)
+        self.assertNotIn("stuck", self.job(job_id))
+
+    def test_abort_clears(self):
+        job_id = self.stuck()
+        board.cmd_abort(self.root, job_id, False, reason="gone")
+        self.assertNotIn("stuck", self.job(job_id))
+
+    def test_new_ask_clears(self):
+        job_id = self.stuck()
+        board.cmd_ask(self.root, job_id, "Which wording?", [f"A=resume {job_id}", f"B=abort {job_id}"], title="SPEC_QUESTION")
+        self.assertNotIn("stuck", self.job(job_id))
+
+    def test_edit_lane_never_stuck(self):
+        job_id = self.parked(title="CHECKS_FAILING", lane="edit")
+        for fn in (board.cmd_stuck_start, board.cmd_stuck_escalate):
+            with self.subTest(fn=fn.__name__), self.assertRaises(SystemExit):
+                fn(self.root, job_id)
+        job = self.job(job_id)
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("unblocks", job)
+        self.assertEqual(self.items(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 
