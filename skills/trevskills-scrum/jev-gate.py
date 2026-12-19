@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -31,6 +31,9 @@ STEPS = {
                    "script reported and worked around (skipped, kept, retried)?", 0.3, "real"),  # prints real or handled
     "safe-pick": ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
                   "Trevor's name?", 0.5, ""),
+    "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
+                    "minor changes, not a new direction, a redo or a new piece)?", 0.5,
+                    "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
     "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
@@ -166,6 +169,24 @@ def bigboy_child(job):
         return False
 
 
+def small_tweak(job, asked):
+    """(question, raw answer, decision) for the newest `## ` section of job/rework.md: `Auto approve: yes` in it prints yes
+    with no Jev call; no file or an empty section prints no with no call; else Jev decides at the cutoff."""
+    q, cut, _ = STEPS["small-tweak"]
+    f = job / "rework.md"
+    text = f.read_text() if f.is_file() else ""
+    parts = re.split(r"^(?=## )", text, flags=re.M)
+    note = parts[-1].strip() if parts and parts[-1].startswith("## ") else ""
+    body = note.partition("\n")[2].strip()
+    if not body:
+        return "-", "-", "no"
+    if re.search(r"^Auto approve:[ \t]*yes[ \t]*$", body, re.M | re.I):
+        return "-", "Auto approve: yes", "yes"
+    asked.append(q)
+    v, raw = jev.noul(body, q)
+    return q, raw, "yes" if v >= cut else "no"
+
+
 def decide(step, job, asked):
     """(question, raw answer, decision); question and raw are '-' when no Jev call was made.
     asked gets the question appended just before each Jev call, so main() can tell if one started."""
@@ -198,6 +219,8 @@ def decide(step, job, asked):
     if step == "kind":
         f = job / "feature.md"
         return kind_of(f.read_text() if f.is_file() else "", asked)
+    if step == "small-tweak":
+        return small_tweak(job, asked)
     stdin = sys.stdin.read().strip()
     if step == "rank":
         return rank_ticket(stdin, job.parent.parent, asked)

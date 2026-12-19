@@ -535,6 +535,31 @@ class JevGateTest(unittest.TestCase):
         self.assertEqual(self.gate("safe-pick", "  \n")[0], "")
         self.assertEqual(self.sent, [])
 
+    # --- small-tweak ---
+    TWEAK_NOTE = "## 2026-12-17\nbuild a new hero\n\n## 2026-12-18\nlooks good, smooth the last frames\n"
+
+    def test_small_tweak_auto_approve_line_skips_jev(self):
+        (self.job / "rework.md").write_text("## 2026-12-18\nlooks good\nAuto approve: yes\n")
+        out, f = self.gate("small-tweak")
+        self.assertEqual((out, f[1], f[4]), ("yes", "small-tweak", "yes"))
+
+    def test_small_tweak_no_rework_or_empty_section_prints_no(self):
+        self.assertEqual(self.gate("small-tweak")[0], "no")
+        (self.job / "rework.md").write_text("## 2026-12-18\n\n")
+        self.assertEqual(self.gate("small-tweak")[0], "no")
+
+    def test_small_tweak_cutoff_and_newest_section_only(self):
+        (self.job / "rework.md").write_text(self.TWEAK_NOTE)
+        for v, want in ((0.5, "yes"), (0.49, "no")):
+            out, f = self.gate("small-tweak", ask=noul_ask(v))
+            self.assertEqual(out, want)
+            self.assertNotIn("build a new hero", str(self.sent[-1][0]))
+            self.assertIn("smooth the last frames", str(self.sent[-1][0]))
+
+    def test_small_tweak_jev_error_prints_no(self):
+        (self.job / "rework.md").write_text(self.TWEAK_NOTE)
+        self.assertEqual(self.gate("small-tweak", ask=RuntimeError("boom"))[0], "no")
+
     # --- critical ---
     def test_critical_step(self):
         for v, want in ((0.7, "critical"), (0.69, "normal")):
