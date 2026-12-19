@@ -10581,6 +10581,10 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "lilguy" \
+                and _health_file(d / "lilguy-fit.json", dict).get("fit") is True:
+            raise SystemExit(f"lilguy-fit says fit: true for {job_id}: run it in the Lilguy lane "
+                             f"(B set {job_id} lane=lilguy first; a Promotion then sets lane=fast)")  # job 2511 ran fast
         if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
             print(FAST_SIZED_MSG)  # job 2502: a refusal left the lane unset, so the job ran as standard
             given["lane"] = "fast"
