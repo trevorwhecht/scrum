@@ -139,6 +139,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 Rules for each proposal:
 - **at most 8** proposals, ids `p1`, `p2`, … in order of impact.
 - A proposal on an `agents/`, `lanes/`, SKILL.md, `PROJECT` or `Conventions to read` file merges the new rule into the line it overlaps and cuts what it supersedes, so `new` is no longer than `old`.
+- The same holds for every `lanes/*.md` and `project.md` file whatever its size (`lanes/merge.md` is 37,605 bytes; a conventions list reads about 129 KB), not only an `agents/` file over 25,000 bytes: `why` names the line the rule merges into or retires, and a proposal that names none is not written.
 - `target` is the absolute path of a file you read above, exactly as you read it (expand `~` to the home folder). Only existing files: never a new file, except a `"kind": "skill"` proposal; never a deletion. A `"kind": "backlog"` proposal has no `target`, `old` or `new`, so the rules on them skip it.
 - `old` appears **exactly once** in `target` (a skill's `old` is `""`), character for character, including whitespace. Copy it from the file; include enough surrounding text to make it unique. Keep it short, a line or a paragraph, never the whole file.
 - `new` is the whole replacement for `old`. No no-ops: `old == new` is never allowed.
