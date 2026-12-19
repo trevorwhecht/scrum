@@ -9258,8 +9258,9 @@ def _stage_spans(root, job_id, job):
     claimed-at.txt (when between feature.md and spec.md) else feature.md to spec.md; build from the latest of the last
     mark, the build start log (_build_start) and the previous round's newest file to build.md (build.md is the last
     round's); check to the last round's check.md; review to that round's newest review-*.md; approve to decision.md;
-    merging to the board's updatedAt. A missing file skips its stage, so the next one runs from the last mark; a
-    negative span is dropped and moves nothing."""
+    merging to the board's updatedAt, only when approve was the stage just before it (job 2688: a lilguy job writes
+    no decision.md, so its whole life from the first mark would read as a merge). A missing file skips its stage, so
+    the next one runs from the last mark; a negative span is dropped and moves nothing."""
     folder = Path(root) / "jobs" / job_id
     spec_at = _mtime(folder / "spec.md")
     created = _mtime(folder / "feature.md") or spec_at
@@ -9277,7 +9278,7 @@ def _stage_spans(root, job_id, job):
                                ("review", max((t for q in last.glob("review-*.md") if (t := _mtime(q))), default=None) if last else None, ()),
                                ("approve", _mtime(folder / "decision.md"), ()), ("merging", _epoch(job.get("updatedAt")), ())):
         start = max((t for t in (prev, *starts) if t is not None), default=None)
-        if start is None or end is None or end < start:
+        if start is None or end is None or end < start or (stage == "merging" and (not out or out[-1][0] != "approve")):
             continue
         out.append((stage, end - start))
         prev = end
@@ -9313,7 +9314,8 @@ def cooldown_eta(jobs, medians, now):
     (updatedAt) plus the median of the past spans in medians[(lane, stage)] (stage_medians' sorted lists; no lane:
     standard) that are longer than the time the step has already run, so an on time step ends at about its usual
     median and an overrun one at a later real end. A step that has run longer than every past span has no ETA: None,
-    never a made up minute. A stage-cloud shop job, whose column is not known here, walks SHOP_ETA_WALK from its
+    never a made up minute. A lane with no spans for merging (the same CI and squash merge in every lane; job 2688)
+    uses medians[("standard", "merging")]. A stage-cloud shop job, whose column is not known here, walks SHOP_ETA_WALK from its
     "shop_at" (the dispatch epoch in jobs/<id>/shop-at.txt): a column whose plain median ends by now is finished, the
     first one that does not is the column now falls in and ends at its start plus the median of its spans longer than
     the time run in it; None once every column is finished. None too when nothing runs, or any step has no start or
@@ -9329,7 +9331,7 @@ def cooldown_eta(jobs, medians, now):
             return None
         end = None
         for stage in walk:
-            spans = medians.get((lane, stage))
+            spans = medians.get((lane, stage)) or (medians.get(("standard", stage)) if stage == "merging" else None)
             if not spans:
                 return None
             if len(walk) == 1 or start + statistics.median(spans) > now:
