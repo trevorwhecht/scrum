@@ -2186,12 +2186,17 @@ class ServeTest(unittest.TestCase):
     def test_rework_keeps_long_feedback_whole(self):
         feedback = ("Don't touch the header. " * 63)[:1499] + "!"  # 1,500 chars, cut at no word edge
         self.assertEqual(len(feedback), 1500)
-        for sent, kept in ((feedback, feedback), ("y" * 2500, "y" * 2000)):
+        for sent, kept in ((feedback, feedback), ("y" * 2000, "y" * 2000), ("y" * 2500, None)):  # over the cap is refused, never cut
             job_id = self.serve.board.cmd_new(self.root, "long rework")
             self.serve.board.cmd_set(self.root, job_id, ["stage=needs-human", "reason=blocked: x"], internal=True)
             with mock.patch.object(self.serve, "spawn") as spawn:
-                self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{job_id}/rework", {"feedback": sent})[0], 202)
-            self.assertEqual(spawn.call_args.args[4], f'/trevskills-scrum rework {job_id} "{kept}"')
+                code = self.req("POST", f"/api/p/repo/jobs/{job_id}/rework", {"feedback": sent})[0]
+            if kept is None:
+                self.assertEqual(code, 400)
+                spawn.assert_not_called()
+            else:
+                self.assertEqual(code, 202)
+                self.assertEqual(spawn.call_args.args[4], f'/trevskills-scrum rework {job_id} "{kept}"')
 
     def test_abort_stops_running_job_and_can_requeue(self):
         job_id = self.serve.board.cmd_new(self.root, "abort me")
