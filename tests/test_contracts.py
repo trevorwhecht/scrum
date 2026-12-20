@@ -2115,13 +2115,18 @@ class ContractTest(unittest.TestCase):
                     for i, part in enumerate(parts):
                         if "note_queue_gate" in (getattr(part, "id", None), getattr(part, "attr", None)):
                             found += literals(parts[i + 3])
+        # job 2905: gates passed through a variable (a gates list, a cause, a loop) have no literal for the walk above
+        by_variable = {"net_down": "serve.py", "reinstalling": "serve.py", "chain_lock": "serve.py", "shop_step_failed": "serve.py"}
+        for gate, name in by_variable.items():
+            self.assertIn(gate, (SKILL_DIR / name).read_text(), gate)
+        found += list(by_variable)
         tokens = {re.split(r"[:(]", s)[0] for s in found}
         self.assertLessEqual({"ram", "other", "tick_budget", "overlap_skipped", "hard_stop", "spec_not_home"}, tokens)
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         block = reader[reader.index("For `## Time sinks`"):]
         block = block[:block.index("For `## Trevor asked`")]
         rules = "\n".join(l for l in block.splitlines() if l.startswith("- Leave out"))
-        kept = {"other", "unnamed", "hard_stop", "spec_not_home"}  # real waits the reader reports on purpose
+        kept = {"other", "unnamed", "hard_stop", "spec_not_home", "net_down", "shop_step_failed"}  # real waits (an outage, a failed shop step) the reader reports on purpose
         missing = sorted(t for t in tokens - kept if not re.search(rf"`{t}(?=[`:(<])", rules))
         self.assertEqual(missing, [])
         self.assertIn("with a `held:` prefix", rules)
