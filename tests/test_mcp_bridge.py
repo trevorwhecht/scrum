@@ -259,6 +259,8 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(r["isError"], note)
                 self.assertNotIn("CANARY", r["content"][0]["text"])
                 self.assertIn("index", r["content"][0]["text"])
+                if note != "no such note":  # refused as a path before the map is built
+                    self.assertIn("not a path", r["content"][0]["text"])
         self.assertFalse([f for f in opened if f.endswith("canary.md")])
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
 
