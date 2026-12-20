@@ -13534,6 +13534,14 @@ class CheckReuseTest(unittest.TestCase):
             self.commit(spec)
             self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
 
+    def test_unreadable_test_dir_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        for test_dir in ("`${__dirname}/specs`", "'/srv/specs'", "'../specs'"):
+            self.commit("playwright.config.ts", f"export default {{ testDir: {test_dir} }}\n")
+            self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+            self.commit("specs/a.spec.ts", test_dir)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, test_dir)
+
     def test_nested_playwright_config_leaves_other_tests_reusable(self):
         (self.r1 / "check.md").write_text(self.PARTIAL)
         self.commit("apps/admin/playwright.config.ts", "export default {}\n")
