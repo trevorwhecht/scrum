@@ -289,7 +289,7 @@ FABLE_SWITCH_7D_PCT = 85
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
-          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
+          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host", "band")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
@@ -299,6 +299,7 @@ SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-
           "account": re.compile(r"^[a-z0-9-]{1,20}$"),  # the accounts() name board.spawn ran the session on
           "reset": re.compile(r"^[0-9]{0,12}$"),  # the account's seven_day resets_at when board.spawn recorded it: fallback_account favours the recorded account only until then
           "cloud": re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]+$"),  # the dashboard links it
+          "band": re.compile(r"^(?:true)?$"),  # board.spawn: the session ran at medium effort because its account read BAND_PCT+ weekly
           "shop": re.compile(r"^[0-9]{1,10}$"),  # the shop Mac pid of a stage-cloud job's session (serve.py shop_tick)
           "host": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"),  # this_host(): the machine a session started on
           "worker": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")}  # the workers.txt ssh alias that session runs on
@@ -10666,7 +10667,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 value = clean(value, 200)
             if key == "outcome":
                 value = clean(value, 300)
-            job[key] = int(value) if key in ("round", "limit") else (value or None)
+            job[key] = int(value) if key in ("round", "limit") else (value == "true" or None) if key == "band" else (value or None)
         if unpause and "stage" in given:
             job.pop("holdPause", None)  # Trevor's Play: a later overload pause may be auto-played again
             job.pop("paused", None)  # resume and rework re-enter a stage; spawn bookkeeping keeps the pause
@@ -14406,11 +14407,27 @@ def orchestrator_model(root: Path, job_id: str | None = None) -> str | None:
     return value if MODEL_RE.fullmatch(value) else "sonnet"
 
 
-def spawn_settings(config_dir: Path, repo: Path) -> str:
+BAND_PCT = 90  # Trevor 2026-12-19: an account at this seven_day used % or more runs its sessions at medium effort
+
+
+def in_band(account, now) -> bool:
+    """True when the account's usage.json is fresh (USAGE_STALE_SECS), its seven_day window has not reset and it reads
+    BAND_PCT or more used. Unknown (missing, stale, malformed) is never in the band."""
+    at = (read_usage(account) or {}).get("written_at")
+    if not is_num(at) or now - at > USAGE_STALE_SECS:
+        return False
+    w = seven_day_window(account) or {}
+    pct, reset = w.get("used_percentage"), w.get("resets_at")
+    return is_num(pct) and is_num(reset) and reset > now and pct >= BAND_PCT
+
+
+def spawn_settings(config_dir: Path, repo: Path, effort: str | None = None) -> str:
     """The --settings JSON for a headless run: NO_CACHE_TAX plus every plugin named in the account's settings.json or the
     repo's .claude/settings(.local).json turned off (job 1253: ~10k tokens a session start), read at spawn time so a newly
     installed plugin is covered too. hookify stays on while the repo has .claude/hookify.*.md rule files."""
     settings = json.loads(NO_CACHE_TAX)
+    if effort:
+        settings["effortLevel"] = effort
     hookify = any((repo / ".claude").glob("hookify.*.md"))
     for f in (config_dir / "settings.json", repo / ".claude" / "settings.json", repo / ".claude" / "settings.local.json"):
         try:
@@ -14560,10 +14577,11 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         except OSError:
             kind = None
         mcp = edit_mcp_config(root, kind) if kind else None
+    band = in_band(acc.name, time.time())  # Trevor 2026-12-19: 90%+ weekly runs at medium effort
     argv = [CLAUDE, "-p", prompt, *(("--model", model) if model else ()), *flags,
             *(() if "--strict-mcp-config" in flags else ("--strict-mcp-config",)),  # job 1253: no MCP server loads
             *(("--mcp-config", str(mcp)) if mcp else ()),
-            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent))),
+            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
             *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags) else ("--disallowedTools", *UNUSED_TOOLS))]  # job 1469
     try:
         with open(log, "w") as fh:
@@ -14581,7 +14599,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pass
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"
