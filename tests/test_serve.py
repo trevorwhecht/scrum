@@ -26284,6 +26284,18 @@ class AutoAnswerTest(unittest.TestCase):
         self.log = log
         return gate, ans
 
+    def test_main_checkout_guard_ask_is_not_a_candidate(self):
+        """Job 2800: an aged guard ask recommending resume is left to the auto_resume guard retry (main_guard_clear), not picked while main is dirty."""
+        texts = ("Uncommitted change in repo: its main copy has uncommitted edits.", "Unpushed commits in repo: its main copy has commits not on GitHub.",
+                 "repo main checkout is on feat, not main, so this job cannot go live.")
+        for title, text in zip(("UNCOMMITTED_CHANGES", "MERGE_BLOCKED", "WRONG_BRANCH"), texts):
+            jid = self.ask(title)
+            self.assertTrue(self.candidate(jid), title)  # candidate until its reason is the guard text
+            data = json.loads((self.root / "board.json").read_text())
+            next(j for j in data["jobs"] if j["id"] == jid)["reason"] = text
+            (self.root / "board.json").write_text(json.dumps(data))
+            self.assertFalse(self.candidate(jid), title)
+
     def test_each_allowed_title_is_answered(self):
         ids = {}
         cmds = ("rework {id} \"fix it\"", "resume {id}", "approve {id}", "followup {id} \"fix it\"", "apply {id}",

@@ -6389,12 +6389,14 @@ def auto_answer_candidate(job, now, project=None):
     updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
     command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
     (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
-    is never a candidate; one titled `Weekly digest ...` still is. shell:, datafix and lilguy commands are refused. A job with `play_queued` or
+    is never a candidate; one titled `Weekly digest ...` still is. A Main checkout guard ask (`board.is_guard_ask`) is never a candidate. shell:, datafix and lilguy commands are refused. A job with `play_queued` or
     `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
         return False
     if job.get("play_queued") or job.get("queued_launch"):
         return False
+    if board.is_guard_ask(job.get("reason")):
+        return False  # the auto_resume guard retry resumes it once main_guard_clear passes (job 2747: two picks, main still dirty)
     if job.get("stopTitle") == "DIGEST" and str(job.get("title") or "").startswith("Digest "):
         return False
     if job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES or not (opt := auto_answer_option(job)):
