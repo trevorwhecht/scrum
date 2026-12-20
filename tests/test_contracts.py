@@ -3639,7 +3639,8 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 28)
+        self.assertEqual(len(board.STOP_TITLES), 29)
+        self.assertIn("PICK", board.STOP_TITLES)
         writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
         for phrase in ("**Product question.**", "`PRODUCT QUESTION: <one line, at most 40 words>`", "at most 5 numbered questions",
                        "`Recommended: <answer> — <why>`", "is never asked again"):
