@@ -1923,6 +1923,11 @@ class WorkerBacklogTest(unittest.TestCase):
         self.addCleanup(env.stop)
         for var in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE", "SCRUM_API_WORKER"):
             os.environ.pop(var, None)
+        self.gate = board.jev_gate()  # add files get the dupe check: never a real Jev call, and no match unless stubbed
+        for p in (mock.patch.object(board, "jev_gate", return_value=self.gate),
+                  mock.patch.object(self.gate.jev, "rank", lambda t, items, q: [0.0] * len(items))):
+            p.start()
+            self.addCleanup(p.stop)
 
     def cli(self, *args, worker="SCRUM_SHOP"):
         """B backlog-add in process (no detached estimate spawns) with worker ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE",
@@ -1957,11 +1962,10 @@ class WorkerBacklogTest(unittest.TestCase):
 
     def jev_twin(self):
         """Jev stubbed to answer `dupe <twin>` whenever the twin's line is among the open items."""
-        gate = board.jev_gate()
         rank = lambda t, items, q: [0.9 if i.startswith("Split garmentDesigner") else 0.1 for i in items]
-        for p in (mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "rank", rank)):
-            p.start()
-            self.addCleanup(p.stop)
+        patch = mock.patch.object(self.gate.jev, "rank", rank)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def file_followup(self, text):
         (self.root / "backlog.md").write_text(self.TWIN)
