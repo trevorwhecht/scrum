@@ -68,6 +68,8 @@ class NotesTest(unittest.TestCase):
         put(acme / "docs" / "config.txt", "zebra text file\n")
         put(acme / ".claude" / "worktrees" / "wt" / "CLAUDE.md", "zebra worktree copy\n")
         link(acme / "docs" / "env-link.md", acme / ".env")
+        put(acme / "docs" / ".env", "zebra=2\n")
+        link(acme / "docs" / "docs-env-link.md", acme / "docs" / ".env")  # a .md name on a secrets file in a root
         link(acme / "docs" / "dead.md", acme / "docs" / "nowhere.md")
         put(acme / "docs" / ".draft.md", "zebra hidden draft\n")
         put(acme / "docs" / ".hidden" / "h.md", "zebra hidden folder\n")
@@ -119,6 +121,7 @@ class NotesTest(unittest.TestCase):
                    "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
                    "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
                    "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
+                   "~/Developer/repos/acme/docs/docs-env-link.md",
                    "~/Developer/repos/acme/docs/dead.md", "~/Developer/repos/acme/docs/.draft.md",
                    "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md",
                    str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
@@ -131,7 +134,7 @@ class NotesTest(unittest.TestCase):
         for path in refused:
             self.assertNotIn(path, listed)
         every = json.dumps(notes.search("zebra"))
-        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "not a root",
+        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "zebra=2", "not a root",
                      "hidden", "inner job"):
             self.assertNotIn(word, every)
 
