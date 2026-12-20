@@ -4349,7 +4349,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full or shop_heavy gate, with
+    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
