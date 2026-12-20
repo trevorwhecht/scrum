@@ -3435,7 +3435,15 @@ def ui_sweep_tick(project, repo, root) -> None:
     goes first; a last record E2E_FULL_EVERY old, or none, starts anyway, job 1244) and e2e_full_due holds. It sweeps
     since the last record's head (its since after a running or error record, so a dead sweep's range is kept; HEAD~5
     or the root commit with no record). No changed screen records a pass and starts nothing. A no-git project
-    (board.no_git, job 1362) never starts one."""
+    (board.no_git, job 1362) never starts one. First, its own project's `running` record older than E2E_FULL_STALE whose
+    `dir` session is dead (board.session_alive_fn) is rewritten as `error`, its `since` kept, with one `UI sweep`
+    processes line (job 2823: a record stuck at `running` held every later sweep and stuck_idle_ok)."""
+    stuck = ui_sweep_record(root)
+    if stuck and stuck.get("result") == "running" and time.time() - (stuck.get("at") or 0) >= E2E_FULL_STALE \
+            and not board.session_alive_fn()({"id": stuck.get("dir") or ""}):
+        write_ui_sweep(root, {**stuck, "result": "error"})
+        board.log_process("UI sweep", "error", repo=str(repo), head=stuck.get("head"),
+                          reason="record stuck at running, session dead")
     if E2E_FULL["running"] or not board.ui_globs(root) or e2e_command(root, "Dev command").lower() in ("", "none") \
             or board.no_git(root):
         return
@@ -6427,13 +6435,13 @@ def auto_answer_blocked(root, job):
 
 
 def auto_answer_gate(root, text):
-    """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; an empty set on any error, timeout or bad output."""
+    """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; None on any error, timeout or bad output (a failed ask, not "none named")."""
     try:
         r = subprocess.run([sys.executable, str(Path(__file__).with_name("jev-gate.py")), "safe-pick", str(root)], input=text,
                            capture_output=True, text=True, timeout=AUTO_ANSWER_GATE_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
-        return set()
-    return set(r.stdout.split()) if r.returncode == 0 else set()
+        return None
+    return set(r.stdout.split()) if r.returncode == 0 else None
 
 
 def auto_answer_limited(root, job, now):
@@ -6457,17 +6465,23 @@ def auto_answer_tick(project, root, jobs, now=None):
     to Jev's safe-pick in one batch (the money, pricing or words question), then answer every job Jev named (a no) through answer_job(auto=True, by="auto-answer")
     with its recommend key, after re-reading the live job under the board lock (still needs-human, same updatedAt and
     recommend key). Makes no launch decision itself: answer_job keeps its own gates, and a refused pick stays open.
+    A job Jev did not name is kept in auto-answer.json `asked` (id -> updatedAt) and left out of every later batch while
+    its updatedAt is unchanged (job 2824: 185 asks about one unchanged stop).
     Logs one `Auto answer` processes line when anything was answered."""
     now = time.time() if now is None else now
     path = Path(root) / "auto-answer.json"
-    last = board._health_file(path, dict).get("lastSweep")
+    state = board._health_file(path, dict)
+    last = state.get("lastSweep")
     if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
+    asked = state.get("asked") if isinstance(state.get("asked"), dict) else {}
     cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_blocked(root, j)
-            and not auto_answer_limited(root, j, now)]
+            and not auto_answer_limited(root, j, now) and asked.get(j["id"]) != j.get("updatedAt")]
     if not cands:
         return
-    board._write_json(path, {"lastSweep": now})
+    live = {j["id"]: j.get("updatedAt") for j in jobs}
+    asked = {i: u for i, u in asked.items() if live.get(i) == u}  # drop jobs gone or changed since
+    board._write_json(path, {"lastSweep": now, **({"asked": asked} if asked else {})})
     flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
     blocks = []
     for j in cands:
@@ -6475,6 +6489,11 @@ def auto_answer_tick(project, root, jobs, now=None):
         blocks.append("\n".join([str(j["id"]), flat(j.get("question"), 800), f"{flat(o.get('label'), 200)} | {flat(o.get('command'), 300)}",
                                  flat(j["recommend"].get("why"), 800)]))
     yes = auto_answer_gate(root, "\n---\n".join(blocks))
+    if yes is None:  # Jev failed: nothing was decided, so the next sweep asks again
+        return
+    asked.update({j["id"]: j.get("updatedAt") for j in cands if j["id"] not in yes})
+    if asked:
+        board._write_json(path, {"lastSweep": now, "asked": asked})
     done = []
     for j in cands:
         if j["id"] not in yes:
@@ -14848,7 +14867,7 @@ def weekly_build_safe(scrum, job_id, question, rec) -> bool:
         return False
     flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
     block = "\n".join([job_id, flat(question, 800), f"Build it | resume {job_id}", flat(rec[1], 800)])
-    return job_id in auto_answer_gate(scrum, block)
+    return job_id in (auto_answer_gate(scrum, block) or ())
 
 
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:

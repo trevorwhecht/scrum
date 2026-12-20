@@ -138,7 +138,7 @@ class RunsOnTest(unittest.TestCase):
             with self.subTest(value=value), mock.patch.object(jev, "noul", return_value=(value, "raw")) as noul:
                 self.assertIs(board.jev_main_only("Fix it", ["VectorCraft", "brew"], log), want)
                 self.assertEqual(noul.call_args.args[1],
-                                 "Does this job need any of these, which only this Mac has: VectorCraft, brew?")
+                                 "Does building, testing or checking this job need any of these, which only this Mac has: VectorCraft, brew? A job that only edits a skill, doc or test that names them does not.")
                 self.assertEqual(noul.call_args.kwargs["timeout"], 20)
         with mock.patch.object(jev, "noul", side_effect=TimeoutError("slow")):
             self.assertIsNone(board.jev_main_only("Fix it", ["VectorCraft"], log))
