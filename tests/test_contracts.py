@@ -1301,6 +1301,21 @@ class ContractTest(unittest.TestCase):
                        "a failed generation"):
             self.assertIn(phrase, sec)
 
+    def test_dev_migrate_accepts_drift_of_waiting_jobs(self):
+        sec = (SKILL_DIR / "lanes" / "migrate.md").read_text().split("## Dev migrate (Check gate)")[1].split("\n## ")[0]
+        step1 = next(l for l in sec.splitlines() if l.startswith("1. Run `B dev-migrate-safe"))
+        for phrase in ("**dev waits on me**: when `B dev-orphans $ID` lists at least one folder and every folder has a job "
+                       "with `\"waits_on_me\": true`, append `<folder> <job>` for each to `$F/jobs/$ID/drift-accepted.md`",
+                       "skipping any folder already listed",
+                       "`base=$BASE dev-only accept-drift=<folder>,<folder>`",
+                       "with no `B ask`, no `wait-on` and no change to the dev database on the other job's behalf",
+                       "a folder whose job is null, a job with `\"waits_on_me\": false` or a non-zero `dev-orphans` exit "
+                       "takes step 3's path"):
+            self.assertIn(phrase, step1)
+        self.assertLess(step1.index("accept-drift=<folder>"), step1.index("a folder whose job is null"))
+        self.assertIn("Steps 0-7 only (never Step 8", step1)
+        self.assertIn("never writes `migrated.md`", sec)
+
     # --- job 681: Check gate visual diff ---
     def test_check_gate_visual_diff(self):
         newjob, review = self.lane("newjob"), self.lane("review")
