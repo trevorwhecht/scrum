@@ -19,6 +19,8 @@ sys.path.insert(0, str(HERE))
 import board  # noqa: E402
 import mcp_bridge  # noqa: E402
 
+DUP_MIN_CHARS = 80  # a paragraph or bullet this long, found in two files, is a suggested move
+BIG_FILE_CHARS = 20_000  # a CLAUDE.md or rules file longer than this is a suggested move
 MEMORY_INDEX_MAX_LINES = 200  # Claude Code loads only this many lines of a MEMORY.md
 DESCRIPTION_MAX = 300  # characters of a description kept in a note
 READ_MAX = 5 << 20  # bytes read of any one file
@@ -145,6 +147,43 @@ def files_in(folder, limit=10_000):
         if n >= limit:
             break
     return n
+
+
+def blocks(text):
+    """(first line number, text with whitespace collapsed) of each paragraph and bullet, leaving out frontmatter, code
+    blocks, headings, tables and rules."""
+    lines, out, cur, start, fence = (text or "").splitlines(), [], [], 0, False
+    first = 0
+    if lines and lines[0].strip() == "---":
+        first = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+
+    def flush():
+        if cur:
+            out.append((start, re.sub(r"\s+", " ", " ".join(cur)).strip()))
+            cur.clear()
+
+    for n, line in enumerate(lines[first:], first + 1):
+        s = line.strip()
+        if s.startswith(("```", "~~~")):
+            flush()
+            fence = not fence
+            continue
+        if fence or not s or s.startswith(("#", "|", "<!--")) or re.fullmatch(r"[-*_]{3,}", s):
+            flush()
+            continue
+        m = re.match(r"(?:[-*+]|\d+[.)])\s+(.*)", s)
+        if m:
+            flush()
+            start, s = n, m.group(1)
+        elif not cur:
+            start = n
+        cur.append(s)
+    flush()
+    return out
+
+
+def lines_of(ns):
+    return f"line {ns[0]}" if len(ns) == 1 else "lines " + ", ".join(map(str, ns))
 
 
 def enc(path):
@@ -628,7 +667,9 @@ class Builder:
                                           f"{MEMORY_INDEX_MAX_LINES} lines)")
             for f in notes:
                 desc = describe(frontmatter(self.text(f)).get("description", ""))
-                self.add(item.note, "Notes", f"- `{plain(f.name)}` ({size(f.stat().st_size)})" + (f": {desc}" if desc else ""))
+                gap = " (not listed in MEMORY.md)" if f.name in self.unlisted(item) else ""
+                self.add(item.note, "Notes", f"- `{plain(f.name)}` ({size(f.stat().st_size)}){gap}"
+                                             + (f": {desc}" if desc else ""))
 
     def render_print(self):
         self.note("print and shop", "Skills about printing, ink, screens, blanks, the shop or digitizing, each project's "
@@ -689,9 +730,112 @@ class Builder:
         if not seen:
             self.add("other repos", None, "- none")
 
+    def unlisted(self, item):
+        """Names of the memory notes in a memory folder that its MEMORY.md does not mention."""
+        index = self.text(item.real / "MEMORY.md") or ""
+        return [f.name for f in item.files if f.name != "MEMORY.md"
+                and not re.search(r"(?<![\w.-])" + re.escape(f.name) + r"(?![\w-])", index)]
+
+    def sources(self):
+        """(real path, note that names it, scope, is global) of every instruction, SKILL.md and memory file."""
+        out = []
+        for item in self.of_kind("instruction"):
+            glob = any(w.startswith(("~/.claude/", "~/.claude-owa/")) for w in [*item.via, self.show(item.real)])
+            out.append((item.real, item.note, self.where(item.real)[1], glob))
+        for item in self.of_kind("skill"):
+            out.append((item.real / "SKILL.md", item.note, self.where(item.real)[1], False))
+        for item in self.of_kind("memory"):
+            scope = item.project.note if item.project else item.note
+            out += [(item.real / f.name, item.note, scope, False) for f in item.files]
+        return out
+
+    def repeated(self):
+        """Suggested moves for each set of files sharing paragraphs or bullets of DUP_MIN_CHARS or more."""
+        seen = {}
+        for real, note, scope, glob in self.sources():
+            for n, text in blocks(self.text(real)):
+                if len(text) >= DUP_MIN_CHARS:
+                    seen.setdefault(text, {}).setdefault((real, note, scope, glob), []).append(n)
+        groups = {}
+        for where in seen.values():
+            if len(where) > 1:
+                for src, ns in where.items():
+                    groups.setdefault(frozenset(where), {}).setdefault(src, []).extend(ns)
+        out = []
+        for key, where in groups.items():
+            srcs = sorted(where, key=lambda s: self.show(s[0]))
+            names = " and ".join(f"`{self.show(r)}` {lines_of(sorted(set(where[(r, nt, sc, g)])))} ([[{nt}]])"
+                                 for r, nt, sc, g in srcs)
+            cross = len({sc for _r, _n, sc, _g in srcs}) > 1
+            globs = [r for r, _n, _s, g in srcs if g]
+            mems = [r for r, _n, _s, _g in srcs if r.parent.name == "memory"]
+            if globs:
+                move = f"keep it only in `{self.show(globs[0])}`, which every session loads, and delete the other copies"
+            elif cross:
+                move = ("put it once in a shared file (the global CLAUDE.md or a `~/.claude/rules` file) and delete "
+                        "the project copies")
+            elif mems and len(mems) < len(srcs):
+                keep = next(r for r, _n, _s, _g in srcs if r not in mems)
+                move = f"keep it in `{self.show(keep)}` and drop it from the memory notes"
+            else:
+                move = f"keep it in `{self.show(srcs[0][0])}` and delete the other copies"
+            blocks_n = max(len(ns) for ns in where.values())
+            out.append((not cross, -blocks_n, names, f"- **Repeated text** ({count(blocks_n, 'paragraph')}) in {names}. "
+                                                    f"Move: {move}."))
+        return [line for *_k, line in sorted(out)]
+
+    def twice(self):
+        """Suggested moves for each skill or agent name that two different real files define."""
+        out = []
+        for kind, label in (("skill", "Skill"), ("agent", "Agent")):
+            by = {}
+            for item in self.of_kind(kind):
+                by.setdefault(item.fm_name.casefold(), []).append(item)
+            for name, items in sorted(by.items()):
+                if len(items) > 1:
+                    files = " and ".join(f"`{self.show(i.real / 'SKILL.md' if kind == 'skill' else i.real)}`"
+                                         + (f" ([[{i.note}]])" if i.note else "") for i in sorted(items, key=lambda i: str(i.real)))
+                    out.append(f"- **{label} name `{plain(items[0].fm_name)}`** is defined by {files}. Move: keep one, "
+                               "and delete or rename the other.")
+        return out
+
+    def oversized(self):
+        out = []
+        for item in sorted(self.of_kind("instruction"), key=lambda i: str(i.real)):
+            n = len(self.text(item.real) or "")
+            if n > BIG_FILE_CHARS:
+                out.append(f"- **Long file** `{self.show(item.real)}` ([[{item.note}]]) is {n:,} characters, over "
+                           f"{BIG_FILE_CHARS:,}. Move: move the sections only some sessions need into rules files or skills.")
+        for item in sorted(self.of_kind("memory"), key=lambda i: i.note.casefold()):
+            n = line_count(self.text(item.real / "MEMORY.md"))
+            if n > MEMORY_INDEX_MAX_LINES:
+                out.append(f"- **Long index** `{self.show(item.real / 'MEMORY.md')}` ([[{item.note}]]) has {n:,} lines; "
+                           f"Claude Code loads only the first {MEMORY_INDEX_MAX_LINES}. Move: shorten its entries or fold "
+                           "older ones into topic notes.")
+        return out
+
+    def gaps(self):
+        out = []
+        for item in sorted(self.of_kind("memory"), key=lambda i: i.note.casefold()):
+            names = self.unlisted(item)
+            if names:
+                shown = ", ".join(f"`{plain(n)}`" for n in names)
+                out.append(f"- **{count(len(names), 'memory note')} not in MEMORY.md** in [[{item.note}]]: {shown}. "
+                           "Move: add a line for each to its MEMORY.md, or delete the ones no longer needed.")
+        return out
+
     def render_moves(self):
-        self.note("suggested moves", "Suggestions only: nothing here has been moved. Back to [[index]].")
-        self.add("suggested moves", None, "Nothing to flag.")
+        name = "suggested moves"
+        self.note(name, "Suggestions only: nothing here has been moved, and no file text is quoted. Back to [[index]].")
+        found = False
+        for title, lines in (("Repeated text", self.repeated()), ("Names defined twice", self.twice()),
+                             ("Oversized files", self.oversized()), ("Notes missing from MEMORY.md", self.gaps())):
+            if lines:
+                found = True
+                self.add(name, title, *lines)
+        if not found:
+            self.add(name, None, "Nothing to flag: no repeated text, no name defined twice, no oversized file and no "
+                                 "memory note missing from its MEMORY.md.")
 
     def render_index(self):
         self.note("index", "Where everything in Trevor's Claude setup lives, built from this Mac's files by "

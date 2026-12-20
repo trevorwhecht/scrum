@@ -190,6 +190,7 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual(len([k for k in n if k.startswith("memory (acme")]), 2)
 
     def test_symlinks_listed_once(self):
+        put(self.dev / "home" / "claude" / "CLAUDE.md", f"# Global\n\n{PARA}\n")  # reached by three paths, one file
         n = self.build()
         every = "\n".join(n.values())
         for real, ways in (("~/Developer/home/claude/CLAUDE.md", ["~/.claude/CLAUDE.md", "~/.claude-owa/CLAUDE.md"]),
@@ -215,6 +216,51 @@ class ClaudeMapTest(unittest.TestCase):
         for name in ("old-skill", "synced-skill", "nm-skill", "wt-skill", "git-skill", "wt-copy", "wt.md", "-tmp-empty"):
             self.assertNotIn(name, every)
         self.assertEqual({k for k in n if k.startswith("memory (")}, {"memory (acme)", "memory (zeta)"})
+
+    def test_suggested_moves_each_kind(self):
+        acme, zeta = self.dev / "repos" / "acme", self.dev / "repos" / "zeta"
+        put(acme / "CLAUDE.md", f"# acme\n\n{PARA}\n\n{PARA2}\n")
+        put(zeta / "CLAUDE.md", "# zeta\nAlways run the focused   tests before a commit\nand write the result line into the "
+                                "build notes file today.\n")
+        put(acme / ".claude" / "rules" / "api.md", f"- {PARA2}\n")
+        put(acme / ".claude" / "skills" / "dupe-a" / "SKILL.md", "---\nname: twin\ndescription: One.\n---\n")
+        put(zeta / "skills" / "dupe-b" / "SKILL.md", "---\nname: twin\ndescription: Two.\n---\n")
+        put(acme / ".claude" / "rules" / "big.md", "word " * 4001)
+        zmem = self.home / ".claude" / "projects" / enc(zeta.resolve()) / "memory"
+        put(zmem / "MEMORY.md", "- [Z](z.md)\n" + "- line\n" * 200)
+        put(self.home / ".claude" / "projects" / enc(acme.resolve()) / "memory" / "stray.md",
+            "---\nname: stray\ndescription: Not in the index.\n---\nbody\n")
+        n = self.build()
+        m = n["suggested moves"]
+        self.assertIn("[[suggested moves]]", n["index"])
+        for part in ("`~/Developer/repos/acme/CLAUDE.md` line 3", "`~/Developer/repos/zeta/CLAUDE.md` line 2",
+                     "`~/Developer/repos/acme/CLAUDE.md` line 5", "`~/Developer/repos/acme/.claude/rules/api.md` line 1"):
+            self.assertIn(part, m)
+        self.assertLess(m.index("`~/Developer/repos/zeta/CLAUDE.md` line 2"),
+                        m.index("`~/Developer/repos/acme/.claude/rules/api.md` line 1"))  # cross-project first
+        twin = next(line for line in m.splitlines() if "twin" in line)
+        self.assertIn("`~/Developer/repos/acme/.claude/skills/dupe-a/SKILL.md`", twin)
+        self.assertIn("`~/Developer/repos/zeta/skills/dupe-b/SKILL.md`", twin)
+        big = next(line for line in m.splitlines() if "big.md" in line)
+        self.assertIn("`~/Developer/repos/acme/.claude/rules/big.md`", big)
+        self.assertIn("20,005 characters", big)
+        index = next(line for line in m.splitlines() if "MEMORY.md" in line and "201 lines" in line)
+        self.assertIn(f"`~/.claude/projects/{enc(zeta.resolve())}/memory/MEMORY.md`", index)
+        stray = next(line for line in m.splitlines() if "stray.md" in line)
+        self.assertIn("[[memory (acme)]]", stray)
+        entries = [line for line in m.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(entries), 6, m)
+        for line in entries:
+            self.assertEqual(line.count("Move:"), 1, line)
+        self.assertNotIn("Nothing to flag", m)
+        every = "\n".join(n.values())
+        for quoted in ("focused tests before a commit", "whole cents", "word word"):
+            self.assertNotIn(quoted, every)
+
+    def test_suggested_moves_empty(self):
+        m = self.build()["suggested moves"]
+        self.assertIn("Nothing to flag", m)
+        self.assertNotIn("Move:", m)
 
 
 if __name__ == "__main__":
