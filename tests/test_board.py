@@ -14372,6 +14372,21 @@ class RouteCheckTest(unittest.TestCase):
         check.write_text("CHECK: PASS\nTest: pre-existing, tests/test_serve.py -k a fails on origin/main\n")
         self.assertIsNone(self.route()["promote"])
 
+    def test_route_check_lilguy_test_skipped_on_code_diff_promotes(self):
+        # mygirlfriendsbox job 034: `Test: skipped` on a footer change left 2 tests red on main
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        check = self.jd / "check.md"
+        check.write_text("CHECK: PASS\nLint: none\nTest: skipped, footer copy only\n")
+        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test skipped")
+        check.write_text("CHECK: FAIL\nTest: skipped\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py: OK\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: skipped, docs only\n")
+        self.git("reset", "-q", "--hard", "main")
+        self.assertIsNone(self.lilguy({"docs/a.md": "x\n"}))
+
     def test_route_check_lilguy_check_fails_3(self):
         self.round(1, check="FAIL")
         self.assertIsNone(self.lilguy({"src/a.py": "x\n"}, check_fails=2))
