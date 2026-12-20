@@ -1590,6 +1590,28 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="resume_refusal",
                                           project="repo", secs=40, n=1, total=40)])
 
+    def test_play_queue_tick_slow_reinstall_pruned_logs_slow_step(self):
+        """Job 2711: spawn's reinstall_pruned runs through timed, so a 40 s one names itself as
+        call=launch_queued.spawn.reinstall_pruned and leaves no `untimed` second behind. A fake clock advances by its cost."""
+        s, b, now = self.serve, self.serve.board, [1000.0]
+        job_id = self.queued_launch_job("Slow reinstall", 1)
+
+        def reinstall(*a, **kw):
+            now[0] += 40.0
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]
+        with mock.patch.object(s, "play_queue_tick", getattr(s.play_queue_tick, "__wrapped__", s.play_queue_tick)), \
+                mock.patch.object(s, "reinstall_async", return_value=None), \
+                mock.patch.object(s, "reinstall_pruned", side_effect=reinstall), \
+                mock.patch.object(b, "stored_runs_on", return_value=None), \
+                mock.patch.object(b, "log_process") as log, mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            with mock.patch.object(b, "session_ages", return_value=[500] * 14), mock.patch.object(b, "free_ram_pct", return_value=12.0), \
+                    mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "take_room", return_value=True), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                s.play_queue_tick("repo", self.root, jobs)
+        slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="play_queue_tick", call="launch_queued.spawn.reinstall_pruned",
+                                          project="repo", secs=40, n=1, total=40)])
+
     def test_play_queue_tick_starts_only_solo_holder_launch(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, play_queue_tick skips (never unqueues) every other
         queued launch, even one that sorts first, and still starts the holder's."""
@@ -5470,6 +5492,51 @@ class ServeTest(unittest.TestCase):
 
 
 SECRET = "sk-planted-secret-123"
+
+
+class ActivityStaleRotationTest(unittest.TestCase):
+    """Job 2749: past ACTIVITY_BUDGET_SECS board_with_activity queues one stale job's refresh per build, the first in list order."""
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.jobs = [{"id": f"{n}-job", "stage": "build", "updatedAt": "2026-12-13T06:00:00+00:00"} for n in range(1, 4)]
+        serve.ACTIVITY_CACHE.clear()
+        self.addCleanup(serve.ACTIVITY_CACHE.clear)
+        self.queued = []
+        for p in (mock.patch.object(serve, "cached_board", return_value={"jobs": self.jobs}),
+                  mock.patch.object(serve, "job_costs", return_value={}),
+                  mock.patch.object(serve, "ACTIVITY_BUDGET_SECS", -1),  # spent before the first job
+                  mock.patch.object(serve, "activity_bg", side_effect=lambda key, root, job: self.queued.append(key[1]) or True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def build(self):
+        self.serve.board_with_activity(self.root, "repo")
+
+    def land(self, job_id):
+        job = next(j for j in self.jobs if j["id"] == job_id)
+        self.serve.ACTIVITY_CACHE[(str(self.root), job_id)] = (time.time(), job["updatedAt"], None, {"text": "t", "at": 1})
+
+    def test_one_stale_job_queued_per_build_in_list_order(self):
+        self.build()
+        self.assertEqual(self.queued, ["1-job"])
+        self.land("1-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job"])
+        self.land("2-job")
+        self.build()
+        self.assertEqual(self.queued, ["1-job", "2-job", "3-job"])
+
+    def test_fresh_caches_queue_nothing_and_stale_ok_returns_cache(self):
+        for j in self.jobs:
+            self.land(j["id"])
+        with mock.patch.object(self.serve, "activity_compute") as ac:
+            data = self.serve.board_with_activity(self.root, "repo")
+        self.assertEqual(self.queued, [])
+        ac.assert_not_called()
+        self.assertEqual([j["activity"] for j in data["jobs"]], [{"text": "t", "at": 1}] * 3)
 
 
 class HeavyWaitGoneTest(unittest.TestCase):
@@ -14565,6 +14632,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "004-check", "stage": "check", "worktree": str(wt("check"))},
             {"id": "005-live", "stage": "needs-human", "worktree": str(wt("live"))},
             {"id": "006-term", "stage": "needs-human", "worktree": str(wt("term"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick(running=lambda p, j: (p, j) == ("a", "005-live"), alive=lambda job: job["id"] == "006-term")
         self.assertEqual(self.scans, 1, "one lazy ps scan per tick")
         for name in ("human", "paused", "stalled"):
@@ -14592,6 +14660,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "001-human", "stage": "needs-human", "worktree": str(wt("human"))},
             {"id": "002-done", "stage": "done", "worktree": str(wt("done"))},
             {"id": "003-check", "stage": "check", "worktree": str(wt("check"))}])
+        (repo / "scrum" / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n- Install: npm ci\n")  # job 2749: only an npm install is pruned
         self.tick()
         for name in ("human", "done"):
             for n in (1, 2):
@@ -18598,7 +18667,7 @@ class RestartBlockersTest(unittest.TestCase):
         background refresh, and the refreshed list lands once that thread ends."""
         s = self.serve
         (self.root / "board.json").write_text(json.dumps({"jobs": []}))
-        calls, release = [], threading.Event()
+        calls = []
         def slow(only=None, worker=None):
             calls.append(worker)
             time.sleep(3)
@@ -21818,6 +21887,14 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1, "30 minutes: still one")
         self.assertEqual(self.ps_calls, [])
 
+    def test_idle_alert_leaves_out_a_stuck_job(self):
+        """Job 2761: a stuck job waits on Claude's stuck pass, not on Trevor."""
+        self.put_board([{"id": "001-a", "title": "Pick the logo", "stage": "needs-human"},
+                        {"id": "005-s", "title": "Dev drift", "stage": "needs-human", "stuck": True},
+                        {"id": "002-b", "title": "Hook up Stripe", "stage": "waiting", "setup": "pending"}])
+        self.quiet_run(15)
+        self.assertEqual(self.sent, [[str(self.script), "alert-handle", self.WAIT]])
+
     def test_idle_alert_names_the_needs_human_job_that_gates_others(self):
         back = ("# Backlog\n- [ ] Parked work {#aaaa} \u2192 001-a\n- [ ] Waits on it {needs #aaaa}\n"
                 "- [ ] Also waits {needs #aaaa}\n- [x] Finished wait {needs #aaaa}\n")
@@ -24032,19 +24109,19 @@ class JobStatesTest(_OwnServer, unittest.TestCase):
 
     JOBS = [{"id": "001-a", "title": "A", "stage": "build", "pr": 12, "lane": "fast"},
             {"id": "002-b", "title": "B", "stage": "done", "reason": "merged"},
-            {"id": "003-c", "title": "C", "stage": "needs-human", "reason": "stalled in build: no output",
+            {"id": "003-c", "title": "C", "stage": "needs-human", "reason": "stalled in build: no output", "stuck": True,
              "question": "Fix it?", "options": [{"label": "Resume", "command": "resume 003-c"}]},
             {"id": "004-d", "title": "D", "stage": "aborted"},
             {"id": "005-e", "title": "E", "stage": "waiting", "paused": True, "play_queued": "2026-11-18T00:00:00+00:00"}]
     A = {"id": "001-a", "title": "A", "stage": "build", "reason": None, "pr": 12, "lane": "fast", "paused": False,
-         "stalled": False, "play_queued": False, "question": None, "options": None, "heldBy": None}
+         "stalled": False, "play_queued": False, "question": None, "options": None, "heldBy": None, "stuck": False}
     B = {"id": "002-b", "title": "B", "stage": "done", "reason": "merged", "pr": None, "lane": None, "paused": False,
-         "stalled": False, "play_queued": False, "question": None, "options": None, "heldBy": None}
+         "stalled": False, "play_queued": False, "question": None, "options": None, "heldBy": None, "stuck": False}
     C = {"id": "003-c", "title": "C", "stage": "needs-human", "reason": "stalled in build: no output", "pr": None,
          "lane": None, "paused": False, "stalled": True,
-         "play_queued": False, "question": "Fix it?", "options": [{"label": "Resume", "command": "resume 003-c"}], "heldBy": None}
+         "play_queued": False, "question": "Fix it?", "options": [{"label": "Resume", "command": "resume 003-c"}], "heldBy": None, "stuck": True}
     E = {"id": "005-e", "title": "E", "stage": "waiting", "reason": None, "pr": None, "lane": None, "paused": True,
-         "stalled": False, "play_queued": True, "question": None, "options": None, "heldBy": None}
+         "stalled": False, "play_queued": True, "question": None, "options": None, "heldBy": None, "stuck": False}
 
     def setUp(self):
         self.start_server(self.JOBS)
@@ -26513,6 +26590,209 @@ class AutoAnswerTest(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()):
             self.serve.auto_answer_tick("reg", self.root, stale, self.NOW)
         self.assertEqual(sorted(j["id"] for j in ans.call_args.args[3]), sorted([a, late["id"]]))
+
+
+class StuckTickTest(unittest.TestCase):
+    """Job 2761: a needs-human stop auto-answer will not or cannot answer gets one headless `stuck` unblocker pass."""
+
+    NOW, OLD = AutoAnswerTest.NOW, AutoAnswerTest.OLD
+    setUp, ask, jobs, job, log_picks = (AutoAnswerTest.setUp, AutoAnswerTest.ask, AutoAnswerTest.jobs, AutoAnswerTest.job,
+                                        AutoAnswerTest.log_picks)
+
+    def edit(self, jid, **fields):
+        path = self.root / "board.json"
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == jid).update(fields)
+        path.write_text(json.dumps(data))
+
+    def tick(self, sweep=None, running=(), spawned="runs/x.log"):
+        """stuck_tick at NOW with auto-answer.json lastSweep `sweep` (none when None), serve.running True for the ids in
+        `running`, spawn mocked to return `spawned`; returns the spawn mock."""
+        if sweep is not None:
+            (self.root / "auto-answer.json").write_text(json.dumps({"lastSweep": sweep}))
+        sp = mock.Mock(return_value=spawned)
+        with mock.patch.object(self.serve, "spawn", sp), \
+                mock.patch.object(self.serve, "running", side_effect=lambda p, jid: jid in running), \
+                mock.patch.object(self.serve.board, "projects", return_value={}), \
+                mock.patch.object(self.serve.board, "log_process"), mock.patch("sys.stderr", new=io.StringIO()):
+            self.serve.stuck_tick("reg", self.root, self.jobs(), self.NOW)
+        return sp
+
+    def items(self):
+        p = self.root / "backlog.md"
+        return [l for l in p.read_text().splitlines() if l.startswith("- [")] if p.exists() else []
+
+    def test_blocked_stop_gets_one_pass(self):
+        jid = self.ask(title="DATABASE_CHANGE")
+        self.log_picks(jid, self.job(jid)["question"], 2, title="DATABASE_CHANGE")
+        self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+        sp = self.tick()
+        sp.assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
+        job = self.job(jid)
+        self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"]), ("needs-human", True, 1, ["stuck"]))
+        self.tick(running={jid}).assert_not_called()  # the pass is still running
+        self.assertEqual(self.job(jid)["unblocks"], 1)
+        self.assertEqual(self.items(), [])
+        shown = {j["id"]: j for j in self.serve.board_with_activity(self.root, "reg")["jobs"]}
+        self.assertIs(shown[jid]["stuck"], True)  # the dashboard's colOf reads it
+
+    def test_no_recommend_or_refused_verb_is_eligible(self):
+        for kw in ({"recommend": None}, {"command": "datafix {id}"}, {"command": "lilguy {id}"}):
+            with self.subTest(**kw):
+                jid = self.ask(**kw)
+                self.assertFalse(self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg"))
+                sp = self.tick()
+                sp.assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
+                self.assertTrue(self.job(jid)["stuck"])
+
+    def test_ended_pass_with_no_verdict_escalates_once(self):
+        """A pass that dies before its verdict (usage limit, restart) files the one --top item; later ticks file none,
+        even once that item is claimed."""
+        jid = self.ask(recommend=None)
+        self.tick()
+        self.assertEqual(self.items(), [])
+        self.tick().assert_not_called()  # the session is gone: no running, no live ps session
+        job = self.job(jid)
+        self.assertEqual((job["stage"], job["stuck"], job["stuckFiled"]), ("needs-human", True, True))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"on job {jid} parked as stuck", self.items()[0])
+        p = self.root / "backlog.md"
+        p.write_text(p.read_text().replace("- [ ] Fix at its source", "- [x] Fix at its source"))
+        with mock.patch.object(self.serve.board, "cmd_stuck_escalate") as esc:
+            self.tick().assert_not_called()
+        esc.assert_not_called()
+        self.assertEqual(len(self.items()), 1)
+
+    def test_live_pass_is_left_alone(self):
+        jid = self.ask(recommend=None)
+        self.tick()
+        with mock.patch.object(self.serve.board, "cmd_stuck_escalate") as esc:
+            self.tick(running={jid}).assert_not_called()
+            with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: job["id"] == jid):
+                self.tick().assert_not_called()
+        esc.assert_not_called()
+        self.assertNotIn("stuckFiled", self.job(jid))
+        self.assertEqual(self.items(), [])
+
+    def test_stuck_activity_names_claude_not_you(self):
+        jid = self.ask(recommend=None)
+        self.tick()
+        self.assertEqual(self.serve.activity_compute(self.root, self.job(jid))["text"], "Claude clearing it")
+        other = self.ask(recommend=None, title="SPEC_QUESTION")
+        self.assertEqual(self.serve.activity_compute(self.root, self.job(other))["text"], "waiting on you")
+
+    def test_human_titles_skipped(self):
+        ids = [self.ask(title=t, recommend=None) for t in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES)]
+        self.assertIn("SPEC_QUESTION", [self.job(i)["stopTitle"] for i in ids])
+        self.assertIn("EDIT_APPROVE", [self.job(i)["stopTitle"] for i in ids])
+        digest = self.ask(title="DIGEST", recommend=None)
+        self.edit(digest, title="Digest 120 p3")
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick(sweep=self.NOW).assert_not_called()
+        start.assert_not_called()
+        for jid in ids + [digest]:
+            self.assertNotIn("stuck", self.job(jid))
+
+    def test_edit_lane_skipped(self):
+        jid = self.ask(title="CHECKS_FAILING", recommend=None, lane="edit")
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick(sweep=self.NOW).assert_not_called()
+        start.assert_not_called()
+        self.assertNotIn("stuck", self.job(jid))
+
+    def test_stalled_queued_paused_and_running_skipped(self):
+        stalled, played, queued, paused, live = (self.ask(recommend=None) for _ in range(5))
+        self.edit(stalled, reason="stalled in build: no output")
+        self.edit(played, play_queued="2026-12-19T00:00:00+00:00")
+        self.edit(queued, queued_launch={"action": "resume", "prompt": "x", "stage": "needs-human"})
+        self.edit(paused, paused=True)
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick(running={live}).assert_not_called()
+        start.assert_not_called()
+        for jid in (stalled, played, queued, paused, live):
+            self.assertNotIn("stuck", self.job(jid))
+
+    def test_live_session_skipped(self):
+        """A job whose session ps still sees (Trevor's Discuss or a hand-off) is left alone: board.spawn would refuse it."""
+        jid = self.ask(recommend=None)
+        with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: job["id"] == jid), \
+                mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick().assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.items(), [])
+
+    def test_parent_and_ops_jobs_skipped(self):
+        """A Run-all/BigBoy parent has no worktree or builder (serve.py re-checks a blocked one itself), and an ops job
+        none either (board.no_pr_job): the unblocker's REWORK and RESPEC have nothing to act on."""
+        parent, ops = self.ask(recommend=None), self.ask(title="DATA_RUN", command="datafix {id}", recommend=None)
+        self.edit(parent, lane="runall", children=["999-kid"])
+        self.edit(ops, lane="ops")
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick().assert_not_called()
+        start.assert_not_called()
+
+    def test_candidate_waits_for_sweep(self):
+        jid = self.ask()  # recommend a: resume, a candidate auto-answer has not blocked
+        self.assertTrue(self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg"))
+        self.tick().assert_not_called()  # no sweep yet
+        self.tick(sweep=self.NOW - self.OLD - 60).assert_not_called()  # the last sweep ran before this stop
+        self.assertTrue(self.serve.AUTO_ANSWER_LOCK.acquire(blocking=False))
+        try:
+            self.tick(sweep=self.NOW - 10).assert_not_called()  # a sweep is still in flight
+        finally:
+            self.serve.AUTO_ANSWER_LOCK.release()
+        self.assertNotIn("stuck", self.job(jid))
+        self.tick(sweep=self.NOW - 10).assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
+
+    def test_build_check_stop_waits_for_its_retry(self):
+        jid = self.ask(recommend=None)
+        self.edit(jid, reason="Build check could not run: x", question="Build check could not run: x")
+        self.serve.BUILD_CHECK_RETRIED.discard(f"reg/{jid}")
+        self.addCleanup(self.serve.BUILD_CHECK_RETRIED.discard, f"reg/{jid}")
+        self.tick().assert_not_called()
+        self.serve.BUILD_CHECK_RETRIED.add(f"reg/{jid}")
+        self.tick().assert_called_once()
+
+    def test_one_start_per_tick(self):
+        a, b = self.ask(recommend=None), self.ask(recommend=None)
+        self.assertEqual(self.tick().call_count, 1)
+        self.assertEqual(self.tick().call_count, 1)
+        self.assertTrue(self.job(a)["stuck"] and self.job(b)["stuck"])
+
+    def test_session_that_never_starts_escalates(self):
+        for spawned in (None, OSError("no claude")):
+            with self.subTest(spawned=spawned):
+                jid = self.ask(title="DATABASE_CHANGE", recommend=None)
+                sp = mock.Mock(side_effect=spawned) if isinstance(spawned, Exception) else mock.Mock(return_value=None)
+                with mock.patch.object(self.serve, "spawn", sp), mock.patch.object(self.serve, "running", return_value=False), \
+                        mock.patch.object(self.serve.board, "projects", return_value={}), \
+                        mock.patch.object(self.serve.board, "log_process"), mock.patch("sys.stderr", new=io.StringIO()):
+                    self.serve.stuck_tick("reg", self.root, self.jobs(), self.NOW)
+                sp.assert_called_once()
+                self.assertTrue(self.job(jid)["stuck"])
+                self.assertEqual(sum(f"on job {jid} parked as stuck" in i for i in self.items()), 1)
+
+    def test_start_refused_on_unblock_cap_escalates_without_session(self):
+        jid = self.ask(title="DATABASE_CHANGE", recommend=None)
+        self.edit(jid, unblocks=2, unblockKinds=["check-fail", "conflict"])
+        self.tick().assert_not_called()
+        self.assertTrue(self.job(jid)["stuck"])
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"stop DATABASE_CHANGE on job {jid} parked as stuck", self.items()[0])
+
+    def test_watchdog_tick_runs_stuck_tick(self):
+        s = self.serve
+        jid = self.ask(recommend=None)
+        seen = []
+        self.addCleanup(lambda: [t.join(30) for t in list(s.AUTO_ANSWER_THREADS)])
+        with mock.patch.object(s.board, "projects", return_value={"reg": self.root.parent}), \
+                mock.patch.object(s, "stuck_tick", side_effect=lambda p, r, jobs, now=None: seen.append((p, Path(r), [j["id"] for j in jobs]))), \
+                mock.patch.object(s, "auto_answer_tick"), mock.patch.object(s, "idle_cleanup"), mock.patch.object(s, "spawn"), \
+                mock.patch.object(s, "digest_retry_tick"), mock.patch("sys.stderr", new=io.StringIO()):
+            s.watchdog_tick()
+            for t in [*s.WINDOW_TICK_THREADS, *s.PRUNE_WORKTREES_THREADS, *s.SLOW_TICKS_THREADS, *s.AUTO_ANSWER_THREADS]:
+                t.join(30)
+        self.assertEqual(seen, [("reg", self.root, [jid])])
 
 
 class RenderShotsTest(_OwnServer, unittest.TestCase):

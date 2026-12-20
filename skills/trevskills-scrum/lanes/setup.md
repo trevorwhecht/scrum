@@ -25,6 +25,7 @@
 - Has UI: <yes|no>
 - UI globs: <space-separated globs|none>
 - Conventions to read: <absolute paths of every CLAUDE.md / AGENTS.md / rules file found>
+- Read when <trigger>: <paths>   (optional, repeatable: files read only when the trigger holds, e.g. `the diff touches a .tsx file`; keep them off `Conventions to read`)
 - Notes: <anything an agent must know, e.g. "tests need .env">
 
 ## Product

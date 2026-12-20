@@ -360,7 +360,7 @@ class AccountEnv(unittest.TestCase):
 
 class AccountsTest(AccountEnv):
     def test_accounts_order_env_override_and_missing_dir(self):
-        self.assertEqual(board.ACCOUNTS, (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 90))))
+        self.assertEqual(board.ACCOUNTS, (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 97))))
         self.assertEqual(board.accounts(), [("main", self.main, None), ("owa", self.owa, (80, 90))])
         self.assertEqual(board.accounts()[1].reserve, (80, 90))
         gone = Path(self.tmp.name) / "gone"
@@ -370,7 +370,7 @@ class AccountsTest(AccountEnv):
         home = Path(self.tmp.name)
         (home / ".claude-owa").mkdir()
         with mock.patch.dict(os.environ, HOME=str(home)):
-            self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 90)), ("owa", home / ".claude-owa", (None, 90))])
+            self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 90)), ("owa", home / ".claude-owa", (None, 97))])
             with mock.patch.dict(os.environ, SCRUM_USAGE="/x/usage.json"):
                 self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 90))])
 
@@ -483,15 +483,15 @@ class PickAccountTest(AccountEnv):
             self.assertEqual(board.seven_day_reset("owa"), "")
             self.assertEqual(board.pick_account(NOW)[0], "main")
 
-    def test_default_reserve_holds_the_backup_at_90_seven_day_only(self):
-        """Job 1139: ACCOUNTS gives main and owa the same reserve, 90 % 7d and no 5h value: a backup's 5h never holds it."""
+    def test_default_reserve_holds_the_backup_seven_day_only(self):
+        """Job 1139: a backup's 5h never holds it; main as backup keeps 90 % 7d, owa 97 % (Trevor 2026-12-19)."""
         os.environ["SCRUM_ACCOUNTS"] = json.dumps([[n, str(d), r] for (n, _, r), d in zip(board.ACCOUNTS, (self.main, self.owa))])
         main, owa = board.accounts()
         self.write(self.main, seven=(10, 50000))  # main resets first: owa is the backup
-        self.write(self.owa, five=(99, 9000), seven=(89, 90000))
+        self.write(self.owa, five=(99, 9000), seven=(96, 90000))
         self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW))
-        self.write(self.owa, seven=(90, 90000))
-        self.assertEqual(board.reserve_hit(owa, board.read_usage("owa"), NOW), "reserve 7d 90% used (keeps 90%)")
+        self.write(self.owa, seven=(97, 90000))
+        self.assertEqual(board.reserve_hit(owa, board.read_usage("owa"), NOW), "reserve 7d 97% used (keeps 97%)")
         self.write(self.owa, seven=(99, board.FINAL_HOUR_SECS))  # Trevor 2026-11-21: the final hour runs to 100 %
         self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW))
         self.write(self.owa, seven=(100, board.FINAL_HOUR_SECS))

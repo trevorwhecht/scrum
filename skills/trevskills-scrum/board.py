@@ -14,16 +14,32 @@
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
                                    {"unblock": true, "n": N} is printed; else it parks and prints {"unblock": false}
                                    (lanes/unblock.md)
-  board.py wait-on <id> <blocker> [--then "approve <id>"]
-                                   park a builder-blocked job at stage waiting with depends_on=[blocker] (a full id or a
-                                   number like 001); serve.py starts it once that job is done, print {"id","waiting_on"}.
+  board.py wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]
+                                   park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
+                                   number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
+                                   for one blocker, a list for several); one bad blocker changes nothing.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
+  board.py dev-orphans <id>        print [{"folder","job"}]: the migration folders the dev database holds that the job's
+                                   worktree lacks (npx prisma migrate status) and the open job whose branch has each (null
+                                   when none); any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
+  board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
+                                   attachments/stray-<time>-<id>.patch, undo it there and backlog a --top lilguy item to
+                                   apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
+                                   or FAIL <why> (exit 1, the tree restored)
   board.py wait-until <id> <UTC ISO time>
                                    park a job at stage waiting with wake_at (epoch) and wake="approve <id>"; wake_waiting
                                    sends it to needs-human with Try again once that time passes, print {"id","wake_at"}
   board.py unblock-log <id>        read jobs/<id>/unblock-<unblocks>.md, log its verdict line to questions.log, print
                                    {"verdict","blocker","kind","n"} (verdict INVALID when missing or unreadable)
+  board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
+                                   `stuck`, count a `stuck` unblock, set `stuck` (dashboard Stuck: Claude clears column),
+                                   print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
+                                   {"unblock": false} (not needs-human: no write; edit lane: refused)
+  board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
+                                   `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
+                                   parked as stuck (...)" to trevskills-scrum (none while that one is open), print
+                                   {"stuck","added"}
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
@@ -432,6 +448,8 @@ def locked_board(root):
                 job.pop("options", None)
                 job.pop("recommend", None)
                 job.pop("stopTitle", None)
+                job.pop("stuck", None)  # job 2761: the Stuck column holds only a parked job
+                job.pop("stuckFiled", None)
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
         os.replace(tmp, path)
@@ -2665,6 +2683,7 @@ PROCESSES = (
     ("UI sweep", ("ui_sweep_tick", "cmd_ui_sweep_record", "hot_stop_tick"), ("ui-sweep.json", "ui-sweep/*/review.md")),
     ("Prod error sweep", ("prod_errors_tick",), ("prod-errors.json",)),
     ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
+    ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert",), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
@@ -7885,7 +7904,8 @@ def resume_first(jobs: list[dict]) -> int:
 # The Claude accounts automated sessions may run on, in order: (name, config dir, reserve) where reserve is
 # (5h used %, 7d used %) at which a backup account is kept for Trevor (None for a window it never holds on), or None.
 # The primary account (primary_account) is held only at its PRIMARY_RESERVE. SCRUM_ACCOUNTS (JSON) replaces ACCOUNTS.
-ACCOUNTS = (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 90)))
+# Trevor 2026-12-19: OWA as backup runs scrum to 97% 7d too ("we should allow to get to 97%"; main spent, owa held at 90).
+ACCOUNTS = (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 97)))
 # (5h, 7d) used % at which an account is held while it is primary_account; an unlisted account has no primary cap.
 # Trevor 2026-11-18 (job 1208): OWA as primary hands new work to main at 97% 7d, keeping room for messageManager and his chats.
 # Trevor 2026-11-19 (job 1228): main as primary keeps 1% so a Trevor-run job (grocery run) can still start.
@@ -8138,6 +8158,10 @@ def transcript_tokens(start, end, projects_dir=None, keep=False):
 
 FAST_E2E_SINCE = 1796800938  # job 2334 (#1578) merge: fast jobs replay scoped E2E
 E2E_WEEK_S = 7 * 86400
+# The week before FAST_E2E_SINCE is over, so its numbers are frozen (measured 2026-12-15 with
+# _e2e_week(FAST_E2E_SINCE - E2E_WEEK_S, FAST_E2E_SINCE)): the mac cleanup may archive those transcripts.
+E2E_BEFORE = {"start": "2026-12-02T07:22Z", "end": "2026-12-09T07:22Z", "e2e_runs": 49, "review_e2e_jobs": 10,
+              "review_e2e_usd_per_job": 0.38, "line": "49 runs, $0.38 a review-e2e job over 10 jobs"}
 E2E_LINE_RE = re.compile(r"(?m)(?:^|\s)E2E:[ \t]*(.*)$")
 E2E_NOT_RUN_RE = re.compile(r"(?i)skipped|not run")
 
@@ -8187,13 +8211,16 @@ def cmd_e2e_weekly(now=None, since=FAST_E2E_SINCE) -> dict:
     """{"since", "ready", "before", "after", "line"}: Check gate E2E runs (_e2e_runs) and the scrum-review-e2e cost per
     job (transcript_tokens rows priced by row_cost) across every registered project, for [since - 7d, since) and
     [now - 7d, now). Until since + 7d it reads no transcripts: ready False, before and after None, a wait line.
-    A week whose transcript_tokens returned no rows shows `cost unknown (no transcripts)`, never $0.00. Read-only."""
+    With since == FAST_E2E_SINCE the before week is the frozen E2E_BEFORE, no transcripts read. A week whose transcript_tokens returned no rows shows `cost unknown (no transcripts)`, never $0.00. Read-only."""
     now = time.time() if now is None else now
     head = "E2E before/after fast-lane E2E: "
     if now < since + E2E_WEEK_S:
         until = datetime.fromtimestamp(since + E2E_WEEK_S, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         return {"since": since, "ready": False, "before": None, "after": None, "line": f"{head}waits until {until}"}
-    before, b = _e2e_week(since - E2E_WEEK_S, since)
+    if since == FAST_E2E_SINCE and E2E_BEFORE:
+        before, b = {k: v for k, v in E2E_BEFORE.items() if k != "line"}, E2E_BEFORE["line"]
+    else:
+        before, b = _e2e_week(since - E2E_WEEK_S, since)
     after, a = _e2e_week(now - E2E_WEEK_S, now)
     return {"since": since, "ready": True, "before": before, "after": after, "line": f"{head}before {b}; after {a}"}
 
@@ -10667,7 +10694,7 @@ def log_stop(root, job_id, kind, reason, auto=False, **extra):
                          "reason": reason, **({"auto": True} if auto else {}), **extra})
 
 
-UNBLOCK_KINDS = ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render")
+UNBLOCK_KINDS = ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render", "stuck")
 UNBLOCK_MAX = 2  # unblocks per job, ever; a kind is unblocked at most once (the loop guard compares kinds, not text)
 
 
@@ -10690,6 +10717,8 @@ def park(root, job, question, parsed, title, recommend=None, auto=False):
                updatedAt=now())
     job.pop("stalled", None)  # a question, not a stall: a later `set --unpause stage=` must not bring the flag back
     job.pop("limitResetAt", None)
+    job.pop("stuck", None)  # job 2761: a new stop is not the one the stuck pass gave up on
+    job.pop("stuckFiled", None)
     entry = {"date": now(), "project": Path(root).resolve().parent.name, "job": job["id"],
              "question": question, "options": parsed, "reason": question, "stopTitle": title,
              "kind": "bigboy" if question.startswith(("bigboy review: main not updated", BLOCKED)) else "ask"}
@@ -10862,44 +10891,142 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
 
 
 def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
-    """Park a builder-blocked job at stage waiting on another job on this board (SKILL.md New job step 5), so
-    wake_waiting restarts it once that job merges. blocker is a full id or a number matching one id's NNN- start.
-    then="approve <job_id>" (SKILL.md Migrate step 2) keeps the worktree and records it as `wake`: wake_waiting then
+    """Park a builder-blocked job at stage waiting on other jobs on this board (SKILL.md New job step 5), so
+    wake_waiting restarts it once all have merged. blocker is a full id or a number matching one id's NNN- start, or a
+    list of them (lanes/merge.md Migrate step 2): every blocker passes every check before anything changes.
+    then="approve <job_id>" keeps the worktree and records it as `wake`: wake_waiting then
     parks the job at needs-human with Try again, and serve.py spawns approve. Appends `<epoch> <blocker>` to
-    dep-waits.txt and a `depends_on:<blocker>` queue gate, for timing.md."""
+    dep-waits.txt and a `depends_on:<blocker>` queue gate per blocker, for timing.md. Returns waiting_on as the id
+    for one blocker, a list for several."""
     if then is not None and then != f"approve {job_id}":
         raise SystemExit(f"bad --then {then!r}; expected \"approve {job_id}\"")
+    many = not isinstance(blocker, str)
+    blockers = list(blocker) if many else [blocker]
+    if not blockers:
+        raise SystemExit("wait-on needs at least one blocker")
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         ids = [j["id"] for j in board["jobs"]]
-        hits = [blocker] if blocker in ids else [i for i in ids if blocker.isdigit() and i.startswith(blocker + "-")]
-        if len(hits) != 1:
-            raise SystemExit(f"blocker {blocker!r} matches {len(hits)} jobs on the board; expected one")
-        dep = find(board, hits[0])
-        if dep["id"] == job_id:
-            raise SystemExit(f"job {job_id} cannot wait on itself")
-        if dep["id"] == job.get("parent"):
-            raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
-        if dep["stage"] in ("done", "aborted"):
-            raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
-        seen, todo = set(), [dep["id"]]
-        while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
-            i = todo.pop()
-            if i == job_id:
-                raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
-            if i not in seen:
-                seen.add(i)
-                todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
-        job.update(stage="waiting", depends_on=[dep["id"]], reason=f"waiting on {dep['id']}", updatedAt=now(),
+        dep_ids = []
+        for b in blockers:
+            hits = [b] if b in ids else [i for i in ids if b.isdigit() and i.startswith(b + "-")]
+            if len(hits) != 1:
+                raise SystemExit(f"blocker {b!r} matches {len(hits)} jobs on the board; expected one")
+            dep = find(board, hits[0])
+            if dep["id"] == job_id:
+                raise SystemExit(f"job {job_id} cannot wait on itself")
+            if dep["id"] == job.get("parent"):
+                raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
+            if dep["stage"] in ("done", "aborted"):
+                raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
+            seen, todo = set(), [dep["id"]]
+            while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
+                i = todo.pop()
+                if i == job_id:
+                    raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
+                if i not in seen:
+                    seen.add(i)
+                    todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
+            if dep["id"] not in dep_ids:
+                dep_ids.append(dep["id"])
+        job.update(stage="waiting", depends_on=dep_ids, reason=f"waiting on {', '.join(dep_ids)}", updatedAt=now(),
                    **({"wake": then} if then else {"worktree": None}))
         job.pop("wake_at", None)  # an old cmd_wait_until time must not hold this wait
     try:  # timing.md: _timing_row moves this wait from Spec to Queue
         with (Path(root) / "jobs" / job_id / "dep-waits.txt").open("a", encoding="utf-8") as f:
-            f.write(f"{int(time.time())} {dep['id']}\n")
+            for d in dep_ids:
+                f.write(f"{int(time.time())} {d}\n")
     except OSError:
         pass
-    note_queue_gate(root, job_id, f"depends_on:{dep['id']}")
-    return {"id": job_id, "waiting_on": dep["id"]}
+    for d in dep_ids:
+        note_queue_gate(root, job_id, f"depends_on:{d}")
+    return {"id": job_id, "waiting_on": dep_ids if many and len(dep_ids) > 1 else dep_ids[0]}
+
+
+MISSING_LOCALLY = ("from the database are not found locally in",
+                   "applied to the database but missing from the local migrations directory")
+MIGRATE_STATUS_MARKERS = ("migrations found in", "Database schema is up to date", "have not yet been applied",
+                          "following migration", "Datasource")
+
+
+def parse_missing_migrations(text) -> list:
+    """The folders `prisma migrate status` lists under "The migration(s) from the database are not found locally in
+    prisma/migrations:" (Prisma 5.22 and 6.19, printed when local and dev histories diverge), one per line, in order."""
+    out, on = [], False
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if any(h in t for h in MISSING_LOCALLY):
+            on = True
+        elif on and re.fullmatch(r"\w+", t):
+            out.append(t)
+        elif on and out:
+            on = False  # the list ended
+    return out
+
+
+DEV_ORPHANS_PROBE = "99999999999999_scrum_dev_orphans_probe"
+
+
+def migrate_status_text(wt, timeout=120):
+    """`npx prisma migrate status` run from the worktree with the dev env (.env.local, as /trevskills-migrate Step 0b:
+    `npx dotenv -e .env.local --` when the worktree has one) against a temp copy of its prisma/ folder plus one
+    unapplied probe folder: Prisma 5.22 and 6.19 list the dev-only folders only when local also holds a folder dev
+    lacks, and print "Database schema is up to date!" otherwise. Status only reads the database. Returns the combined
+    output (a non-zero exit is normal for drift), or None with no prisma/schema.prisma, a failed copy, a spawn failure
+    or a timeout. Never prints env values."""
+    src = Path(wt) / "prisma"
+    if not (src / "schema.prisma").is_file():
+        return None
+    env = ["npx", "dotenv", "-e", ".env.local", "--"] if (Path(wt) / ".env.local").exists() else []
+    try:
+        with tempfile.TemporaryDirectory(prefix="dev-orphans-") as tmp:
+            copy = Path(tmp) / "prisma"
+            shutil.copytree(src, copy)
+            probe = copy / "migrations" / DEV_ORPHANS_PROBE
+            probe.mkdir(parents=True)
+            (probe / "migration.sql").write_text("SELECT 1;\n", encoding="utf-8")
+            r = subprocess.run(env + ["npx", "prisma", "migrate", "status", "--schema", str(copy / "schema.prisma")],
+                               cwd=wt, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, shutil.Error):
+        return None
+    return (r.stdout or "") + (r.stderr or "")
+
+
+def branch_paths(wt, job_id):
+    """Every path on branch scrum/<job_id> (`git ls-tree -r --name-only`), or None when git fails."""
+    try:
+        r = subprocess.run(["git", "-C", str(wt), "ls-tree", "-r", "--name-only", f"scrum/{job_id}", "--"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.splitlines() if r.returncode == 0 else None
+
+
+def cmd_dev_orphans(root, job_id) -> list:
+    """[{"folder", "job"}] for each migration folder dev holds that the job's worktree lacks (parsed from `prisma
+    migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
+    `/<folder>/`, else None. Raises SystemExit (main prints [] and exits 1) when status fails or is unrecognisable."""
+    job = worktree_job(root, job_id)
+    text = migrate_status_text(job["worktree"])
+    folders = parse_missing_migrations(text)
+    if not folders and not (text and any(m in text for m in MIGRATE_STATUS_MARKERS)):
+        raise SystemExit("prisma migrate status gave no recognisable output")
+    if not folders and any(h in text for h in MISSING_LOCALLY):
+        raise SystemExit("prisma migrate status listed dev-only migrations but no folder name could be read")
+    open_ids = [j["id"] for j in read_board(root)["jobs"] if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    trees, out = {}, []
+    for f in folders:
+        owner = None
+        for i in open_ids:
+            if i not in trees:
+                trees[i] = branch_paths(job["worktree"], i)
+                if trees[i] is None:
+                    print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
+            if any(f"/{f}/" in "/" + p for p in trees[i] or []):
+                owner = i
+                break
+        out.append({"folder": f, "job": owner})
+    return out
 
 
 def cmd_wait_until(root, job_id, when) -> dict:
@@ -10917,6 +11044,92 @@ def cmd_wait_until(root, job_id, when) -> dict:
         job.update(stage="waiting", depends_on=[], wake=f"approve {job_id}", wake_at=at,
                    reason=f"waiting until {_iso(at)}", updatedAt=now())
     return {"id": job_id, "wake_at": at}
+
+
+STRAY_FRESH_S = 30 * 60  # an edit on main touched within this long may still be another chat's live work
+
+
+def cmd_main_heal(root, job_id) -> int:
+    """Merge guard (job 2758): the main checkout (parent of root) holds uncommitted edits to tracked files. None listed:
+    print CLEAN. Any listed file modified within STRAY_FRESH_S: print WAIT <file> and change nothing (a deleted file has no
+    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch,
+    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top lilguy backlog
+    item that applies the patch; print HEALED <patch> <item id>. A failing check restores the tree and deletes the patch:
+    print FAIL <why>, return 1. The job's worktree is never touched."""
+    check_id(job_id)
+    repo = Path(root).resolve().parent
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=60)
+
+    def err(r):
+        return r.stderr.decode(errors="replace").strip()[:200]
+
+    st = git("status", "--porcelain", "-z", "--untracked-files=no")
+    if st.returncode:
+        print(f"FAIL git status failed: {err(st)}")
+        return 1
+    files, parts, i = [], st.stdout.decode(errors="replace").split("\0"), 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) > 3:
+            files.append(e[3:])
+            if e[0] in "RC":
+                i += 1  # a rename lists its old path as the next entry
+    if not files:
+        print("CLEAN")
+        return 0
+    for f in files:
+        try:
+            fresh = time.time() - (repo / f).stat().st_mtime < STRAY_FRESH_S
+        except OSError:
+            fresh = False  # deleted: no mtime
+        if fresh:
+            print(f"WAIT {f}")
+            return 0
+    name = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}.patch"
+    patch = Path(root) / "attachments" / name
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    d = git("diff", "--binary", "HEAD", "--", *files)
+    if d.returncode or not d.stdout:
+        print(f"FAIL git diff gave no patch: {err(d)}")
+        return 1
+    patch.write_bytes(d.stdout)
+    cleaned = False
+
+    def fail(why):
+        if cleaned:  # the checkout ran: put the edit back
+            if git("apply", str(patch)).returncode:  # the patch is the only copy of the edit: keep it
+                print(f"FAIL {why}; edit not restored, saved at {patch}")
+                return 1
+        patch.unlink(missing_ok=True)
+        print(f"FAIL {why}")
+        return 1
+
+    r = git("apply", "--check", "-R", str(patch))
+    if r.returncode:
+        return fail(f"patch does not reverse: {err(r)}")
+    r = git("checkout", "HEAD", "--", *files)
+    if r.returncode:
+        return fail(f"git checkout failed: {err(r)}")
+    cleaned = True
+    r = git("apply", "--check", str(patch))
+    if r.returncode:
+        return fail(f"patch does not apply to the clean tree: {err(r)}")
+    item = (f"Lane: lilguy — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
+            f"edit to {', '.join(files)}, saved by job {job_id}'s merge guard; land it as is (a conflict: rework the patch "
+            f"onto main).")
+    try:
+        added = cmd_backlog_add(root, [item], top=True)
+    except BaseException as e:  # SystemExit from a refused item too
+        return fail(f"backlog add failed: {e}")
+    if not added:
+        return fail("backlog add stored nothing")
+    first = next((l for l in (Path(root) / "backlog.md").read_text().splitlines() if l.startswith("- [ ]")), "")
+    m = re.search(r" \{#([a-z0-9]{4})\}", first)
+    print(f"HEALED {patch} {m[1] if m else clean(item, 40)}")
+    return 0
 
 
 def parked_waiting(job) -> bool:
@@ -10990,6 +11203,62 @@ def cmd_unblock_log(root, job_id):
     return {"verdict": verdict, "blocker": blocker, "kind": kind, "n": n}
 
 
+STUCK_KIND = "stuck"  # job 2761: the unblock kind of serve.py stuck_tick's pass on a stop auto-answer left open
+STUCK_QUESTION_MAX = 120  # characters of the stop's question quoted in the stuck backlog item
+
+
+def _stuck_refusal(job, job_id, cmd):
+    """Raise SystemExit when `job` may never be marked stuck: an edit-lane job keeps its own approval path (job 2761)."""
+    if job.get("lane") == "edit":
+        raise SystemExit(f"{cmd}: job {job_id} is an edit-lane job; it keeps its own approval path and is never stuck")
+
+
+def cmd_stuck_start(root, job_id, expect=None):
+    """`stuck-start <id>` (job 2761, serve.py stuck_tick): start one `stuck` unblock on a needs-human job. While its
+    unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the dashboard's
+    Stuck: Claude clears column), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
+    question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
+    A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
+    and no write. An edit-lane job is refused (SystemExit)."""
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        _stuck_refusal(job, job_id, "stuck-start")
+        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect):
+            return {"unblock": False}
+        kinds = job.get("unblockKinds", [])
+        if job.get("unblocks", 0) < UNBLOCK_MAX and STUCK_KIND not in kinds:
+            n = job.get("unblocks", 0) + 1
+            job.update(unblocks=n, unblockKinds=[*kinds, STUCK_KIND], stuck=True, updatedAt=now())
+            questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job_id,
+                                 "kind": STUCK_KIND, "unblock": n, "question": job.get("question") or job.get("reason") or ""})
+            return {"unblock": True, "n": n}
+    cmd_stuck_escalate(root, job_id)
+    return {"unblock": False}
+
+
+def cmd_stuck_escalate(root, job_id):
+    """`stuck-escalate <id>` (job 2761): the stuck pass could not clear the stop (ESCALATE, INVALID, the unblock cap or a
+    session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
+    second time) on the needs-human job (its question stays open) and adds one --top backlog
+    item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
+    the repo files it changes` to the trevskills-scrum board (add_target; this board when none is registered), skipped
+    while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
+    Refuses (SystemExit) a job not at needs-human or in the edit lane. Returns {"stuck": True, "added": [texts]}."""
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        _stuck_refusal(job, job_id, "stuck-escalate")
+        if job["stage"] != "needs-human":
+            raise SystemExit(f"stuck-escalate: job {job_id} is {job['stage']}, not needs-human; left alone")
+        job.update(stuck=True, stuckFiled=True, updatedAt=now())
+        title = job.get("stopTitle") or "UNTITLED"
+        question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
+        question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
+    key = f"stop {title} on job {job_id} parked as stuck"
+    item = f"Fix at its source: {key} ({question}); name the repo files it changes"
+    target = add_target(root, "trevskills-scrum") or Path(root)
+    return {"stuck": True, "added": cmd_backlog_add(target, [item], top=True, unless_open=key)}
+
+
 def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
     """Log Trevor's pick on the job's open question and return that option; the stage is left to the command it names.
     A non-blank note he typed with the pick goes on the same line; auto (the scrum picked it) adds "auto": true;
@@ -11008,6 +11277,8 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
             entry["auto"] = True
         if by:
             entry["by"] = by
+        job.pop("stuck", None)  # job 2761: an answered stop leaves the Stuck column
+        job.pop("stuckFiled", None)
         questions_log(root, entry)
     return option
 
@@ -13333,14 +13604,18 @@ def main(argv=None):
     ak.add_argument("--kind")
     ak.add_argument("--title")
     ak.add_argument("--recommend", nargs=2, metavar=("KEY", "WHY"))
+    sub.add_parser("main-heal").add_argument("id")
     wu = sub.add_parser("wait-until")
     wu.add_argument("id")
     wu.add_argument("when")
     wo = sub.add_parser("wait-on")
     wo.add_argument("id")
-    wo.add_argument("blocker")
+    wo.add_argument("blocker", nargs="+")
     wo.add_argument("--then")
+    sub.add_parser("dev-orphans").add_argument("id")
     sub.add_parser("unblock-log").add_argument("id")
+    sub.add_parser("stuck-start").add_argument("id")
+    sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
@@ -13543,12 +13818,25 @@ def main(argv=None):
                       a.recommend, title=a.title)
         if a.kind is not None:
             print(json.dumps(out if isinstance(out, dict) else {"unblock": False}))
+    elif a.cmd == "main-heal":
+        sys.exit(cmd_main_heal(a.dir, a.id))
     elif a.cmd == "wait-until":
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
-        print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker, a.then)))
+        print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker if len(a.blocker) > 1 else a.blocker[0], a.then)))
+    elif a.cmd == "dev-orphans":
+        try:
+            print(json.dumps(cmd_dev_orphans(a.dir, a.id)))
+        except SystemExit as e:
+            print("[]")
+            print(e, file=sys.stderr)
+            raise SystemExit(1)
     elif a.cmd == "unblock-log":
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
+    elif a.cmd == "stuck-start":
+        print(json.dumps(cmd_stuck_start(a.dir, a.id)))
+    elif a.cmd == "stuck-escalate":
+        print(json.dumps(cmd_stuck_escalate(a.dir, a.id)))
     elif a.cmd == "answer":
         print(json.dumps(cmd_answer(a.dir, a.id, a.key)))
     elif a.cmd == "followup":

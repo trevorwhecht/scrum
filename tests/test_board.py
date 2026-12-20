@@ -9657,7 +9657,7 @@ class BoardTest(unittest.TestCase):
             board.main(["--dir", str(self.root), "wait-on", "002-second", "001", "--then", "approve 002-second"])
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertEqual(self.jobs()[1]["wake"], "approve 002-second")
-        self.assertIn('wait-on <id> <blocker> [--then "approve <id>"]', board.__doc__)
+        self.assertIn('wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]', board.__doc__)
 
     def test_wait_on_then_rejects_other_command(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "approve", "worktree": "/w"})
@@ -19453,6 +19453,391 @@ class FastSizedStandardRefusalTest(unittest.TestCase):
         self.assertEqual(self.lane(), "standard")
 
 
+
+# Captured from billmeez dev (Prisma 5.22, `prisma migrate status`, stdout then stderr as migrate_status_text joins
+# them) with one unapplied local folder; the Datasource values are blanked and two of the four listed folders kept.
+STATUS_MISSING = """Prisma schema loaded from prisma/schema.prisma
+Datasource "db": PostgreSQL database "x", schema "public" at "x"
+
+202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
+
+The last common migration is: 20270102000000_add_order_state_account_title
+
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migrations from the database are not found locally in prisma/migrations:
+20261218000000_shop_notes_order_target
+20270102000000_add_blank_cost_history
+"""
+# The one-folder form of the same message (prisma/build/index.js: `The migration${n>1?"s":""} from the database ...`).
+STATUS_MISSING_ONE = """202 migrations found in prisma/migrations
+Your local migration history and the migrations table from your database are different:
+
+The last common migration is: 20270102000000_add_order_state_account_title
+
+The migration have not yet been applied:
+20991231000000_scrum_probe
+
+The migration from the database are not found locally in prisma/migrations:
+20261218000000_shop_notes_order_target
+"""
+
+
+class ScratchBoardCase(unittest.TestCase):
+    """A scratch board.json under a temp dir, for the dev-orphans and many-blocker wait-on tests."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def put(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"updatedAt": "2026-01-01T00:00:00+00:00", **j} for j in jobs]}))
+        for j in jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+
+    def jobs(self):
+        return json.loads((self.root / "board.json").read_text())["jobs"]
+
+
+class DevOrphansTest(ScratchBoardCase):
+    def run_orphans(self, text, trees):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done"},
+                 {"id": "040-gone", "stage": "aborted"})
+        with mock.patch.object(board, "migrate_status_text", return_value=text), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)):
+            return board.cmd_dev_orphans(self.root, "010-me")
+
+    def test_parse_missing_migrations(self):
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING),
+                         ["20261218000000_shop_notes_order_target", "20270102000000_add_blank_cost_history"])
+        self.assertEqual(board.parse_missing_migrations(STATUS_MISSING_ONE), ["20261218000000_shop_notes_order_target"])
+        self.assertEqual(board.parse_missing_migrations("Database schema is up to date!"), [])
+
+    def test_single_folder_owner(self):
+        out = self.run_orphans(STATUS_MISSING_ONE, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"}])
+
+    def test_owner_and_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None}])
+
+    def test_done_owner_is_none(self):
+        out = self.run_orphans(STATUS_MISSING, {"030-done": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": ["prisma/migrations/20270102000000_add_blank_cost_history/migration.sql"]})
+        self.assertEqual([o["job"] for o in out], [None, None])
+
+    def test_error_prints_empty(self):
+        for text in (None, "", "npm ERR! something unrelated"):
+            with self.subTest(text=text):
+                self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"})
+                with mock.patch.object(board, "migrate_status_text", return_value=text):
+                    with self.assertRaises(SystemExit):
+                        board.cmd_dev_orphans(self.root, "010-me")
+                    buf, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(buf), mock.patch.object(sys, "stderr", err):
+                        with self.assertRaises(SystemExit) as e:
+                            board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
+                self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+
+    def test_heading_without_folder_is_an_error(self):
+        text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target\n", "odd-name folder\n")
+        with self.assertRaises(SystemExit):
+            self.run_orphans(text, {})
+
+    def make_wt(self):
+        wt = self.root / "wt"
+        (wt / "prisma" / "migrations" / "20260101000000_a").mkdir(parents=True)
+        (wt / "prisma" / "migrations" / "20260101000000_a" / "migration.sql").write_text("SELECT 1;")
+        (wt / "prisma" / "schema.prisma").write_text("// schema")
+        (wt / ".env.local").write_text("X=1")
+        return wt
+
+    def test_status_runs_on_a_probe_copy(self):
+        # Prisma lists dev-only folders only when local also holds one dev lacks, so status runs on a copy plus a probe.
+        wt, seen = self.make_wt(), {}
+
+        def fake_run(cmd, **kw):
+            schema = Path(cmd[cmd.index("--schema") + 1])
+            mig = schema.parent / "migrations"
+            seen.update(cmd=cmd[:9], cwd=kw["cwd"], schema=schema, folders=sorted(p.name for p in mig.iterdir()),
+                        probe_sql=(mig / "99999999999999_scrum_dev_orphans_probe" / "migration.sql").is_file())
+            return subprocess.CompletedProcess(cmd, 1, "out\n", "err\n")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(board.migrate_status_text(wt), "out\nerr\n")
+        self.assertEqual(seen["cmd"], ["npx", "dotenv", "-e", ".env.local", "--", "npx", "prisma", "migrate", "status"])
+        self.assertEqual(seen["cwd"], wt)
+        self.assertEqual(seen["folders"], ["20260101000000_a", "99999999999999_scrum_dev_orphans_probe"])
+        self.assertTrue(seen["probe_sql"])
+        self.assertFalse(seen["schema"].exists())  # the copy is gone afterwards
+        self.assertEqual([p.name for p in (wt / "prisma" / "migrations").iterdir()], ["20260101000000_a"])
+
+    def test_status_without_schema_or_spawn_is_none(self):
+        self.assertIsNone(board.migrate_status_text(self.root / "nowhere"))
+        wt = self.make_wt()
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("npx", 120)):
+            self.assertIsNone(board.migrate_status_text(wt))
+
+    def test_up_to_date_prints_empty_list_and_exits_zero(self):
+        self.assertEqual(self.run_orphans("Database schema is up to date!", {}), [])
+
+    def test_substring_folder_is_not_matched(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
+        self.assertEqual(out[0]["job"], None)
+
+
+class WaitOnManyTest(ScratchBoardCase):
+    def board_two(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w", "branch": "scrum/003-me"})
+
+    def test_two_blockers_wake_after_both(self):
+        self.board_two()
+        out = board.cmd_wait_on(self.root, "003-me", ["001-a", "002"], then="approve 003-me")
+        self.assertEqual(out, {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["depends_on"], job["wake"]), ("waiting", ["001-a", "002-b"], "approve 003-me"))
+        waits = (self.root / "jobs" / "003-me" / "dep-waits.txt").read_text().splitlines()
+        self.assertEqual([l.split()[1] for l in waits], ["001-a", "002-b"])
+        gates = (self.root / "jobs" / "003-me" / "queue-gates.txt").read_text()
+        self.assertIn("depends_on:001-a", gates)
+        self.assertIn("depends_on:002-b", gates)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        jobs = self.jobs()
+        jobs[0]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[2]["stage"], "waiting")
+        jobs[1]["stage"] = "done"
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["003-me"]})
+
+    def test_cli_two_blockers(self):
+        self.board_two()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "wait-on", "003-me", "001", "002", "--then", "approve 003-me"])
+        self.assertEqual(json.loads(buf.getvalue()), {"id": "003-me", "waiting_on": ["001-a", "002-b"]})
+        self.assertIn("wait-on <id> <blocker> [<blocker> ...]", board.__doc__)
+        self.assertIn("dev-orphans <id>", board.__doc__)
+
+    def test_usage_keeps_then_lines_under_wait_on(self):
+        doc = board.__doc__
+        self.assertLess(doc.index("With --then the worktree is kept"), doc.index("board.py dev-orphans <id>"))
+
+    def test_bad_blocker_changes_nothing(self):
+        for bad in ("999", "003-me", "004-done", "005-gone", "006-loop", "007-kid"):
+            with self.subTest(bad=bad):
+                self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
+                         {"id": "003-me", "stage": "approve", "worktree": "/w", "parent": "007-kid"},
+                         {"id": "004-done", "stage": "done"}, {"id": "005-gone", "stage": "aborted"},
+                         {"id": "006-loop", "stage": "waiting", "depends_on": ["003-me"]}, {"id": "007-kid", "stage": "running"})
+                before = (self.root / "board.json").read_text()
+                with self.assertRaises(SystemExit):
+                    board.cmd_wait_on(self.root, "003-me", ["001-a", bad])
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertFalse((self.root / "jobs" / "003-me" / "dep-waits.txt").exists())
+                self.assertFalse((self.root / "jobs" / "003-me" / "queue-gates.txt").exists())
+
+    def test_ambiguous_blocker_changes_nothing(self):
+        self.put({"id": "001-a", "stage": "review"}, {"id": "002-x", "stage": "review"}, {"id": "002-y", "stage": "review"},
+                 {"id": "003-me", "stage": "approve", "worktree": "/w"})
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_on(self.root, "003-me", ["001-a", "002"])
+        self.assertEqual((self.root / "board.json").read_text(), before)
+
+
+class _StuckBase(unittest.TestCase):
+    """Job 2761: a needs-human stop auto-answer leaves gets one `stuck` unblocker pass, then parks in the Stuck column."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        no_claude_pid(self)
+        for name in ("play", "projects"):
+            p = mock.patch.object(board, name, **({"return_value": {}} if name == "projects" else {}))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def parked(self, title="DATABASE_CHANGE", question="Dev database drifted from main. Try again?", lane=None):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"] + ([f"lane={lane}"] if lane else []))
+        board.cmd_ask(self.root, job_id, question, [f"Try again=resume {job_id}", f"Remove this job=abort {job_id}"],
+                      title=title)
+        return job_id
+
+    def job(self, job_id):
+        return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
+
+    def items(self, root=None):
+        p = (root or self.root) / "backlog.md"
+        return [l for l in p.read_text().splitlines() if l.startswith("- [")] if p.exists() else []
+
+    def cli(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), *argv])
+        return json.loads(buf.getvalue())
+
+
+class StuckStartTest(_StuckBase):
+    def test_first_start_unblocks_and_marks_stuck(self):
+        job_id = self.parked()
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": True, "n": 1})
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"], job["stopTitle"]),
+                         ("needs-human", True, 1, ["stuck"], "DATABASE_CHANGE"))
+        self.assertEqual(job["question"], "Dev database drifted from main. Try again?")
+        line = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual((line["job"], line["kind"], line["unblock"]), (job_id, "stuck", 1))
+        self.assertEqual(self.items(), [])
+
+    def test_second_start_refuses_and_escalates(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        self.assertEqual((self.job(job_id)["unblocks"], self.job(job_id)["stuck"]), (1, True))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"stop DATABASE_CHANGE on job {job_id} parked as stuck", self.items()[0])
+
+    def test_refuses_at_unblock_max_and_escalates(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        opts = [f"Try again=resume {job_id}", f"Remove this job=abort {job_id}"]
+        for kind in ("check-fail", "conflict"):
+            board.cmd_ask(self.root, job_id, "Q", opts, kind=kind, title="CHECKS_FAILING")
+        board.cmd_ask(self.root, job_id, "Checks still fail", opts, title="CHECKS_FAILING")
+        self.assertEqual(board.cmd_stuck_start(self.root, job_id), {"unblock": False})
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["unblocks"], job["unblockKinds"]),
+                         ("needs-human", True, 2, ["check-fail", "conflict"]))
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"stop CHECKS_FAILING on job {job_id} parked as stuck (Checks still fail)", self.items()[0])
+
+    def test_refuses_job_not_needs_human(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        job = self.job(job_id)
+        self.assertEqual(job["stage"], "build")
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("unblocks", job)
+        self.assertEqual(self.items(), [])
+
+    def test_expect_mismatch_changes_nothing(self):
+        job_id = self.parked()
+        before = (self.root / "board.json").read_bytes()
+        self.assertEqual(board.cmd_stuck_start(self.root, job_id, expect="2000-01-01T00:00:00Z"), {"unblock": False})
+        self.assertEqual((self.root / "board.json").read_bytes(), before)
+        self.assertEqual(self.items(), [])
+
+
+class StuckEscalateTest(_StuckBase):
+    def test_escalate_twice_files_one_top_item(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Older item {p:5}\n")
+        self.assertEqual(self.cli("stuck-escalate", job_id)["stuck"], True)
+        self.cli("stuck-escalate", job_id)
+        items = self.items()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(sum(f"stop DATABASE_CHANGE on job {job_id} parked as stuck" in i for i in items), 1)
+        self.assertTrue(items[0].startswith(f"- [ ] Fix at its source: stop DATABASE_CHANGE on job {job_id} parked as stuck "
+                                            "(Dev database drifted from main. Try again?); name the repo files it changes"), items[0])
+        job = self.job(job_id)
+        self.assertEqual((job["stage"], job["stuck"], job["question"]),
+                         ("needs-human", True, "Dev database drifted from main. Try again?"))
+
+    def test_escalate_marks_filed_and_start_does_not(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        self.assertNotIn("stuckFiled", self.job(job_id))
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIs(self.job(job_id)["stuckFiled"], True)
+
+    def test_item_cuts_question_to_120_chars(self):
+        job_id = self.parked(question="w" * 200)
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIn(f"parked as stuck ({'w' * 120}); name the repo files it changes", self.items()[0])
+        self.assertNotIn("w" * 121, self.items()[0])
+
+    def test_item_goes_to_the_trevskills_scrum_board(self):
+        pipe = Path(self.tmp.name) / "pipe"
+        (pipe / "scrum").mkdir(parents=True)
+        job_id = self.parked()
+        with mock.patch.object(board, "projects", return_value={"trevskills-scrum": pipe}):
+            board.cmd_stuck_escalate(self.root, job_id)
+        self.assertEqual(self.items(), [])
+        self.assertEqual(len(self.items(pipe / "scrum")), 1)
+        self.assertIn(f"on job {job_id} parked as stuck", self.items(pipe / "scrum")[0])
+
+    def test_refuses_job_not_needs_human(self):
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        with self.assertRaises(SystemExit):
+            board.cmd_stuck_escalate(self.root, job_id)
+        self.assertNotIn("stuck", self.job(job_id))
+        self.assertEqual(self.items(), [])
+
+
+class StuckClearTest(_StuckBase):
+    def stuck(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertEqual((self.job(job_id)["stuck"], self.job(job_id)["stuckFiled"]), (True, True))
+        return job_id
+
+    def cleared(self, job_id):
+        job = self.job(job_id)
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("stuckFiled", job)
+
+    def test_answer_clears(self):
+        job_id = self.stuck()
+        board.cmd_answer(self.root, job_id, "a")
+        self.cleared(job_id)
+
+    def test_set_stage_clears(self):
+        for pairs in (["stage=build", "reason="], ["stage=spec", "reason="]):  # REWORK, RESPEC (lanes/unblock.md)
+            with self.subTest(pairs=pairs):
+                job_id = self.stuck()
+                board.cmd_set(self.root, job_id, pairs)
+                self.cleared(job_id)
+
+    def test_rework_clears(self):
+        job_id = self.stuck()
+        board.cmd_set(self.root, job_id, ["stage=build", "reason=", "limit=5"], unpause=True)
+        self.cleared(job_id)
+
+    def test_abort_clears(self):
+        job_id = self.stuck()
+        board.cmd_abort(self.root, job_id, False, reason="gone")
+        self.cleared(job_id)
+
+    def test_new_ask_clears(self):
+        job_id = self.stuck()
+        board.cmd_ask(self.root, job_id, "Which wording?", [f"A=resume {job_id}", f"B=abort {job_id}"], title="SPEC_QUESTION")
+        self.cleared(job_id)
+
+    def test_edit_lane_never_stuck(self):
+        job_id = self.parked(title="CHECKS_FAILING", lane="edit")
+        for fn in (board.cmd_stuck_start, board.cmd_stuck_escalate):
+            with self.subTest(fn=fn.__name__), self.assertRaises(SystemExit):
+                fn(self.root, job_id)
+        job = self.job(job_id)
+        self.assertNotIn("stuck", job)
+        self.assertNotIn("unblocks", job)
+        self.assertEqual(self.items(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -20660,3 +21045,133 @@ class PlanDriftTest(unittest.TestCase):
         self.assertTrue((self.root / "digests" / "001" / "processes.md").exists())
         self.assertTrue((self.root / "digests" / "001" / "tokens.md").exists())
         self.assertFalse((self.root / "digests" / "001" / "drift.md").exists())
+
+
+class MainHealTest(unittest.TestCase):
+    """Job 2758: board.py main-heal saves a stale stray edit on main as a patch instead of asking Trevor."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        self.root = self.repo / "scrum"
+        self.root.mkdir()
+        (self.root / "backlog.md").write_text("")
+        for a in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            self.git(*a)
+        (self.repo / ".git" / "info" / "exclude").write_text("scrum/\n")  # the real repo excludes scrum/ too
+        (self.repo / "a.txt").write_text("one\n")
+        (self.repo / "b.bin").write_bytes(bytes(range(256)))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", str(self.repo), *a], capture_output=True, text=True)
+
+    def heal(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = board.cmd_main_heal(str(self.root), "2758-x")
+        return code, out.getvalue().strip()
+
+    def age(self, name, secs=3600):
+        t = time.time() - secs
+        os.utime(self.repo / name, (t, t))
+
+    def dirty(self):
+        return self.git("status", "--porcelain", "--untracked-files=no").stdout
+
+    def test_stale_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        patches = list((self.root / "attachments").glob("stray-*-2758-x.patch"))
+        self.assertEqual(len(patches), 1)
+        self.assertRegex(patches[0].name, r"^stray-\d{8}-\d{4}-2758-x\.patch$")
+        self.assertRegex(out, r"^HEALED \S+stray-\d{8}-\d{4}-2758-x\.patch [a-z0-9]{4}$")
+        self.assertEqual(self.dirty(), "")
+        self.assertEqual(self.git("apply", "--check", str(patches[0])).returncode, 0)
+        first = (self.root / "backlog.md").read_text().splitlines()[0]
+        for want in ("{p:5}", "Lane: lilguy", patches[0].name, "a.txt"):
+            self.assertIn(want, first)
+
+    def test_fresh_edit_waits(self):
+        (self.repo / "a.txt").write_text("two\n")
+        code, out = self.heal()
+        self.assertEqual((code, out), (0, "WAIT a.txt"))
+        self.assertEqual((self.repo / "a.txt").read_text(), "two\n")
+        self.assertFalse((self.root / "attachments").exists())
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+
+    def test_binary_round_trip(self):
+        edited = bytes(reversed(range(256)))
+        (self.repo / "b.bin").write_bytes(edited)
+        self.age("b.bin")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.repo / "b.bin").read_bytes(), bytes(range(256)))
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(self.git("apply", str(patch)).returncode, 0)
+        self.assertEqual((self.repo / "b.bin").read_bytes(), edited)
+
+    def test_failed_check_restores_tree(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        real = subprocess.run
+
+        def fake(cmd, *a, **k):
+            if "apply" in cmd and "--check" in cmd and "-R" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(board.subprocess, "run", fake):
+            code, out = self.heal()
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "FAIL patch does not apply to the clean tree: boom")
+        self.assertEqual((self.repo / "a.txt").read_text(), "two\n")
+        self.assertEqual(list((self.root / "attachments").glob("*.patch")), [])
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+
+    def test_restore_failure_keeps_patch(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.age("a.txt")
+        real = subprocess.run
+
+        def fake(cmd, *a, **k):
+            if "apply" in cmd and "-R" not in cmd:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(board.subprocess, "run", fake):
+            code, out = self.heal()
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"^FAIL patch does not apply to the clean tree: boom; edit not restored, saved at .*\.patch$")
+        self.assertIn("+two", patch.read_text())
+
+    def test_staged_and_unstaged_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        (self.repo / "a.txt").write_text("three\n")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+        patch = next((self.root / "attachments").glob("stray-*.patch"))
+        self.assertEqual(self.git("apply", "--check", str(patch)).returncode, 0)
+        self.git("apply", str(patch))
+        self.assertEqual((self.repo / "a.txt").read_text(), "three\n")
+
+    def test_staged_only_edit_heals(self):
+        (self.repo / "a.txt").write_text("two\n")
+        self.git("add", "a.txt")
+        self.age("a.txt")
+        code, out = self.heal()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.dirty(), "")
+
+    def test_clean_tree(self):
+        self.assertEqual(self.heal(), (0, "CLEAN"))
+        self.assertFalse((self.root / "attachments").exists())
+        self.assertEqual((self.root / "backlog.md").read_text(), "")
+

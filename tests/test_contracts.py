@@ -1160,7 +1160,7 @@ class ContractTest(unittest.TestCase):
             bash = next(l for l in text.splitlines() if "Bash is read-only, with one exception" in l)
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
-            self.assertLessEqual(len(path.read_text()), 24900, path.name)  # +Numbered design rows spec-writer, job 2624 (trim did not fit); +Product question spec-writer, job 2623 (trim did not fit); +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
+            self.assertLessEqual(len(path.read_text()), 25000, path.name)  # +Edge cases Codex keeps finding spec-writer, job 2716 (trim did not fit); +Numbered design rows spec-writer, job 2624 (trim did not fit); +Product question spec-writer, job 2623 (trim did not fit); +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
         self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 33000, "newjob.md")  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_numbered_design_rows(self):  # job 2624
@@ -3751,9 +3751,15 @@ class ContractTest(unittest.TestCase):
 
     def test_migrate_waits_on_owning_job(self):
         migrate = self.section(skill_text(), "## Migrate", "## Merge")
-        wait = '`B wait-on $ID <that id> --then "approve $ID"`'
+        wait = '`B wait-on $ID <every job> --then "approve $ID"`'
+        self.assertIn("`B dev-orphans $ID`", migrate)
         self.assertIn(wait, migrate)
-        self.assertIn('git -C "$REPO" ls-tree -r --name-only "scrum/<id>"', migrate)
+        self.assertIn("with no `B ask`", migrate)
+        # job 2760 round 2: wait-on refuses a cycle (two jobs each holding a dev migration the other lacks), so only its exit 0 stops
+        self.assertIn(wait + " and stop on exit 0, keeping the worktree", migrate)
+        self.assertIn("a folder whose job is null, a non-zero `dev-orphans` exit or a non-zero `wait-on` exit, fall through", migrate)
+        self.assertNotIn("take the first folder", migrate)
+        self.assertLess(migrate.index("`B dev-orphans $ID`"), migrate.index(wait))
         self.assertLess(migrate.index(wait), migrate.index("On any other stop"))
         self.assertIn("`B ask $ID 'migrate stopped: the database update stopped; we should <what to change> because <why>.' "
                       "--a \"Try again=approve $ID\" "
@@ -3896,6 +3902,10 @@ class ContractTest(unittest.TestCase):
                        "Only the Throw away the changes option Trevor picks throws anything away."):
             self.assertIn(phrase, guard, phrase)
         dirty = next(l for l in guard.splitlines() if "**Uncommitted changes (self-heal):**" in l)
+        for phrase in ("first run `B main-heal $ID`: HEALED", "re-run this guard and go on", "WAIT (an edit under 30 minutes old)",
+                       "`B wait-until $ID <now + 30 min as UTC ISO>` and stop, never asking",
+                       "FAIL: put its reason in stop.md and ask as follows"):
+            self.assertIn(phrase, dirty, phrase)
         dirty_q = self.ask_question(re.search(r"`(B ask [^`]+)`", dirty).group(1))
         wrong = next(l for l in guard.splitlines() if "**Wrong branch:**" in l)
         wrong_q = self.ask_question(re.search(r"`(B ask [^`]+)`", wrong).group(1))
@@ -4741,7 +4751,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertNotIn("Build exactly the approved storyboard", animation)
         # Job 1398: before each VIDEO_REVIEW ask the lane lists the files the phone shows in the stop box.
         for step, end, files in (("3. **Storyboard.**", "\n4. **", "the desktop and phone screenshots"),
-                                 ("6. **Version round.**", "\n7. **", "the master clip, then its contact sheet")):
+                                 ("6. **Version round.**", "\n7. **", "for the master clip alone")):
             body = self.section(animation, step, end)
             for phrase in ("`$F/jobs/$ID/preview.md`", "`- <absolute path>`", files, "replacing any older preview.md"):
                 self.assertIn(phrase, body, (step, phrase))
@@ -5233,6 +5243,18 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, text, phrase)
         for kind in ("round-limit", "check-fail", "ci-fail", "conflict", "blocked", "render"):  # board.UNBLOCK_KINDS
             self.assertIn(f"`{kind}`", text, kind)
+
+    def test_unblock_lane_covers_stuck(self):
+        """Job 2761: serve.py stuck_tick's headless pass on a stop auto-answer left open, and SKILL.md's pointer to it."""
+        text = self.lane("unblock")
+        stuck = text[text.index("## Stuck stops"):]
+        for phrase in ("`/trevskills-scrum unblock <id> <N>`", "serve.py `stuck_tick`", "`B stuck-start <id>`", "`KIND=stuck`",
+                       "Stuck: Claude clears", "**REWORK:** and **RESPEC:**", "clears `stuck`", "**ESCALATE or INVALID:**",
+                       "run `B stuck-escalate $ID`", "no `B ask`"):
+            self.assertIn(phrase, stuck, phrase)
+        pointer = next(l for l in skill_text().splitlines() if "lanes/unblock.md" in l)
+        self.assertIn("`unblock <id> <N>` runs its **Stuck stops**", pointer)
+        self.assertIn("**`/trevskills-scrum unblock <id> <N>`**", self.lane("commands"))
 
     def test_skill_md_size_budget(self):
         self.assertLess(len((ROOT / "skills" / "trevskills-scrum" / "SKILL.md").read_bytes()), 81000)
