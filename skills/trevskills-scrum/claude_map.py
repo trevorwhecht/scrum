@@ -381,10 +381,13 @@ class Builder:
         found = [d / "CLAUDE.md" for d in self.claude] + self.claude_mds(self.home_repo, 3) + [self.repos / "CLAUDE.md"]
         skills = [d / "skills" for d in self.claude] + [self.home_repo / "claude" / "skills"]
         agents = [d / "agents" for d in self.claude] + [self.home_repo / "claude" / "agents"]
+        homes = [*self.claude, self.home_repo / "claude", self.home_repo / ".claude"]
+        settings = list(homes)
         for p in self.projects:
             if p.exists:
                 found += self.claude_mds(p.real, 2) + [p.real / ".claude" / "CLAUDE.md"]
                 rules.append(p.real / ".claude" / "rules")
+                settings.append(p.real / ".claude")
                 tops = [p.real / ".claude", p.real, *subdirs(p.real)]
                 skills += [t / "skills" for t in tops]
                 agents += [t / "agents" for t in tops]
@@ -400,9 +403,10 @@ class Builder:
             for e in entries(folder):
                 if e.suffix == ".md" and e.name.lower() != "readme.md":
                     self.reach(e, "agent")
-        for base in [*self.claude, self.home_repo / "claude", self.home_repo / ".claude"]:
+        for base in settings:
             for name in ("settings.json", "settings.local.json"):
                 self.reach(base / name, "settings")
+        for base in homes:
             self.reach(base / "scrum-map.md", "scrum map")
         self.scan_memory()
 

@@ -75,6 +75,9 @@ def make_home(root):
     put(acme / ".claude" / "skills" / "printy" / "SKILL.md", "---\nname: printy\ndescription: Screen print quotes.\n---\n")
     put(acme / "docs" / "logic" / "pricing.md", "LOGIC BODY CANARY\n")
     put(acme / ".env", "ENV CANARY")
+    put(acme / ".claude" / "settings.json", json.dumps({"env": {"KEY": "PROJECT SETTINGS CANARY"}, "hooks": {
+        "PostToolUse": [{"hooks": [{"type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/lint.sh CANARY"}]}]}}))
+    put(acme / ".claude" / "settings.local.json", json.dumps({"permissions": {"allow": ["PROJECT LOCAL CANARY"]}}))
     put(acme / "scrum" / "backlog.md", "- [ ] one\n- [ ] two\n- [x] done\n")
     (acme / "scrum" / "jobs" / "001-a").mkdir(parents=True)
     put(zeta / "CLAUDE.md", "# zeta\n")
@@ -342,6 +345,10 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertIn("Alpha helper. Mail [removed], call [removed] or [removed], see [removed] or [removed] or "
                       "[removed]", n["skill alpha"])
         self.assertIn("  - PreToolUse: `~/.claude/hooks/guard.py`", n["home repo"])
+        acme = n["acme"].split("## Settings", 1)[1]  # a registered project's own settings, under its note
+        self.assertIn("`~/Developer/repos/acme/.claude/settings.json`", acme)
+        self.assertIn("  - PostToolUse: `$CLAUDE_PROJECT_DIR/.claude/hooks/lint.sh`", acme)
+        self.assertIn("`~/Developer/repos/acme/.claude/settings.local.json`", acme)
         names = {Path(f).name for f in opened}
         self.assertIn("SKILL.md", names)  # the spy sees the files the map does read
         for name in (".env", ".credentials.json", ".claude.json", "mcp-secret", "mcp-public-url"):
