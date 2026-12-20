@@ -3837,17 +3837,11 @@ MAIN_FF_TRIED: dict[str, str] = {}  # "project/id" -> updatedAt it was last resu
 def main_ready(repo, branch) -> bool:
     """The main checkout is on branch, has no tracked changes, and `git pull --ff-only` succeeded (Merge step 7's
     guard). A git error or a 60 s timeout is not ready."""
-    def git(*args):
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60,
-                              stdin=subprocess.DEVNULL)
-    try:
-        head = git("symbolic-ref", "--short", "HEAD")
-        if head.returncode or head.stdout.strip() != branch:
-            return False
-        status = git("status", "--porcelain", "--untracked-files=no")
-        return not status.returncode and not status.stdout.strip() and git("pull", "--ff-only").returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+    head = git_run(repo, "symbolic-ref", "--short", "HEAD")
+    if head.returncode or head.stdout.strip() != branch:
         return False
+    status = git_run(repo, "status", "--porcelain", "--untracked-files=no")
+    return not status.returncode and not status.stdout.strip() and git_run(repo, "pull", "--ff-only").returncode == 0
 
 
 GUARD_RETRIED: dict[str, str] = {}  # "project/id" -> updatedAt of the Main checkout guard ask last auto-resumed
@@ -3882,22 +3876,16 @@ def main_ff_pull(project, repo, root) -> int:
 def main_guard_clear(repo, branch) -> bool:
     """The main checkout is on branch, has no tracked changes and is not ahead of origin/branch (Merge's Main checkout
     guard would pass). Fetches only; a git error, a failed fetch or a 60 s timeout is False."""
-    def git(*args):
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60,
-                              stdin=subprocess.DEVNULL)
     if branch.startswith("-"):
         return False
-    try:
-        head = git("symbolic-ref", "--short", "HEAD")
-        if head.returncode or head.stdout.strip() != branch:
-            return False
-        status = git("status", "--porcelain", "--untracked-files=no")
-        if status.returncode or status.stdout.strip() or git("fetch", "origin", branch).returncode:
-            return False
-        ahead = git("rev-list", "--count", f"origin/{branch}..{branch}")
-        return not ahead.returncode and ahead.stdout.strip() == "0"
-    except (OSError, subprocess.TimeoutExpired):
+    head = git_run(repo, "symbolic-ref", "--short", "HEAD")
+    if head.returncode or head.stdout.strip() != branch:
         return False
+    status = git_run(repo, "status", "--porcelain", "--untracked-files=no")
+    if status.returncode or status.stdout.strip() or git_run(repo, "fetch", "origin", branch).returncode:
+        return False
+    ahead = git_run(repo, "rev-list", "--count", f"origin/{branch}..{branch}")
+    return not ahead.returncode and ahead.stdout.strip() == "0"
 
 
 def main_ff_tick(project, repo, root, jobs) -> bool:
