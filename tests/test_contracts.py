@@ -5193,7 +5193,6 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "`Build: skipped, lilguy lane`", "`E2E: skipped, lilguy lane`",
                        "GitHub CI and the Vercel build still guard merge and deploy"):
             self.assertIn(phrase, check, phrase)
-        self.assertNotIn("findRelatedTests", check)
         self.assertIn("never promotes a `Lane: lilguy — mechanical` job", self.lane("lilguy"))
         step2 = self.lane("newjob")
         for phrase in ("**Fast lane Test** runs only the tests related to the diff", "npx jest --findRelatedTests --passWithNoTests <files>",
@@ -5974,6 +5973,13 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "`console_errors`", "`http_error`", "a login redirect",
                        "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
             self.assertIn(phrase, step)
+
+    def test_lilguy_jest_test_runs_related_and_lilguy_tests(self):
+        """Jobs 3283 and 3304: a lilguy jest Test also runs tests reaching a changed file through an importer."""
+        text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
+        step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
+        self.assertIn("A jest **Test** runs them as `npx jest --findRelatedTests --passWithNoTests <changed files> "
+                      "<the B lilguy-tests files>`", step)
 
     def test_merge_pr_body_proof_line(self):
         """Job 2335: a UI job's PR body links its screenshots on any lane, and a job with none gets no Proof line."""

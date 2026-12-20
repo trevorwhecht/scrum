@@ -170,8 +170,9 @@
   board.py related-tests <id>      print the test files a fast-lane Check gate runs for a Test that is not jest, one per
                                    line: each test_*.py or *_test.py file the diff changes, plus tests/**/test_<stem>*.py
                                    for each other changed .py file; nothing printed: run the full Test (lanes/newjob.md)
-  board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, one per line (the jest
-                                   fast-lane Test adds them to its related files; independent of the diff)
+  board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the lilguy-tests
+                                   files for the job's base, one per line (the jest fast-lane Test adds them to its
+                                   related files)
   board.py lilguy-tests <id>       print the test files a lilguy Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/lilguy.md step 3)
@@ -5948,8 +5949,10 @@ def guard_tests(wt) -> list:
 
 
 def cmd_guard_tests(root, job_id) -> list:
-    """guard_tests for the job's worktree."""
-    return guard_tests(worktree_job(root, job_id)["worktree"])
+    """guard_tests for the job's worktree plus lilguy_tests for its base, sorted and deduped, so the jest fast-lane
+    Test also runs a test that reads a changed file by path (jobs 3283 and 3304 left one red on main)."""
+    job = worktree_job(root, job_id)
+    return sorted(set(guard_tests(job["worktree"])) | set(lilguy_tests(job["worktree"], job["base"])))
 
 
 def lilguy_tests(wt, base: str) -> list:
