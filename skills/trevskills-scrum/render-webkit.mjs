@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Review render, WebKit phone shot (lanes/review.md Shared render): after render.py, shoots each path in WebKit as an
 // iPhone 15 Pro Max (DPR 2) to <out>/<slug>-430-webkit.png and merges a `webkit` key into <out>/manifest.json.
-// playwright loads from --project-dir. A missing Playwright or WebKit writes `webkit: {skipped}`; always exits 0 on that or a page failure.
+// playwright loads from --project-dir, else the first projects.json folder that has it. A missing Playwright or WebKit writes `webkit: {skipped}`; always exits 0 on that or a page failure.
 import { createRequire } from "node:module";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const SETTLE_CAP = 10000;
@@ -31,11 +32,23 @@ function parseArgs(argv) {
 // render.py's slug(): `root` for /, else the path with / turned into - and the leading - dropped.
 const slug = (p) => (p === "/" ? "root" : p.replaceAll("/", "-").replace(/^-/, ""));
 
+// projects.json's folders (SCRUM_REGISTRY moves it), for a project with no Playwright of its own.
+function registeredDirs() {
+  const file = process.env.SCRUM_REGISTRY || path.join(os.homedir(), ".claude", "trevskills-scrum", "projects.json");
+  try {
+    const list = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Array.isArray(list) ? list.filter((d) => typeof d === "string") : [];
+  } catch { return []; }
+}
+
 function loadDeps(projectDir) {
-  const req = createRequire(path.join(projectDir, "package.json"));
-  const tryLoad = (name) => { try { return req(name); } catch { return null; } };
-  const pw = tryLoad("playwright") || tryLoad("@playwright/test");
-  return pw ? { webkit: pw.webkit, devices: pw.devices } : { missing: "playwright" };
+  for (const dir of [projectDir, ...registeredDirs()]) {
+    const req = createRequire(path.join(dir, "package.json"));
+    const tryLoad = (name) => { try { return req(name); } catch { return null; } };
+    const pw = tryLoad("playwright") || tryLoad("@playwright/test");
+    if (pw) return { webkit: pw.webkit, devices: pw.devices };
+  }
+  return { missing: "playwright" };
 }
 
 // Read-modify-write on the finished manifest.json: only the `webkit` key changes.
