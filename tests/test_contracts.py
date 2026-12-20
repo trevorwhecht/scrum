@@ -3671,7 +3671,7 @@ class ContractTest(unittest.TestCase):
         """`board.py ask` refuses an ask offering only resume/abort unless it is an automatic (exempt) ask."""
         import shlex
         exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
-                  "Before the spec: ")  # job 2494: Answer carries the answer as its note
+                  "Before the spec: ", "PICK: ")  # job 2494: Answer carries the answer as its note
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)
         seen_exempt = set()
@@ -3903,7 +3903,7 @@ class ContractTest(unittest.TestCase):
 
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 16)  # +Spec question bullet, job 2494
+        self.assertLessEqual(len(stops.splitlines()), 17)  # +Spec question bullet, job 2494; +Pick bullet
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",
