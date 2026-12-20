@@ -19,8 +19,8 @@ restart to rotate it. A wrong secret gets a bare 404. A browser Origin other tha
 scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
-note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read. scrum_find searches every project's jobs and
-backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
+note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
+scrum_find searches every project's jobs and backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
 force is true, so the same work is not done twice.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
