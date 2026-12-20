@@ -298,7 +298,7 @@ class BridgeTest(unittest.TestCase):
         skill = Path(mcp_bridge.__file__).resolve().parent
         code = ("import http.server, json, runpy, sys\n"
                 "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
-                "sys.argv = ['mcp_bridge.py', '--port', '0']\n"
+                f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
                 f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
                 "print(json.dumps(g['call_tool']('notes_search', {'query': 'the a'})))\n")
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
