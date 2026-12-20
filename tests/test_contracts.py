@@ -2718,7 +2718,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn('["done", "aborted"].includes(job.stage)', form)
         self.assertIn('job.reopened_to', form)
         self.assertIn('Reopened as ${esc(job.reopened_to)}', form)
-        self.assertRegex(form, r'<form data-act="reopen"><textarea name="note" required maxlength="2000"[^>]*aria-label="Note for the reopened job"')
+        self.assertRegex(form, r'<form data-act="reopen"><textarea name="note" required placeholder="[^"]*" aria-label="Note for the reopened job"')
         self.assertIn('<button class="btn" type="submit">Reopen</button>', form)
         actions = text[text.index("function renderActions(job)"):text.index("const blProject")]
         self.assertIn("reopenForm(job)", actions)
@@ -2810,8 +2810,9 @@ class ContractTest(unittest.TestCase):
     def test_dashboard_has_run_all_and_last_triage(self):
         text = DASHBOARD.read_text()
         for phrase in ('id="blRunAll"', "/run-all`", 'id="blRunAllAskme"', 'id="blTriage"', "Last triage", "triage/latest.md",
-                       'maxlength="2000" required placeholder="Add a backlog item"', 'maxlength="2000" aria-label="Item text"'):
+                       'rows="1" required placeholder="Add a backlog item"', '<textarea rows="1" aria-label="Item text">'):
             self.assertIn(phrase, text, phrase)
+        self.assertNotRegex(text, r'name="text" rows="1" maxlength|name="note" required maxlength|<textarea rows="1" maxlength="2000" aria-label="Item text"')
         button = re.search(r'<button[^>]*id="blRunAll"[^>]*>', text).group(0)
         self.assertIn("data-agent-hint=", button)
         self.assertNotIn("one after another", button)

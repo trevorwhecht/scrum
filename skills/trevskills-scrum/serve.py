@@ -15507,6 +15507,7 @@ class Handler(BaseHTTPRequestHandler):
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
                     if why := cooldown_refusal(body):
                         return 409, {"error": why}
+                    board.check_item_length(body.get("text") or "")
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
@@ -15516,6 +15517,7 @@ class Handler(BaseHTTPRequestHandler):
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
+                    board.check_item_length(body.get("text") or "")
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")

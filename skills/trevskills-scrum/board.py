@@ -1491,6 +1491,7 @@ def merge_summary(text):
 def cmd_reopen(root, job_id, note):
     """Start a new job that follows up a done or aborted one; its feature.md carries the old job's context."""
     old_dir = Path(root) / "jobs" / check_id(job_id)
+    check_item_length(note or "")
     note = clean(note, ITEM_MAX)
     points = _job_points(root, job_id)  # job 1634: carried so the new job is not read as a heavy no-points job
     with locked_board(root) as board:
@@ -1719,6 +1720,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     check_priority(priority)
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    for item in items:
+        check_item_length(item or "")  # every item, Manual check: ones too, before the first write
     added = []
     for item in items:
         if clean(item):
@@ -1761,6 +1764,8 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
         raise SystemExit(f"--project must be a repo folder name, got {project!r}")
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    for item in items:
+        check_item_length(item or "")
     extra = [f"Project: {project}" if project else None, "Top: yes" if top else None, f"By: {by}" if by else None,
              f"Priority: {priority}" if priority is not None else None, "Critical: yes" if critical else None,
              f"Setup: {'; '.join(steps)}" if steps else None, f"Later-of: {later_of}" if later_of else None]
@@ -2219,6 +2224,7 @@ def cmd_backlog_spec(root, job_id):
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
     worker, adds, dupes, feats, retry = on_worker(), [], 0, [], []
+    too_long = None  # (file name, stored text) of the first follow-up over the cap
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -2231,11 +2237,14 @@ def cmd_backlog_spec(root, job_id):
                 continue
             if kind == "add":
                 if not worker:
+                    stored = text if add_target(root, body["project"]) is not None else f"{text} (for {body['project']}: not a registered project)"
+                    too_long = too_long or ((f.name, stored) if len(clean(stored, None)) > ITEM_MAX else None)
                     adds.append((text, body))
                 continue
             if kind == "update" and any(not i["done"] and i["text"] == text for i in items):
                 out["updated"].append(text)
             else:
+                too_long = too_long or ((f.name, f"{text} (from {job_id})") if len(clean(f"{text} (from {job_id})", None)) > ITEM_MAX else None)
                 text = clean(text + f" (from {job_id})", ITEM_MAX)
                 if held_from_prefix(items, text):
                     dupes += 1  # a resumed job's replay: the item is already open or claimed (job 1726)
@@ -2248,6 +2257,11 @@ def cmd_backlog_spec(root, job_id):
                 if kind == "new":
                     feats.append((text, body))
             specs[text] = body
+        if too_long:
+            try:
+                check_item_length(too_long[1])
+            except SystemExit as e:
+                raise SystemExit(f"backlog-spec {job_id}: {too_long[0]}: {e}; nothing was written") from None
         if not specs and not adds and not dupes:
             raise SystemExit(f"backlog-spec {job_id}: no usable followups/*.md; backlog.md was not touched")
         if out["added"]:
@@ -13392,6 +13406,7 @@ def cmd_roadmap_insert(root, p, after, kind, request, later_of=None):
     later_of (a job id): when the backlog item claimed by that job has open dependents, the same lock also files a gate
     item `Wait for roadmap step: <request> (Later of <job id>)` and adds its {#id} to their {needs}; cmd_roadmap_next
     closes it when the step is done. Every check runs before any write."""
+    check_item_length(request or "")
     request = clean(request, ITEM_MAX)
     if kind not in ROADMAP_KINDS:
         raise SystemExit(f"bad kind {kind!r}; allowed: {', '.join(ROADMAP_KINDS)}")
@@ -14242,6 +14257,8 @@ def main(argv=None):
     elif a.cmd == "item-status":
         print("\n".join(cmd_item_status(a.dir, a.id)))
     elif a.cmd == "manual-add":
+        for item in a.items:
+            check_item_length(item or "")  # nothing is written when any item is over the cap
         print(json.dumps(cmd_manual_add(a.dir, a.items)))
     elif a.cmd == "plan-apply":
         print(json.dumps(cmd_plan_apply(a.dir, a.id, a.fix)))
