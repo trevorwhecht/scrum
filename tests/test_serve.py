@@ -10777,6 +10777,22 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(s.resume_budget(), 3, "the run moved on: no holder")
             self.assertIsNone(s.RESUME_ONLY, "the run moved on: every queued launch may spend again")
 
+    def test_resume_budget_parses_unchanged_board_once(self):
+        """Job 2753: two watchdog ticks over an unchanged board.json decode it once (solo_hold reads cached_board)."""
+        s = self.serve
+        repo = self.root / "repo"
+        (repo / "scrum").mkdir(parents=True)
+        (self.root / "projects.json").write_text(json.dumps([str(repo)]))
+        (repo / "scrum" / "board.json").write_text(json.dumps({"jobs": [{"id": "010-plain", "stage": "build"}]}))
+        self.addCleanup(s.BOARD_CACHE.pop, str((repo / "scrum").resolve()), None)
+        s.BOARD_CACHE.pop(str((repo / "scrum").resolve()), None)
+        self.addCleanup(setattr, s, "RESUME_ONLY", None)
+        with mock.patch.object(s.board, "ram_room", return_value=3), \
+                mock.patch.object(s.json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(s.resume_budget(), 3)
+            self.assertEqual(s.resume_budget(), 3)
+        self.assertEqual(len([c for c in loads.call_args_list if "010-plain" in str(c.args[0])]), 1)
+
     def test_take_room_only_holder_while_solo_queued(self):
         """Job 1375: while RESUME_ONLY names the queued solo holder, only its own launch spends RESUME_ROOM."""
         s = self.serve
