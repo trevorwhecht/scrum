@@ -176,6 +176,20 @@ def write(path, text):
         raise ToolError(f"could not write {shown(path)} ({e.__class__.__name__}); ask again to finish the save")
 
 
+def same_topic(folder, idx, title, description):
+    """The memory notes in `folder` whose title or description matches the new note's (mcp_bridge.matches)."""
+    titles = dict((m.group(2), m.group(1)) for m in re.finditer(r"^\s*[-*]\s*\[([^\]]*)\]\(([^)]+)\)", idx, re.M))
+    out = []
+    for f in claude_map.entries(folder):
+        if f.suffix != ".md" or f.name == "MEMORY.md" or not f.is_file():
+            continue
+        fm = claude_map.frontmatter(claude_map.read(f) or "")
+        t, d = titles.get(f.name, ""), fm.get("description", "")
+        if mcp_bridge.matches(title, f"{t} {fm.get('name') or f.stem}") or mcp_bridge.matches(description, f"{d} {t}"):
+            out.append({"name": f.stem, "path": shown(f), "title": t, "description": d})
+    return out
+
+
 @contextlib.contextmanager
 def locked(folder):
     """One save at a time per memory folder: an exclusive flock on the folder itself, so no lock file is left there."""
@@ -206,6 +220,10 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
         if old is None:
             if not (title and description and type):
                 raise ToolError("a new note needs title, description and type")
+            if not force and (dupes := same_topic(folder, idx, title, description)):
+                return {"saved": False, "matches": dupes,
+                        "reason": "a memory note on this topic exists: add to one of them (memory_save with its name), "
+                                  "or pass force: true only when Trevor says it is a different topic"}
             text = (f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\nmetadata:\n"
                     f"  type: {type}\n---\n\n{fact}\n")
         elif replace:

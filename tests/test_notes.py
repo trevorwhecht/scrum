@@ -220,6 +220,25 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(self.files(), before)
             self.assertEqual(index.read_text(), self.INDEX)
 
+    def test_memory_save_points_at_the_existing_note(self):
+        before = self.files()
+        out = notes.save("quote-rounding", "Round to the dollar.", title="Rounding quotes",
+                         description="how Trevor likes his quotes rounded", type="feedback")
+        self.assertEqual(out["saved"], False)
+        self.assertEqual(out["matches"], [{"name": "rounding-pref", "path": f"{self.mem_shown}/rounding-pref.md",
+                                           "title": "Rounding pref", "description": "how Trevor likes quotes rounded"}])
+        self.assertIn("add to one of them", out["reason"])
+        self.assertIn("force: true only when Trevor says it is a different topic", out["reason"])
+        self.assertEqual(self.files(), before)
+        out = notes.save("pref-rounding", "Round to the dollar.", title="Rounding pref", description="for invoices",
+                         type="feedback")
+        self.assertEqual([m["name"] for m in out["matches"]], ["rounding-pref"])  # the title alone matches
+        self.assertEqual(self.files(), before)
+        notes.save("quote-rounding", "Round to the dollar.", title="Rounding quotes",
+                   description="how Trevor likes his quotes rounded", type="feedback", force=True)
+        self.assertIn("](quote-rounding.md)", (self.mem / "MEMORY.md").read_text())
+        self.assertTrue((self.mem / "quote-rounding.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
