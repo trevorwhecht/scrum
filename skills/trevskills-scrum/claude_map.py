@@ -948,8 +948,9 @@ def build(home=None):
 
 
 def git_tree(path):
-    """The nearest folder at or above `path` that holds .git (a work tree or a worktree), or None."""
-    p = Path(os.path.abspath(path))
+    """The nearest folder at or above `path` that holds .git (a work tree or a worktree), or None. Links are resolved
+    first (a missing tail too), so a link into a repo's folder is seen as inside that repo."""
+    p = realpath(Path(path).expanduser())
     return next((d for d in (p, *p.parents) if os.path.lexists(d / ".git")), None)
 
 

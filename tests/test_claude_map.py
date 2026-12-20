@@ -391,6 +391,13 @@ class ClaudeMapTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             claude_map.write({"index": "# index\n"}, worktree / "map")
         self.assertEqual([p.name for p in worktree.iterdir()], [".git"])
+        (repo / "inner").mkdir()
+        link(self.root / "into-repo", repo / "inner")  # a link from outside git to a folder inside it
+        for out in (self.root / "into-repo", self.root / "into-repo" / "map"):
+            r = self.run_script("--out", str(out))
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("git work tree", r.stderr)
+            self.assertEqual(list((repo / "inner").iterdir()), [], out)
 
     def test_bad_sources_do_not_stop_build(self):
         hr, acme = self.dev / "home", self.dev / "repos" / "acme"
