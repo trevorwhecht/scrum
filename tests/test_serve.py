@@ -26544,7 +26544,7 @@ class AutoAnswerTest(unittest.TestCase):
         for kind, run in (("exit 1", mock.Mock(return_value=err)), ("empty", mock.Mock(return_value=subprocess.CompletedProcess([], 0, "\n", ""))),
                           ("timeout", mock.Mock(side_effect=subprocess.TimeoutExpired("x", 1))), ("oserror", mock.Mock(side_effect=OSError))):
             with self.subTest(kind=kind), mock.patch.object(self.serve.subprocess, "run", run):
-                self.assertEqual(self.serve.auto_answer_gate(self.root, "a\nb"), set())
+                self.assertEqual(self.serve.auto_answer_gate(self.root, "a\nb"), set() if kind == "empty" else None)  # exit 0 with no ids is "none named"
         with mock.patch.object(self.serve.subprocess, "run", mock.Mock(side_effect=OSError)), \
                 mock.patch.object(self.serve, "answer_job") as ans, mock.patch.object(self.serve, "running", return_value=False), \
                 mock.patch("sys.stderr", new=io.StringIO()):
@@ -26578,10 +26578,28 @@ class AutoAnswerTest(unittest.TestCase):
     def test_five_minute_gate(self):
         self.ask()
         gate, _ = self.tick(yes=set())
-        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text()), {"lastSweep": self.NOW})
+        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text())["lastSweep"], self.NOW)
         gate2, _ = self.tick(yes=set(), now=self.NOW + 299)
         gate2.assert_not_called()
         gate3, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate3.assert_not_called()  # job 2824: the same unchanged stop is not re-asked
+        self.ask()
+        gate4, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate4.assert_called_once()
+
+    def test_unnamed_job_not_re_asked_while_unchanged(self):
+        """Job 2824: a stop Jev did not name stays out of the next batch until its updatedAt moves."""
+        jid = self.ask()
+        gate, _ = self.tick(yes=set())
+        gate.assert_called_once()
+        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text())["asked"], {jid: self.job(jid)["updatedAt"]})
+        gate2, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate2.assert_not_called()
+        path = self.root / "board.json"
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["updatedAt"] = datetime.fromtimestamp(self.NOW + 10, timezone.utc).isoformat()
+        path.write_text(json.dumps(data))
+        gate3, _ = self.tick(yes=set(), now=self.NOW + 600)
         gate3.assert_called_once()
 
     def test_changed_job_skipped(self):
