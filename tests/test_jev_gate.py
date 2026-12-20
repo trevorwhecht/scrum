@@ -424,9 +424,10 @@ class JevGateTest(unittest.TestCase):
 
 
     # --- rank ---
-    def rank_ask(self, importance=2, necessity=2, progress=0.9, kind="bug"):
+    def rank_ask(self, importance=2, necessity=2, progress=0.9, kind="bug", necessity_confidence=None):
+        conf = {} if necessity_confidence is None else {"confidence": necessity_confidence}
         return lambda s, q, *a: {"importance": {"type": "score", "score": importance},
-                                 "necessity": {"type": "score", "score": necessity},
+                                 "necessity": {"type": "score", "score": necessity, **conf},
                                  "progress": {"type": "noul", "noul": progress},
                                  "kind": {"type": "choice", "choice": kind}}
 
@@ -461,6 +462,13 @@ class JevGateTest(unittest.TestCase):
         for args, want in cases:
             with self.subTest(args=args):
                 self.assertEqual(self.gate("rank", "ticket", self.rank_ask(*args))[0], want)
+
+    def test_rank_necessity_needs_confidence(self):
+        (self.root / "project.md").write_text("- Notes: Make the app fast\n")
+        for conf, want in ((0.4, "p3 bug"), (0.59, "p3 bug"), (0.6, "p1 bug"), (0.9, "p1 bug")):
+            with self.subTest(conf=conf):
+                ask = self.rank_ask(2, 0.3, 0.9, "bug", necessity_confidence=conf)
+                self.assertEqual(self.gate("rank", "ticket", ask)[0], want)
 
     def test_rank_goal_source_fallback(self):
         (self.root / "project.md").write_text("# Project\n- Stack: x\n- Notes: Notes goal here\n")
