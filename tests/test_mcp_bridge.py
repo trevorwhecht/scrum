@@ -200,6 +200,68 @@ class BridgeTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"SCRUM_MAP": str(f) + ".missing"}):
             self.assertTrue(self.call("scrum_map")["isError"])
 
+    def map_home(self):
+        """A made-up home (test_claude_map's), with the scrum map, registry and map output folder in a temp folder."""
+        from test_claude_map import make_home
+        root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        home, registry = make_home(root)
+        scrum_map = root / "map.md"
+        scrum_map.write_text("# Map\nvanguard: ~/Developer/repos/vanguard\n")
+        env = unittest.mock.patch.dict(os.environ, {"HOME": str(home), "SCRUM_REGISTRY": str(registry),
+                                                    "CLAUDE_MAP_DIR": str(root / "out"), "SCRUM_MAP": str(scrum_map)})
+        env.start()
+        self.addCleanup(env.stop)
+        return root, home, scrum_map
+
+    def test_map_note(self):
+        import claude_map
+        root, home, scrum_map = self.map_home()
+        before = sorted(map(str, root.rglob("*")))
+        r = self.call("scrum_map", {"note": "index"})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(r["content"][0]["text"], claude_map.build(home)["index"])
+        self.assertIn("[[acme]]", r["content"][0]["text"])
+        self.assertIn("`~/Developer/repos/acme` (git repo)", self.call("scrum_map", {"note": "acme"})["content"][0]["text"])
+        self.assertTrue(self.call("scrum_map", {"note": "Skill Alpha.md"})["content"][0]["text"].startswith("# skill alpha\n"))
+        self.assertNotIn("skill beta", self.call("scrum_map", {"note": "skills"})["content"][0]["text"])
+        beta = home / "Developer" / "home" / "claude" / "skills" / "beta" / "SKILL.md"
+        beta.parent.mkdir()
+        beta.write_text("---\nname: beta\ndescription: Made up.\n---\n")
+        self.assertIn("[[skill beta]]", self.call("scrum_map", {"note": "skills"})["content"][0]["text"])  # built fresh
+        self.assertEqual(sorted(map(str, root.rglob("*"))), sorted(before + [str(beta.parent), str(beta)]))  # wrote nothing
+        for args in ({}, {"note": ""}):
+            self.assertEqual(self.call("scrum_map", args)["content"][0]["text"], scrum_map.read_text())
+        with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):  # the structure map cannot be built
+            self.assertEqual(self.call("scrum_map")["content"][0]["text"], scrum_map.read_text())
+            r = self.call("scrum_map", {"note": "index"})
+            self.assertTrue(r["isError"])
+            self.assertIn("could not build the Claude structure map", r["content"][0]["text"])
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "scrum_map")
+        self.assertIn('note "index"', tool["description"])
+        self.assertEqual(tool["inputSchema"]["properties"]["note"]["type"], "string")
+        self.assertEqual(tool["inputSchema"]["required"], [])
+        code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
+
+    def test_map_unknown_note_is_refused(self):
+        import builtins
+        root, home, _scrum_map = self.map_home()
+        canary = root / "canary.md"
+        canary.write_text("CANARY\n")
+        opened, real_open = [], builtins.open
+
+        def spy(f, *a, **k):
+            opened.append(str(f))
+            return real_open(f, *a, **k)
+        with unittest.mock.patch("builtins.open", spy), unittest.mock.patch("io.open", spy):
+            for note in ("no such note", str(canary), "../../canary.md", "..\\canary", f"~/{canary.name}", 7):
+                r = self.call("scrum_map", {"note": note})
+                self.assertTrue(r["isError"], note)
+                self.assertNotIn("CANARY", r["content"][0]["text"])
+                self.assertIn("index", r["content"][0]["text"])
+        self.assertFalse([f for f in opened if f.endswith("canary.md")])
+        self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
+
     def test_send_me_text_passes_message_as_argument(self):
         calls = []
 

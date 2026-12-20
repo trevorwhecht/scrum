@@ -17,7 +17,9 @@ part of the scrum on the public internet. Every request must carry the secret, e
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
-knows which repo or folder Trevor means before it hands work off. scrum_find searches every project's jobs and
+knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
+linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
+note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read. scrum_find searches every project's jobs and
 backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
 force is true, so the same work is not done twice.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
@@ -217,11 +219,36 @@ def t_add(a):
                                        {"op": "add", "text": a["text"], "urgency": urgency}))
 
 
-MAP_MAX = 60_000
+MAP_MAX = 60_000  # characters of the scrum map returned; claude_map.py splits a longer note into parts this size
+NOTE_NAME_MAX = 200  # a structure-map note name is at most 120 characters plus a " part N" suffix
 STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
 
 
-def t_map(_a):
+def map_note(note):
+    """One note of the Claude structure map (claude_map.py), built from the current files; nothing is written."""
+    if not isinstance(note, str) or len(note) > NOTE_NAME_MAX or any(c in note for c in "/\\\x00"):
+        raise ToolError('note takes a note name from the Claude structure map, not a path: start at note "index" and '
+                        "follow its [[links]] by name")
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import claude_map
+        notes = claude_map.build()
+    except Exception as e:  # noqa: BLE001 - any failure is the tool's error, never the server's
+        raise ToolError(f"could not build the Claude structure map ({e.__class__.__name__}: {e})")
+    name = note.strip()
+    name = name[:-3] if name.lower().endswith(".md") else name
+    folded = {k.casefold(): k for k in notes}
+    if name in notes or name.casefold() in folded:
+        return notes[name if name in notes else folded[name.casefold()]]
+    raise ToolError(f'no note named {note!r} in the Claude structure map: start at note "index" and follow its '
+                    "[[links]] by name")
+
+
+def t_map(a):
+    note = a.get("note")
+    if note is not None and not (isinstance(note, str) and not note.strip()):
+        return map_note(note)
     f = Path(os.environ.get("SCRUM_MAP") or Path.home() / ".claude" / "scrum-map.md")
     if not f.is_file():
         raise ToolError(f"no scrum map at {f}")
@@ -320,7 +347,11 @@ TOOLS = {
     "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
                       {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
     "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
-                  "handing work off, so the right project and folder are named.", {}, [], RO),
+                  "handing work off, so the right project and folder are named. With note set, it returns one note of "
+                  "the linked map of his whole Claude setup instead (instructions, rules, skills, agents, hooks, "
+                  'memory, each project): start at note "index" and follow its [[links]] by name.',
+                  {"note": {"type": "string", "description": 'A note name of the Claude structure map, such as "index" '
+                                                             "(start there). Omit it for the scrum map."}}, [], RO),
     "scrum_find": (t_find, "Search every project's open jobs and backlog for a phrase, to see whether the work is "
                    "already queued or running. Omit project for all projects.",
                    {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
@@ -369,8 +400,9 @@ def rpc(msg):
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
                   "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
-                                  "twice. Read a job's question and options to him and confirm before scrum_answer, "
-                                  "approve or run."}
+                                  "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
+                                  'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
+                                  "question and options to him and confirm before scrum_answer, approve or run."}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
