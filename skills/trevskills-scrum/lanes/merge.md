@@ -98,7 +98,7 @@ Use SendMessage to the recorded `builder` (the name `builder-$ID`, or the stored
 
 In a headless (`claude -p`) session, skip SendMessage: its reply would arrive after the turn ends, and the process exits with it (see **Headless sessions block.**). Resume through step 1 instead (spawn a fresh `scrum-builder` in the foreground and wait for it to return), then step 2.
 
-**Sonnet promotion.** A cloud builder runs as Sonnet while `$F/jobs/$ID/jev.log`'s `model` line decided `sonnet` and it has no `promote` line. On its first `CHECK: FAIL` (**Check gate** step 4) or `VERDICT: CHANGES` round (**Review** step 5), instead of SendMessage:
+**Sonnet promotion.** A cloud builder is Sonnet while `$F/jobs/$ID/jev.log` picked `sonnet` with no `promote` line. On its first `CHECK: FAIL` (**Check gate** step 4; not `Build criteria:` alone) or `VERDICT: CHANGES` (**Review** step 5), instead of SendMessage:
 1. Run `printf '%s\n' '<check-fail round N|changes round N>' | python3 ~/.claude/skills/trevskills-scrum/jev-gate.py promote $F/jobs/$ID` with Bash timeout 90000.
 2. Spawn a fresh `scrum-builder` with Agent override `model: "opus"`: step 1's prompt above plus the resume text.
 3. Run `B set $ID builder=<new id>`.
