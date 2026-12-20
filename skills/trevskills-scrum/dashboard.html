@@ -1860,7 +1860,9 @@ function setupTag(it) {
   return `<div class="setup-box">waiting on you:<ul class="setup-list">${it.setup.map(s => `<li>${esc(s)}</li>`).join("")}</ul></div>`;
 }
 
-const blDrafts = {};  // item index -> text a refused edit left in its row, so the typed text is not lost
+// project + item's saved text -> text a refused edit left in its row, so the typed text is not lost.
+// Keyed by the saved text, not the index, so a delete, move or project switch never shows it on another item.
+const blDrafts = new Map(), blDraftKey = it => `${blProject()}\n${it.text}`;
 function renderBacklog() {
   renderManual();
   $("blAdd").hidden = !projects.length;
@@ -1877,7 +1879,7 @@ function renderBacklog() {
       <span class="grip" draggable="true" aria-hidden="true" data-agent-hint="Drag to reorder.">⋮⋮</span>
       <select class="pts p${it.points ?? "x"}" aria-label="Difficulty points" title="${esc(it.why || "Not estimated yet")}">
         ${ptsOptions(it.points)}</select>${prioTag(it)}
-      <textarea rows="1" aria-label="Item text">${esc(blDrafts[it.index] ?? it.text)}</textarea>${needsTag(it, all)}
+      <textarea rows="1" aria-label="Item text">${esc(blDrafts.get(blDraftKey(it)) ?? it.text)}</textarea>${needsTag(it, all)}
       <button class="btn icon" type="button" data-do="up" aria-label="Move to top"${n === 0 ? " disabled" : ""}>↑</button>
       <button class="btn icon" type="button" data-do="down" aria-label="Move to bottom"${n === open.length - 1 ? " disabled" : ""}>↓</button>
       ${it.setup?.length ? '<button class="btn" type="button" data-do="setup-done">Setup done</button>'
@@ -1888,7 +1890,8 @@ function renderBacklog() {
 
 async function backlogCall(fn) {
   $("blError").textContent = "";
-  try { await fn(`api/p/${enc(blProject())}/backlog`); } catch (err) { $("blError").textContent = err.message; }
+  try { await fn(`api/p/${enc(blProject())}/backlog`); }
+  catch (err) { $("blError").textContent = err.message; $("blError").scrollIntoView({block: "nearest"}); }  // a tall pasted box can push it off screen
   await poll();
   renderBacklog();
 }
@@ -2005,11 +2008,12 @@ $("blList").addEventListener("click", e => {
 $("blList").addEventListener("change", e => {
   const index = +e.target.closest("li").dataset.i;
   const isText = e.target.tagName !== "SELECT", typed = e.target.value;
-  delete blDrafts[index];
+  const item = (backlogs[blProject()] || []).find(i => i.index === index), key = item && blDraftKey(item);
+  if (key) blDrafts.delete(key);
   backlogCall(async url => {
     try {
       await post(url, isText ? {op: "edit", index, text: typed} : {op: "edit", index, points: typed ? +typed : null});
-    } catch (err) { if (isText) blDrafts[index] = typed; throw err; }  // a refused edit keeps the typed text in its row
+    } catch (err) { if (isText && key) blDrafts.set(key, typed); throw err; }  // a refused edit keeps the typed text in its row
   });
 });
 $("blList").addEventListener("keydown", e => {

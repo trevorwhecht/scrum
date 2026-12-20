@@ -63,6 +63,28 @@ class BacklogStates(unittest.TestCase):
         self.assertIn('getJson(`api/p/${enc(p)}/backlog`, null, [])', text)
         self.assertIn("#blAdd[hidden]{display:none}", text, "the hidden attribute beats #blAdd{display:flex}")
 
+    def test_refused_edit_draft_stays_on_its_own_item(self):
+        text = DASHBOARD.read_text()
+        start = text.index('$("blList").addEventListener("change", e => {')
+        change = text[start:text.index('$("blList").addEventListener("keydown"', start)]
+        got = node_run(backlog_script(
+            "const on = {}; $('blList').addEventListener = (t, f) => on[t] = f;\n"
+            "const post = async () => { throw new Error('over the 2000 cap'); };\n"
+            "const backlogCall = fn => fn('u').catch(() => {});\n"
+            + change +
+            "\nconst rows = () => [...$('blList').innerHTML.matchAll(/<textarea[^>]*>([^<]*)<\\/textarea>/g)].map(m => m[1]);\n"
+            "projects = ['p', 'q']; $('blProject').value = 'p';\n"
+            "backlogs = {p: [{index: 0, text: 'one'}, {index: 1, text: 'two'}, {index: 2, text: 'three'}],"
+            " q: [{index: 1, text: 'other'}]};\n"
+            "(async () => {\n"
+            "  await on.change({target: {tagName: 'TEXTAREA', value: 'TYPED', closest: () => ({dataset: {i: '1'}})}});\n"
+            "  renderBacklog(); const refused = rows();\n"
+            "  backlogs.p = [{index: 0, text: 'two'}, {index: 1, text: 'three'}]; renderBacklog(); const shifted = rows();\n"
+            "  $('blProject').value = 'q'; renderBacklog(); const other = rows();\n"
+            "  console.log(JSON.stringify([refused, shifted, other]));\n"
+            "})();"))
+        self.assertEqual(got, [["one", "TYPED", "three"], ["TYPED", "three"], ["other"]])
+
     def test_backlog_button_dash_on_failed_read(self):
         text = DASHBOARD.read_text()
         render = text[text.index("function render()"):text.index("function renderSelect(")]
