@@ -5363,22 +5363,23 @@ NOMARKUP_SKIP = "VERDICT: PASS\nSkipped by orchestrator: no UI file's diff touch
 VISUAL_SKIP = "VERDICT: PASS\nSkipped by orchestrator: visual diff found every captured pair identical and the spec says no visual change.\n"
 
 
-def ui_globs(root):
-    """project.md's `- UI globs:` entries; None when the file or line is missing, empty or `none`."""
+def _project_md_list(root, label):
+    """The entries of root/project.md's `- <label>:` line (see `_project_list`); None when the file is unreadable."""
     try:
         text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return _project_list(text, "UI globs") or None
+    return _project_list(text, label)
+
+
+def ui_globs(root):
+    """project.md's `- UI globs:` entries; None when the file or line is missing, empty or `none`."""
+    return _project_md_list(root, "UI globs") or None
 
 
 def output_globs(root):
     """project.md's optional `- Output globs:` entries (print output code outside UI globs); [] when missing or `none`."""
-    try:
-        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    return _project_list(text, "Output globs") or []
+    return _project_md_list(root, "Output globs") or []
 
 
 def project_value(text, label):
@@ -9871,11 +9872,7 @@ SHARED_BIG_LIMIT = 2
 
 def big_shared(root):
     """BIG_SHARED_FILES plus the exact paths of project.md's `- Shared files:` line (none, empty or missing adds nothing)."""
-    try:
-        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return set(BIG_SHARED_FILES)
-    return BIG_SHARED_FILES | set(_project_list(text, "Shared files") or [])
+    return BIG_SHARED_FILES | set(_project_md_list(root, "Shared files") or [])
 OVERLAP_HOLD_MAX_S = 2 * 3600  # a waiting child held on an overlap longer than this is claimed anyway
 CHILD_SPECS_MAX_S = 3600  # a parent's childSpecs mark older than this holds nothing: it died in BigBoy step 2
 
