@@ -57,6 +57,7 @@ PROGRESS = ("Doing this ticket moves the project meaningfully closer to completi
             "rather than being side work")
 KINDS = ["bug", "security", "feature", "ui-polish", "ux-a11y", "refactor-dedupe", "dead-code-lint", "tests", "docs-rules",
          "ops-manual"]
+NECESSITY_MIN_CONFIDENCE = 0.6
 SIDE_KINDS = ("ui-polish", "ux-a11y", "dead-code-lint")  # one rank lower when they do little for the goal
 USAGE = f"usage: jev-gate.py <{'|'.join(STEPS)}> <job-dir>"
 
@@ -84,8 +85,10 @@ def rank_ticket(text, root, asked):
                       "progress": {"type": "noul", "instructions": PROGRESS},
                       "kind": {"type": "choice", "instructions": "Which kind of work is this ticket", "criteria": KINDS}})
     v = {k: val for k, (val, _) in a.items()}
-    n = 1 if v["necessity"] < 0.5 else round(v["importance"]) + 1  # Unnecessary: done already or no longer needed
-    if v["necessity"] < 1 or (v["progress"] < 0.5 and v["kind"] in SIDE_KINDS):
+    # Jev never sees the repo, so a necessity answer under NECESSITY_MIN_CONFIDENCE (job 2727) ranks on importance alone
+    sure = a["necessity"][1].get("confidence", 1) >= NECESSITY_MIN_CONFIDENCE
+    n = 1 if sure and v["necessity"] < 0.5 else round(v["importance"]) + 1  # Unnecessary: done already or no longer needed
+    if (sure and v["necessity"] < 1) or (v["progress"] < 0.5 and v["kind"] in SIDE_KINDS):
         n -= 1
     return q, {k: raw for k, (_, raw) in a.items()}, f"p{min(max(n, 1), 5)} {v['kind']}"
 
