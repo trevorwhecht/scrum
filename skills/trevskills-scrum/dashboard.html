@@ -1640,7 +1640,7 @@ function keepPreview(old, box) {
 // The one renderer of a stop: the issue once, then one large button per option (A/B/C), the rework option with an
 // optional note. A session paused on a prompt gets the same box with its prompt.
 // A SPEC_QUESTION stop's resume option carries Trevor's answer to the spec question as its note (lanes/stops.md Spec question).
-const specAnswer = (job, opt) => ["SPEC_QUESTION", "PRODUCT_QUESTION"].includes(job.stopTitle) && /^resume /.test(opt?.command || "");
+const specAnswer = (job, opt) => ["SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"].includes(job.stopTitle) && /^resume /.test(opt?.command || "");
 // esc() first, then each http(s) URL becomes a link; a trailing . , or ) stays outside it.
 function linkify(text) {
   return esc(text).replace(/https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)\S)+/g, m => {

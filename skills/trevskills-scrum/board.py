@@ -351,6 +351,8 @@ STOP_TITLES = {
                      "before the spec",
     "PRODUCT_QUESTION": "feature.md picks or changes a platform, host, paid service, who pays or owned data that the "
                         "project's Product block does not settle, so the job waits for his answer before the spec",
+    "PICK": "a job built options for Trevor (or his client) to choose from and waits for the letter or number he types "
+            "before it builds the one picked",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
@@ -13943,7 +13945,7 @@ def main(argv=None):
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) \
-            or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
+            or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
