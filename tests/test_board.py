@@ -19557,12 +19557,18 @@ class ScratchBoardCase(unittest.TestCase):
 
 
 class DevOrphansTest(ScratchBoardCase):
-    def run_orphans(self, text, trees):
+    def run_orphans(self, text, trees, on_base=None):
         self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
-                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done"},
-                 {"id": "040-gone", "stage": "aborted"})
+                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done", "base": "origin/main"},
+                 {"id": "040-gone", "stage": "aborted", "base": "abc123"})
+        self.on_ref_calls = []
+
+        def fake_on_ref(wt, ref, path):
+            self.on_ref_calls.append((wt, ref, path))
+            return (on_base or {}).get(path, False)
         with mock.patch.object(board, "migrate_status_text", return_value=text), \
-                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)):
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)), \
+                mock.patch.object(board, "_on_ref", side_effect=fake_on_ref):
             return board.cmd_dev_orphans(self.root, "010-me")
 
     def test_parse_missing_migrations(self):
@@ -19573,12 +19579,12 @@ class DevOrphansTest(ScratchBoardCase):
 
     def test_single_folder_owner(self):
         out = self.run_orphans(STATUS_MISSING_ONE, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"}])
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None}])
 
     def test_owner_and_none(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"},
-                               {"folder": "20270102000000_add_blank_cost_history", "job": None}])
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None}])
 
     def test_done_owner_is_none(self):
         out = self.run_orphans(STATUS_MISSING, {"030-done": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
@@ -19645,7 +19651,7 @@ class DevOrphansTest(ScratchBoardCase):
         text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target", "20261218000000_add-shop-notes")
         self.assertEqual(board.parse_missing_migrations(text), ["20261218000000_add-shop-notes"])
         out = self.run_orphans(text, {"020-open": ["prisma/migrations/20261218000000_add-shop-notes/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_add-shop-notes", "job": "020-open"}])
+        self.assertEqual(out, [{"folder": "20261218000000_add-shop-notes", "job": "020-open", "gone": None, "down": None}])
 
     def test_unreadable_list_line_is_an_error(self):
         text = STATUS_MISSING.replace("20270102000000_add_blank_cost_history", "odd name folder")
@@ -19675,6 +19681,65 @@ class DevOrphansTest(ScratchBoardCase):
     def test_substring_folder_is_not_matched(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
         self.assertEqual(out[0]["job"], None)
+
+    GONE_TREE = ["prisma/migrations/20270102000000_add_blank_cost_history/migration.sql",
+                 "prisma/migrations/20270102000000_add_blank_cost_history/down.sql"]
+
+    def test_aborted_owner_is_gone_with_down(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": self.GONE_TREE})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": "040-gone",
+                                "down": "scrum/040-gone:prisma/migrations/20270102000000_add_blank_cost_history/down.sql"}])
+        self.assertEqual(self.on_ref_calls, [("/w", "abc123", "prisma/migrations/20270102000000_add_blank_cost_history/migration.sql")])
+
+    def test_aborted_owner_without_down_sql(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE[:1]})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": "040-gone", "down": None})
+
+    def test_aborted_owner_applied_on_prod_is_not_gone(self):
+        (self.root / "jobs" / "040-gone").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "040-gone" / "migrated.md").write_text("abc123\n")
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None})
+
+    def test_folder_on_base_is_not_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE},
+                               on_base={"prisma/migrations/20270102000000_add_blank_cost_history/migration.sql": True})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None})
+
+    def test_done_job_is_never_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"030-done": self.GONE_TREE})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None})
+
+    def test_gone_lookup_git_failure_is_null(self):
+        none = {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(self.run_orphans(STATUS_MISSING, {})[1], none)  # branch_paths None: the tree cannot be read
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE},
+                               on_base={"prisma/migrations/20270102000000_add_blank_cost_history/migration.sql": None})
+        self.assertEqual(out[1], none)  # git failed while reading the base
+        repo = self.root / "repo"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "prisma" / "migrations" / "a").mkdir(parents=True)
+        (repo / "prisma" / "migrations" / "a" / "migration.sql").write_text("SELECT 1;\n")
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", "x"], check=True)
+        self.assertIs(board._on_ref(repo, "HEAD", "prisma/migrations/a/migration.sql"), True)
+        self.assertIs(board._on_ref(repo, "HEAD", "prisma/migrations/b/migration.sql"), False)
+        self.assertIsNone(board._on_ref(repo, "no-such-ref", "prisma/migrations/a/migration.sql"))
+        self.assertIsNone(board._on_ref(repo, "-HEAD", "prisma/migrations/a/migration.sql"))
+        self.assertIsNone(board._on_ref(self.root / "not-a-repo", "HEAD", "prisma/migrations/a/migration.sql"))
+
+    def test_usage_names_gone_and_down(self):
+        doc = board.__doc__
+        para = doc[doc.index("board.py dev-orphans <id>"):]
+        para = para[:para.index("\n  board.py ", 1)]
+        self.assertIn('"gone"', para)
+        self.assertIn('"down"', para)
+        self.assertIn("aborted", para)
 
 
 class WaitOnManyTest(ScratchBoardCase):

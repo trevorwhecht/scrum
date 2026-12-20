@@ -20,9 +20,12 @@
                                    for one blocker, a list for several); one bad blocker changes nothing.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
-  board.py dev-orphans <id>        print [{"folder","job"}]: the migration folders the dev database holds that the job's
-                                   worktree lacks (npx prisma migrate status) and the open job whose branch has each (null
-                                   when none); any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
+  board.py dev-orphans <id>        print [{"folder","job","gone","down"}]: the migration folders the dev database holds that
+                                   the job's worktree lacks (npx prisma migrate status), the open job whose branch has each
+                                   (null when none), and when job is null the aborted job whose branch has it, with no
+                                   migrated.md and the folder not on its base ("gone"), plus "down", its
+                                   scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
+                                   any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
                                    attachments/stray-<time>-<id>.patch, undo it there and backlog a --top lilguy item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
@@ -11049,10 +11052,31 @@ def branch_paths(wt, job_id):
     return r.stdout.splitlines() if r.returncode == 0 else None
 
 
+def _on_ref(wt, ref, path):
+    """True when `<ref>:<path>` exists in the repo at wt (`git cat-file -e`), False when the ref resolves but lacks the
+    path, None on any git failure (no repo, an unknown ref, a ref starting `-`, a timeout)."""
+    if not ref or str(ref).startswith("-"):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", str(wt), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None
+        r = subprocess.run(["git", "-C", str(wt), "cat-file", "-e", f"{ref}:{path}"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.returncode == 0
+
+
 def cmd_dev_orphans(root, job_id) -> list:
-    """[{"folder", "job"}] for each migration folder dev holds that the job's worktree lacks (parsed from `prisma
-    migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
-    `/<folder>/`, else None. Raises SystemExit (main prints [] and exits 1) when status fails or is unrecognisable."""
+    """[{"folder", "job", "gone", "down"}] for each migration folder dev holds that the job's worktree lacks (parsed from
+    `prisma migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
+    `/<folder>/`, else None. With job None, gone is the first aborted job whose branch tree has that path, whose
+    jobs/<gone>/migrated.md is missing (never applied on prod) and whose base lacks prisma/migrations/<folder>/
+    migration.sql; down is `scrum/<gone>:prisma/migrations/<folder>/down.sql` when that branch has it. A git failure
+    reading a gone job's tree or base leaves both None. Raises SystemExit (main prints [] and exits 1) when status fails
+    or is unrecognisable."""
     job = worktree_job(root, job_id)
     text = migrate_status_text(job["worktree"])
     if text is not None and DEV_ORPHANS_PROBE not in text:
@@ -11065,19 +11089,35 @@ def cmd_dev_orphans(root, job_id) -> list:
         raise SystemExit("prisma migrate status gave no recognisable output")
     if not folders and any(h in text for h in MISSING_LOCALLY):
         raise SystemExit("prisma migrate status listed dev-only migrations but no folder name could be read")
-    open_ids = [j["id"] for j in read_board(root)["jobs"] if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    jobs = read_board(root)["jobs"]
+    open_ids = [j["id"] for j in jobs if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    aborted = [j for j in jobs if j["stage"] == "aborted" and j["id"] != job_id]
     trees, out = {}, []
+
+    def tree(i):
+        if i not in trees:
+            trees[i] = branch_paths(job["worktree"], i)
+            if trees[i] is None:
+                print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
+        return trees[i] or []
     for f in folders:
-        owner = None
-        for i in open_ids:
-            if i not in trees:
-                trees[i] = branch_paths(job["worktree"], i)
-                if trees[i] is None:
-                    print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
-            if any(f"/{f}/" in "/" + p for p in trees[i] or []):
-                owner = i
+        owner = next((i for i in open_ids if any(f"/{f}/" in "/" + p for p in tree(i))), None)
+        gone = down = None
+        for j in aborted if owner is None else []:
+            i = j["id"]
+            if not any(f"/{f}/" in "/" + p for p in tree(i)) or (Path(root) / "jobs" / i / "migrated.md").exists():
+                continue
+            on_base = _on_ref(job["worktree"], j.get("base"), f"prisma/migrations/{f}/migration.sql")
+            if on_base is None:
+                print(f"dev-orphans: cannot read base of {i}", file=sys.stderr)
                 break
-        out.append({"folder": f, "job": owner})
+            if on_base:
+                continue
+            gone = i
+            if f"prisma/migrations/{f}/down.sql" in tree(i):
+                down = f"scrum/{i}:prisma/migrations/{f}/down.sql"
+            break
+        out.append({"folder": f, "job": owner, "gone": gone, "down": down})
     return out
 
 

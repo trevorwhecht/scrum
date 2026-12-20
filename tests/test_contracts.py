@@ -3775,6 +3775,29 @@ class ContractTest(unittest.TestCase):
                       "--a \"Try again=approve $ID\" "
                       "--b \"Remove this job=abort $ID --cascade\" --title DATABASE_CHANGE --recommend <key> '<why>'`", migrate)
 
+    def test_migrate_rolls_back_aborted_job_dev_folder(self):
+        migrate = self.section(skill_text(), "## Migrate", "## Merge")
+        wait = '`B wait-on $ID <every job> --then "approve $ID"`'
+        fall = "with no folders, a folder whose job is null, a non-zero `dev-orphans` exit or a non-zero `wait-on` exit, fall through"
+        start = migrate.index("**dev rollback**")
+        rollback = migrate[start:migrate.index(fall)]
+        for phrase in ('`"gone"`', '`"down"`', "`$F/jobs/$ID/dev-rollback.md`",
+                       "echo \"DELETE FROM \\\"_prisma_migrations\\\" WHERE migration_name = '<folder>';\"",
+                       "in reverse folder-name order (newest first)",
+                       ":3001", "echo 'BEGIN;'", "echo 'COMMIT;'", "npx prisma db execute --stdin --schema prisma/schema.prisma",
+                       "Step 0a target guard", "Step 0b prefix", "never read `.env.prod`", "re-run **Migrate** from step 1 once",
+                       "with no `B ask`", "already listed in `dev-rollback.md`", "`<folder> <gone>`",
+                       '`git -C "$WT" cat-file -e "<down>"` exits 0'):
+            self.assertIn(phrase, rollback)
+        # job 2775: a null gone or down, or a folder already rolled back once, falls through to the ask, so it never loops
+        self.assertIn("whose `gone` or `down` is null, or one already listed in `dev-rollback.md`, is never rolled back: fall through", rollback)
+        self.assertIn("on a non-zero rollback exit, fall through", rollback)
+        self.assertIn("never retry the rollback and never edit `down.sql`", rollback)
+        # job 2775 round 1: `migrate resolve --rolled-back` refuses a finished migration (P3012), so the row is deleted in the same transaction
+        self.assertNotIn("migrate resolve --rolled-back", migrate)
+        self.assertLess(migrate.index(wait), start)
+        self.assertLess(start, migrate.index("On any other stop"))
+
     def test_prod_approval_ask_has_own_title(self):
         lane = self.lane("merge")
         self.assertIn("\"Remove this job=abort $ID --cascade\" --title PROD_APPROVAL --recommend <key> '<why>'` and stop. If the stop names", lane)
