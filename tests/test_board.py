@@ -11907,6 +11907,21 @@ class ReviewPlanTest(unittest.TestCase):
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
         self.assertEqual(out["spawn"], ["security", "ui", "code"])
 
+    def test_review_plan_behind_main_inferred_from_rework_md_and_approve(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        (self.root / "jobs" / self.job / "rework.md").write_text("Auto-rework: behind main\n")
+        (self.rdir(1) / "decision.md").write_text("APPROVE\nok\n")
+        out = board.cmd_review_plan(self.root, self.job)  # no --behind-main flag
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        with self.subTest("no APPROVE in round 1"):
+            (self.rdir(1) / "decision.md").write_text("REWORK\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
+        with self.subTest("no marker line"):
+            (self.rdir(1) / "decision.md").write_text("APPROVE\n")
+            (self.root / "jobs" / self.job / "rework.md").write_text("fix the thing\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
+
     def test_review_plan_behind_main_cli(self):
         since = self.round_one(self.PASS_ALL)
         self.main_edit("other.py", "o = 1\n")

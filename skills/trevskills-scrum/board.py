@@ -6373,7 +6373,8 @@ def _output_hit(root, files) -> bool:
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
     """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
-    board.json. behind_main (the Merge step's `Auto-rework: behind main` round) implies incremental and also spawns
+    board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
+    round-(N-1)/decision.md) implies incremental and also spawns
     `code`, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
     job = live(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
@@ -6386,6 +6387,13 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    if not behind_main and n >= 2:  # a stall resume at Review may not pass --behind-main: read the merge's marker
+        try:
+            marked = any(l.startswith("Auto-rework: behind main") for l in
+                         (Path(root) / "jobs" / job_id / "rework.md").read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            marked = False
+        behind_main = marked and first_word(rd.parent / f"round-{n - 1}" / "decision.md", ("APPROVE",)) == "APPROVE"
     incremental = incremental or behind_main
     try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
         incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
