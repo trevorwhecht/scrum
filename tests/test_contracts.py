@@ -2032,6 +2032,11 @@ class ContractTest(unittest.TestCase):
         self.assertIn("added", bullet)
         self.assertEqual(text.count(".skip"), 1)
 
+    def assert_exempt(self, reader, *headings):
+        line = next(l for l in reader.splitlines() if l.startswith("Exempt from the 2 or more different jobs rule"))
+        for heading in headings:
+            self.assertIn(f"`{heading}`", line, heading)
+
     def test_digest_reader_reads_timing(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         for phrase in ("`DIGEST_DIR/timing.md`", "    ## Time sinks\n", "For `## Time sinks`, use `DIGEST_DIR/timing.md`",
@@ -2050,12 +2055,12 @@ class ContractTest(unittest.TestCase):
         self.assertIn("an out-of-memory cause is always kept", keep)
         empty = next(l for l in reader.splitlines() if l.startswith("When `jobs.txt` is empty"))
         self.assertIn("`## Time sinks` still lists timing.md's `## Out of memory` lines", empty)
-        read = next(l for l in reader.splitlines() if l.startswith("- `DIGEST_DIR/timing.md`, read once per digest"))
+        read = next(l for l in reader.splitlines() if l.startswith("- `DIGEST_DIR/timing.md`:"))
         self.assertIn("`## Out of memory`: one line per macOS out-of-memory (JetsamEvent) report", read)
 
     def test_digest_reader_reports_two_agents(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
-        bullet = reader[reader.index("- `DIGEST_DIR/tokens.md`, read once per digest"):]
+        bullet = reader[reader.index("- `DIGEST_DIR/tokens.md`:"):]
         bullet = bullet[:bullet.index("\n")]
         self.assertIn("`two sessions`: the same agent ran twice at once under different parent sessions, "
                       "`two agents`: one parent session ran the same agent twice at once for one job", bullet)
@@ -2076,7 +2081,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(reader.count("    ## Worked around\n"), 1)
         rule = reader[reader.index("For `## Worked around`"):]
         rule = rule[:rule.index("\n")]
-        self.assertIn("exempt from the 2 or more different jobs rule", rule)
+        self.assert_exempt(reader, "## Worked around")
         self.assertIn("Write `None`", rule)
         self.assertEqual(reader.count("For `## Worked around`"), 1)
 
@@ -2099,7 +2104,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("(focus: <name>) · claims by account: <main n, owa n>\n", template)
         rule = reader[reader.index("For `## Pulse`"):]
         rule = rule[:rule.index("\n")]
-        self.assertIn("exempt from the 2 or more different jobs rule", rule)
+        self.assert_exempt(reader, "## Pulse")
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         pulse = digester[digester.index("**Pulse.**"):digester.index("**Backlog fallback.**")]
         self.assertLess(digester.index("**Time sinks.**"), digester.index("**Pulse.**"))
@@ -2110,16 +2115,16 @@ class ContractTest(unittest.TestCase):
     def test_digest_escapes_contract(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        self.assertIn("`DIGEST_DIR/escapes.md`, read once per digest: `board.py digest-start` wrote it", read)
+        self.assertIn("- `DIGEST_DIR/escapes.md`:", read)
         self.assertLess(reader.index("    ## Pulse\n"), reader.index("    ## Escapes\n"))
         self.assertIn("    ## Escapes\n    - <bug job> ← <origin job> · missed by: <reviewers> · what: <one line from the bug "
                       "job's feature.md>\n\n", reader)
         rule = reader[reader.index("For `## Escapes`, use `DIGEST_DIR/escapes.md`"):]
         rule = rule[:rule.index("\n\n")]
         for phrase in ("with `passed by` written as `missed by`", "Skip `origin unknown` lines",
-                       "Write `None` when the file is missing or says `No bug jobs`",
-                       "exempt from the 2 or more different jobs rule"):
+                       "Write `None` when the file is missing or says `No bug jobs`"):
             self.assertIn(phrase, rule, phrase)
+        self.assert_exempt(reader, "## Escapes")
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         self.assertLess(digester.index("**Pulse.**"), digester.index("**Escapes.**"))
         self.assertLess(digester.index("**Escapes.**"), digester.index("**Backlog fallback.**"))
@@ -2157,7 +2162,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, last, phrase)
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        bullet = "- `DIGEST_DIR/processes.md`, read once per digest: `board.py digest-start` wrote it"
+        bullet = "- `DIGEST_DIR/processes.md`:"
         self.assertIn(bullet, read)
         self.assertLess(read.index("- `DIGEST_DIR/pulse.md`"), read.index(bullet))
         line = read[read.index(bullet):]
@@ -2173,9 +2178,9 @@ class ContractTest(unittest.TestCase):
         for phrase in ("one line per process that has runs or a changed file, in file order",
                        "Read each changed file it names before writing", "`loaded` run", "closed OBSOLETE or aborted",
                        "re-tried or re-run for one cause", "far slower than its others",
-                       "Write `None` when the file is missing or no process has runs or a changed file",
-                       "exempt from the 2 or more different jobs rule"):
+                       "Write `None` when the file is missing or no process has runs or a changed file"):
             self.assertIn(phrase, rule, phrase)
+        self.assert_exempt(reader, "## Processes")
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         step2 = next(l for l in digester.splitlines() if l.startswith("2. The scrum's own files:"))
         self.assertIn("`~/.claude/skills/trevskills-scrum/lanes/*.md`", step2)
@@ -2197,7 +2202,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, last, phrase)
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        bullet = "- `DIGEST_DIR/waste.md`, read once per digest: `board.py digest-start` wrote it"
+        bullet = "- `DIGEST_DIR/waste.md`:"
         self.assertIn(bullet, read)
         self.assertLess(read.index("- `DIGEST_DIR/processes.md`"), read.index(bullet))
         line = read[read.index(bullet):]
@@ -2216,9 +2221,9 @@ class ContractTest(unittest.TestCase):
         rule = reader[start:]
         rule = rule[:rule.index("\n\n")]
         for phrase in ("every kind caught 2 or more times", "counted by catch, not by job",
-                       "Write `None` when the file is missing, says `No catches`",
-                       "exempt from the 2 or more different jobs rule"):
+                       "Write `None` when the file is missing, says `No catches`"):
             self.assertIn(phrase, rule, phrase)
+        self.assert_exempt(reader, "## Waste")
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         self.assertLess(digester.index("**Processes.**"), digester.index("**Waste.**"))
         self.assertLess(digester.index("**Waste.**"), digester.index("**Backlog fallback.**"))
@@ -2236,7 +2241,7 @@ class ContractTest(unittest.TestCase):
         self.assertLess(last.index("`$D/waste.md`"), last.index("`$D/tokens.md`"))
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        bullet = "- `DIGEST_DIR/tokens.md`, read once per digest: `board.py digest-start` wrote it"
+        bullet = "- `DIGEST_DIR/tokens.md`:"
         self.assertIn(bullet, read)
         self.assertLess(read.index("- `DIGEST_DIR/waste.md`"), read.index(bullet))
         line = read[read.index(bullet):]
@@ -2252,9 +2257,9 @@ class ContractTest(unittest.TestCase):
         rule = reader[start:]
         rule = rule[:rule.index("\n\n")]
         for phrase in ("one line per `## Flagged` job", "found a real bug", "an agent off its pinned model",
-                       "a reviewer rebuilding its harness or worktree", "has no flagged job",
-                       "exempt from the 2 or more different jobs rule"):
+                       "a reviewer rebuilding its harness or worktree", "has no flagged job"):
             self.assertIn(phrase, rule, phrase)
+        self.assert_exempt(reader, "## Token sinks")
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         self.assertLess(digester.index("**Waste.**"), digester.index("**Token sinks.**"))
         self.assertLess(digester.index("**Token sinks.**"), digester.index("**Backlog fallback.**"))
@@ -2289,7 +2294,7 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("over the last 7 days of transcripts", step1)
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        line = read[read.index("- `DIGEST_DIR/tokens.md`, read once per digest"):]
+        line = read[read.index("- `DIGEST_DIR/tokens.md`:"):]
         line = line[:line.index("\n")]
         for phrase in ("transcripts in its `Window:` line", "· <per line> tokens per added line`",
                        "then `- <id> · no transcript rows`", "one of 2 or more agents over 40% of the job"):
@@ -2341,19 +2346,19 @@ class ContractTest(unittest.TestCase):
                       step1[health:])
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         read = reader[reader.index("**Read**"):reader.index("**Look for repeats.**")]
-        bullet = "- `DIGEST_DIR/questions.md`, read once per digest: `board.py digest-questions` wrote it"
+        bullet = "- `DIGEST_DIR/questions.md`: `board.py digest-questions` wrote it"
         self.assertIn(bullet, read)
         self.assertLess(read.index("- `DIGEST_DIR/trevor.md`"), read.index(bullet))
         projects = next(l for l in read.splitlines() if l.startswith("- `~/.claude/trevskills-scrum/projects.json`"))
-        self.assertEqual(projects, "- `~/.claude/trevskills-scrum/projects.json`, read once per digest: a JSON list of "
+        self.assertEqual(projects, "- `~/.claude/trevskills-scrum/projects.json`: a JSON list of "
                                    "repo paths, one per registered project.")
         rule = ("For `## Repeated questions` and `## Stops`, copy each section's lines from `DIGEST_DIR/questions.md` as "
                 "written, never recomputed, re-sorted or trimmed")
         self.assertEqual(reader.count(rule), 1)
         block = reader[reader.index(rule):]
         block = block[:block.index("\n\n")]
-        for phrase in ("`None (questions.md missing)` under both", "exempt from the 2 or more different jobs rule"):
-            self.assertIn(phrase, block, phrase)
+        self.assertIn("`None (questions.md missing)` under both", block)
+        self.assert_exempt(reader, "## Repeated questions", "## Stops")
         for phrase in ("Join each ask line to the next pick line", "Automate is `yes` only when", "leading phrase of",
                        "For `## Stops`, read", "For `## Repeated questions`, read"):
             self.assertNotIn(phrase, reader, phrase)
