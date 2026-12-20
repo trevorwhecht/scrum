@@ -13503,6 +13503,20 @@ class GuardTestsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "src/app/aGuard.test.ts\n")
 
+    def test_prints_a_test_reading_the_changed_file_by_path(self):
+        """Jobs 3283 and 3304: a test reading a changed file by path ran in neither jest related-only Test."""
+        (self.wt / "src/a.tsx").write_text("export const A = 1\n")
+        (self.wt / "src/b.usage.test.ts").write_text("const src = readFileSync('src/a.tsx', 'utf8')\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        (self.wt / "src/a.tsx").write_text("export const A = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\nsrc/b.usage.test.ts\n")
+
     def test_prints_nothing_without_a_guard(self):
         self.git(self.wt, "rm", "-q", "src/app/aGuard.test.ts")
         r = run_board("--dir", str(self.root), "guard-tests", self.job)
