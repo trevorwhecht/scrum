@@ -3379,12 +3379,11 @@ def write_tokens(root, digest_id):
             vals = sorted(costs[j][1] for j in costs if lane[j] == ln and remote(j) == rem)
             mid = len(vals) // 2
             medians[ln, rem] = None if len(vals) < 3 else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
-    file_medians = {ln: statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
-                    and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))]) else None
-                    for ln in set(lane.values())}
+    file_medians = {(ln, rem): statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
+                    and remote(j) == rem]) else None for ln in set(lane.values()) for rem in (False, True)}
     out += ["", "## Flagged"]
     for j in ranked:
-        fm = file_medians[lane[j]]
+        fm = file_medians[lane[j], remote(j)]
         scale = files[j] / fm if j in files and fm else 1.0  # size-driven cost is not waste: only scaled up
         reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j], remote(j)], top, scale) + _two_sessions(by_job[j]) \
             + _two_agents(by_job[j])

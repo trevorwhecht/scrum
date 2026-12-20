@@ -484,6 +484,20 @@ class WriteTokensTest(unittest.TestCase):
             self.main(f"s{i}", f"{i + 1}-s", self.replies([usd]))
         self.assertIn("3.0x lane median ($0.30)", self.tokens())
 
+    def test_remote_only_lane_scales_by_its_own_file_median(self):
+        """A lane of only shop jobs gets a file median from them; local jobs' file counts do not enter it."""
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "lilguy", "shop": True} for i in range(1, 5)] \
+            + [{"id": f"{i}-l", "stage": "done", "lane": "lilguy"} for i in range(5, 8)]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.jobs_txt(*(j["id"] for j in jobs))
+        self.added = {j["id"]: 10 for j in jobs}
+        self.files = {"1-s": 2, "2-s": 2, "3-s": 2, "4-s": 8, "5-l": 20, "6-l": 20, "7-l": 20}
+        for i, (job, usd) in enumerate(zip((j["id"] for j in jobs), (0.30, 0.30, 0.30, 0.80, 0.10, 0.10, 0.10))):
+            self.main(f"s{i}", job, self.replies([usd]))
+        text = self.tokens()
+        flagged = text[text.index("## Flagged\n"):]
+        self.assertNotIn("4-s", flagged)  # $0.80 is 2.7x $0.30, but 8 files is 4.0x the shop median of 2 files
+
     def test_lane_median_needs_three_jobs(self):
         self.board_jobs(("1-a", "fast"), ("2-b", "fast"))
         self.jobs_txt("1-a", "2-b")
