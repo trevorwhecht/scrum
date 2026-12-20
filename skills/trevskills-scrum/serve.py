@@ -9188,7 +9188,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
-        if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
+        if isinstance(cur, dict) and (key == "isent" or own or key == "usent" or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {})}, cur)
 
 
@@ -9281,6 +9281,27 @@ def stuck_idle_ok(now: float) -> bool:
         return False
 
 
+def stuck_usage_hold(now: float) -> str | None:
+    """The usage hold's text (board.pick_account's `no account has room: ...` reason) when cool down is off and pick_account has
+    no account or a 0 allowance, else None. Any raise counts as no hold."""
+    try:
+        if board.cooling_down():
+            return None
+        acc, allow = board.pick_account(now, 0)
+        return allow.reason if acc is None or allow is not None and allow <= 0 else None
+    except (Exception, SystemExit):
+        return None
+
+
+def stuck_shop_running() -> int:
+    """Shop or cloud jobs running on any registered board (the jobs stuck_idle_ok counts as running work); a raise counts 0."""
+    try:
+        return sum(1 for r in board.projects().values() for j in board.read_board(r / "scrum")["jobs"]
+                   if (j.get("stage") == "cloud" or j.get("shop") or j.get("worker")) and j.get("stage") not in ("done", "aborted", "needs-human"))
+    except (Exception, SystemExit):
+        return 0
+
+
 def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
     """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs not `stuck`, then setup items), the
     recorded gates, auto project count) read from every registered board; the gates the calling pulse recorded come from PULSE_SNAPSHOT."""
@@ -9354,7 +9375,10 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
     running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
-    the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable."""
+    the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable.
+    Job 2819 adds a third: no `why`, 0 sessions, cool down off and a usage hold (stuck_usage_hold) on STUCK_ALERT_PULSES pulses in a row with
+    claimable work (shop or cloud jobs may run) texts `Nothing starts on this Mac though <n> items could start: <hold>; <k> jobs run on the
+    shop` once per hold episode (state keys `uheld`, `uclear`, `usent`; STUCK_ALERT_CLEAR pulses without the hold end it)."""
     global STUCK_SEND
     path = board.pulse_path().parent / "stuck-alert.json"
     with STUCK_LOCK:
@@ -9373,15 +9397,32 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
         isent = None if sessions > 0 else num("isent")
         idle_fire = quiet and not fire and now - idle >= STUCK_IDLE_S and (isent is None or now - isent >= STUCK_IDLE_REPEAT_S)
+        # job 2819: a usage hold with claimable work texts once per hold episode, even while shop or cloud jobs run
+        usage = stuck_usage_hold(now) if not why and sessions == 0 else None
+        uheld = min((num("uheld") or 0) + 1, STUCK_ALERT_PULSES) if usage else 0
+        tracked = any(num(k) for k in ("uheld", "uclear", "usent"))  # an episode is open: count its clear pulses (else write nothing)
+        uclear = 0 if uheld or not tracked else min((num("uclear") or 0) + 1, STUCK_ALERT_CLEAR)
+        usent = None if uclear >= STUCK_ALERT_CLEAR else num("usent")
+        uclear = 0 if uclear >= STUCK_ALERT_CLEAR else uclear  # the episode is over: drop its keys
+        usage_text = None
+        if uheld >= STUCK_ALERT_PULSES and usent is None:
+            try:
+                uclaim = stuck_idle_facts(now)[0]
+            except (Exception, SystemExit):
+                uclaim = 0
+            if uclaim > 0:
+                usage_text = f"Nothing starts on this Mac though {uclaim} items could start: {usage}; {stuck_shop_running()} jobs run on the shop"
         state = {"held": held, "clear": clear, "sent": sent}
-        state.update({k: v for k, v in (("idle", idle), ("isent", isent)) if v is not None})
+        state.update({k: v for k, v in (("idle", idle), ("isent", isent), ("uheld", uheld or None), ("uclear", uclear or None),
+                                        ("usent", usent)) if v is not None})
         state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind") if k in old})  # disk_alert_tick's keys
         state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    if not (fire or idle_fire) or busy or send is None and "unittest" in sys.modules:
+    usage_fire = bool(usage_text) and not fire
+    if not (fire or idle_fire or usage_fire) or busy or send is None and "unittest" in sys.modules:
         return None
-    key, why = ("sent", why) if fire else ("isent", "idle")
+    key, why = ("sent", why) if fire else ("usent", usage) if usage_fire else ("isent", "idle")
     held = memory_list(why) if fire else ""  # job 1803: the processes.log line names the memory holders too
     fields = {"memory": held} if held else {}
     if missing := alert_missing():
@@ -9398,7 +9439,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         left = " Nothing is left to start either." if autos and claim == 0 else ""
         text = f"This Mac stopped starting scrum jobs and none are running. Cause: {why}.{' ' + clause if clause else ''}{left}"
     else:
-        text = stuck_idle_text(now)
+        text = usage_text if usage_fire else stuck_idle_text(now)
     argv = alert_argv(text)
     if background is None:
         background = send is None
