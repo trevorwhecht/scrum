@@ -24,3 +24,13 @@ Runs when a `B ask` run with `--kind` prints `{"unblock": true, "n": N}`. board.
 3. **Loop guard.** board.py owns it: at most 2 unblocks per job over its whole life, one per kind, never reset by a rework or resume. A stop of the same kind after a REWORK or RESPEC therefore parks at once.
 
 **Side steps.** While the job is unblocked rather than parked, skip the needs-human side steps: **BigBoy lane** step 6 for a child, the **Roadmap lane** stop rule, and the **Cloud lane** needs-human report. They run only when a `B ask` actually parks the job (`{"unblock": false}`, or an ask without `--kind`).
+
+## Stuck stops
+
+`/trevskills-scrum unblock <id> <N>` runs here. serve.py `stuck_tick` starts it headless after `B stuck-start <id>` printed `{"unblock": true, "n": N}` for a needs-human stop that auto-answer will not or cannot answer (a title outside Trevor's conversation and approval titles). Unlike the kinds above, the job **is** parked: it stays needs-human with `stuck` set, in the dashboard's Stuck: Claude clears column, until this run moves it. Trevor is never asked, and the side steps above already ran when it parked.
+
+1. Load the job like `approve` (`WT`, `BASE`, `DEFAULT`, `N` from the board). `QUESTION` is its board `question`.
+2. Run step 1 above with `KIND=stuck` and `N=<N>`, then `B unblock-log $ID`.
+3. Act on `verdict`:
+   - **REWORK:** and **RESPEC:** as in step 2 above; their `B set $ID stage=... reason=` clears `stuck` with the rest of the park fields.
+   - **ESCALATE or INVALID:** (any ESCALATE, machine load and queue waits included) run `B stuck-escalate $ID` and stop, with no `B ask`: the job keeps its open question in the Stuck column, and one `--top` backlog item names the stop to fix at its source.

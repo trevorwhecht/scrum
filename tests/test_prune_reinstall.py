@@ -1,6 +1,6 @@
 """Job 2552: prune_worktrees drops node_modules of parked jobs and of waiting jobs with no live session; a launch that
 re-enters a job's worktree (resume, rework, approve, start) runs board.cmd_install first when node_modules is gone."""
-import io, json, os, tempfile, threading, unittest
+import io, json, os, shutil, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +19,52 @@ class PruneNodeModulesTest(unittest.TestCase):
     def wt(self, name):
         return self.repo / ".claude" / "worktrees" / name
 
+    def project_md(self, text):
+        (self.repo / "scrum").mkdir(parents=True, exist_ok=True)
+        (self.repo / "scrum" / "project.md").write_text(text)
+
+    def parked_jobs(self, stage="needs-human"):
+        names = ("a", "b")
+        for name in names:
+            for sub in ("node_modules/pkg", ".next/cache", "src"):
+                (self.wt(name) / sub).mkdir(parents=True)
+        return [{"id": f"{n}-job", "stage": stage, "worktree": str(self.wt(n))} for n in names]
+
+    def prune(self, jobs):
+        serve.prune_worktrees(self.repo, jobs, "app", alive=lambda: (lambda job: False))
+
+    def test_prune_keeps_non_npm_node_modules(self):
+        for install in ("- Install: pnpm install\n", "- Install: yarn\n", "- Install:\n", "- Stack: x\n"):
+            with self.subTest(install=install):
+                self.project_md(install)
+                jobs = self.parked_jobs("waiting") if "yarn" in install else self.parked_jobs()
+                self.prune(jobs)
+                for name in ("a", "b"):
+                    self.assertTrue((self.wt(name) / "node_modules/pkg").is_dir(), name)
+                    self.assertFalse((self.wt(name) / ".next").exists(), name)
+                    self.assertTrue((self.wt(name) / "src").is_dir(), name)
+                shutil.rmtree(self.repo / ".claude")
+
+    def test_prune_non_npm_done_job_still_pruned(self):
+        self.project_md("- Install: pnpm install\n")
+        jobs = self.parked_jobs("done")
+        jobs[1]["stage"] = "aborted"
+        self.prune(jobs)
+        for name in ("a", "b"):
+            self.assertFalse((self.wt(name) / "node_modules").exists(), name)
+            self.assertFalse((self.wt(name) / ".next").exists(), name)
+
+    def test_prune_missing_project_md_keeps_modules(self):
+        jobs = self.parked_jobs()
+        self.prune(jobs)
+        self.assertTrue((self.wt("a") / "node_modules/pkg").is_dir())
+        (self.repo / "scrum").mkdir()
+        (self.repo / "scrum" / "project.md").mkdir()  # unreadable: a directory
+        self.prune(jobs)
+        self.assertTrue((self.wt("a") / "node_modules/pkg").is_dir())
+
     def test_waiting_and_parked_lose_node_modules_live_keeps(self):
+        self.project_md("- Install: npm ci\n")
         names = ("waiting", "stalled", "human", "paused", "waitlive", "waitrun", "build")
         for name in names:
             for sub in ("node_modules/pkg", ".next/cache", "src"):
@@ -40,6 +85,32 @@ class PruneNodeModulesTest(unittest.TestCase):
         for name in ("waitlive", "waitrun", "build"):
             self.assertTrue((self.wt(name) / "node_modules/pkg").is_dir(), name)
             self.assertTrue((self.wt(name) / ".next/cache").is_dir(), name)
+
+
+    def test_launch_between_check_and_lock_keeps_node_modules(self):
+        """Job 2710: a launch that starts and finishes after the first look but before REINSTALL_LOCK is taken
+        (REINSTALLING already cleared) is a live session when prune re-reads running inside the lock."""
+        self.project_md("- Install: npm ci\n")
+        jobs = self.parked_jobs()
+        state = {"live": False}
+
+        def alive_fn():
+            return lambda job: state["live"]
+
+        orig = serve.REINSTALL_LOCK
+
+        class Lock:
+            def __enter__(self_):
+                state["live"] = True  # the launch ran while prune waited for the lock
+                return orig.__enter__()
+
+            def __exit__(self_, *a):
+                return orig.__exit__(*a)
+
+        with mock.patch.object(serve, "REINSTALL_LOCK", Lock()):
+            serve.prune_worktrees(self.repo, jobs, "app", alive=alive_fn)
+        for name in ("a", "b"):
+            self.assertTrue((self.wt(name) / "node_modules/pkg").is_dir(), name)
 
 
 class ReinstallOnLaunchTest(unittest.TestCase):

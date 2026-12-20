@@ -591,6 +591,16 @@ def reinstalling(job):
                     REINSTALLING.discard(wt)
 
 
+def install_is_npm(root):
+    """True when project.md under `root` has an Install matching board.NPM_INSTALL_RE (what reinstall_pruned can restore);
+    a missing or unreadable project.md is False."""
+    try:
+        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()))
+
+
 def reinstall_target(root, job):
     """The resolved worktree reinstall_pruned may install into (under <repo>/.claude/worktrees/, with a package.json,
     and project.md's Install is `npm ci`/`npm install`), else None."""
@@ -598,13 +608,7 @@ def reinstall_target(root, job):
     if not wt or (Path(root).resolve().parent / ".claude" / "worktrees") not in wt.parents \
             or not (wt / "package.json").is_file():
         return None
-    try:
-        text = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if not board.NPM_INSTALL_RE.match(board.project_value(text, "Install").strip().strip("`").strip()):
-        return None
-    return wt
+    return wt if install_is_npm(root) else None
 
 
 REINSTALL_THREADS: dict[Path, threading.Thread] = {}  # one background install per worktree (reinstall_async)
@@ -693,7 +697,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a click installs inline).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
-    launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first, board.spawn, note_queue_gate and locked_board; untimed by default."""
+    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
+    stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
     niced = {} if nice is None else {"nice": nice}
@@ -711,17 +716,17 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             # a non-manual launch installs on a daemon thread and queues (reinstalling gate); a click installs inline
             installing = None if manual else reinstall_async(root, job)
             if installing is None:
-                reinstall_pruned(root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
+                timed("launch_queued.spawn.reinstall_pruned", reinstall_pruned, root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
             reinstall_short = installing == "wait"
-            net_short = not manual and not reinstall_short and net_down()  # job 1675: read before the lock, a failing lookup can take seconds
+            net_short = not manual and not reinstall_short and timed("launch_queued.spawn.net_down", net_down)  # job 1675: read before the lock, a failing lookup can take seconds
             timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
         except BaseException:
             reinstall_hold.close()
             raise
         try:
-            cpu = None if manual else board.cpu_load_pct()
+            cpu = None if manual else timed("launch_queued.spawn.cpu_load_pct", board.cpu_load_pct)
             light = board.light_job(root, job)
-            ram_short = not idle and board.ram_room(floor=0, light=light) < 1
+            ram_short = not idle and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
             exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
                       and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
@@ -743,9 +748,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     hold = ram_hold_text()
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
-                    stop_live_idle(project, job)
+                    timed("launch_queued.spawn.stop_live_idle", stop_live_idle, project, job)
                 try:
-                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action, slim_prompt(root, job, action, prompt), flags, **niced)
+                    proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action,
+                                     timed("launch_queued.spawn.slim_prompt", slim_prompt, root, job, action, prompt), flags, **niced)
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
@@ -3570,7 +3576,8 @@ def auto_resume(project, root, jobs):
     in this call (noted solo_run), nor, inside a tick, in any later project (RESUME_ROOM = 0). A check that failed at
     load5 over cores (board.QUIET_CHECK_WAIT, job 1536) re-runs, spending no try, once board.cpu_load_pct() is at
     most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
-    for an hour), and nothing refuses it; until then it is noted quiet_wait. Job 1541: first billing_release ends the billing
+    for an hour), and nothing refuses it; until then it is noted quiet_wait, and once its updatedAt is over 6 h old
+    (board.quiet_to_solo, job 2705) it becomes a LOAD_SOLO_WAIT stall and takes that path. Job 1541: first billing_release ends the billing
     hold when its probe passed; a stall in a WATCHED stage whose log tail holds the subscription refusal (billing_in) is
     held by billing_hold, and a BILLING_RELEASED stall resumes, both spending no try and never parked as spent. A stalled
     job at review or later whose decision.md says APPROVE (board.approved_stall) is tried first and skips the CPU load
@@ -3698,6 +3705,7 @@ def auto_resume(project, root, jobs):
             else:
                 note_stall_hold(root, job["id"], "main_wait")
             continue
+        board.quiet_to_solo(root, job)  # quiet_wait over 6 h: the solo branch below runs it (job 2705)
         if str(job.get("reason") or "").startswith(board.STALL + board.QUIET_CHECK_WAIT):  # job 1536: no try spent, never spent
             load = board.cpu_load_pct() or 0  # the gates pass up to MAX_CPU_LOAD_PCT; these checks failed above the cores
             if load > 100 and not (load <= 200 and board.live_sessions() == 0):  # job 1696: no session running, so the load is not ours
@@ -5247,9 +5255,18 @@ def flag_stalled(root, job, msg):
 SPENT = "auto-resume spent in "  # the needs-human question of a stall whose automatic retries ran out
 MASS_SPENT_SECS, MASS_SPENT_MIN = 15 * 60, 3  # job 2523: this many jobs spent on one last log line this recently is a machine-wide stall
 MASS_SPENT: dict[str, tuple[float, str]] = {}  # "<repo>/<job id>" -> (epoch, last run-log line) of each recent park_spent arrival
-MASS_HELD: set[str] = set()  # "project/job id" held once by mass_spent_hold: its next park_spent parks
-MASS_TEXTED: dict[str, float] = {}  # last run-log line -> epoch of its mass_spent text (one per line per window)
+MASS_HELD: dict[str, float] = {}  # "project/job id" -> epoch held once by mass_spent_hold: its next park_spent parks (until MASS_SPENT_SECS pass)
+MASS_TEXTED: dict[str, float] = {}  # mass_line_key of the last run-log line -> epoch of its mass_spent text (one per line per window)
 MASS_LOCK = threading.Lock()
+MASS_NOISE = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?|\b\d\d:\d\d:\d\d\b|\b\d{10,}\b"
+                        r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+                        r"|\brequest_id[=: ]\s*\S+|\breq_[A-Za-z0-9]+")
+
+
+def mass_line_key(line: str) -> str:
+    """A run-log line with its timestamps (ISO, HH:MM:SS, 10+ digit epochs) and request ids (req_<id>, request_id <token>,
+    UUIDs) cut and its whitespace collapsed, so stalls that differ only by those count as one."""
+    return " ".join(MASS_NOISE.sub(" ", line).split())
 
 
 def mass_spent_hold(root, job, stage, project):
@@ -5267,17 +5284,20 @@ def mass_spent_hold(root, job, stage, project):
             MASS_SPENT.pop(k, None)
         for ln in [ln for ln, t in MASS_TEXTED.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
             MASS_TEXTED.pop(ln, None)
+        for k in [k for k, t in MASS_HELD.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_HELD.pop(k, None)
         if not line or not project:
             return False
-        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, line)
-        n = sum(ln == line for _, ln in MASS_SPENT.values())
+        lkey = mass_line_key(line) or line  # a line of nothing but ids and times keeps its raw form
+        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, lkey)
+        n = sum(ln == lkey for _, ln in MASS_SPENT.values())
         if n < MASS_SPENT_MIN or key in MASS_HELD:
-            MASS_HELD.discard(key)
+            MASS_HELD.pop(key, None)
             return False
-        MASS_HELD.add(key)
-        text = line not in MASS_TEXTED
+        MASS_HELD[key] = now
+        text = lkey not in MASS_TEXTED
         if text:
-            MASS_TEXTED[line] = now
+            MASS_TEXTED[lkey] = now
     note_stall_hold(root, job["id"], "mass_spent")
     tries, due = AUTO_RESUME.get(key, [0, 0.0])
     AUTO_RESUME[key] = [min(tries, AUTO_RESUME_MAX - 1), due]
@@ -6131,16 +6151,21 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     for job in jobs:
         if not job.get("worktree"):
             continue
+        parked = False
         if job.get("stage") in ("done", "aborted"):
             names = ("node_modules", ".next")
-        elif ((job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job))
-              and not job.get("queued_launch") and not (project and running(project, job["id"])) and not alive()(job)):
-            names = ("node_modules", ".next")
+        elif (job.get("stage") in ("needs-human", "waiting") or job.get("paused") or board.stalled(job)) and not job.get("queued_launch"):
+            parked = True
+            names = ("node_modules", ".next") if install_is_npm(repo / "scrum") else (".next",)  # reinstall_pruned only restores npm
         else:
             continue
         wt = Path(job["worktree"]).resolve()
         with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
             if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
+                continue
+            # job 2710: running and alive are read inside the lock, so a launch that started and finished before it was
+            # taken (REINSTALLING already cleared) is seen as live and its node_modules is kept
+            if parked and ((project and running(project, job["id"])) or alive()(job)):
                 continue
             for name in names:
                 shutil.rmtree(wt / name, ignore_errors=True)
@@ -6509,6 +6534,91 @@ def auto_answer_bg(answers) -> bool:
         finally:
             AUTO_ANSWER_LOCK.release()
     return start_bg(AUTO_ANSWER_LOCK, AUTO_ANSWER_THREADS, "auto-answer", run)
+
+
+def stuck_eligible(root, job, now, project=None, last_sweep=None):
+    """True when needs-human `job` gets stuck_tick's `stuck` unblocker pass (job 2761): an open closed question (options)
+    whose stopTitle is outside AUTO_ANSWER_HUMAN_TITLES, not yet `stuck`, lane not edit, not a `Digest <id>` DIGEST
+    proposal, not paused, stalled, play_queued or queued_launch, not a parent (children) or ops job (board.no_pr_job),
+    no running session (given project), and not a
+    BUILD_CHECK_STOP auto_resume has not retried yet. A stop auto-answer may still answer (auto_answer_candidate, not
+    auto_answer_blocked) waits until its sweep has offered it and left it open: `last_sweep` (auto-answer.json
+    lastSweep) at or after the job's updatedAt, no sweep in flight (AUTO_ANSWER_LOCK) and not auto_answer_limited."""
+    if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit" or job.get("stuck"):
+        return False
+    if not job.get("options") or job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES:
+        return False
+    if job.get("stopTitle") == "DIGEST" and str(job.get("title") or "").startswith("Digest "):
+        return False
+    if job.get("paused") or board.stalled(job) or job.get("play_queued") or job.get("queued_launch"):
+        return False
+    if job.get("children") or board.no_pr_job(job):  # a parent or ops job: no worktree or builder to rework
+        return False
+    if str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) and f"{project}/{job.get('id')}" not in BUILD_CHECK_RETRIED:
+        return False
+    if project is not None and running(project, job.get("id")):
+        return False
+    if auto_answer_candidate(job, now, project) and not auto_answer_blocked(root, job):
+        at = board._epoch(job.get("updatedAt"))
+        swept = board.is_num(last_sweep) and at is not None and last_sweep >= at
+        if not swept or AUTO_ANSWER_LOCK.locked() or auto_answer_limited(root, job, now):
+            return False
+    return True
+
+
+def stuck_tick(project, root, jobs, now=None):
+    """Job 2761: start one headless scrum-unblocker pass (lanes/unblock.md Stuck stops) on the first stuck_eligible job:
+    board.cmd_stuck_start (expecting the updatedAt read here) and, on {"unblock": true, "n": N}, spawn(..., "unblock",
+    "/trevskills-scrum unblock <id> <N>"). A job whose session board.session_alive_fn still sees is skipped. At most one
+    session start per project per tick. A start that refuses (the
+    unblock cap, or `stuck` already used) escalated at once and the loop goes on; a spawn that returns None or raises
+    runs board.cmd_stuck_escalate, so the job never sits stuck with no pass and no backlog item. Each start or
+    escalation logs one `Stuck stops` processes line. A stuck job whose pass ended with no verdict (no running session,
+    none ps sees, `stuck` in unblockKinds, no `stuckFiled`) gets board.cmd_stuck_escalate once, so it never sits in the
+    Stuck column with no pass and no backlog item."""
+    now = time.time() if now is None else now
+    last = board._health_file(Path(root) / "auto-answer.json", dict).get("lastSweep")
+    alive = None
+    for j in jobs:
+        if isinstance(j, dict) and j.get("stage") == "needs-human" and j.get("stuck") and not j.get("stuckFiled") \
+                and board.STUCK_KIND in (j.get("unblockKinds") or []) and not running(project, j.get("id")):
+            alive = alive or board.session_alive_fn()
+            if alive(j):  # the pass is still working
+                continue
+            try:
+                board.cmd_stuck_escalate(root, j["id"])
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"], why="pass ended")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: stuck escalate {j['id']}: {e}", file=sys.stderr, flush=True)
+    for j in jobs:
+        if not stuck_eligible(root, j, now, project, last):
+            continue
+        alive = alive or board.session_alive_fn()  # one ps scan, only once a job is eligible
+        if alive(j):  # a live session (a Discuss, a hand-off): board.spawn would refuse the pass
+            continue
+        try:
+            started = board.cmd_stuck_start(root, j["id"], expect=j.get("updatedAt"))
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck start {j['id']}: {e}", file=sys.stderr, flush=True)
+            continue
+        if not started.get("unblock"):
+            if next((x for x in board.read_board(root)["jobs"] if x.get("id") == j["id"]), {}).get("stuck"):
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"])
+            continue
+        try:
+            log = spawn(project, root, j["id"], "unblock", f"/trevskills-scrum unblock {j['id']} {started['n']}")
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck spawn {j['id']}: {e}", file=sys.stderr, flush=True)
+            log = None
+        if log:
+            board.log_process("Stuck stops", "started", project=project, job=j["id"], n=started["n"])
+        else:
+            try:
+                board.cmd_stuck_escalate(root, j["id"])
+                board.log_process("Stuck stops", "escalated", project=project, job=j["id"], why="no session")
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: {project}: stuck escalate {j['id']}: {e}", file=sys.stderr, flush=True)
+        return
 
 
 def prod_errors_tick(project, repo, root, now=None) -> None:
@@ -8453,6 +8563,11 @@ def watchdog_tick():
         auto_answer_bg(answers)  # job 2328: every project's auto_answer_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: auto answer: {e}", file=sys.stderr, flush=True)
+    for project, repo, root, jobs, flagged in seen:  # job 2761: after auto-answer's sweep, one stuck pass per project
+        try:
+            stuck_tick(project, root, jobs)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: stuck: {e}", file=sys.stderr, flush=True)
     try:  # its own guard, after the per-project loop: one due `## Live checks` command across every project
         live_check_tick(seen)
     except (Exception, SystemExit) as e:
@@ -9176,7 +9291,7 @@ def stuck_idle_ok(now: float) -> bool:
 
 
 def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
-    """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs, then setup items), the
+    """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs not `stuck`, then setup items), the
     recorded gates, auto project count) read from every registered board; the gates the calling pulse recorded come from PULSE_SNAPSHOT."""
     claim, names, autos = 0, [], 0
     for project, repo in board.projects().items():
@@ -9197,7 +9312,7 @@ def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
             n = sum(not i["done"] and bool(ids.intersection(i["needs"])) for i in items)
             return n + sum(j.get("id") in (k.get("depends_on") or []) and k.get("stage") not in ("done", "aborted") for k in jobs)
 
-        held = [(holds(j), j) for j in jobs if j.get("stage") == "needs-human"]
+        held = [(holds(j), j) for j in jobs if j.get("stage") == "needs-human" and not j.get("stuck")]  # job 2761: stuck waits on Claude
         names += [short(j) + f" (holds {n})" for n, j in held if n] + [short(j) for n, j in held if not n]
         names += [short(j) for j in jobs if j.get("setup") == "pending" and j.get("stage") not in ("needs-human", "done", "aborted")]
     gates = []
@@ -11607,6 +11722,7 @@ def ai_settings_undo(item_id, version):
 STAGE_TEXT = {"spec": "spec writer working", "build": "builder working", "check": "check running",
               "review": "reviewers working", "approve": "approver deciding", "merging": "merging",
               "deploying": "checking production", "needs-human": "waiting on you", "cloud": "running in a cloud session"}
+STUCK_TEXT = "Claude clearing it"  # activity text of a needs-human job with `stuck` (job 2761)
 
 
 WT_MTIME = {}  # worktree path -> (checked_at, newest file mtime or None); the 2 s poll re-walks at most every 10 s
@@ -11734,19 +11850,24 @@ def activity_bg(key, root, job) -> bool:
     return start_bg(ACTIVITY_LOCK, ACTIVITY_THREADS, "activity", run)
 
 
+def activity_fresh(root, job) -> bool:
+    """True when ACTIVITY_CACHE holds a fresh result for the job (the test `activity` queues a refresh on)."""
+    hit = ACTIVITY_CACHE.get((str(root), job.get("id")))
+    parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
+    return bool(hit and (parked or time.time() - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued")))
+
+
 def activity(root, job, stale_ok=False):
     """The cached activity_compute result of any age, or None when there is none; never computes (job 2674, so one
     board.json build does no round glob, stat walk or git call). A `waiting` or `needs-human` job whose `updatedAt` and
     `play_queued` are unchanged, or any job within ACTIVITY_REUSE_SECS of its compute, is fresh. Otherwise (expired, a new
     `updatedAt`, or no entry) the job is queued with activity_bg, which refreshes ACTIVITY_CACHE for the next poll.
-    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing.
+    `stale_ok` (board_with_activity's build has spent ACTIVITY_BUDGET_SECS) returns the cache without queueing (board_with_activity queues one stale job per build itself).
     Each call gets its own copy."""
-    key, now = (str(root), job.get("id")), time.time()
+    key = (str(root), job.get("id"))
     hit = ACTIVITY_CACHE.get(key)
     if not stale_ok:
-        parked = job.get("waiting") or job.get("stage") in ("waiting", "needs-human")
-        fresh = hit and (parked or now - hit[0] < ACTIVITY_REUSE_SECS) and hit[1:3] == (job.get("updatedAt"), job.get("play_queued"))
-        if not fresh:
+        if not activity_fresh(root, job):
             activity_bg(key, root, job)
     return (dict(hit[3]) if hit[3] else hit[3]) if hit else None
 
@@ -11789,6 +11910,8 @@ def activity_compute(root, job):
         text = "CI running" if job["stage"] == "merging" else "PR ready"
     if job.get("play_queued"):  # Trevor already clicked Play: beats the stage text and "PR ready"
         text = PLAY_QUEUED
+    elif job["stage"] == "needs-human" and job.get("stuck"):  # job 2761: the Stuck column waits on Claude, not Trevor
+        text = STUCK_TEXT
     try:
         events.append((datetime.fromisoformat(job["updatedAt"]).timestamp(), text))
     except (KeyError, TypeError, ValueError):
@@ -12482,7 +12605,8 @@ def board_with_activity(root, project):
     cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
-    A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). board.json comes from cached_board, and each job is a fresh shallow copy, so
+    A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). A stuck job keeps
+    its board `stuck` (job 2761: the dashboard's Stuck: Claude clears column). board.json comes from cached_board, and each job is a fresh shallow copy, so
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
     (request_timer; job 2477)."""
     timed = request_timer(project)
@@ -12493,13 +12617,18 @@ def board_with_activity(root, project):
     costs = timed("job_costs", job_costs, project)
     gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
+    stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
             job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
             began = time.monotonic()
-            job["activity"] = act = timed("activity", activity, root, job, stale_ok=activity_secs >= ACTIVITY_BUDGET_SECS)
+            over = activity_secs >= ACTIVITY_BUDGET_SECS
+            if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
+                activity_bg((str(root), job.get("id")), root, job)
+                stale_queued = True
+            job["activity"] = act = timed("activity", activity, root, job, stale_ok=over)
             activity_secs += time.monotonic() - began
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
@@ -12689,7 +12818,7 @@ JOB_STATES_MAX = 200  # ids one GET /api/p/<project>/job-states may ask for
 
 
 def job_states(root, ids):
-    """GET /api/p/<project>/job-states: {id, title, stage, reason, heldBy, pr, lane, paused, stalled, play_queued, question, options} per job, in board order,
+    """GET /api/p/<project>/job-states: {id, title, stage, reason, heldBy, pr, lane, paused, stalled, play_queued, question, options, stuck} per job, in board order,
     read from cached_board only (no activity, refusal, lock or session work). ids (exact strings) picks those jobs and
     leaves unknown ids out; None or empty gives every job not done or aborted."""
     jobs = cached_board(root).get("jobs", [])
@@ -12702,7 +12831,8 @@ def job_states(root, ids):
     return [{"id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "reason": j.get("reason"),
              "heldBy": held_by(root, j, stage),
              "pr": j.get("pr"), "lane": j.get("lane"), "paused": bool(j.get("paused")), "stalled": board.stalled(j),
-             "play_queued": bool(j.get("play_queued")), "question": j.get("question"), "options": j.get("options")}
+             "play_queued": bool(j.get("play_queued")), "question": j.get("question"), "options": j.get("options"),
+             "stuck": bool(j.get("stuck"))}
             for j in jobs]
 
 
@@ -13806,9 +13936,9 @@ def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
 def digest_queue_repo_edit(digest_id: str, prop: dict, where: tuple[Path, str] | None = None, reason: str | None = None) -> None:
     """Queue an edit to a registered repo's file as a backlog item in that repo's scrum/, with its pre-written spec.
     where: its (repo, rel) as resolved before digest_apply, whose fast-forward may have re-pointed the target.
-    reason: a `contract tests failed: <test>` hold, whose test name goes in the item text."""
+    reason: a `contract tests failed: <test>` or `agent file over ...` hold, named in the item text."""
     repo, rel = where or repo_of(prop["target"])
-    named = f" ({reason})" if reason and reason.startswith("contract tests failed: ") else ""
+    named = f" ({reason})" if reason and reason.startswith(("contract tests failed: ", "agent file over ")) else ""
     queue_digest_item(repo / "scrum", f"Apply digest {digest_id} {prop['id']} to {rel}{named}: {prop['why']}",
                       digest_item_spec(digest_id, prop, rel, repo=repo))
 
