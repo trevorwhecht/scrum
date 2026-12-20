@@ -23,6 +23,16 @@ FIRST_LINE = {
     "scrum-unblocker": "VERDICT: REWORK | RESPEC | ESCALATE",
 }
 
+def builder_text():  # builder rules live in agents/shared/builder-rules.md (job 2767); put each section back where its pointer line sits
+    text = (ROOT / "agents" / "scrum-builder.md").read_text()
+    rules = (ROOT / "agents" / "shared" / "builder-rules.md").read_text()
+    for name in ("Implementing", "Running the tests"):
+        body = rules.split("## " + name + "\n\n", 1)[1].split("\n\n## ", 1)[0].strip("\n")
+        pointer = next(l for l in text.splitlines() if "builder-rules.md` section **" + name + "**" in l)
+        text = text.replace(pointer, body)
+    return text
+
+
 SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
 MOVED = ("setup", "commands", "newjob", "review", "merge", "routing")  # lanes/ files holding sections moved out of SKILL.md
 POINTER = re.compile(r"^Read `\$HOME/\.claude/skills/trevskills-scrum/lanes/(\w+)\.md` when this section runs\.$", re.M)
@@ -99,7 +109,7 @@ class ContractTest(unittest.TestCase):
             text = (ROOT / "agents" / f"{name}.md").read_text()
             self.assertIn("with no migration file is not a defect", text, name)
             self.assertIn("the migration is generated at merge", text, name)
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         self.assertIn("runs `/trevskills-migrate` at merge", builder)
         self.assertNotIn("after Trevor approves", builder)
 
@@ -405,7 +415,7 @@ class ContractTest(unittest.TestCase):
         once = ("**Web UI rules.**", "trevskills-nextjs-ui/SKILL.md",
                 "lists `next` under `dependencies` or `devDependencies`", "never the whole skill")
         for name in ("scrum-spec-writer", "scrum-builder", "scrum-review-ui", "scrum-review-ux"):
-            text = (ROOT / "agents" / f"{name}.md").read_text()
+            text = builder_text() if name == "scrum-builder" else (ROOT / "agents" / f"{name}.md").read_text()
             for phrase in once:
                 self.assertEqual(text.count(phrase), 1, f"{name}: {phrase}")
             para = next(l for l in text.splitlines() if "**Web UI rules.**" in l)
@@ -1305,7 +1315,7 @@ class ContractTest(unittest.TestCase):
                 self.assertIn(phrase, para, f"{name}: {phrase}")
 
     def test_builder_no_screenshot_harness(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         line = next(l for l in text.splitlines() if "A criterion that needs the running app" in l)
         for phrase in ("a throwaway script that clicks and reads the page, with one screenshot per width; the script, its "
                        "`--user-data-dir` and its screenshots live under `/tmp/scrum-<job id>-<name>`",
@@ -1583,7 +1593,7 @@ class ContractTest(unittest.TestCase):
                   "job 2255: 10 files peaked at 2861 MB summed RSS",
                   "jest and each quoted path as separate arguments, never one `sh -c` string",
                   "never a reason to stop it or run it bare", "is a lock wait, never a test failure")
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         self.assertNotIn("focused tests and Lint run unlocked", builder)
         self.assertEqual(builder.count("job 2255"), 1)  # the Typecheck lock line is sharpened, no second rule
         line = next(l for l in builder.splitlines() if "Run `Typecheck`, and any tsc re-run" in l)
@@ -1645,7 +1655,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(step3.count("job-window.applescript"), 1)
 
     def test_builder_skips_batched_claude_edits(self):
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         rule = next(l for l in builder.splitlines() if "## Moved to Terminal batch" in l)
         self.assertIn("make no edit under the project's `.claude/`", rule)
 
@@ -1732,12 +1742,12 @@ class ContractTest(unittest.TestCase):
         self.assertIn("see **Debug lane**", self.section(text, "5. **Build:**", "6. Continue"))
 
     def test_builder_respects_allowed_files(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         for phrase in ("assessment.md", "## Allowed files", "Repro test:"):
             self.assertIn(phrase, text, phrase)
 
     def test_builder_digest_rules_applied(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         step2 = ("2. Implement the spec. Follow the repo's conventions exactly; reuse existing components "
                  "and helpers before writing new ones.")
         must_fail = ("   - Every test must fail if the behaviour breaks: hand-written literal expectations "
@@ -1782,7 +1792,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("\n" + running_app, text)
 
     def test_builder_rules_digest_011_015_026(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         step3 = "3. For each acceptance criterion:"
         running_app = "   - A criterion that needs the running app"
         b4 = ("   - A phrase assert on prose uses a phrase found only in the new rule, never a word that "
@@ -1831,7 +1841,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(text.count(rule_500), 1)
 
     def test_builder_rules_digest_037_p2_p3(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         p2 = ('   - Type a Prisma `data` object you build up across lines as `Prisma.<Model>UpdateInput` (relations set with `connect`/`disconnect`) or `Prisma.<Model>UncheckedUpdateInput` (raw foreign keys such as `venueId`), or the matching `CreateInput` pair, never `any` or `Record<string, unknown>`, and never mix the two kinds in one call: real Prisma rejects the mix with a 500 that a mocked `prisma` test never sees, and only the type makes Typecheck catch it.')
         p3 = ('   - A control that saves on every click or change (a cycling wheel, a select, a toggle) applies only the response to its newest request: number each request or abort the one before, and drop an older response, so a slow earlier PATCH never overwrites a newer click; add a test that resolves two saves out of order.')
         self.assertEqual(text.count(p2 + "\n"), 1)
@@ -1845,7 +1855,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(text.count(phrase), 1, phrase)
 
     def test_builder_rules_digest_064_p1(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         p1 = ("   - When you add a new way to do, offer or message about an action the product already has (a payment ask or reminder, a stage move, a customer message), grep for the route or service guard that already allows or refuses it and call that same check, so the new path never offers the action where the guard refuses it.")
         self.assertEqual(text.count(p1 + "\n"), 1)
         self.assertIn("never trusting a snapshot taken earlier.\n" + p1 + "\n   - When you change how an existing element looks", text)
@@ -1853,7 +1863,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(text.count("never offers the action where the guard refuses it"), 1)
 
     def test_builder_rules_digest_001_002(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         for phrase in ("re-checks right before sending that the reason it was queued still holds",
                        "asserts nothing is sent",
                        "A test never reads the real machine",
@@ -1862,7 +1872,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, text, phrase)
 
     def test_builder_no_base_behind_ruling(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         self.assertNotIn("When it is behind `BASE`, say so in build.md", text)
         self.assertIn("the orchestrator merges origin/dev at Merge", text)
         for cmd in ("git checkout -B", "git branch -f", "git update-ref", "git commit-tree"):
@@ -1870,7 +1880,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("git show origin/main:<path>", text)
 
     def test_builder_rules_digest_005_006(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         eslint = "remove any `eslint-disable` directive the moved code no longer needs"
         self.assertEqual(text.count(eslint), 1)
         move = text.index("   - When you move code to another file")
@@ -3219,7 +3229,7 @@ class ContractTest(unittest.TestCase):
             for phrase in ("rm -rf <the mktemp path written out>", "kill <their PIDs written out>", "never pass `$T`"):
                 self.assertIn(phrase, step4, f"{name}: {phrase}")
             self.assertNotIn('rm -rf "$T"', step4, name)
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         bullet = next(l for l in builder.splitlines() if "A criterion that needs the running app" in l)
         for phrase in (start, "never 8765", check, lsof, 'rm -rf "$T"', "Never use port 3001"):
             self.assertIn(phrase, bullet, f"builder: {phrase}")
@@ -3290,7 +3300,7 @@ class ContractTest(unittest.TestCase):
 
     def test_db_agents_start_docker_desktop(self):
         for name in ("scrum-review-ui", "scrum-review-ux", "scrum-builder", "scrum-review-e2e"):
-            text = (ROOT / "agents" / f"{name}.md").read_text()
+            text = builder_text() if name == "scrum-builder" else (ROOT / "agents" / f"{name}.md").read_text()
             for phrase in ("docker desktop start --detach", "poll `docker info` every 5 s for up to 2 minutes"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         for name in ("scrum-review-ui", "scrum-review-ux"):
@@ -3356,7 +3366,7 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(text.count(never), 1, name)
 
     def test_scripted_chrome_uses_scrum_chrome(self):  # a shop's Chrome for Testing, job 1227
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         line = next(l for l in builder.splitlines() if "When `SCRUM_PW_CHANNEL` is set" in l)
         self.assertIn("with `executablePath: process.env.SCRUM_CHROME` when that is set, else "
                       "`channel: process.env.SCRUM_PW_CHANNEL`", line)
@@ -3786,7 +3796,7 @@ class ContractTest(unittest.TestCase):
             self.assertLess(migrate.index(phrase), migrate.index("On any other stop"))
 
     def test_builder_never_edits_applied_migration(self):
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         lines = builder.splitlines()
         i = next(i for i, l in enumerate(lines) if l.startswith("- Never run `prisma migrate` or `prisma db push`."))
         line = lines[i] + "\n" + lines[i + 1]  # digest 112 p1 split the rule after "pipeline passes."
@@ -3795,7 +3805,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, line)
 
     def test_builder_never_retimestamps_applied_migration_on_rework(self):
-        lines = (ROOT / "agents" / "scrum-builder.md").read_text().splitlines()
+        lines = builder_text().splitlines()
         i = next(i for i, l in enumerate(lines) if l.startswith("- Never run `prisma migrate` or `prisma db push`."))
         self.assertTrue(lines[i].endswith("at merge, once the pipeline passes."))
         self.assertTrue(lines[i + 1].startswith("- Never edit, rename or re-timestamp a `prisma/migrations/<folder>` "
@@ -4169,7 +4179,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("→", text, name)
         for name in ("scrum-review-security", "scrum-review-ux", "scrum-review-ui", "scrum-review-code", "scrum-approver"):
             self.assertNotIn("## Diverged", (ROOT / "agents" / f"{name}.md").read_text(), name)
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         template = builder[builder.index("STATUS: READY"):builder.index("## Round N response")]
         self.assertIn("## Diverged", template)
 
@@ -4962,7 +4972,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "for Build, `'waiting on the Build queue'`"):
             self.assertIn(phrase, check, phrase)
         self.assertNotIn("(for `check.lock` or Build, `'waiting on the Check queue'`", check)  # job 1250: own Build queue
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         step4 = self.section(builder, "4. Run the focused tests", "5. Commit on your branch")
         self.assertNotIn("--project", step4)
         self.assertNotIn("'<Build>'", step4)
@@ -4983,7 +4993,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         rule = spec_writer[spec_writer.index("Never gate on machine load"):]
         rule = rule[:rule.index("\n")]
         self.assertIn("--workers=1", rule)
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         step4 = self.section(builder, "4. Run the focused tests", "5. Commit on your branch")
         rule = step4[step4.index("never wait for, skip or block on machine load"):]
         self.assertIn("--workers=1", rule[:rule.index("\n")])
@@ -5019,14 +5029,14 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, line, phrase)
 
     def test_builder_keeps_new_ui_on_screen_at_390(self):
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         self.assertEqual(builder.count("UB-15"), 1)
         line = next(l for l in builder.splitlines() if "UB-15" in l)
         for phrase in ("off-screen", "390 px", "sideways scroll", "headless render of the touched component"):
             self.assertIn(phrase, line, phrase)
 
     def test_builder_runs_focused_tests_only(self):
-        builder = (ROOT / "agents" / "scrum-builder.md").read_text()
+        builder = builder_text()
         self.assertNotIn("Run the full suite once", builder)
         step4 = self.section(builder, "4. Run the focused tests", "5. Commit on your branch")
         for phrase in ("`grep -l` for the module name over the test directories",
@@ -5313,14 +5323,14 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertLess(start, clean.index("**Roadmap chaining.**"))
 
     def test_builder_build_md_has_scrum_map_section(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         self.assertLess(text.index("    ## Diverged"), text.index("    ## Scrum map"))
         for phrase in ('- Scrum map: add "<line>" under <map heading>',
                        '- Scrum map: replace "<old line>" with "<new line>"', "never edit the map"):
             self.assertIn(phrase, text, phrase)
 
     def test_builder_saves_context_in_big_files_and_browser_tests(self):
-        text = (ROOT / "agents" / "scrum-builder.md").read_text()
+        text = builder_text()
         first = self.section(text, "**First run:**", "4. Run the focused tests")
         self.assertIn("In a file over 2,000 lines, find what you need with `grep -n` and read only the function it names, "
                       "never a fixed window of 100 or more lines", first)
