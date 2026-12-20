@@ -1091,6 +1091,15 @@ class OffloadHeldLaunchTest(OffloadBase):
             self.assertEqual(len(self.client.prompts), 1)
             del self.projects[f"p{n}"]  # four in flight would hold the next
 
+    def test_usage_allowance_hold_goes_but_tick_budget_stays(self):
+        for n, (gate, stage) in enumerate((("usage_allowance", "cloud"), ("tick_budget", "spec"))):
+            self.project(f"u{n}", items=("Fix the widget",))
+            root = self.projects[f"u{n}"] / "scrum"
+            (root / "board.json").write_text(json.dumps({"jobs": [dict({"reason": None}, **self.held(root, "1-u", gate))]}))
+            self.tick(f"u{n}")
+            self.assertEqual(self.jobs(f"u{n}")[0]["stage"], stage, gate)
+            del self.projects[f"u{n}"]
+
     def test_oldest_numeric_id_first_and_second_never_taken(self):
         self.setup_project([("1000-b", "swap", {}), ("999-a", "swap", {"queued_launch": {"stage": "spec", "action": "start"}})])
         root = self.projects["mm"] / "scrum"

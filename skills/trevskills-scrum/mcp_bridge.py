@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""MCP connector for the Trevskills Scrum dashboard, so a Claude chat (phone, voice, web) can read the board, answer
+a stopped job's question, approve or rework it, and add or start backlog items.
+
+  python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py               → serve on 127.0.0.1:8766
+  python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url   → print the connector URL and exit
+  python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --launchagent → install a LaunchAgent that keeps it running
+  tailscale funnel --bg --https=8443 http://127.0.0.1:8766              → expose it (only this port, not :8765)
+
+It speaks MCP Streamable HTTP (JSON responses, no SSE) and forwards every tool call to serve.py on localhost:8765
+through the same JSON API the dashboard buttons use, with a localhost Host header and no Origin, so serve.py's own
+checks and refusals still apply. It holds no board logic of its own.
+
+Claude's connectors call in from Anthropic's servers, which cannot reach the tailnet, so this one port is the only
+part of the scrum on the public internet. Every request must carry the secret, either as the last path segment
+(/mcp/<secret>, the form a claude.ai custom connector URL can hold) or as `Authorization: Bearer <secret>`. The
+secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
+restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
+scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+knows which repo or folder Trevor means before it hands work off. scrum_find searches every project's jobs and
+backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
+force is true, so the same work is not done twice.
+send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
+~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
+goes to osascript as an argument, never pasted into the script.
+Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
+"""
+import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+HERE = Path(__file__).resolve().parent
+PORT = 8766
+FUNNEL_PORT = 8443
+PROTOCOL = "2025-06-18"
+SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
+MAX_BODY = 1 << 20
+ALLOWED_ORIGINS = {"claude.ai", "claude.com", "www.claude.ai", "www.claude.com"}
+LABEL = "com.trevskills.scrum-mcp"
+ACTIONS = ("approve", "rework", "resume", "pause")
+
+
+def secret_path() -> Path:
+    return Path(os.environ.get("SCRUM_MCP_SECRET_FILE") or Path.home() / ".claude" / "trevskills-scrum" / "mcp-secret")
+
+
+def load_secret() -> str:
+    """The connector secret, made (0600, never overwritten) on first call."""
+    p = secret_path()
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_urlsafe(32) + "\n")
+        except FileExistsError:
+            pass
+    s = p.read_text().strip()
+    if len(s) < 32:
+        raise SystemExit(f"{p} holds a secret under 32 characters; delete it and run again")
+    return s
+
+
+def dashboard() -> str:
+    return (os.environ.get("SCRUM_DASHBOARD_URL") or "http://127.0.0.1:8765").rstrip("/")
+
+
+def call_dashboard(method, path, body=None):
+    """(status, parsed JSON or text) from serve.py. Host is localhost and there is no Origin, as serve.py requires."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(dashboard() + path, data=data, method=method,
+                                 headers={"Host": "localhost:8765", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (urllib.error.URLError, OSError) as e:
+        raise ToolError(f"the scrum dashboard isn't answering on {dashboard()} ({e.__class__.__name__}); "
+                        "is serve.py running on the Mac?")
+    try:
+        return status, json.loads(raw or b"null")
+    except ValueError:
+        return status, raw.decode(errors="replace")
+
+
+class ToolError(Exception):
+    pass
+
+
+def ok_or_raise(status, obj):
+    if status >= 400:
+        raise ToolError(obj.get("error") if isinstance(obj, dict) and obj.get("error") else f"dashboard returned {status}")
+    return obj
+
+
+def p(project) -> str:
+    if not isinstance(project, str) or not project.strip():
+        raise ToolError("project is required; call scrum_projects for the names")
+    return quote(project.strip(), safe="")
+
+
+def project_names():
+    return [x["name"] for x in ok_or_raise(*call_dashboard("GET", "/api/projects"))]
+
+
+def jobs_of(project):
+    board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
+    return board.get("jobs", []) if isinstance(board, dict) else []
+
+
+def brief(job, full=False):
+    out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if job.get("paused"):
+        out["paused"] = True
+    if job.get("stage") == "needs-human" or full:
+        for k in ("stopTitle", "question", "recommend"):
+            if job.get(k):
+                out[k] = job[k]
+        if job.get("options"):
+            out["options"] = [{"key": o.get("key"), "label": o.get("label")} for o in job["options"] if isinstance(o, dict)]
+    return out
+
+
+# ---- tools ----
+
+def t_projects(_a):
+    return project_names()
+
+
+BOARDS_WAIT = 20  # seconds for the whole answer when a tool reads every project at once
+
+
+def each_board(names, fn):
+    """(results of fn(name) for each board that answered within BOARDS_WAIT, a line for each that did not)."""
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
+    futs = {ex.submit(fn, n): n for n in names}
+    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT)
+    ex.shutdown(wait=False, cancel_futures=True)
+    got, missed = [], []
+    for f, n in futs.items():
+        if f not in done:
+            missed.append(f"{n} did not answer in time, ask again")
+        elif f.exception() and len(names) == 1:
+            raise f.exception()
+        elif f.exception():
+            missed.append(f"{n} failed: {f.exception()}")
+        else:
+            got.append(f.result())
+    return got, missed
+
+
+def with_missed(found, missed, empty):
+    """The list as before when every board answered (`empty` text when none); else what the others held beside who did not."""
+    if not missed:
+        return found or empty
+    return {"found": found, "not answered": missed}
+
+
+def t_waiting(a):
+    names = [a["project"]] if a.get("project") else project_names()
+    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n) if j.get("stage") == "needs-human"])
+    return with_missed([j for jobs in got for j in jobs], missed, "Nothing is waiting on Trevor.")
+
+
+def t_board(a):
+    jobs = jobs_of(a.get("project"))
+    if not a.get("include_done"):
+        jobs = [j for j in jobs if j.get("stage") not in ("done", "aborted")]
+    return [brief(j) for j in jobs]
+
+
+def t_job(a):
+    job = next((j for j in jobs_of(a.get("project")) if j.get("id") == a.get("job_id")), None)
+    if not job:
+        raise ToolError(f"no job {a.get('job_id')!r} on {a.get('project')}")
+    return brief(job, full=True)
+
+
+def t_answer(a):
+    body = {"key": a.get("key"), "manual": True}
+    if a.get("note"):
+        body["note"] = a["note"]
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/answer", body))
+
+
+def t_action(a):
+    action = a.get("action")
+    if action not in ACTIONS:
+        raise ToolError(f"action must be one of {', '.join(ACTIONS)}")
+    body = {"manual": True}
+    if action == "rework":
+        if not (a.get("feedback") or "").strip():
+            raise ToolError("rework needs feedback for the builder")
+        body["feedback"] = a["feedback"]
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body))
+
+
+def t_backlog(a):
+    items = ok_or_raise(*call_dashboard("GET", f"/api/p/{p(a.get('project'))}/backlog"))
+    if isinstance(items, list) and not a.get("include_done"):
+        items = [i for i in items if not (isinstance(i, dict) and i.get("done"))]
+    return items
+
+
+def t_add(a):
+    urgency = a.get("urgency") or "later"
+    if urgency not in ("now", "next", "later"):
+        raise ToolError("urgency must be now, next or later")
+    if not (a.get("text") or "").strip():
+        raise ToolError("text is required")
+    if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
+        return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
+                                          "force=true only if he says it is different", "matches": dupes}
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
+                                       {"op": "add", "text": a["text"], "urgency": urgency}))
+
+
+MAP_MAX = 60_000
+STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
+
+
+def t_map(_a):
+    f = Path(os.environ.get("SCRUM_MAP") or Path.home() / ".claude" / "scrum-map.md")
+    if not f.is_file():
+        raise ToolError(f"no scrum map at {f}")
+    text = f.read_text(errors="replace")
+    return text if len(text) <= MAP_MAX else text[:MAP_MAX] + f"\n\n[cut at {MAP_MAX} characters]"
+
+
+def words(s):
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in s or "").split() if w not in STOP_WORDS and len(w) > 1}
+
+
+def matches(query, text):
+    """True when most of the query's words are in text: every word for 1-2 words, all but one for more."""
+    q, t = words(query), words(text)
+    return bool(q) and len(q & t) >= (len(q) if len(q) <= 2 else len(q) - 1)
+
+
+def open_work(project, query):
+    out = []
+    for j in jobs_of(project):
+        if j.get("stage") not in ("done", "aborted") and matches(query, j.get("title", "")):
+            out.append({"project": project, "kind": "job", **brief(j)})
+    status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
+    for i in items if status < 400 and isinstance(items, list) else []:
+        if isinstance(i, dict) and not i.get("done") and matches(query, i.get("text", "")):
+            out.append({"project": project, "kind": "backlog", "text": i.get("text"), "points": i.get("points"),
+                        "id": i.get("id")})
+    return out
+
+
+def t_find(a):
+    if not words(a.get("query")):
+        raise ToolError("query needs at least one real word")
+    got, missed = each_board([a["project"]] if a.get("project") else project_names(), lambda n: open_work(n, a["query"]))
+    return with_missed([m for found in got for m in found], missed, "No open job or backlog item matches.")
+
+
+def t_run_next(a):
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
+
+
+TEXT_MAX = 1500
+SEND_SCRIPT = ['on run argv', 'tell application "Messages"',
+               'set svc to 1st account whose service type = iMessage',
+               'send (item 1 of argv) to participant (item 2 of argv) of svc', 'end tell', 'end run']
+
+
+def notify_to():
+    if v := (os.environ.get("SCRUM_NOTIFY_TO") or "").strip():
+        return v
+    f = Path.home() / ".claude" / "trevskills-scrum" / "notify-to"
+    return f.read_text().strip() if f.is_file() else ""
+
+
+def t_text(a):
+    msg = (a.get("message") or "").strip()
+    if not msg:
+        raise ToolError("message is required")
+    if len(msg) > TEXT_MAX:
+        raise ToolError(f"message is over {TEXT_MAX} characters; shorten it")
+    to = notify_to()
+    if not to:
+        raise ToolError("no recipient set: put Trevor's phone number or Apple ID in ~/.claude/trevskills-scrum/notify-to")
+    argv = ["osascript"] + [x for line in SEND_SCRIPT for x in ("-e", line)] + ["--", msg, to]  # --: a message starting with -e would run as script
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run osascript ({e.__class__.__name__}); this tool only works on the Mac")
+    if r.returncode != 0:
+        raise ToolError("Messages refused the send: " + ((r.stderr or "").strip()[:300] or f"osascript exited {r.returncode}"))
+    return "Sent."
+
+
+PROJECT = {"type": "string", "description": "Project name, as scrum_projects lists it"}
+JOB = {"type": "string", "description": "Job id, e.g. 2581"}
+RO = {"readOnlyHint": True, "openWorldHint": False}
+RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+TOOLS = {
+    "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
+    "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
+                      "options. Omit project for every project.", {"project": PROJECT}, [], RO),
+    "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
+                    "unless include_done.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped.",
+                  {"project": PROJECT, "job_id": JOB}, ["project", "job_id"], RO),
+    "scrum_answer": (t_answer, "Answer a stopped job's question by picking one of its option keys (a, b or c), exactly "
+                     "like clicking it on the dashboard. note replaces a rework option's preset text. Confirm the pick "
+                     "with Trevor first.", {"project": PROJECT, "job_id": JOB, "key": {"type": "string", "enum": ["a", "b", "c"]},
+                                            "note": {"type": "string"}}, ["project", "job_id", "key"], RW),
+    "scrum_job_action": (t_action, "Run a dashboard button on a job: approve (merge a needs-human job), rework (send "
+                         "it back to the builder with feedback), resume (Play a stalled or paused job) or pause. "
+                         "Approve merges a PR: confirm with Trevor first.",
+                         {"project": PROJECT, "job_id": JOB, "action": {"type": "string", "enum": list(ACTIONS)},
+                          "feedback": {"type": "string", "description": "Required for rework"}},
+                         ["project", "job_id", "action"], RW),
+    "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
+                      {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
+                  "handing work off, so the right project and folder are named.", {}, [], RO),
+    "scrum_find": (t_find, "Search every project's open jobs and backlog for a phrase, to see whether the work is "
+                   "already queued or running. Omit project for all projects.",
+                   {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
+    "scrum_add": (t_add, "Add a backlog item. urgency later (default) puts it at the bottom, next at the top, now "
+                  "starts a job for it at once. It refuses work that looks already queued or running and returns the "
+                  "matches; force=true adds it anyway, only once Trevor says it is different.",
+                  {"project": PROJECT, "text": {"type": "string"},
+                   "urgency": {"type": "string", "enum": ["later", "next", "now"]}, "force": {"type": "boolean"}},
+                  ["project", "text"], RW),
+    "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
+                     "to be texted something, such as a handoff to open on his Mac.",
+                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
+    "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
+                       {"project": PROJECT}, ["project"], RW),
+}
+
+
+def tool_list():
+    return [{"name": n, "description": d, "annotations": ann,
+             "inputSchema": {"type": "object", "properties": props, "required": req, "additionalProperties": False}}
+            for n, (_, d, props, req, ann) in TOOLS.items()]
+
+
+def call_tool(name, args):
+    if name not in TOOLS:
+        return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
+    try:
+        result = TOOLS[name][0](args if isinstance(args, dict) else {})
+    except ToolError as e:
+        return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    text = result if isinstance(result, str) else json.dumps(result, indent=1)
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def rpc(msg):
+    """One JSON-RPC message → response dict, or None for a notification."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32600, "message": "invalid request"}}
+    if "id" not in msg:
+        return None
+    mid, method, params = msg["id"], msg["method"], msg.get("params") or {}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
+                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
+                                  "the right project or folder, and scrum_find before adding work, so nothing runs "
+                                  "twice. Read a job's question and options to him and confirm before scrum_answer, "
+                                  "approve or run."}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": tool_list()}
+    elif method == "tools/call":
+        result = call_tool(params.get("name"), params.get("arguments"))
+    else:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"no method {method}"}}
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "trevskills-scrum-mcp"
+    sys_version = ""
+    SECRET = ""
+
+    def log_message(self, fmt, *args):  # never log paths: they carry the secret
+        sys.stderr.write(f"{self.log_date_time_string()} {self.command} {args[1] if len(args) > 1 else ''}\n")
+
+    def reply(self, code, obj=None, extra=()):
+        body = b"" if obj is None else json.dumps(obj).encode()
+        self.send_response(code)
+        if obj is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authed(self):
+        path = urlparse(self.path).path.rstrip("/")
+        given = path.rsplit("/", 1)[-1] if path.startswith("/mcp/") else ""
+        auth = self.headers.get("Authorization") or ""
+        if path == "/mcp" and auth.startswith("Bearer "):
+            given = auth[7:].strip()
+        return bool(given) and hmac.compare_digest(given.encode(), self.SECRET.encode())
+
+    def gate(self):
+        """True when the request may go on; else the refusal is sent."""
+        if not self.authed():
+            time.sleep(0.25)
+            self.reply(404)
+            return False
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).hostname not in ALLOWED_ORIGINS:
+            self.reply(403, {"error": "forbidden origin"})
+            return False
+        return True
+
+    def do_GET(self):  # no server-initiated stream
+        if self.gate():
+            self.reply(405, None, [("Allow", "POST")])
+
+    def do_DELETE(self):
+        if self.gate():
+            self.reply(405, None, [("Allow", "POST")])
+
+    def do_POST(self):
+        if not self.gate():
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_BODY:
+            self.close_connection = True
+            return self.reply(413 if n > MAX_BODY else 400, {"error": "bad body length"})
+        try:
+            msg = json.loads(self.rfile.read(n) or b"null")
+        except ValueError:
+            return self.reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        if isinstance(msg, list):  # 2025-03-26 batches
+            out = [r for r in (rpc(m) for m in msg) if r is not None]
+            return self.reply(200, out) if out else self.reply(202)
+        r = rpc(msg)
+        return self.reply(202) if r is None else self.reply(200, r)
+
+
+def tailnet_name():
+    exe = shutil.which("tailscale") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    try:
+        out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=10).stdout
+        return json.loads(out)["Self"]["DNSName"].rstrip(".")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
+
+
+def connector_url():
+    host = tailnet_name() or "<your-mac>.<tailnet>.ts.net"
+    return f"https://{host}:{FUNNEL_PORT}/mcp/{load_secret()}"
+
+
+def install_launchagent(port):
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    logs = Path.home() / ".claude" / "trevskills-scrum"
+    logs.mkdir(parents=True, exist_ok=True)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--port", str(port)],
+        "RunAtLoad": True, "KeepAlive": True,
+        "StandardOutPath": str(logs / "mcp-bridge.log"), "StandardErrorPath": str(logs / "mcp-bridge.log")}))
+    subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
+    subprocess.run(["launchctl", "load", str(plist)], check=True)
+    print(f"LaunchAgent {LABEL} loaded from {plist}")
+
+
+def make_server(port, secret):
+    Handler.SECRET = secret
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--print-url", action="store_true", help="print the connector URL (it holds the secret) and exit")
+    ap.add_argument("--launchagent", action="store_true", help="install and load a LaunchAgent that keeps this running")
+    a = ap.parse_args(argv)
+    secret = load_secret()
+    if a.print_url:
+        return print(connector_url())
+    if a.launchagent:
+        return install_launchagent(a.port)
+    srv = make_server(a.port, secret)
+    print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

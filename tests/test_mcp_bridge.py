@@ -1,0 +1,241 @@
+"""mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
+buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
+import json, os, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
+import mcp_bridge  # noqa: E402
+
+BOARD = {"jobs": [
+    {"id": "101", "title": "Vanguard login", "stage": "needs-human", "reason": "Which auth?", "stopTitle": "AUTH",
+     "question": "Which auth?", "options": [{"key": "a", "label": "Approve", "command": "approve 101"},
+                                            {"key": "b", "label": "Rework", "command": "rework 101 \"x\""}]},
+    {"id": "102", "title": "Footer", "stage": "build"},
+    {"id": "100", "title": "Old", "stage": "done"}]}
+
+
+class FakeDashboard(BaseHTTPRequestHandler):
+    seen = []
+    hang = threading.Event()
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        FakeDashboard.seen.append(("GET", self.path, dict(self.headers), None))
+        if self.path == "/api/projects":
+            return self.send_json(200, [{"name": "vanguard"}, {"name": "owner/repo"}])
+        if self.path == "/p/slow/board.json":
+            FakeDashboard.hang.wait(10)
+        if self.path == "/p/nope/board.json":
+            return self.send_json(404, {"error": "no such project"})
+        if self.path.endswith("/board.json"):
+            return self.send_json(200, BOARD)
+        if self.path.endswith("/backlog"):
+            return self.send_json(200, [{"text": "a", "done": False}, {"text": "b", "done": True},
+                                        {"text": "Vanguard dark mode toggle", "done": False, "id": "x1"}])
+        self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        FakeDashboard.seen.append(("POST", self.path, dict(self.headers), body))
+        if self.path.endswith("/jobs/102/approve"):
+            return self.send_json(409, {"error": "job isn't waiting on you, or is already running"})
+        self.send_json(202, {"ok": True})
+
+
+class BridgeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        os.environ["SCRUM_MCP_SECRET_FILE"] = str(Path(cls.tmp.name) / "mcp-secret")
+        cls.dash = ThreadingHTTPServer(("127.0.0.1", 0), FakeDashboard)
+        threading.Thread(target=cls.dash.serve_forever, daemon=True).start()
+        os.environ["SCRUM_DASHBOARD_URL"] = f"http://127.0.0.1:{cls.dash.server_address[1]}"
+        cls.secret = mcp_bridge.load_secret()
+        cls.srv = mcp_bridge.make_server(0, cls.secret)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.dash.shutdown()
+        cls.tmp.cleanup()
+        os.environ.pop("SCRUM_MCP_SECRET_FILE", None)
+        os.environ.pop("SCRUM_DASHBOARD_URL", None)
+
+    def setUp(self):
+        FakeDashboard.seen.clear()
+
+    def post(self, msg, path=None, headers=None):
+        req = urllib.request.Request(self.base + (path or f"/mcp/{self.secret}"), data=json.dumps(msg).encode(),
+                                     method="POST", headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = r.read()
+                return r.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def call(self, name, args=None):
+        code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args or {}}})
+        self.assertEqual(code, 200)
+        return r["result"]
+
+    def test_secret_file_is_private_and_stable(self):
+        p = Path(os.environ["SCRUM_MCP_SECRET_FILE"])
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        self.assertGreaterEqual(len(self.secret), 32)
+        self.assertEqual(mcp_bridge.load_secret(), self.secret)
+
+    def test_wrong_or_missing_secret_is_404(self):
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        self.assertEqual(self.post(ping, "/mcp/nope")[0], 404)
+        self.assertEqual(self.post(ping, "/mcp")[0], 404)
+        self.assertEqual(self.post(ping, "/")[0], 404)
+        self.assertEqual(self.post(ping, "/mcp", {"Authorization": "Bearer nope"})[0], 404)
+        self.assertEqual(self.post(ping, "/mcp", {"Authorization": f"Bearer {self.secret}"})[0], 200)
+
+    def test_foreign_origin_is_refused(self):
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        self.assertEqual(self.post(ping, headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.post(ping, headers={"Origin": "https://claude.ai"})[0], 200)
+
+    def test_initialize_and_list(self):
+        code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}})
+        self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
+        self.assertIn("tools", r["result"]["capabilities"])
+        self.assertEqual(self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
+        names = {t["name"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertEqual(names, set(mcp_bridge.TOOLS))
+
+    def test_unknown_method(self):
+        r = self.post({"jsonrpc": "2.0", "id": 3, "method": "nope"})[1]
+        self.assertEqual(r["error"]["code"], -32601)
+
+    def test_waiting_lists_needs_human_with_options(self):
+        out = json.loads(self.call("scrum_waiting", {"project": "vanguard"})["content"][0]["text"])
+        self.assertEqual([j["id"] for j in out], ["101"])
+        self.assertEqual(out[0]["question"], "Which auth?")
+        self.assertEqual(out[0]["options"], [{"key": "a", "label": "Approve"}, {"key": "b", "label": "Rework"}])
+
+    def test_waiting_answers_from_the_boards_that_replied_and_names_the_slow_one(self):
+        FakeDashboard.hang.clear()
+        self.addCleanup(FakeDashboard.hang.set)
+        with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=["slow", "vanguard"]), \
+                unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
+            out = json.loads(self.call("scrum_waiting")["content"][0]["text"])
+        self.assertEqual([j["id"] for j in out["found"]], ["101"])
+        self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
+
+    def test_waiting_one_failed_board_is_a_tool_error_not_a_timeout(self):
+        res = self.call("scrum_waiting", {"project": "nope"})
+        self.assertTrue(res["isError"])
+        self.assertNotIn("did not answer", res["content"][0]["text"])
+
+    def test_board_hides_done_and_quotes_slash_names(self):
+        out = json.loads(self.call("scrum_board", {"project": "owner/repo"})["content"][0]["text"])
+        self.assertEqual([j["id"] for j in out], ["101", "102"])
+        self.assertEqual(FakeDashboard.seen[-1][1], "/p/owner%2Frepo/board.json")
+
+    def test_answer_forwards_like_a_click(self):
+        r = self.call("scrum_answer", {"project": "vanguard", "job_id": "101", "key": "b", "note": "use magic links"})
+        self.assertFalse(r["isError"])
+        method, path, headers, body = FakeDashboard.seen[-1]
+        self.assertEqual((method, path), ("POST", "/api/p/vanguard/jobs/101/answer"))
+        self.assertEqual(body, {"key": "b", "manual": True, "note": "use magic links"})
+        self.assertEqual(headers["Host"], "localhost:8765")
+        self.assertIn("application/json", headers["Content-Type"])
+        self.assertNotIn("Origin", headers)
+
+    def test_dashboard_refusal_is_a_tool_error(self):
+        r = self.call("scrum_job_action", {"project": "vanguard", "job_id": "102", "action": "approve"})
+        self.assertTrue(r["isError"])
+        self.assertIn("isn't waiting", r["content"][0]["text"])
+
+    def test_rework_needs_feedback_and_bad_action_refused(self):
+        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "rework"})["isError"])
+        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "abort"})["isError"])
+        self.assertEqual(FakeDashboard.seen, [])
+
+    def test_add_and_backlog(self):
+        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "next"})
+        self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
+        items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
+        self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
+
+    def test_add_refuses_duplicates_unless_forced(self):
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
+        self.assertFalse(out["added"])
+        self.assertEqual(out["matches"][0]["id"], "x1")
+        self.assertFalse(any(s[0] == "POST" for s in FakeDashboard.seen))
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "Fix the vanguard LOGIN"})["content"][0]["text"])
+        self.assertEqual(out["matches"][0]["id"], "101")  # an open job, not only the backlog
+        self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "force": True})
+        self.assertEqual(FakeDashboard.seen[-1][0], "POST")
+
+    def test_find_skips_done_work_and_searches_all_projects(self):
+        out = json.loads(self.call("scrum_find", {"query": "dark mode"})["content"][0]["text"])
+        self.assertEqual({m["project"] for m in out}, {"vanguard", "owner/repo"})
+        self.assertEqual(self.call("scrum_find", {"query": "old"})["content"][0]["text"], "No open job or backlog item matches.")
+        self.assertTrue(self.call("scrum_find", {"query": "the a"})["isError"])
+
+    def test_map(self):
+        f = Path(self.tmp.name) / "map.md"
+        f.write_text("# Map\nvanguard: ~/Developer/repos/vanguard\n")
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_MAP": str(f)}):
+            self.assertIn("vanguard:", self.call("scrum_map")["content"][0]["text"])
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_MAP": str(f) + ".missing"}):
+            self.assertTrue(self.call("scrum_map")["isError"])
+
+    def test_send_me_text_passes_message_as_argument(self):
+        calls = []
+
+        class R:
+            returncode, stderr = 0, ""
+        orig = mcp_bridge.subprocess.run
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append(argv) or R()
+        os.environ["SCRUM_NOTIFY_TO"] = "+15555550100"
+        try:
+            r = self.call("send_me_text", {"message": 'hi "there" & end tell'})
+            self.assertFalse(r["isError"])
+            self.assertEqual(calls[-1][-2:], ['hi "there" & end tell', "+15555550100"])
+            self.assertNotIn("hi", " ".join(calls[-1][:-2]))
+            self.assertEqual(calls[-1][-3], "--")  # or osascript reads a message starting with -e as script
+            self.assertTrue(self.call("send_me_text", {"message": "x" * 2000})["isError"])
+            self.assertTrue(self.call("send_me_text", {"message": " "})["isError"])
+            os.environ["SCRUM_NOTIFY_TO"] = ""
+            with unittest.mock.patch.object(mcp_bridge.Path, "home", return_value=Path(self.tmp.name)):
+                r = self.call("send_me_text", {"message": "hi"})
+            self.assertTrue(r["isError"])
+            self.assertIn("notify-to", r["content"][0]["text"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            mcp_bridge.subprocess.run = orig
+            os.environ.pop("SCRUM_NOTIFY_TO", None)
+
+    def test_dashboard_down_is_a_tool_error(self):
+        old = os.environ["SCRUM_DASHBOARD_URL"]
+        os.environ["SCRUM_DASHBOARD_URL"] = "http://127.0.0.1:1"
+        try:
+            r = self.call("scrum_projects")
+        finally:
+            os.environ["SCRUM_DASHBOARD_URL"] = old
+        self.assertTrue(r["isError"])
+        self.assertIn("serve.py running", r["content"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

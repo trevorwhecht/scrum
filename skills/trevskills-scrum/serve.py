@@ -1644,7 +1644,8 @@ def idle_claim(project, root, jobs) -> bool:
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
     stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
-    machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
+    machine_ok, launched_since, busy_files, child_files, overlap_note (job 2828: one call per held job, busy_blocker plus board.note_queue_gate), cpu_first,
+    reserve_launch, cpu_hot, cpu_hot_note and take_room_note (job 2828: each board.note_queue_gate), take_room, spawn, cmd_ready, claim_cause, release_launch) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
@@ -1672,7 +1673,7 @@ def idle_claim(project, root, jobs) -> bool:
             return False
         now = time.time()
         since = IDLE_SINCE.setdefault(project, now)
-        if launched_since(project, since):  # something started meanwhile: the slot was not idle
+        if timed("launched_since", launched_since, project, since):  # something started meanwhile: the slot was not idle
             IDLE_SINCE[project] = now
             return False
         if now - since < IDLE_CLAIM_SECS:
@@ -1681,16 +1682,18 @@ def idle_claim(project, root, jobs) -> bool:
         busy = [f for _, f in busy_by_job]
         files = {j["id"]: timed("child_files", board.child_files, jobs_dir, j["id"]) for j in held}
         ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
-        for j in held:  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
+        def overlap_note(j):  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
             if holder := busy_blocker(files[j["id"]], busy_by_job):
                 board.note_queue_gate(root, j["id"], board.overlap_gate(holder, files[j["id"]], dict(busy_by_job)[holder]))
+        for j in held:  # job 2828: one timed call per held job, so a slow note_queue_gate names itself
+            timed("overlap_note", overlap_note, j)
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
         head = timed("cpu_first", cpu_first_pass)  # job 2737: one scan per watchdog tick's idle pass; spawn holds every other start behind it, so it must be a job some path starts (job 1222)
         if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
             pick = lead
-        if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
+        if pick.get("queued_launch") and not timed("reserve_launch", reserve_launch, root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
             if claimed := claim_picked(project, root, pick, timed, ok):
@@ -1699,7 +1702,7 @@ def idle_claim(project, root, jobs) -> bool:
             return claimed
         finally:
             if pick.get("queued_launch"):
-                release_launch(root, pick["id"])  # job 1932
+                timed("release_launch", release_launch, root, pick["id"])  # job 1932
     finally:
         log_slowest("idle_claim", calls, started)
 
@@ -1712,26 +1715,26 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
         for j in {pick["id"]: 0, **{o["id"]: 0 for o in ok}}:  # job 2454: every ready job, not just the pick
-            board.note_queue_gate(root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
+            timed("cpu_hot_note", board.note_queue_gate, root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself; job 2828: timed
         return False
     if not timed("take_room", take_room, root, pick["id"]):
         if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
             for j in {pick["id"]: pick, **{o["id"]: o for o in ok}}.values():  # job 2454: every ready job
-                board.note_queue_gate(root, j["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j),
-                                      reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
+                timed("take_room_note", board.note_queue_gate, root, j["id"],
+                      held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j), reason=MACHINE_WHY)  # job 2828: timed; the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
         started = timed("spawn", spawn, project, root, pick["id"], launch["action"], launch["prompt"],
                         manual=bool(pick.get("play_queued_manual")), idle=True) is not None
         if started:
-            claim_cause(pick["id"], project)  # job 1640
+            timed("claim_cause", claim_cause, pick["id"], project)  # job 1640
         return started
     out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
     started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
                                                      idle=True) is not None]
     if started:
-        claim_cause(started[0], project)  # job 1640
+        timed("claim_cause", claim_cause, started[0], project)  # job 1640
     return bool(started)
 
 
@@ -3435,7 +3438,15 @@ def ui_sweep_tick(project, repo, root) -> None:
     goes first; a last record E2E_FULL_EVERY old, or none, starts anyway, job 1244) and e2e_full_due holds. It sweeps
     since the last record's head (its since after a running or error record, so a dead sweep's range is kept; HEAD~5
     or the root commit with no record). No changed screen records a pass and starts nothing. A no-git project
-    (board.no_git, job 1362) never starts one."""
+    (board.no_git, job 1362) never starts one. First, its own project's `running` record older than E2E_FULL_STALE whose
+    `dir` session is dead (board.session_alive_fn) is rewritten as `error`, its `since` kept, with one `UI sweep`
+    processes line (job 2823: a record stuck at `running` held every later sweep and stuck_idle_ok)."""
+    stuck = ui_sweep_record(root)
+    if stuck and stuck.get("result") == "running" and time.time() - (stuck.get("at") or 0) >= E2E_FULL_STALE \
+            and not board.session_alive_fn()({"id": stuck.get("dir") or ""}):
+        write_ui_sweep(root, {**stuck, "result": "error"})
+        board.log_process("UI sweep", "error", repo=str(repo), head=stuck.get("head"),
+                          reason="record stuck at running, session dead")
     if E2E_FULL["running"] or not board.ui_globs(root) or e2e_command(root, "Dev command").lower() in ("", "none") \
             or board.no_git(root):
         return
@@ -4165,7 +4176,7 @@ def cloud_tick(project, root, jobs, now=None):
 
 
 
-OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM, disk and CPU gates
+OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load", "usage_allowance"})  # held_gate tokens of the RAM, disk and CPU gates, and no account having room
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
 OFFLOAD_SETUP_AT: dict[str, float] = {}  # account -> time.time() of offload_tick's last cloud_runner.setup run for it
 SETUP_ACCOUNT_RE = re.compile(r"use the (\w+) API credit")  # the account a CLOUD_SETUP stop's question names
@@ -4349,7 +4360,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full or shop_heavy gate, with
+    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
@@ -6427,13 +6438,13 @@ def auto_answer_blocked(root, job):
 
 
 def auto_answer_gate(root, text):
-    """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; an empty set on any error, timeout or bad output."""
+    """The job ids `jev-gate.py safe-pick <root>` prints for stdin text; None on any error, timeout or bad output (a failed ask, not "none named")."""
     try:
         r = subprocess.run([sys.executable, str(Path(__file__).with_name("jev-gate.py")), "safe-pick", str(root)], input=text,
                            capture_output=True, text=True, timeout=AUTO_ANSWER_GATE_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
-        return set()
-    return set(r.stdout.split()) if r.returncode == 0 else set()
+        return None
+    return set(r.stdout.split()) if r.returncode == 0 else None
 
 
 def auto_answer_limited(root, job, now):
@@ -6457,17 +6468,23 @@ def auto_answer_tick(project, root, jobs, now=None):
     to Jev's safe-pick in one batch (the money, pricing or words question), then answer every job Jev named (a no) through answer_job(auto=True, by="auto-answer")
     with its recommend key, after re-reading the live job under the board lock (still needs-human, same updatedAt and
     recommend key). Makes no launch decision itself: answer_job keeps its own gates, and a refused pick stays open.
+    A job Jev did not name is kept in auto-answer.json `asked` (id -> updatedAt) and left out of every later batch while
+    its updatedAt is unchanged (job 2824: 185 asks about one unchanged stop).
     Logs one `Auto answer` processes line when anything was answered."""
     now = time.time() if now is None else now
     path = Path(root) / "auto-answer.json"
-    last = board._health_file(path, dict).get("lastSweep")
+    state = board._health_file(path, dict)
+    last = state.get("lastSweep")
     if board.is_num(last) and now - last < AUTO_ANSWER_EVERY:
         return
+    asked = state.get("asked") if isinstance(state.get("asked"), dict) else {}
     cands = [j for j in jobs if auto_answer_candidate(j, now, project) and not auto_answer_blocked(root, j)
-            and not auto_answer_limited(root, j, now)]
+            and not auto_answer_limited(root, j, now) and asked.get(j["id"]) != j.get("updatedAt")]
     if not cands:
         return
-    board._write_json(path, {"lastSweep": now})
+    live = {j["id"]: j.get("updatedAt") for j in jobs}
+    asked = {i: u for i, u in asked.items() if live.get(i) == u}  # drop jobs gone or changed since
+    board._write_json(path, {"lastSweep": now, **({"asked": asked} if asked else {})})
     flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
     blocks = []
     for j in cands:
@@ -6475,6 +6492,11 @@ def auto_answer_tick(project, root, jobs, now=None):
         blocks.append("\n".join([str(j["id"]), flat(j.get("question"), 800), f"{flat(o.get('label'), 200)} | {flat(o.get('command'), 300)}",
                                  flat(j["recommend"].get("why"), 800)]))
     yes = auto_answer_gate(root, "\n---\n".join(blocks))
+    if yes is None:  # Jev failed: nothing was decided, so the next sweep asks again
+        return
+    asked.update({j["id"]: j.get("updatedAt") for j in cands if j["id"] not in yes})
+    if asked:
+        board._write_json(path, {"lastSweep": now, "asked": asked})
     done = []
     for j in cands:
         if j["id"] not in yes:
@@ -9188,7 +9210,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
-        if isinstance(cur, dict) and (key == "isent" or own or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
+        if isinstance(cur, dict) and (key == "isent" or own or key == "usent" or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {})}, cur)
 
 
@@ -9281,6 +9303,27 @@ def stuck_idle_ok(now: float) -> bool:
         return False
 
 
+def stuck_usage_hold(now: float) -> str | None:
+    """The usage hold's text (board.pick_account's `no account has room: ...` reason) when cool down is off and pick_account has
+    no account or a 0 allowance, else None. Any raise counts as no hold."""
+    try:
+        if board.cooling_down():
+            return None
+        acc, allow = board.pick_account(now, 0)
+        return allow.reason if acc is None or allow is not None and allow <= 0 else None
+    except (Exception, SystemExit):
+        return None
+
+
+def stuck_shop_running() -> int:
+    """Shop or cloud jobs running on any registered board (the jobs stuck_idle_ok counts as running work); a raise counts 0."""
+    try:
+        return sum(1 for r in board.projects().values() for j in board.read_board(r / "scrum")["jobs"]
+                   if (j.get("stage") == "cloud" or j.get("shop") or j.get("worker")) and j.get("stage") not in ("done", "aborted", "needs-human"))
+    except (Exception, SystemExit):
+        return 0
+
+
 def stuck_idle_facts(now: float) -> tuple[int, list, list, int]:
     """(claimable items in the auto projects, names of what waits on Trevor (needs-human jobs not `stuck`, then setup items), the
     recorded gates, auto project count) read from every registered board; the gates the calling pulse recorded come from PULSE_SNAPSHOT."""
@@ -9354,7 +9397,10 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
     running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
-    the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable."""
+    the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable.
+    Job 2819 adds a third: 0 sessions, cool down off and a usage hold (stuck_usage_hold) on STUCK_ALERT_PULSES pulses in a row with
+    claimable work (shop or cloud jobs may run) texts `Nothing starts on this Mac though <n> items could start: <hold>; <k> jobs run on the
+    shop` once per hold episode (state keys `uheld`, `uclear`, `usent`; STUCK_ALERT_CLEAR pulses without the hold end it); a `why` pulse counts the hold but texts only the why text (job 2826)."""
     global STUCK_SEND
     path = board.pulse_path().parent / "stuck-alert.json"
     with STUCK_LOCK:
@@ -9373,15 +9419,33 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
         isent = None if sessions > 0 else num("isent")
         idle_fire = quiet and not fire and now - idle >= STUCK_IDLE_S and (isent is None or now - isent >= STUCK_IDLE_REPEAT_S)
+        # job 2819: a usage hold with claimable work texts once per hold episode, even while shop or cloud jobs run; job 2826: the
+        # hold is computed while a machine gate supplies `why` too (that text goes out alone), so a gate lifting inside one hold does not text twice
+        usage = stuck_usage_hold(now) if sessions == 0 else None
+        uheld = min((num("uheld") or 0) + 1, STUCK_ALERT_PULSES) if usage else 0
+        tracked = any(num(k) for k in ("uheld", "uclear", "usent"))  # an episode is open: count its clear pulses (else write nothing)
+        uclear = 0 if uheld or not tracked else min((num("uclear") or 0) + 1, STUCK_ALERT_CLEAR)
+        usent = None if uclear >= STUCK_ALERT_CLEAR else num("usent")
+        uclear = 0 if uclear >= STUCK_ALERT_CLEAR else uclear  # the episode is over: drop its keys
+        usage_text = None
+        if uheld >= STUCK_ALERT_PULSES and usent is None and not why:
+            try:
+                uclaim = stuck_idle_facts(now)[0]
+            except (Exception, SystemExit):
+                uclaim = 0
+            if uclaim > 0:
+                usage_text = f"Nothing starts on this Mac though {uclaim} items could start: {usage}; {stuck_shop_running()} jobs run on the shop"
         state = {"held": held, "clear": clear, "sent": sent}
-        state.update({k: v for k, v in (("idle", idle), ("isent", isent)) if v is not None})
+        state.update({k: v for k, v in (("idle", idle), ("isent", isent), ("uheld", uheld or None), ("uclear", uclear or None),
+                                        ("usent", usent)) if v is not None})
         state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind") if k in old})  # disk_alert_tick's keys
         state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    if not (fire or idle_fire) or busy or send is None and "unittest" in sys.modules:
+    usage_fire = bool(usage_text) and not fire
+    if not (fire or idle_fire or usage_fire) or busy or send is None and "unittest" in sys.modules:
         return None
-    key, why = ("sent", why) if fire else ("isent", "idle")
+    key, why = ("sent", why) if fire else ("usent", usage) if usage_fire else ("isent", "idle")
     held = memory_list(why) if fire else ""  # job 1803: the processes.log line names the memory holders too
     fields = {"memory": held} if held else {}
     if missing := alert_missing():
@@ -9398,7 +9462,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         left = " Nothing is left to start either." if autos and claim == 0 else ""
         text = f"This Mac stopped starting scrum jobs and none are running. Cause: {why}.{' ' + clause if clause else ''}{left}"
     else:
-        text = stuck_idle_text(now)
+        text = usage_text if usage_fire else stuck_idle_text(now)
     argv = alert_argv(text)
     if background is None:
         background = send is None
@@ -14807,7 +14871,7 @@ def weekly_build_safe(scrum, job_id, question, rec) -> bool:
         return False
     flat = lambda t, n: " ".join(str(t or "").split())[:n]  # noqa: E731
     block = "\n".join([job_id, flat(question, 800), f"Build it | resume {job_id}", flat(rec[1], 800)])
-    return job_id in auto_answer_gate(scrum, block)
+    return job_id in (auto_answer_gate(scrum, block) or ())
 
 
 def weekly_ask(digest_id: str, root: Path | None = None) -> dict:

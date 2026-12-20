@@ -21022,6 +21022,21 @@ class UiSweepTickTest(unittest.TestCase):
         (self.other / "scrum" / "ui-sweep.json").write_text(json.dumps({"at": time.time() - 600, "result": "running"}))
         self.assert_skipped()
 
+    def test_stuck_running_record_becomes_error(self):
+        """Job 2823: an old `running` record with a dead session is rewritten as `error` (since kept) with one UI sweep
+        processes line; a young one, or one whose session lives, is left alone."""
+        old = time.time() - self.serve.E2E_FULL_STALE - 60
+        for at, alive, want in ((old, False, "error"), (time.time() - 60, False, "running"), (old, True, "running")):
+            self.record(at=at, since="s1", head="h", dir="/x/ui-sweep/20261216T000600Z", result="running")
+            with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: alive), \
+                    mock.patch.object(self.serve.board, "log_process") as log:
+                self.dirty = b" M x\n"  # stops after the rewrite: no new sweep
+                self.tick()
+            self.assertEqual((self.read()["result"], self.read()["since"]), (want, "s1"))
+            self.assertEqual(log.call_count, int(want == "error"))
+            if want == "error":
+                self.assertEqual(log.call_args.args[:2], ("UI sweep", "error"))
+
     def test_skip_held_work_on_any_board(self):
         """Job 1876: held work (a queued launch) on another project's board stops the sweep; none lets it go on."""
         job = {"id": "j1", "stage": "build", "queued_launch": {"stage": "build"}}
@@ -21997,6 +22012,79 @@ class StuckAlertTest(unittest.TestCase):
         self.put_board([{"id": "003-c", "title": "On the shop", "stage": "cloud", "shop": "123"}])
         self.quiet_run(20)
         self.assertEqual(self.sent, [], "a running shop job")
+
+    HOLD = "no account has room: main limited until 16:00; owa reserve 7d 92% used (keeps 90%)"
+
+    def usage_hold(self):
+        """Job 2819: two claimable items, one shop job running, pick_account holding every account."""
+        (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] One\n- [ ] Two\n")
+        self.put_board([{"id": "003-c", "title": "On the shop", "stage": "cloud", "shop": "123"}], project_md="- Auto continue: 1\n")
+        return mock.patch.object(self.serve.board, "pick_account",
+                                 lambda *a, **k: (None, self.serve.board.Allowance(0, self.HOLD)))
+
+    def test_usage_hold_with_claimable_work_texts_once_while_a_shop_job_runs(self):
+        want = f"Nothing starts on this Mac though 2 items could start: {self.HOLD}; 1 jobs run on the shop"
+        with self.usage_hold():
+            self.alert(0, why=None)
+            self.assertEqual(self.sent, [], "one pulse: silent")
+            self.alert(60, why=None)
+            self.assertEqual(self.sent, [[str(self.script), "alert-handle", want]])
+            for m in range(2, 40):
+                self.alert(m * 60, why=None)
+            self.assertEqual(len(self.sent), 1, "same hold episode: no second text")
+        self.assertNotRegex(self.sent[0][2], r"^\S+:")
+
+    def test_a_machine_gate_lifting_inside_one_usage_hold_does_not_text_twice(self):
+        """Job 2826: why set for more than STUCK_ALERT_CLEAR pulses inside a hold used to end the episode, so the text came again."""
+        with self.usage_hold():
+            self.alert(0, why=None), self.alert(60, why=None)
+            self.assertEqual(len(self.sent), 1)
+            for m in range(2, 12):
+                self.alert(m * 60, why="free RAM 5%", sessions=0)
+            for m in range(12, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual([t[2] for t in self.sent if t[2].startswith("Nothing starts")], [self.sent[0][2]], "one usage text")
+
+    def test_usage_hold_episode_ends_after_clear_pulses_and_a_new_hold_texts_again(self):
+        """Job 2827: STUCK_ALERT_CLEAR pulses without the hold drop uheld, uclear and usent; the next hold texts again."""
+        state = self.base / "stuck-alert.json"
+        usage_keys = ("uheld", "uclear", "usent")
+        with self.usage_hold():
+            self.alert(0, why=None), self.alert(60, why=None)
+            self.assertEqual(len(self.sent), 1)
+            self.assertTrue(json.loads(state.read_text()).get("usent"), "the text marked its episode")
+        clear = self.serve.STUCK_ALERT_CLEAR
+        for m in range(2, 2 + clear - 1):  # one short of the end: the episode is still open
+            self.alert(m * 60, why=None)
+        self.assertTrue(json.loads(state.read_text()).get("usent"), "a short dip keeps the episode")
+        self.alert((2 + clear - 1) * 60, why=None)
+        self.assertEqual([k for k in usage_keys if k in json.loads(state.read_text())], [], "the episode is over: its keys are dropped")
+        with self.usage_hold():
+            for m in range(20, 24):
+                self.alert(m * 60, why=None)
+        self.assertEqual([t[2] for t in self.sent], [self.sent[0][2]] * 2, "the new hold texts again")
+
+    def test_a_machine_gate_inside_a_usage_hold_sends_the_why_text_alone_then_the_usage_text_once(self):
+        with self.usage_hold():
+            self.alert(0), self.alert(150)
+            self.assertEqual(self.sent[0][2], self.LEFTOVER, "the why text, no usage text beside it")
+            for m in range(3, 10):
+                self.alert(m * 60, why=None)
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][2].startswith("Nothing starts on this Mac"))
+
+    def test_usage_hold_with_cool_down_or_no_claimable_work_texts_nothing(self):
+        flag = self.base / "cooldown"
+        flag.write_text("")
+        with self.usage_hold(), mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            for m in range(0, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual(self.sent, [], "cool down")
+        with self.usage_hold():
+            (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n")
+            for m in range(0, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual(self.sent, [], "nothing claimable")
 
     def test_own_full_e2e_or_a_ui_sweep_running_sends_no_idle_text(self):
         """2026-11-27 07:07: the idle text fired while serve.py's own Full E2E and a UI sweep ran with 0 sessions."""
@@ -26495,7 +26583,7 @@ class AutoAnswerTest(unittest.TestCase):
         for kind, run in (("exit 1", mock.Mock(return_value=err)), ("empty", mock.Mock(return_value=subprocess.CompletedProcess([], 0, "\n", ""))),
                           ("timeout", mock.Mock(side_effect=subprocess.TimeoutExpired("x", 1))), ("oserror", mock.Mock(side_effect=OSError))):
             with self.subTest(kind=kind), mock.patch.object(self.serve.subprocess, "run", run):
-                self.assertEqual(self.serve.auto_answer_gate(self.root, "a\nb"), set())
+                self.assertEqual(self.serve.auto_answer_gate(self.root, "a\nb"), set() if kind == "empty" else None)  # exit 0 with no ids is "none named"
         with mock.patch.object(self.serve.subprocess, "run", mock.Mock(side_effect=OSError)), \
                 mock.patch.object(self.serve, "answer_job") as ans, mock.patch.object(self.serve, "running", return_value=False), \
                 mock.patch("sys.stderr", new=io.StringIO()):
@@ -26529,10 +26617,28 @@ class AutoAnswerTest(unittest.TestCase):
     def test_five_minute_gate(self):
         self.ask()
         gate, _ = self.tick(yes=set())
-        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text()), {"lastSweep": self.NOW})
+        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text())["lastSweep"], self.NOW)
         gate2, _ = self.tick(yes=set(), now=self.NOW + 299)
         gate2.assert_not_called()
         gate3, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate3.assert_not_called()  # job 2824: the same unchanged stop is not re-asked
+        self.ask()
+        gate4, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate4.assert_called_once()
+
+    def test_unnamed_job_not_re_asked_while_unchanged(self):
+        """Job 2824: a stop Jev did not name stays out of the next batch until its updatedAt moves."""
+        jid = self.ask()
+        gate, _ = self.tick(yes=set())
+        gate.assert_called_once()
+        self.assertEqual(json.loads((self.root / "auto-answer.json").read_text())["asked"], {jid: self.job(jid)["updatedAt"]})
+        gate2, _ = self.tick(yes=set(), now=self.NOW + 300)
+        gate2.assert_not_called()
+        path = self.root / "board.json"
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["updatedAt"] = datetime.fromtimestamp(self.NOW + 10, timezone.utc).isoformat()
+        path.write_text(json.dumps(data))
+        gate3, _ = self.tick(yes=set(), now=self.NOW + 600)
         gate3.assert_called_once()
 
     def test_changed_job_skipped(self):

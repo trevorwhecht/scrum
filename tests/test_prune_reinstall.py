@@ -1,6 +1,6 @@
 """Job 2552: prune_worktrees drops node_modules of parked jobs and of waiting jobs with no live session; a launch that
 re-enters a job's worktree (resume, rework, approve, start) runs board.cmd_install first when node_modules is gone."""
-import io, json, os, shutil, tempfile, threading, unittest
+import io, json, os, shutil, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -114,6 +114,14 @@ class PruneNodeModulesTest(unittest.TestCase):
 
 
 class ReinstallOnLaunchTest(unittest.TestCase):
+    @staticmethod
+    def settle():
+        """Wait up to 30 s for LAUNCH_LOCK and REINSTALLING to clear: a daemon thread from another test may still
+        hold them under load. The caller asserts the state afterwards."""
+        deadline = time.monotonic() + 30
+        while (serve.LAUNCH_LOCK.locked() or serve.REINSTALLING) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -225,6 +233,7 @@ class ReinstallOnLaunchTest(unittest.TestCase):
                 mock.patch.object(board, "spawn", side_effect=spawn_checked), mock.patch("sys.stderr", new=io.StringIO()):
             serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}", manual=True)
         self.assertEqual(seen, [("install", False, True), ("spawn", True, True)])
+        self.settle()
         self.assertFalse(serve.LAUNCH_LOCK.locked())
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
@@ -256,6 +265,7 @@ class ReinstallOnLaunchTest(unittest.TestCase):
             t1.join(30)
             t2.join(30)
         self.assertEqual(len(calls), 1)
+        self.settle()
         self.assertNotIn(self.wt.resolve(), serve.REINSTALLING)
 
     def test_second_launch_waits_while_first_install_is_midway(self):
@@ -306,6 +316,8 @@ class ReinstallOnLaunchTest(unittest.TestCase):
                 serve.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}")
             except RuntimeError:
                 pass
+        # A daemon thread from another test may still hold the globals under load: wait for them with a deadline.
+        self.settle()
         self.assertFalse(serve.LAUNCH_LOCK.locked())
         self.assertEqual(len(serve.REINSTALLING), 0)
 

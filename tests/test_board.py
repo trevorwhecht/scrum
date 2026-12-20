@@ -7912,6 +7912,25 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(row()[10], "? (held: cpu_load(212%), e2e_queue)")
         self.assertEqual(len(row()), 12)  # one cell more would break the table header
 
+    def test_timing_row_stall_holds_held_time(self):
+        """Stall heads print their held time from stall-gates.json, longest first; a head with no entry stays bare."""
+        self.write("j/spec.md", "s\n")
+        (self.root / "jobs/j/stall-holds.txt").write_text("e2e_queue\ncpu_load(212%)\nswap\n")
+        row = lambda: board._timing_row(self.root, "j", {}, {"j": [None]})[0][10]
+        self.assertEqual(row(), "? (held: e2e_queue, cpu_load(212%), swap)")  # only stall-holds.txt: bare names
+        (self.root / "jobs/j/stall-gates.json").write_text(json.dumps({
+            "e2e_queue": {"at": 1.0, "text": "x", "held": 1800, "spans": [[0, 1800]]},
+            "cpu_load": {"at": 1.0, "text": "y", "held": 7200, "spans": [[0, 7200]]}}))
+        self.assertEqual(row(), "? (held: cpu_load 2h00m, e2e_queue 30m, swap)")
+
+    def test_note_stall_hold_stamps_stall_gates(self):
+        (self.root / "jobs/j").mkdir(parents=True)
+        board.note_queue_gate(self.root, "j", "cpu_load(9%)", name="stall-holds.txt")
+        seen = json.loads((self.root / "jobs/j/stall-gates.json").read_text())
+        self.assertEqual(list(seen), ["cpu_load"])
+        self.assertEqual(len(seen["cpu_load"]["spans"]), 1)
+        self.assertFalse((self.root / "jobs/j/current-gates.json").exists())
+
     def test_timing_row_claim_clock(self):
         t0 = 1_700_000_000
         self.write("j/feature.md", "f\n")
