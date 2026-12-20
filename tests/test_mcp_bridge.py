@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import json, os, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -263,6 +263,49 @@ class BridgeTest(unittest.TestCase):
                     self.assertIn("not a path", r["content"][0]["text"])
         self.assertFalse([f for f in opened if f.endswith("canary.md")])
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
+
+    def test_notes_tools_listed_and_instructions_give_the_rule(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertTrue(tools["notes_search"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["notes_read"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["memory_save"]["annotations"]["readOnlyHint"])
+        self.assertEqual(tools["memory_save"]["inputSchema"]["required"], ["name", "fact"])
+        self.assertIn("never a password or key", tools["memory_save"]["description"])
+        text = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        for phrase in ("Search the local notes with notes_search before answering about Trevor's work",
+                       "save it with memory_save, or as a knowledge save job through scrum_add, never in claude.ai memory",
+                       "Never save a password or key", 'scrum_map note "what lives where"'):
+            self.assertIn(phrase, text)
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name)).resolve()
+        mem = home / ".claude" / "projects" / "".join(c if c.isalnum() else "-" for c in str(home / "Developer" / "home")) / "memory"
+        mem.mkdir(parents=True)
+        registry = home / "projects.json"
+        registry.write_text("[]")
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(home), "SCRUM_REGISTRY": str(registry)}):
+            r = self.call("memory_save", {"name": "ink-brand", "fact": "Order the plastisol on the shelf.",
+                                          "title": "Ink brand", "description": "which ink to order", "type": "reference"})
+            self.assertFalse(r["isError"], r)
+            found = json.loads(self.call("notes_search", {"query": "plastisol"})["content"][0]["text"])
+            self.assertEqual([f["lines"] for f in found], [["Order the plastisol on the shelf."]])
+            r = self.call("notes_read", {"path": found[0]["path"]})
+            self.assertEqual(r["content"][0]["text"], (mem / "ink-brand.md").read_text())
+            self.assertTrue(self.call("notes_search", {"query": "the a"})["isError"])
+            self.assertTrue(self.call("notes_read", {"path": str(registry)})["isError"])
+            self.assertTrue(self.call("memory_save", {"name": "Bad Name", "fact": "x"})["isError"])
+
+    def test_notes_error_is_a_tool_error_when_run_as_a_script(self):
+        """The LaunchAgent runs mcp_bridge.py as __main__; notes.py's ToolError must still be the one call_tool catches."""
+        skill = Path(mcp_bridge.__file__).resolve().parent
+        code = ("import http.server, json, runpy, sys\n"
+                "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
+                f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
+                "print(json.dumps(g['call_tool']('notes_search', {'query': 'the a'})))\n")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "HOME": self.tmp.name, "SCRUM_REGISTRY": str(Path(self.tmp.name) / "none.json")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"content": [{"type": "text", "text": "query needs at least one real word"}], "isError": True})
 
     def test_send_me_text_passes_message_as_argument(self):
         calls = []

@@ -22,6 +22,12 @@ linked map of his whole Claude setup (claude_map.py), built fresh from the files
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
 scrum_find searches every project's jobs and backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
 force is true, so the same work is not done twice.
+notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
+files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
+.claude, docs, skills and agents), and nothing else; memory_save adds a short fact to a memory note in the home memory
+folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
+truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
+(scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -33,6 +39,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 HERE = Path(__file__).resolve().parent
+sys.modules.setdefault("mcp_bridge", sys.modules[__name__])  # run as a script, notes.py and claude_map.py share its ToolError
 PORT = 8766
 FUNNEL_PORT = 8443
 PROTOCOL = "2025-06-18"
@@ -288,6 +295,24 @@ def t_run_next(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
 
 
+def notes_mod():
+    import notes  # beside this file, imported on first use (it imports this module)
+    return notes
+
+
+def t_notes_search(a):
+    return notes_mod().search(a.get("query")) or "No note matches."
+
+
+def t_notes_read(a):
+    return notes_mod().read(a.get("path"), 1 if a.get("part") is None else a["part"])
+
+
+def t_memory_save(a):
+    return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
+                            a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
+
+
 TEXT_MAX = 1500
 SEND_SCRIPT = ['on run argv', 'tell application "Messages"',
                'set svc to 1st account whose service type = iMessage',
@@ -359,6 +384,26 @@ TOOLS = {
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"]}, "force": {"type": "boolean"}},
                   ["project", "text"], RW),
+    "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
+                     "skills, the scrum map, each project's docs) for words. Returns at most 20 notes, each with its "
+                     "~/... path and up to 3 matching lines. Search before answering about his work, shop or setup.",
+                     {"query": {"type": "string"}}, ["query"], RO),
+    "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned (no other file). A long note "
+                   "comes in parts: the reply says how many, and part picks one.",
+                   {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
+                   ["path"], RO),
+    "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
+                    "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
+                    "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
+                    "It refuses a new note on a topic a note already covers and returns those notes; add to one, or "
+                    "pass force=true only when Trevor says it is a different topic. Shop, pricing, business or code "
+                    "knowledge goes to its repo instead, as a knowledge save job with scrum_add.",
+                    {"name": {"type": "string", "description": "File name without .md: a-z, 0-9, _ and -, at most 80"},
+                     "fact": {"type": "string", "description": "1 to 4000 characters"},
+                     "title": {"type": "string"}, "description": {"type": "string"},
+                     "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"]},
+                     "replace": {"type": "string", "description": "Text in the note the fact replaces"},
+                     "force": {"type": "boolean"}}, ["name", "fact"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
@@ -400,7 +445,12 @@ def rpc(msg):
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
                                   "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
-                                  "question and options to him and confirm before scrum_answer, approve or run."}
+                                  "question and options to him and confirm before scrum_answer, approve or run. "
+                                  "Search the local notes with notes_search before answering about Trevor's work, "
+                                  "and read one with notes_read. When he teaches a fact, save it with memory_save, "
+                                  "or as a knowledge save job through scrum_add, never in claude.ai memory. Never "
+                                  "save a password or key. The local files win over chat memory; the full rule is "
+                                  'scrum_map note "what lives where".'}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

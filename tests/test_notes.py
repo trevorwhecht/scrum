@@ -1,0 +1,332 @@
+"""notes.py: what a Claude app chat may search, read and save through the connector, on a made-up home in a temp
+folder with a temp SCRUM_REGISTRY (never the real memory folder or notes)."""
+import builtins, json, os, re, sys, tempfile, threading, unittest  # noqa: E401
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "skills" / "trevskills-scrum"))
+import mcp_bridge  # noqa: E402
+import notes  # noqa: E402
+
+MEM = "~/.claude/projects/{}/memory"
+
+
+def put(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+def enc(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+class NotesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = h = self.root / "home"
+        self.mem_name = enc(h / "Developer" / "home")
+        self.mem = h / ".claude" / "projects" / self.mem_name / "memory"
+        self.mem_shown = MEM.format(self.mem_name)
+        hr, repos = h / "Developer" / "home", h / "Developer" / "repos"
+        self.acme = acme = repos / "acme"
+        put(self.mem / "MEMORY.md", "- [Rounding pref](rounding-pref.md) — how Trevor likes quotes rounded\n")
+        (self.mem / "MEMORY.md").chmod(0o640)
+        put(self.mem / "rounding-pref.md", "---\nname: rounding-pref\ndescription: how Trevor likes quotes rounded\n"
+                                          "metadata:\n  type: feedback\n---\n\nRound zebra quotes up.\n")
+        put(hr / "CLAUDE.md", "# Home\nzebra home rules\n")
+        put(hr / "claude" / "rules" / "style.md", "zebra style\n")
+        put(hr / "claude" / "scrum-map.md", "# map\nzebra map\n")
+        put(hr / "repos" / "CLAUDE.md", "zebra repos\n")
+        put(hr / "other" / "loose.md", "zebra not a root\n")
+        link(h / ".claude" / "scrum-map.md", hr / "claude" / "scrum-map.md")
+        put(acme / "skills" / "alpha" / "SKILL.md", "---\nname: alpha\n---\nzebra skill\n")
+        put(acme / "skills" / "alpha" / "lanes" / "one.md", "zebra lane\n")
+        link(h / ".claude" / "skills" / "alpha", acme / "skills" / "alpha")
+        put(repos / ".claude" / "rules" / "naming.md", "zebra naming\n")
+        for name in ("CLAUDE.md", "AGENTS.md", "README.md"):
+            put(acme / name, f"# {name}\nzebra {name}\n")
+        put(acme / ".claude" / "rules" / "api.md", "zebra api\n")
+        put(acme / "docs" / "logic" / "pricing.md", "zebra pricing one\nplain\nzebra pricing two\nzebra three\n"
+                                                    "zebra four\nzebra five\n")
+        put(acme / "agents" / "helper.md", "zebra agent\n")
+        put(acme / "src" / "inside.md", "zebra source folder\n")
+        put(acme / "scrum" / "backlog.md", "zebra backlog\n")
+        self.job = put(acme / "scrum" / "jobs" / "001-a" / "spec.md", "zebra job spec\n")
+        link(acme / "docs" / "job-link.md", self.job)
+        self.outside = put(self.root / "outside" / "private.md", "zebra outside every root\n")
+        link(acme / "docs" / "outside-link.md", self.outside)
+        put(acme / ".env", "zebra=1\n")
+        put(acme / "docs" / "config.txt", "zebra text file\n")
+        put(acme / ".claude" / "worktrees" / "wt" / "CLAUDE.md", "zebra worktree copy\n")
+        link(acme / "docs" / "env-link.md", acme / ".env")
+        put(acme / "docs" / ".env", "zebra=2\n")
+        link(acme / "docs" / "docs-env-link.md", acme / "docs" / ".env")  # a .md name on a secrets file in a root
+        link(acme / "docs" / "dead.md", acme / "docs" / "nowhere.md")
+        put(acme / "docs" / ".draft.md", "zebra hidden draft\n")
+        put(acme / "docs" / ".hidden" / "h.md", "zebra hidden folder\n")
+        inner = hr / "repos" / "inner"  # a project inside a root: its jobs stay out all the same
+        put(inner / "scrum" / "jobs" / "002-b" / "spec.md", "zebra inner job\n")
+        registry = put(self.root / "projects.json", json.dumps([str(acme), str(repos / "gone"), str(inner)]))
+        env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(registry)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_notes_search_finds_memory_repo_docs_and_skills(self):
+        found = {r["path"]: r["lines"] for r in notes.search("zebra")}
+        self.assertEqual(set(found), {
+            f"{self.mem_shown}/rounding-pref.md", "~/Developer/home/CLAUDE.md", "~/Developer/home/claude/rules/style.md",
+            "~/Developer/home/claude/scrum-map.md", "~/Developer/home/repos/CLAUDE.md",
+            "~/.claude/skills/alpha/SKILL.md", "~/.claude/skills/alpha/lanes/one.md",
+            "~/Developer/repos/.claude/rules/naming.md", "~/Developer/repos/acme/CLAUDE.md",
+            "~/Developer/repos/acme/AGENTS.md", "~/Developer/repos/acme/README.md",
+            "~/Developer/repos/acme/.claude/rules/api.md", "~/Developer/repos/acme/docs/logic/pricing.md",
+            "~/Developer/repos/acme/agents/helper.md"})
+        self.assertEqual(found["~/Developer/repos/acme/docs/logic/pricing.md"],
+                         ["zebra pricing one", "zebra pricing two", "zebra three"])
+        self.assertEqual(found["~/Developer/repos/.claude/rules/naming.md"], ["zebra naming"])
+        self.assertEqual([r["path"] for r in notes.search("zebra pricing")],
+                         ["~/Developer/repos/acme/docs/logic/pricing.md"])  # every word of a 2-word query
+        for i in range(25):
+            put(self.acme / "docs" / "many" / f"n{i:02}.md", "quokka\n")
+        self.assertEqual(len(notes.search("quokka")), 20)
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.search("the a")
+
+    def test_notes_read_refuses_anything_outside_the_list(self):
+        self.assertEqual(notes.read("~/Developer/repos/acme/agents/helper.md"), "zebra agent\n")
+        self.assertEqual(notes.read(f"{self.mem_shown}/rounding-pref.md").splitlines()[-1], "Round zebra quotes up.")
+        opened = []
+        real_open, real_os_open = builtins.open, os.open
+
+        def spy(f, *a, **k):
+            opened.append(str(f))
+            return real_open(f, *a, **k)
+
+        def spy_os(f, *a, **k):
+            opened.append(str(f))
+            return real_os_open(f, *a, **k)
+        refused = ("~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
+                   "~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
+                   "~/Developer/repos/acme/.env", "~/.claude/trevskills-scrum/mcp-secret",
+                   "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/scrum/jobs/001-a/spec.md",
+                   "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
+                   "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
+                   "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
+                   "~/Developer/repos/acme/docs/docs-env-link.md",
+                   "~/Developer/repos/acme/docs/dead.md", "~/Developer/repos/acme/docs/.draft.md",
+                   "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md",
+                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
+        with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
+            for path in refused:
+                with self.assertRaises(mcp_bridge.ToolError, msg=path):
+                    notes.read(path)
+            listed = set(notes.note_files())
+        self.assertEqual([f for f in opened if f != os.environ["SCRUM_REGISTRY"]], [])  # only the registry is read
+        for path in refused:
+            self.assertNotIn(path, listed)
+        every = json.dumps(notes.search("zebra"))
+        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "zebra=2", "not a root",
+                     "hidden", "inner job"):
+            self.assertNotIn(word, every)
+
+    def test_notes_read_returns_long_file_in_parts(self):
+        body = "".join(f"line {i:06} of a long note\n" for i in range(9000))  # over 240,000 characters
+        self.assertGreater(len(body), 2 * mcp_bridge.MAP_MAX)
+        put(self.acme / "docs" / "long.md", body)
+        first = notes.read("~/Developer/repos/acme/docs/long.md")
+        head, _, _ = first.partition("\n")
+        total = int(re.search(r"part 1 of (\d+)", head).group(1))
+        self.assertEqual(total, 3)
+        parts = []
+        for n in range(1, total + 1):
+            reply = notes.read("~/Developer/repos/acme/docs/long.md", n)
+            self.assertLessEqual(len(reply), mcp_bridge.MAP_MAX)
+            self.assertIn(f"part {n} of 3", reply.partition("\n")[0])
+            parts.append(reply.partition("\n")[2])
+        self.assertEqual("".join(parts), body)
+        for bad in (0, 4, "x"):
+            with self.assertRaises(mcp_bridge.ToolError):
+                notes.read("~/Developer/repos/acme/docs/long.md", bad)
+        self.assertEqual(notes.read("~/Developer/repos/acme/README.md", 1), "# README.md\nzebra README.md\n")
+
+    # ---- memory_save ----
+
+    INDEX = "- [Rounding pref](rounding-pref.md) — how Trevor likes quotes rounded\n"
+
+    def files(self):
+        """{name: text} of the memory folder, to show a refused save wrote nothing."""
+        return {p.name: p.read_bytes() for p in sorted(self.mem.iterdir())}
+
+    def test_memory_save_new_note_and_index_line(self):
+        reply = notes.save("quote-deposit", "Deposits are 50% before printing.", title="Quote\ndeposit",
+                           description="deposit owed\r\nbefore a print run", type="project")
+        self.assertIn("quote-deposit.md", reply)
+        self.assertEqual((self.mem / "quote-deposit.md").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.mem / "MEMORY.md").stat().st_mode & 0o777, 0o640)  # kept as it was
+        self.assertNotIn("will not load", reply)
+        self.assertEqual((self.mem / "quote-deposit.md").read_text(),
+                         '---\nname: quote-deposit\ndescription: "deposit owed before a print run"\nmetadata:\n'
+                         "  type: project\n---\n\nDeposits are 50% before printing.\n")
+        self.assertEqual((self.mem / "MEMORY.md").read_text(),
+                         self.INDEX + "- [Quote deposit](quote-deposit.md) — deposit owed before a print run\n")
+        self.assertEqual([r["path"] for r in notes.search("deposits printing")], [f"{self.mem_shown}/quote-deposit.md"])
+        self.assertEqual(notes.read(f"{self.mem_shown}/quote-deposit.md"), (self.mem / "quote-deposit.md").read_text())
+        (self.mem / "MEMORY.md").write_text("- filler\n" * 199)
+        self.assertNotIn("will not load", notes.save("ink-brand", "Use the plastisol brand on the shelf.", title="Ink brand",
+                                                     description="which ink to order", type="reference"))
+        reply = notes.save("screen-mesh", "160 mesh for halftones.", title="Screen mesh", description="mesh counts",
+                           type="reference")
+        self.assertEqual(len((self.mem / "MEMORY.md").read_text().splitlines()), 201)
+        self.assertIn("will not load until the index is trimmed", reply)
+
+    def test_memory_save_refuses_bad_input(self):
+        good = {"name": "new-fact", "fact": "A fact.", "title": "New fact", "description": "a new fact", "type": "user"}
+        before = self.files()
+        for bad in ({"name": "Bad Name"}, {"name": "a" * 81}, {"name": "memory"}, {"name": "../x"}, {"name": ""},
+                    {"name": "x.md"}, {"type": "other"}, {"type": ""}, {"fact": ""}, {"fact": "   "},
+                    {"fact": "x" * 4001}, {"title": ""}, {"description": ""}, {"replace": 7}):
+            with self.assertRaises(mcp_bridge.ToolError, msg=bad):
+                notes.save(**{**good, **bad})
+            self.assertEqual(self.files(), before, bad)
+        notes.save(**{**good, "name": "a" * 80, "fact": "y" * 4000})  # the limits themselves pass
+        self.assertTrue((self.mem / ("a" * 80 + ".md")).is_file())
+        self.mem.rename(self.mem.with_name("moved"))
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save(**good)
+        self.assertFalse(self.mem.exists())
+
+    def test_memory_save_appends_replaces_and_is_safe_to_retry(self):
+        note, index = self.mem / "rounding-pref.md", self.mem / "MEMORY.md"
+        head = "---\nname: rounding-pref\ndescription: how Trevor likes quotes rounded\nmetadata:\n  type: feedback\n---\n\n"
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            reply = notes.save("rounding-pref", "Never round a deposit.")
+            self.assertNotIn("already saved", reply)
+            self.assertEqual(note.read_text(), head + "Round zebra quotes up.\n\n2026-03-04: Never round a deposit.\n")
+            self.assertEqual(index.read_text(), self.INDEX)
+            before = self.files()
+            self.assertIn("already saved", notes.save("rounding-pref", "Never round a deposit."))
+            self.assertEqual(self.files(), before)
+            notes.save("rounding-pref", "Round zebra quotes to the dollar.", replace="Round zebra quotes up.")
+            self.assertEqual(note.read_text(),
+                             head + "Round zebra quotes to the dollar.\n\n2026-03-04: Never round a deposit.\n")
+            before = self.files()
+            self.assertIn("already saved", notes.save("rounding-pref", "Round zebra quotes to the dollar.",
+                                                      replace="Round zebra quotes up."))
+            self.assertEqual(self.files(), before)
+            notes.save("rounding-pref", "Never round a deposit. Not even a cent.", replace="Never round a deposit.")
+            text = note.read_text()
+            self.assertEqual(text, head + "Round zebra quotes to the dollar.\n\n2026-03-04: Never round a deposit. Not "
+                                          "even a cent.\n")
+            self.assertIn("already saved", notes.save("rounding-pref", "Never round a deposit. Not even a cent.",
+                                                      replace="Never round a deposit."))
+            self.assertEqual(note.read_text(), text)
+            before = self.files()
+            for missing in ("not in the note", "quotes"):  # zero matches, then two
+                with self.assertRaises(mcp_bridge.ToolError, msg=missing):
+                    notes.save("rounding-pref", "Something new.", replace=missing)
+            self.assertEqual(self.files(), before)
+            self.assertEqual(index.read_text(), self.INDEX)
+
+    def test_memory_save_points_at_the_existing_note(self):
+        before = self.files()
+        out = notes.save("quote-rounding", "Round to the dollar.", title="Rounding quotes",
+                         description="how Trevor likes his quotes rounded", type="feedback")
+        self.assertEqual(out["saved"], False)
+        self.assertEqual(out["matches"], [{"name": "rounding-pref", "path": f"{self.mem_shown}/rounding-pref.md",
+                                           "title": "Rounding pref", "description": "how Trevor likes quotes rounded"}])
+        self.assertIn("add to one of them", out["reason"])
+        self.assertIn("force: true only when Trevor says it is a different topic", out["reason"])
+        self.assertEqual(self.files(), before)
+        out = notes.save("pref-rounding", "Round to the dollar.", title="Rounding pref", description="for invoices",
+                         type="feedback")
+        self.assertEqual([m["name"] for m in out["matches"]], ["rounding-pref"])  # the title alone matches
+        self.assertEqual(self.files(), before)
+        notes.save("quote-rounding", "Round to the dollar.", title="Rounding quotes",
+                   description="how Trevor likes his quotes rounded", type="feedback", force=True)
+        self.assertIn("](quote-rounding.md)", (self.mem / "MEMORY.md").read_text())
+        self.assertTrue((self.mem / "quote-rounding.md").is_file())
+
+    def race(self, first, second, pause_on):
+        """Run save(**first) until it writes `pause_on`, then save(**second) in another thread, and let the first go
+        on once the second has finished or 2 s have passed (it cannot finish while the first holds the lock)."""
+        real, paused, second_done, errors = notes.claude_map.replace, threading.Event(), threading.Event(), []
+
+        def slow(path, text):
+            if path.name == pause_on and not paused.is_set():
+                paused.set()
+                second_done.wait(2)
+            real(path, text)
+
+        def run(kw, done=None):
+            try:
+                notes.save(**kw)
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+            if done:
+                done.set()
+        with mock.patch.object(notes.claude_map, "replace", slow):
+            a = threading.Thread(target=run, args=(first,))
+            a.start()
+            self.assertTrue(paused.wait(30))
+            b = threading.Thread(target=run, args=(second, second_done))
+            b.start()
+            a.join(60)
+            b.join(60)
+        self.assertEqual(errors, [])
+
+    def test_memory_save_concurrent_and_failed_read_or_write(self):
+        note, index = self.mem / "rounding-pref.md", self.mem / "MEMORY.md"
+        self.race({"name": "alpha-fact", "fact": "Alpha.", "title": "Alpha", "description": "first", "type": "user"},
+                  {"name": "beta-fact", "fact": "Beta.", "title": "Beta", "description": "second", "type": "user"},
+                  "alpha-fact.md")
+        self.assertEqual(index.read_text(), self.INDEX + "- [Alpha](alpha-fact.md) — first\n- [Beta](beta-fact.md) — second\n")
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            self.race({"name": "rounding-pref", "fact": "One."}, {"name": "rounding-pref", "fact": "Two."}, note.name)
+        self.assertTrue(note.read_text().endswith("up.\n\n2026-03-04: One.\n\n2026-03-04: Two.\n"), note.read_text())
+        before = self.files()
+        for path in (index, note):
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o644)
+            for kw in ({"name": "rounding-pref", "fact": "Three."},
+                       {"name": "gamma-fact", "fact": "G.", "title": "Gamma", "description": "third", "type": "user"}):
+                if path == note and kw["name"] != "rounding-pref":
+                    continue
+                with self.assertRaises(mcp_bridge.ToolError, msg=(path.name, kw["name"])):
+                    notes.save(**kw)
+            path.chmod(0o644)
+            self.assertEqual(self.files(), before)
+        note.write_bytes(note.read_bytes() + b"\xff\xfe broken\n")
+        before = self.files()
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save("rounding-pref", "Four.")
+        self.assertEqual(self.files(), before)
+        real = notes.claude_map.replace
+
+        def no_index(path, text):
+            if path.name == "MEMORY.md":
+                raise OSError("disk full")
+            real(path, text)
+        with mock.patch.object(notes.claude_map, "replace", no_index):
+            with self.assertRaises(mcp_bridge.ToolError):
+                notes.save("gamma-fact", "Gamma.", title="Gamma", description="third", type="user")
+        self.assertTrue((self.mem / "gamma-fact.md").is_file())
+        self.assertNotIn("gamma-fact.md", index.read_text())
+        gamma = (self.mem / "gamma-fact.md").read_text()
+        self.assertNotIn("already saved", notes.save("gamma-fact", "Gamma."))  # a retry with only name and fact
+        self.assertEqual((self.mem / "gamma-fact.md").read_text(), gamma)
+        self.assertTrue(index.read_text().endswith("- [Beta](beta-fact.md) — second\n- [gamma-fact](gamma-fact.md) — third\n"))
+        self.assertIn("already saved", notes.save("gamma-fact", "Gamma."))
+        self.assertEqual(index.read_text().count("](gamma-fact.md)"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
