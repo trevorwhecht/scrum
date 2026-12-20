@@ -23290,7 +23290,15 @@ class RestartWhenSafeTest(unittest.TestCase):
             s.restart_when_safe_tick(1000.0)  # this Mac booted at 1000 > 500: off; the shop Mac booted at 2000 > 1500: off
             self.assertEqual((self.view()["on"], self.view("shopmac")["on"]), (False, False))
             self.restart.assert_not_called()
-            self.assertEqual(json.loads(path.read_text()), {"this_mac": False, "workers": [], "armed_at": {}})
+            want, end = {"this_mac": False, "workers": [], "armed_at": {}}, time.monotonic() + 30
+            while time.monotonic() < end:  # wait on the saved file with a deadline, never read it once under load
+                try:
+                    if json.loads(path.read_text()) == want:
+                        break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.05)
+            self.assertEqual(json.loads(path.read_text()), want)
 
     def test_option_armed_after_the_boot_stays_on(self):
         s = self.s
@@ -26613,8 +26621,16 @@ class StuckTickTest(unittest.TestCase):
     """Job 2761: a needs-human stop auto-answer will not or cannot answer gets one headless `stuck` unblocker pass."""
 
     NOW, OLD = AutoAnswerTest.NOW, AutoAnswerTest.OLD
-    setUp, ask, jobs, job, log_picks = (AutoAnswerTest.setUp, AutoAnswerTest.ask, AutoAnswerTest.jobs, AutoAnswerTest.job,
-                                        AutoAnswerTest.log_picks)
+    ask, jobs, job, log_picks = AutoAnswerTest.ask, AutoAnswerTest.jobs, AutoAnswerTest.job, AutoAnswerTest.log_picks
+
+    def setUp(self):
+        AutoAnswerTest.setUp(self)
+        # stuck_tick's `ps` scan (timeout 5 s) reads every job as alive when it times out under load: pin it, and the
+        # machine readings, never time a load-sensitive start. A test's own session_alive_fn patch still wins.
+        ServeTest.calm_machine(self)
+        p = mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: False)
+        p.start()
+        self.addCleanup(p.stop)
 
     def edit(self, jid, **fields):
         path = self.root / "board.json"
