@@ -3435,7 +3435,15 @@ def ui_sweep_tick(project, repo, root) -> None:
     goes first; a last record E2E_FULL_EVERY old, or none, starts anyway, job 1244) and e2e_full_due holds. It sweeps
     since the last record's head (its since after a running or error record, so a dead sweep's range is kept; HEAD~5
     or the root commit with no record). No changed screen records a pass and starts nothing. A no-git project
-    (board.no_git, job 1362) never starts one."""
+    (board.no_git, job 1362) never starts one. First, its own project's `running` record older than E2E_FULL_STALE whose
+    `dir` session is dead (board.session_alive_fn) is rewritten as `error`, its `since` kept, with one `UI sweep`
+    processes line (job 2823: a record stuck at `running` held every later sweep and stuck_idle_ok)."""
+    stuck = ui_sweep_record(root)
+    if stuck and stuck.get("result") == "running" and time.time() - (stuck.get("at") or 0) >= E2E_FULL_STALE \
+            and not board.session_alive_fn()({"id": stuck.get("dir") or ""}):
+        write_ui_sweep(root, {**stuck, "result": "error"})
+        board.log_process("UI sweep", "error", repo=str(repo), head=stuck.get("head"),
+                          reason="record stuck at running, session dead")
     if E2E_FULL["running"] or not board.ui_globs(root) or e2e_command(root, "Dev command").lower() in ("", "none") \
             or board.no_git(root):
         return
