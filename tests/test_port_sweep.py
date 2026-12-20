@@ -89,6 +89,17 @@ class PortSweepTest(unittest.TestCase):
         git(self.src, "add", name)
         return commit(self.src, subject)
 
+    def test_item_text_carries_the_upstream_diff_size(self):
+        sha = self.commit_file("Two lines (#31)", "size.ts")
+        (self.src / "size.ts").write_text("a\nb\nc\n")
+        git(self.src, "add", "size.ts")
+        sha2 = commit(self.src, "Grow it (#32)")
+        texts = board.cmd_port_sweep()
+        by_sha = {s: next(t for t in texts if s in t) for s in (sha, sha2)}
+        self.assertTrue(by_sha[sha].endswith(TAIL + " (upstream diff: 1 files, +1/-0)"))
+        self.assertTrue(by_sha[sha2].endswith(TAIL + " (upstream diff: 1 files, +3/-1)"))
+        self.assertEqual(board.cmd_port_sweep(), [])  # the same text again is not filed twice
+
     def test_second_commit_sharing_a_file_needs_the_first_item(self):
         a = self.commit_file("Touch shared (#21)", "shared.ts")
         b = self.commit_file("Touch shared again (#22)", "shared.ts")

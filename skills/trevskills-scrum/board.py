@@ -1989,6 +1989,19 @@ def _owa_now(repo, job):
     return False
 
 
+def _port_size(repo, sha):
+    """` (upstream diff: <n> files, +<a>/-<d>)` from the commit's `git show --shortstat`, so the backlog estimate sees how
+    small a cherry-pick is (billmeez jobs 947 and 948: 2 lines got 3 points); "" for an empty diff or a failed git call."""
+    try:
+        stat = _git(repo, "show", "--shortstat", "--format=", sha).decode(errors="replace")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return ""
+    if not (m := re.search(r"(\d+) files? changed", stat)):
+        return ""
+    add, dele = re.search(r"(\d+) insertions?\(\+\)", stat), re.search(r"(\d+) deletions?\(-\)", stat)
+    return f" (upstream diff: {m[1]} files, +{add[1] if add else 0}/-{dele[1] if dele else 0})"
+
+
 def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
     """(head, texts) for one project whose scrum/project.md has `- Port to: <dir>` and `- Port since: <sha>`; (None, [])
     without both, with no git call. Walks the default branch's first-parent commits after since (one git log; none when
@@ -2042,7 +2055,7 @@ def port_sweep(repo, dry_run=False, last_head=None, estimate=False):
             what = f"({subject.strip().replace(chr(39), '')}): cherry-pick commit"
         item = (f"Port {repo.name} {key} {what} {sha} from {repo.name} main onto "
                 f"main; a file this repo deleted stays deleted; where this repo moved or split a file, apply the change at its new place by hand, never drop it; the PR body names the commit and every file applied by hand.")
-        todo.append((sha, item, owa_now))
+        todo.append((sha, item + _port_size(repo, sha), owa_now))
     if todo:
         greps = [f"--grep={sha[:9]}" for sha, *_ in todo]
         try:

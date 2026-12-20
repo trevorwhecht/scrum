@@ -8133,10 +8133,10 @@ def publish_busy(busy):
 
 
 def loginwindow_pid() -> int | None:
-    """The int pid from pgrep -x loginwindow (the newest when several), or None when pgrep finds nothing or fails.
+    """The int pid from pgrep -x -U <this uid> loginwindow (the newest when several), or None when pgrep finds nothing or fails.
     Job 2692: a serve.py left in a torn-down login session has no Keychain, so every run it starts dies "Not logged in"."""
     try:
-        out = subprocess.run(["pgrep", "-x", "loginwindow"], capture_output=True, text=True, timeout=5).stdout.split()
+        out = subprocess.run(["pgrep", "-x", "-U", str(os.getuid()), "loginwindow"], capture_output=True, text=True, timeout=5).stdout.split()
         return int(out[-1]) if out else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
