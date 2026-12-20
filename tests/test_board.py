@@ -17460,6 +17460,20 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
 
+    def test_spent_ask_after_sign_out_is_not_a_stop(self):
+        """Digest 076's jobs 105 and 713: a spent ask whose run log holds only the sign-out line is no stop."""
+        ids = ("101-a", "102-b", "103-c")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        self.put("logs/out.log", "Not logged in \u00b7 Please run /login\n")
+        self.put("logs/ok.log", "built the thing\n")
+        for i, log in (("101-a", "logs/out.log"), ("102-b", "logs/ok.log"), ("103-c", "logs/gone.log")):
+            self.put(f"jobs/{i}/stop.md", f"# Stop\n- Last run log: {log}\n- Last reason: x\n")
+        self.lines("questions.log", [
+            {"job": i, "kind": "ask", "question": "auto-resume spent in check: its retries ran out.",
+             "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]} for i in ids])
+        self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b", "103-c"])
+
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
         ids = ("101-a", "102-b", "103-c")
@@ -19744,6 +19758,37 @@ class DevOrphansTest(ScratchBoardCase):
         (self.root / "jobs" / "040-gone" / "migrated.md").write_text("abc123\n")
         out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
         self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None})
+
+    def job_dir_marker(self, name):
+        (self.root / "jobs" / "040-gone").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "040-gone" / name).write_text("abc123\n")
+
+    def test_aborted_without_markers_is_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual((out[1]["gone"], out[1]["down"]), ("040-gone",
+                         "scrum/040-gone:prisma/migrations/20270102000000_add_blank_cost_history/down.sql"))
+
+    def test_prod_started_marker_leaves_gone_null(self):
+        self.job_dir_marker("prod-migrate-started.md")
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": self.GONE_TREE})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None}])
+
+    def test_migrated_marker_leaves_gone_null(self):
+        self.job_dir_marker("migrated.md")
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual((out[1]["gone"], out[1]["down"]), (None, None))
+
+    def test_aborted_without_job_folder_is_not_gone(self):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "040-gone", "stage": "aborted", "base": "abc123"})
+        (self.root / "jobs" / "040-gone").rmdir()
+        with mock.patch.object(board, "migrate_status_text", return_value=STATUS_MISSING), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: {"040-gone": self.GONE_TREE}.get(i)), \
+                mock.patch.object(board, "_on_ref", return_value=False):
+            out = board.cmd_dev_orphans(self.root, "010-me")
+        self.assertEqual((out[1]["gone"], out[1]["down"]), (None, None))
 
     def test_folder_on_base_is_not_gone(self):
         out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE},

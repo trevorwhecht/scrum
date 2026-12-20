@@ -93,6 +93,12 @@ WEBKIT_INSTALL = "/bin/sh -c " + shlex.quote(
     'rc=0; ' + WEBKIT_EACH + '(cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
 OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
+# The scrum's shared agent checks (review-checks.md, builder-rules.md) must resolve at ~/.claude/agents/shared, as
+# install.sh links them; a real folder there is refused, as install.sh's refuse_real does (job 2796).
+AGENT_LINKS_CHECK = "[ -f ~/.claude/agents/shared/review-checks.md ]"
+AGENT_LINKS_INSTALL = ('p=~/.claude/agents/shared; if [ -e "$p" ] && [ ! -L "$p" ]; then '
+                       'echo "refusing to replace real folder: $p" >&2; exit 1; fi; '
+                       'mkdir -p ~/.claude/agents && ln -sfn ~/code/scrum/agents/shared "$p"')
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 # The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
 GIT_EMAIL_CHECK = "git config --global user.email"
@@ -550,7 +556,8 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
              "ruff": lambda: _install(RUFF_CHECK, RUFF_INSTALL, alias),
              "playwright": lambda: _install(PLAYWRIGHT_CHECK, PLAYWRIGHT_INSTALL, alias),
              "webkit": lambda: _install(WEBKIT_CHECK, WEBKIT_INSTALL, alias),
-             "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
+             "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias),
+             "agent links": lambda: _install(AGENT_LINKS_CHECK, AGENT_LINKS_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
     out = {}
     for name, step in steps.items():
         out[name], note = step()

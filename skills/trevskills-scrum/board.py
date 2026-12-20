@@ -23,7 +23,8 @@
   board.py dev-orphans <id>        print [{"folder","job","gone","down"}]: the migration folders the dev database holds that
                                    the job's worktree lacks (npx prisma migrate status), the open job whose branch has each
                                    (null when none), and when job is null the aborted job whose branch has it, with no
-                                   migrated.md and the folder not on its base ("gone"), plus "down", its
+                                   neither migrated.md nor prod-migrate-started.md (and a jobs/<id>/ folder) and the
+                                   folder not on its base ("gone"), plus "down", its
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
                                    any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
@@ -4028,6 +4029,7 @@ def resume_abort_only(commands):
     return bool(commands) and all(isinstance(c, str) and c.startswith(("resume ", "abort ")) for c in commands)
 
 
+LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
@@ -4123,6 +4125,18 @@ def _flag_weekly(weekly, flagged):
 FIT_RANK = {"lilguy": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
 
 
+def _spent_signed_out(root, job) -> bool:
+    """True when jobs/<job>/stop.md's `- Last run log:` file (path relative to the scrum root) holds the sign-out line."""
+    try:
+        stop = (Path(root) / "jobs" / str(job) / "stop.md").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^- Last run log:[ \t]*(\S[^\n]*?)[ \t]*$", stop, re.M)
+        if not m or m[1] == "none":
+            return False
+        return bool(LOGIN_RE.search(Path(root, m[1]).read_text(encoding="utf-8", errors="replace")))
+    except (OSError, ValueError):
+        return False
+
+
 def cmd_process_health(root, digest_id: str) -> dict:
     """{"digest", "previous", "metrics", "auto_stalls"}: HEALTH_LIMITS' metrics over the jobs in digests/<NNN>/jobs.txt, from
     questions.log, each job's routing.log, fable.log and round reviews, the digest's pipeline-fit.json and windows.json,
@@ -4180,6 +4194,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
+        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job):
+            continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
         if not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
@@ -11113,7 +11129,8 @@ def cmd_dev_orphans(root, job_id) -> list:
     """[{"folder", "job", "gone", "down"}] for each migration folder dev holds that the job's worktree lacks (parsed from
     `prisma migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
     `/<folder>/`, else None. With job None, gone is the first aborted job whose branch tree has that path, whose
-    jobs/<gone>/migrated.md is missing (never applied on prod) and whose base lacks prisma/migrations/<folder>/
+    jobs/<gone>/ folder exists with neither migrated.md nor prod-migrate-started.md (Merge writes the latter before the
+    prod migrate, so a missing migrated.md alone is no proof it never reached prod) and whose base lacks prisma/migrations/<folder>/
     migration.sql; down is `scrum/<gone>:prisma/migrations/<folder>/down.sql` when that branch has it. A git failure
     reading a gone job's tree or base leaves both None. Raises SystemExit (main prints [] and exits 1) when status fails
     or is unrecognisable."""
@@ -11145,7 +11162,9 @@ def cmd_dev_orphans(root, job_id) -> list:
         gone = down = None
         for j in aborted if owner is None else []:
             i = j["id"]
-            if not any(f"/{f}/" in "/" + p for p in tree(i)) or (Path(root) / "jobs" / i / "migrated.md").exists():
+            jd = Path(root) / "jobs" / i
+            if not any(f"/{f}/" in "/" + p for p in tree(i)) or not jd.is_dir() \
+                    or (jd / "migrated.md").exists() or (jd / "prod-migrate-started.md").exists():
                 continue
             on_base = _on_ref(job["worktree"], j.get("base"), f"prisma/migrations/{f}/migration.sql")
             if on_base is None:
