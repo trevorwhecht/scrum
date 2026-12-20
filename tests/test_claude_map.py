@@ -528,6 +528,72 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual(claude_map.write({"index": "# index\n"}, self.out), [])
         self.assertEqual([p.name for p in self.out.glob("*.md")], ["index.md"])  # a and b were ours, so removed
 
+    def test_nested_rules_listed_in_scan_and_claude_home(self):
+        rules = self.dev / "home" / "claude" / "rules"
+        put(rules / "web" / "forms.md", "FORMS\n")
+        put(rules / "web" / "data.txt", "x\n")
+        put(rules / ".hidden" / "secret.md", "x\n")
+        n = self.build()
+        self.assertIn("[[forms.md (home repo claude rules web)]]", n["claude home"])
+        self.assertIn("forms.md (home repo claude rules web)", n)
+        self.assertNotIn("data.txt", "\n".join(n))
+        self.assertNotIn("secret.md", "\n".join(n))
+
+    def test_nested_rules_listed_in_linked_in_section(self):
+        rules = self.dev / "home" / "claude" / "rules"
+        put(self.dev / "repos" / "acme" / ".claude" / "rules" / "ext.md", "ext\n")
+        link(rules / "web" / "ext.md", self.dev / "repos" / "acme" / ".claude" / "rules" / "ext.md")
+        n = self.build()
+        self.assertIn("Rules linked in from elsewhere", n["home repo"])
+        section = n["home repo"].split("Rules linked in from elsewhere", 1)[1]
+        self.assertIn(", from [[acme]]", section)
+        self.assertEqual(len(re.findall(r"ext\.md", n["claude home"])), 1)
+
+    def test_nested_rules_listed_for_projects_and_links_resolve(self):
+        put(self.dev / "repos" / "acme" / ".claude" / "rules" / "deep" / "er" / "nested-api.md", "x\n")
+        put(self.dev / "repos" / ".claude" / "rules" / "web" / "nested-shared.md", "x\n")
+        n = self.build()
+        text = "\n".join(n)
+        self.assertIn("nested-api.md", text)
+        self.assertIn("nested-shared.md", text)
+        linked = set()
+        for name, body in n.items():
+            for target in LINK.findall(body):
+                self.assertIn(target, n, f"{name} links to a note that does not exist: {target}")
+                if target != name:
+                    linked.add(target)
+        self.assertEqual(set(n) - linked - {"index"}, set())
+
+    def test_nested_rules_symlink_listed_once(self):
+        rules = self.dev / "home" / "claude" / "rules"
+        put(rules / "web" / "forms.md", "FORMS\n")
+        link(rules / "other" / "again.md", rules / "web" / "forms.md")
+        n = self.build()
+        self.assertEqual(len([k for k in n if k.startswith(("forms.md", "again.md"))]), 1)
+
+    def test_stale_note_removed_after_interrupted_rerun(self):
+        notes = {"index": "# index\n", "a": "# a\n", "b": "# b\n"}
+        real_replace = claude_map.replace
+
+        def failing(path, text):
+            if path.name == "b.md":
+                raise OSError(28, "No space left on device")
+            return real_replace(path, text)
+        with mock.patch.object(claude_map, "replace", failing), self.assertRaises(OSError):
+            claude_map.write(notes, self.out)
+        claude_map.write(notes, self.out)
+        claude_map.write({"index": "# index\n", "b": "# b2\n"}, self.out)
+        self.assertEqual({p.name: p.read_text() for p in self.out.glob("*.md")},
+                         {"index.md": "# index\n", "b.md": "# b2\n"})
+        self.assertEqual(sorted(json.loads((self.out / claude_map.MANIFEST).read_text())), ["b.md", "index.md"])
+
+    def test_project_scrum_map_gets_no_section(self):
+        put(self.dev / "repos" / "acme" / ".claude" / "scrum-map.md", "# PROJECT MAP CANARY\n")
+        n = self.build()
+        self.assertNotIn("PROJECT MAP CANARY", "\n".join(n.values()))
+        self.assertNotIn("acme/.claude/scrum-map.md", "\n".join(n.values()))
+        self.assertIn("## Scrum map", n["home repo"])
+
     def test_long_note_is_split(self):
         self.assertEqual(claude_map.MAP_MAX, claude_map.mcp_bridge.MAP_MAX)  # the connector's cap, so it never cuts
         for i in range(40):

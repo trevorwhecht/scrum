@@ -155,6 +155,22 @@ def entries(folder, dirs=None):
     return out if dirs is None else [p for p in out if p.is_dir() == dirs]
 
 
+def rule_files(folder, _seen=None):
+    """Every .md file under a rules folder at any depth, sorted, without hidden names or skipped folders; [] when it
+    cannot be read. A folder reached twice (a link loop) is read once."""
+    seen = set() if _seen is None else _seen
+    if realpath(folder) in seen:
+        return []
+    seen.add(realpath(folder))
+    out = []
+    for p in entries(folder):
+        if p.is_dir():
+            out += rule_files(p, seen)
+        elif p.suffix == ".md":
+            out.append(p)
+    return out
+
+
 def subdirs(folder):
     """Sub-folders that are not a nested git checkout or worktree."""
     return [d for d in entries(folder, dirs=True) if not os.path.lexists(d / ".git")]
@@ -391,7 +407,7 @@ class Builder:
                 tops = [p.real / ".claude", p.real, *subdirs(p.real)]
                 skills += [t / "skills" for t in tops]
                 agents += [t / "agents" for t in tops]
-        found += [f for folder in rules for f in entries(folder) if f.suffix == ".md"]
+        found += [f for folder in rules for f in rule_files(folder)]
         for f in found:
             if os.path.lexists(f):
                 self.reach(f, "instruction")
@@ -527,7 +543,7 @@ class Builder:
             section = "Above the repos (`~/Developer/repos`)" if label == "repos folder" else "Instructions"
             self.add(owner, section, f"- [[{item.note}]]")
         rules = self.home_repo / "claude" / "rules"
-        for f in entries(rules):
+        for f in rule_files(rules):
             item = self.items.get(realpath(f))
             if item and item.note and self.where(item.real)[0] != "home repo":
                 self.add("home repo", f"Rules linked in from elsewhere (`{self.show(rules)}`)",
@@ -670,7 +686,7 @@ class Builder:
         if p.name == "agents":
             return f"{head}, see [[agents]]"
         if p.name == "rules":
-            notes = [self.items[realpath(f)].note for f in entries(p)
+            notes = [self.items[realpath(f)].note for f in rule_files(p)
                      if realpath(f) in self.items and self.items[realpath(f)].note]
             return f"{head}: " + (", ".join(f"[[{n}]]" for n in notes) or "no rules")
         if p.name == "projects":
