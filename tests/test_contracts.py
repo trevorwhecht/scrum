@@ -4524,6 +4524,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                       merge)
         self.assertLess(merge.index("brew install gh"), merge.index("gh auth login"))
 
+    def test_merge_pr_create_refusal_asks_merge_blocked(self):
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        step3 = self.section(text, "3. **PR.**", "\n4. **Checks.**")
+        rule = "If `gh pr create` exits non-zero, run `B ask $ID 'merge refused: "
+        self.assertIn(rule, step3)
+        ask = step3[step3.index(rule):]
+        ask = ask[:ask.index("and stop; never set `pr=`.")]
+        self.assertIn("write access to this repo on GitHub, then pick Try again.' --a \"Try again=approve $ID\"", ask)
+        self.assertIn("--b \"Remove this job=abort $ID --cascade\" --title MERGE_BLOCKED", ask)
+        words = ask[ask.index("<first line of stderr>"):ask.index("' --a")].split()
+        self.assertLessEqual(len(words), 40)
+        self.assertLess(step3.index("gh pr create --base"), step3.index(rule))
+        self.assertLess(step3.index(rule), step3.index("Then `B set $ID pr=<url>`"))
+
     def test_merge_ci_billing_refusal_stalls_on_second_refusal(self):
         text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         step4 = self.section(text, "4. **Checks.**", "\n5. **Conflicts.**")
