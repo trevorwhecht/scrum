@@ -219,7 +219,7 @@ def t_add(a):
                                        {"op": "add", "text": a["text"], "urgency": urgency}))
 
 
-MAP_MAX = 60_000  # characters of the scrum map returned; claude_map.py splits a longer note into parts this size
+MAP_MAX = 100_000  # characters of the scrum map returned (the file was 71,000 and a cut at 60,000 lost its tail); claude_map.py splits a longer note into parts this size
 NOTE_NAME_MAX = 200  # a structure-map note name is at most 120 characters plus a " part N" suffix
 STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
 

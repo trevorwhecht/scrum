@@ -47,7 +47,10 @@ never leave it dirty, and land changes with `/trevskills-commitpush` or the pipe
 ## Scrum map
 - `~/.claude/scrum-map.md` is the one-page reference for how the pipeline actually works (processes, Codex routing,
   lanes, pacing/caps, Focus, idle checklist). Any change to those (board.py, serve.py, continue.py, routing.json,
-  LaunchAgents, lanes, agent models) updates the map in the same chat. It lives outside the repo, so editing
+  LaunchAgents, lanes, agent models) updates the map in the same chat; so does any change to the registered
+  projects, repo or folder layout, skills, agents, notes or MD structure, or the phone connector's tools (Trevor
+  2026-12-20), with its `Last verified` date. The linked structure map (`claude_map.py`, `scrum_map` with `note`) is
+  built fresh on every call, so it never goes stale; only this file does. It lives outside the repo, so editing
   it never dirties this checkout.
 - A scrum job never edits the map (it is outside WORKTREE): the builder writes each map edit under build.md's
   `## Scrum map`, and Merge step 7 applies it to the map after the job is done. Specs need not restate this.
