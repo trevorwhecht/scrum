@@ -69,7 +69,7 @@ class BacklogStates(unittest.TestCase):
         change = text[start:text.index('$("blList").addEventListener("keydown"', start)]
         got = node_run(backlog_script(
             "const on = {}; $('blList').addEventListener = (t, f) => on[t] = f;\n"
-            "const post = async () => { throw new Error('over the 2000 cap'); };\n"
+            "let fail = true; const post = async () => { if (fail) throw new Error('over the 2000 cap'); };\n"
             "const backlogCall = fn => fn('u').catch(() => {});\n"
             + change +
             "\nconst rows = () => [...$('blList').innerHTML.matchAll(/<textarea[^>]*>([^<]*)<\\/textarea>/g)].map(m => m[1]);\n"
@@ -79,11 +79,15 @@ class BacklogStates(unittest.TestCase):
             "(async () => {\n"
             "  await on.change({target: {tagName: 'TEXTAREA', value: 'TYPED', closest: () => ({dataset: {i: '1'}})}});\n"
             "  renderBacklog(); const refused = rows();\n"
+            "  fail = false; await on.change({target: {tagName: 'SELECT', value: '3', closest: () => ({dataset: {i: '1'}})}});\n"
+            "  renderBacklog(); const points = rows();\n"
             "  backlogs.p = [{index: 0, text: 'two'}, {index: 1, text: 'three'}]; renderBacklog(); const shifted = rows();\n"
             "  $('blProject').value = 'q'; renderBacklog(); const other = rows();\n"
-            "  console.log(JSON.stringify([refused, shifted, other]));\n"
+            "  $('blProject').value = 'p'; await on.change({target: {tagName: 'TEXTAREA', value: 'short', closest: () => ({dataset: {i: '0'}})}});\n"
+            "  renderBacklog(); const saved = rows();\n"
+            "  console.log(JSON.stringify([refused, points, shifted, other, saved]));\n"
             "})();"))
-        self.assertEqual(got, [["one", "TYPED", "three"], ["TYPED", "three"], ["other"]])
+        self.assertEqual(got, [["one", "TYPED", "three"], ["one", "TYPED", "three"], ["TYPED", "three"], ["other"], ["two", "three"]])
 
     def test_backlog_button_dash_on_failed_read(self):
         text = DASHBOARD.read_text()

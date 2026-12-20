@@ -2009,7 +2009,7 @@ $("blList").addEventListener("change", e => {
   const index = +e.target.closest("li").dataset.i;
   const isText = e.target.tagName !== "SELECT", typed = e.target.value;
   const item = (backlogs[blProject()] || []).find(i => i.index === index), key = item && blDraftKey(item);
-  if (key) blDrafts.delete(key);
+  if (key && isText) blDrafts.delete(key);  // a points change leaves a refused text draft in place
   backlogCall(async url => {
     try {
       await post(url, isText ? {op: "edit", index, text: typed} : {op: "edit", index, points: typed ? +typed : null});
