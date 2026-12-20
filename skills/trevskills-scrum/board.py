@@ -1384,17 +1384,19 @@ def abort_job(root, job, requeue, reason):
 
 
 def close_dupes(root, job_id, reason):
-    """Job 2812: job_id's work turned out done (a CLOSED_DONE reason), so close with that reason each open item marked a
-    possible dupe whose {needs} names job_id's backlog item, and the dupes waiting on those, instead of releasing them
-    to run. Caller holds the lock."""
+    """Job 2812: job_id's work turned out done (a CLOSED_DONE reason), so close with that reason each open item whose
+    {needs} names job_id's backlog item and whose mark names that item's text, as dupe_mark writes it, and the dupes
+    of those, instead of releasing them to run. A dupe of another item that only also needs this one stays open.
+    Caller holds the lock."""
     lines, items = read_backlog(root)
-    twins, closed = {i["id"] for i in items if i["job"] == job_id and i["id"]}, False
+    twins, closed = {i["id"]: i["text"] for i in items if i["job"] == job_id and i["id"]}, False
     while twins:
-        hits = [i for i in items if not i["done"] and DUPE_OPEN in i["text"] and twins & set(i["needs"])]
+        hits = [i for i in items if not i["done"] and any(
+            n in twins and f"{DUPE_OPEN}{twins[n].replace(chr(39), '')})" in i["text"] for n in i["needs"])]
         for i in hits:
             i.update(done=True, why="; ".join(filter(None, [clean(reason), i["why"]])))
             lines[i["line"]] = format_item(i)
-        twins, closed = {i["id"] for i in hits if i["id"]}, closed or bool(hits)
+        twins, closed = {i["id"]: i["text"] for i in hits if i["id"]}, closed or bool(hits)
     if closed:
         write_backlog(root, lines)
 

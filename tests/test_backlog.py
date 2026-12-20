@@ -1967,8 +1967,8 @@ class WorkerBacklogTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def file_followup(self, text):
-        (self.root / "backlog.md").write_text(self.TWIN)
+    def file_followup(self, text, twin=TWIN):
+        (self.root / "backlog.md").write_text(twin)
         self.jev_twin()
         self.write_add("add-1.md", f"Backlog: add\nItem: {text}\n")
         return board.cmd_backlog_spec(self.root, self.JOB)
@@ -1985,6 +1985,13 @@ class WorkerBacklogTest(unittest.TestCase):
         item = self.items()[self.MARKED + " (from 095-bigboy)"]
         self.assertEqual((item["needs"], item["done"]), (["tw01"], False))
         self.assertEqual(out["added"], [self.MARKED + " (from 095-bigboy) {needs #tw01}"])
+
+    def test_backlog_spec_add_marked_dupe_of_held_split_still_lands(self):
+        out = self.file_followup("Split the designer file (from 095-bigboy)",
+                                 twin="# Backlog\n- [ ] Split garmentDesigner.tsx under check:file-size\n")
+        marked = "Split the designer file (possible dupe of Split garmentDesigner.tsx under check:file-size) (from 095-bigboy)"
+        self.assertEqual(out["added"], [marked])
+        self.assertFalse(self.items()[marked]["done"])
 
     def test_backlog_spec_add_marked_rerun_adds_no_copy(self):
         for text in ("Split the designer file (from 095-bigboy)", "Split the designer file"):
@@ -2007,12 +2014,29 @@ class WorkerBacklogTest(unittest.TestCase):
                 (self.root / "backlog.md").write_text(
                     "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n"
                     "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01}\n"
-                    "- [ ] Third split (possible dupe of Split it again) {#du02} {needs #du01}\n"
+                    "- [ ] Third split (possible dupe of Split it again (possible dupe of Split garmentDesigner)) {#du02}"
+                    " {needs #du01}\n"
                     "- [ ] Follow on work {#fo01} {needs #tw01}\n")
                 board.cmd_abort(self.root, self.claim(), False, reason)
                 items = {i["id"]: i for i in board.backlog_items(self.root)}
                 self.assertEqual([(items[n]["done"], items[n]["why"]) for n in ("du01", "du02")], [(True, reason)] * 2)
                 self.assertEqual((items["fo01"]["done"], items["fo01"]["waits"]), (False, []))
+
+    def test_abort_closes_a_dupe_only_through_the_twin_its_mark_names(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n- [ ] Other prereq {#pb01}\n"
+            "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01 #pb01}\n")
+        board.cmd_abort(self.root, self.claim(index=1), False, "looks already fixed: prereq landed")
+        dupe = "Split it again (possible dupe of Split garmentDesigner)"
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (False, None))
+        board.cmd_abort(self.root, self.claim(index=0), False, "looks already fixed: split landed")
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (True, "looks already fixed: split landed"))
+
+    def test_abort_already_fixed_closes_dupe_of_a_twin_with_an_apostrophe(self):
+        self.file_followup("Split the designer file", twin="# Backlog\n- [ ] Split garmentDesigner's file {#tw01}\n")
+        board.cmd_abort(self.root, self.claim(), False, "looks already fixed: split landed")
+        item = self.items()["Split the designer file (possible dupe of Split garmentDesigners file)"]
+        self.assertEqual((item["done"], item["why"]), (True, "looks already fixed: split landed"))
 
     def test_cloud_abort_already_fixed_closes_marked_dupe(self):
         self.file_followup("Split the designer file")
