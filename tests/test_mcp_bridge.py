@@ -264,6 +264,35 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse([f for f in opened if f.endswith("canary.md")])
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
 
+    def test_notes_tools_listed_and_instructions_give_the_rule(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertTrue(tools["notes_search"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["notes_read"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["memory_save"]["annotations"]["readOnlyHint"])
+        self.assertEqual(tools["memory_save"]["inputSchema"]["required"], ["name", "fact"])
+        self.assertIn("never a password or key", tools["memory_save"]["description"])
+        text = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        for phrase in ("Search the local notes with notes_search before answering about Trevor's work",
+                       "save it with memory_save, or as a knowledge save job through scrum_add, never in claude.ai memory",
+                       "Never save a password or key", 'scrum_map note "what lives where"'):
+            self.assertIn(phrase, text)
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name)).resolve()
+        mem = home / ".claude" / "projects" / "".join(c if c.isalnum() else "-" for c in str(home / "Developer" / "home")) / "memory"
+        mem.mkdir(parents=True)
+        registry = home / "projects.json"
+        registry.write_text("[]")
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(home), "SCRUM_REGISTRY": str(registry)}):
+            r = self.call("memory_save", {"name": "ink-brand", "fact": "Order the plastisol on the shelf.",
+                                          "title": "Ink brand", "description": "which ink to order", "type": "reference"})
+            self.assertFalse(r["isError"], r)
+            found = json.loads(self.call("notes_search", {"query": "plastisol"})["content"][0]["text"])
+            self.assertEqual([f["lines"] for f in found], [["Order the plastisol on the shelf."]])
+            r = self.call("notes_read", {"path": found[0]["path"]})
+            self.assertEqual(r["content"][0]["text"], (mem / "ink-brand.md").read_text())
+            self.assertTrue(self.call("notes_search", {"query": "the a"})["isError"])
+            self.assertTrue(self.call("notes_read", {"path": str(registry)})["isError"])
+            self.assertTrue(self.call("memory_save", {"name": "Bad Name", "fact": "x"})["isError"])
+
     def test_send_me_text_passes_message_as_argument(self):
         calls = []
 
