@@ -23798,6 +23798,25 @@ class ReinstallBackgroundTest(unittest.TestCase):
         self.assertEqual(self.order, ["install", "spawn"])
         self.assertEqual(serve.REINSTALL_THREADS, {})
 
+    def test_manual_retry_on_watchdog_thread_queues_while_install_runs(self):
+        """Job 2802: an auto_resume BUILD_CHECK_STOP retry is a manual launch on the watchdog thread; a slow install leaves
+        it returning at once, queued on `reinstalling` and marked manual, while a click from another thread installs inline."""
+        self.addCleanup(setattr, serve, "WATCHDOG_THREAD", serve.WATCHDOG_THREAD)
+        serve.WATCHDOG_THREAD = threading.get_ident()
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            t0 = time.monotonic()
+            self.assertIsNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x", manual=True))
+            self.assertLess(time.monotonic() - t0, 5)
+            self.assertTrue(self.entered.wait(30))
+            job = self.job()
+            self.assertTrue(job.get("play_queued"))
+            self.assertTrue(job.get("play_queued_manual"))
+            self.assertIn("reinstalling", (self.root / "jobs" / self.job_id / "queue-gates.txt").read_text())
+            self.assertEqual(self.order, ["install"])
+            self.release.set()
+            serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
+
     def test_prune_after_install_ends_installs_again_before_launch(self):
         """A prune between the background install's end and the queued launch (that tick's prune reads the board from
         before the launch queued) never lets the launch start without node_modules: it waits for a second install."""

@@ -695,7 +695,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
-    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a click installs inline).
+    A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a dashboard click installs inline; a manual launch on the watchdog thread queues too).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
@@ -713,8 +713,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     if on_board:
         reinstall_hold.enter_context(reinstalling(job))  # job 2552: a parked or waiting job's node_modules was pruned
         try:
-            # a non-manual launch installs on a daemon thread and queues (reinstalling gate); a click installs inline
-            installing = None if manual else reinstall_async(root, job)
+            # a non-manual launch, or a manual one on the watchdog thread (an auto_resume retry), installs on a daemon thread
+            # and queues (reinstalling gate, play_queued_manual below); a dashboard click installs inline
+            on_watchdog = WATCHDOG_THREAD is not None and threading.get_ident() == WATCHDOG_THREAD
+            installing = reinstall_async(root, job) if on_watchdog or not manual else None
             if installing is None:
                 timed("launch_queued.spawn.reinstall_pruned", reinstall_pruned, root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
             reinstall_short = installing == "wait"
