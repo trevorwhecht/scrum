@@ -99,9 +99,10 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Write `{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}` with no `target`, `old` or `new`.
 - A finding seen 2 or more times first gets `{"id": "pN", "kind": "check", "why": "...", "backlog": "<one line>"}`: its `backlog` line names the test, lint rule, Check gate grep or hook with its test that fails when the finding recurs; a kind `edit` for it carries `"no_check": "<why no check can catch it>"` and is written only when no check can catch it.
 - The `backlog` line names the cause, its count, its job ids and the pipeline change in board.py, serve.py or the dashboard, with each file it changes and its test file as a backticked repo path (`skills/trevskills-scrum/board.py`, `tests/test_board.py`), never a possessive like board.py's.
-- When the change adds logic plus its tests, likely over 30 added lines, end the line with `Lane: fast.`: a line naming files otherwise starts in the lilguy lane on a 10-lines-per-file estimate and is promoted mid-job (jobs 1458 and 1460, 128 and 87 lines).
-- When it is likely 30 to 60 added lines, end it with `Lane: fast. Complex: no.` instead, so a Sonnet builder runs it (job 1528: 54 lines, Opus at Jev score 1.65, builder $3.51 of $5.06).
-- A change inside one named function or branch plus its test cases is under 30 added lines: write no `Lane:` clause, so lilguy-fit can take it (jobs 1631, 1634 and 1635: +20 to +26 lines in 2 files, pinned `Lane: fast`, fit lilguy; job 1638 changed four functions, +65).
+- When the change adds logic plus its tests, likely over 30 added lines, end the line with `Lane: fast.`: a line naming files otherwise starts in the lilguy lane on a 10-lines-per-file estimate and is promoted mid-job.
+- When it is likely 30 to 60 added lines, end it with `Lane: fast. Complex: no.` instead, so a Sonnet builder runs it.
+- A change inside one named function or branch plus its test cases is under 30 added lines: write no `Lane:` clause, so lilguy-fit can take it.
+- A `[minor]` or `## Out of scope` finding on the same file and problem in 3 or more jobs of one digest becomes one proposal naming those job ids; under 3 jobs, none.
 - Skip the entry when `scrum/backlog.md` already holds an open `- [ ]` item for that cause (read it first).
 - It counts toward the at-most-8 cap.
 

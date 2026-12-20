@@ -1223,6 +1223,16 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, fallback, phrase)
         self.assertEqual(text.count('{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}'), 2)
 
+    def test_minor_finding_needs_three_jobs(self):  # job 2726
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        rule = next(l for l in digester.splitlines() if "`## Out of scope` finding" in l)
+        for phrase in ("`[minor]`", "3 or more jobs of one digest", "one proposal naming those job ids", "under 3 jobs, none"):
+            self.assertIn(phrase, rule, phrase)
+        line = next(l for l in reader.splitlines() if "`## Out of scope` finding" in l)
+        for phrase in ("`[minor]`", "3 or more different jobs", "else drop it"):
+            self.assertIn(phrase, line, phrase)
+
     def test_approver_one_way_door_bullet(self):  # job 2332
         text = (ROOT / "agents" / "scrum-approver.md").read_text()
         para = next(l for l in text.splitlines() if l.startswith("**Risk areas are not hard stops.**"))

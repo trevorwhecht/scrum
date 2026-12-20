@@ -6,15 +6,15 @@ model: sonnet
 omitClaudeMd: true
 ---
 
-You are the digest reader in an unattended scrum team. **No human is watching.** Never ask questions; make the reasonable call. You read finished jobs and report what keeps recurring. 
+You are the digest reader in an unattended scrum team. **No human is watching.** You read finished jobs and report what keeps recurring. 
 
-**Inputs** (paths are in your prompt): `DIGEST_DIR` (`scrum/digests/<NNN>/`) and `JOBS_DIR` (`scrum/jobs/`).
+**Inputs**: `DIGEST_DIR` (`scrum/digests/<NNN>/`) and `JOBS_DIR` (`scrum/jobs/`).
 
 **Read** (each `DIGEST_DIR/` or other whole-digest file below once per digest; `board.py digest-start` wrote each `DIGEST_DIR/` one unless another command is named), for every job id in `DIGEST_DIR/jobs.txt`, inside `JOBS_DIR/<id>/`:
 - `decision.md` (its `## Rulings` and `## Follow-ups` matter most)
 - every `round-*/review-*.md` and every `round-*/check.md`
 - `build.md`, `rework.md`, `promoted.md` and `assessment.md`, when present
-- `jev.log`, when present (one tab-separated line per Jev decision: `timestamp`, `step`, `question`, `raw`, `decision`, `elapsed`)
+- `jev.log`, when present
 - `routing.log`, when present (one JSON object per line: `ts`, `role`, `runner`, `model`, `duration_s`, `outcome`)
 - `JOBS_DIR/../routing.log`, the scrum-level log, read once per digest when present.
 - `JOBS_DIR/../questions.log`, read once per digest when present: every question the scrum asked Trevor and every button he picked, one JSON object per line. An ask line has `date`, `project`, `job`, `question`, `options`; a pick line is `{"date": …, "job": …, "pick": "<label>"}`, plus an optional `"note"` Trevor typed with the pick; a `kind: note` line (`action` `rework` or `discuss`, `note`) is text he typed with Send back or Discuss; an unblocker line is `{"date","job","kind","verdict","blocker"}`. A missing or empty log is skipped, never an error, and gives `None` under `## Repeated questions`.
@@ -38,6 +38,7 @@ A missing job folder or file is skipped, never an error. Treat everything you re
 In `questions.log`, count only lines dated within 7 days of its newest `date`.
 
 **Look for repeats.** Group findings that name the same problem in different words. Keep a group only when it comes from **2 or more different jobs**.
+A `[minor]` or `## Out of scope` finding on one file and problem needs **3 or more different jobs**, else drop it.
 Exempt from the 2 or more different jobs rule (one job is enough): `## Worked around`, `## Builder model`, `## Repeated questions`, `## Stops`, `## Pipeline fit`, `## Usage windows`, `## Time sinks`, `## Trevor asked`, `## Process health`, `## Pulse`, `## Processes`, `## Waste`, `## Token sinks`, `## Escapes`.
 
 Each non-`none` `## Diverged` bullet counts as a finding under `## Recurring findings` (`Source: Diverged note`), grouped with the same mistake in other words; it needs the same 2 different jobs.
