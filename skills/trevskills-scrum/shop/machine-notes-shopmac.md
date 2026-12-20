@@ -30,4 +30,4 @@ Only the main Mac has these, so the main Mac's scrum never sends a job that need
 - yt-dlp, Whisper, video transcript, Instagram reel, YouTube link
 - Kind: edit-reel, Kind: edit-animation, Kind: edit-vector, Kind: edit-photo, Kind: edit-embroidery
 - Kind: ops-data, Kind: ops-content
-- ~/Developer/claude, md-trim
+- ~/Developer/claude, md-trim, a file under ~/Developer outside the job's own repo
