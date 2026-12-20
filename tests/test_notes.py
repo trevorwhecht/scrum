@@ -92,6 +92,58 @@ class NotesTest(unittest.TestCase):
         with self.assertRaises(mcp_bridge.ToolError):
             notes.search("the a")
 
+    def test_notes_read_refuses_anything_outside_the_list(self):
+        self.assertEqual(notes.read("~/Developer/repos/acme/agents/helper.md"), "zebra agent\n")
+        self.assertEqual(notes.read(f"{self.mem_shown}/rounding-pref.md").splitlines()[-1], "Round zebra quotes up.")
+        opened = []
+        real_open, real_os_open = builtins.open, os.open
+
+        def spy(f, *a, **k):
+            opened.append(str(f))
+            return real_open(f, *a, **k)
+
+        def spy_os(f, *a, **k):
+            opened.append(str(f))
+            return real_os_open(f, *a, **k)
+        refused = ("~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
+                   "~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
+                   "~/Developer/repos/acme/.env", "~/.claude/trevskills-scrum/mcp-secret",
+                   "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/scrum/jobs/001-a/spec.md",
+                   "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
+                   "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
+                   "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "", "~/nope.md")
+        with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
+            for path in refused:
+                with self.assertRaises(mcp_bridge.ToolError, msg=path):
+                    notes.read(path)
+            listed = set(notes.note_files())
+        self.assertEqual([f for f in opened if f != os.environ["SCRUM_REGISTRY"]], [])  # only the registry is read
+        for path in refused:
+            self.assertNotIn(path, listed)
+        every = json.dumps(notes.search("zebra"))
+        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "not a root"):
+            self.assertNotIn(word, every)
+
+    def test_notes_read_returns_long_file_in_parts(self):
+        body = "".join(f"line {i:06} of a long note\n" for i in range(9000))  # over 240,000 characters
+        self.assertGreater(len(body), 2 * mcp_bridge.MAP_MAX)
+        put(self.acme / "docs" / "long.md", body)
+        first = notes.read("~/Developer/repos/acme/docs/long.md")
+        head, _, _ = first.partition("\n")
+        total = int(re.search(r"part 1 of (\d+)", head).group(1))
+        self.assertEqual(total, 3)
+        parts = []
+        for n in range(1, total + 1):
+            reply = notes.read("~/Developer/repos/acme/docs/long.md", n)
+            self.assertLessEqual(len(reply), mcp_bridge.MAP_MAX)
+            self.assertIn(f"part {n} of 3", reply.partition("\n")[0])
+            parts.append(reply.partition("\n")[2])
+        self.assertEqual("".join(parts), body)
+        for bad in (0, 4, "x"):
+            with self.assertRaises(mcp_bridge.ToolError):
+                notes.read("~/Developer/repos/acme/docs/long.md", bad)
+        self.assertEqual(notes.read("~/Developer/repos/acme/README.md", 1), "# README.md\nzebra README.md\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,3 +108,33 @@ def search(query):
         hits.append((-len(q & mcp_bridge.words(path)), -len(lines), {"path": path, "lines": lines[:LINES_MAX]}))
     hits.sort(key=lambda h: h[:2])
     return [h[2] for h in hits[:SEARCH_MAX]]
+
+
+def read(path, part=1):
+    """The text of one listed note (`path` as note_files() or search() gives it); a note over MAP_MAX characters comes
+    in parts of PART characters, `part` from 1, each headed with its number and the count. Anything not listed is
+    refused before a file is opened."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ToolError("path takes a ~/... path that notes_search returned")
+    path = path.strip()
+    if path.startswith(str(home()) + os.sep):
+        path = shown(path)
+    if ".." in Path(path).parts:
+        raise ToolError("path may not hold '..'; use a ~/... path that notes_search returned")
+    real = note_files().get(path)
+    if real is None:
+        raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned")
+    if isinstance(part, bool) or not isinstance(part, int):
+        raise ToolError("part is a whole number from 1")
+    text = claude_map.read(real)
+    if text is None:
+        raise ToolError(f"could not read {path}")
+    if len(text) <= mcp_bridge.MAP_MAX:
+        if part != 1:
+            raise ToolError(f"{path} has only one part")
+        return text
+    total = -(-len(text) // PART)
+    if not 1 <= part <= total:
+        raise ToolError(f"part is 1 to {total} for {path}")
+    more = f"; call notes_read with part {part + 1} for the next" if part < total else "; this is the last"
+    return f"[{path}: part {part} of {total}{more}]\n" + text[(part - 1) * PART:part * PART]
