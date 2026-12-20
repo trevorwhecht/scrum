@@ -11378,6 +11378,12 @@ def parked_waiting(job) -> bool:
                 and not job.get("paused") and (job.get("depends_on") or at) and not (at and time.time() < at))
 
 
+def moved_to(dep):
+    """The folder of a job newjob.md 3b aborted with `moved to <folder> backlog`, else None."""
+    m = re.fullmatch(r"moved to (\S+) backlog", str((dep or {}).get("reason") or ""))
+    return m[1] if m else None
+
+
 def wake_waiting(root, room=None, hold=None) -> dict:
     """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; park one
     whose dependency was aborted or is gone with cmd_ask. A BigBoy/Run-all child is left to cmd_ready. A `wake` job
@@ -11401,7 +11407,7 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             if pending:
                 continue  # its request is on the backlog again: wait for the job that runs it
             if gone:
-                lost[j["id"]] = (gone[0], j.pop("wake", None))
+                lost[j["id"]] = (gone[0], j.pop("wake", None), moved_to(by_id.get(gone[0])))
             elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
@@ -11418,9 +11424,14 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                     j.update(stage="spec", reason=None, updatedAt=now())
                     ready.append(j["id"])
                 j["started_by"] = "wake"  # serve.py's cool-down refusal lets a woken start through
-    for job_id, (dep, wake) in lost.items():
+    for job_id, (dep, wake, folder) in lost.items():
         try:  # one refused ask (the job was aborted meanwhile) must not hide the claimed ready jobs from the caller
-            if wake:
+            if folder:  # newjob.md 3b moved the blocker to another repo's backlog: it never merges here
+                cmd_ask(root, job_id, f"blocked: {dep} moved to the {folder} backlog, so it will never merge here and this job "
+                        f"has nothing to wait for. If this change belongs in {folder} too, move it there.",
+                        [f"Put back on the backlog=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
+                        title="DEPENDENCY")
+            elif wake:
                 cmd_ask(root, job_id, f"retry: {dep} was aborted or removed, so this job no longer waits on it.",
                         [f"Try again=approve {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DEPENDENCY")
             else:

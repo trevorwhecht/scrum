@@ -9701,6 +9701,18 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
         self.assertEqual([j["stage"] for j in self.jobs()], [j["stage"] for j in jobs])
 
+    def test_wake_waiting_names_the_folder_a_blocker_moved_to(self):
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "moved to billmeez backlog"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
+                        {"id": "003-third", "stage": "aborted", "reason": "Aborted by Trevor, moved to billmeez backlog now"},
+                        {"id": "004-fourth", "stage": "waiting", "depends_on": ["003-third"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second", "004-fourth"]})
+        jobs = self.jobs()
+        self.assertIn("001-first moved to the billmeez backlog", jobs[1]["question"])
+        self.assertEqual(jobs[3]["question"],
+                         "blocked: 003-third was aborted or removed, so this job has nothing to wait for.")
+        self.assertEqual(jobs[1]["options"][0]["command"], "abort 002-second --requeue")
+
     def test_wake_waiting_asks_when_dependency_aborted(self):
         self.wait_board({"id": "001-first", "stage": "aborted"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
