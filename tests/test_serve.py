@@ -3970,8 +3970,11 @@ class ServeTest(unittest.TestCase):
         self.edit_job(gone, stage="done")
         text = (self.root / "board.json").read_text()
         self.serve.BOARD_CACHE.pop(str(self.root), None)  # no entry from an earlier test or an equal-key rewrite
-        with mock.patch.object(self.serve.json, "loads", wraps=json.loads) as loads:
+        self.settle_activity()  # job 2789: an activity compute an earlier call queued must not store after the clear below
+        with mock.patch.object(self.serve.json, "loads", wraps=json.loads) as loads, \
+                mock.patch.object(self.serve, "ACTIVITY_BUDGET_SECS", 1e9):  # a loaded build must still queue this job's compute
             first = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            self.settle_activity()  # the first build's own queued compute lands before the cache is cleared
             parses = sum(1 for c in loads.call_args_list if c.args and c.args[0] == text)
             first[live]["title"] = "mutated by a caller"
             self.serve.ACTIVITY_CACHE.clear()  # the decision below lands inside activity's 30 s reuse window
@@ -24823,6 +24826,10 @@ class ParkedResumeTickTest(unittest.TestCase):
         for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg)),
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test")),
                   mock.patch.object(serve.board, "pick_account", return_value=("acct", None)),
+                  mock.patch.object(serve.board, "solo_hold", return_value=None),  # job 2789: no machine or global reading a loaded run changes
+                  mock.patch.object(serve, "RESUME_ONLY", None),
+                  mock.patch.object(serve, "SHOP_SENDING", {"project": None, "job": None}),  # another test's shop pass thread
+                  mock.patch.object(serve, "SHOP_SENT", set()),
                   mock.patch.object(serve, "AUTO_RESUME", {})):
             p.start()
             self.addCleanup(p.stop)
