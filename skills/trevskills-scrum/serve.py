@@ -5014,7 +5014,7 @@ def shop_tick(project, repo, root) -> bool:
             and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
-    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), board.job_lane(root, j) != "fast", int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then fast, then numeric id: 1000- sorts after 999-
+    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"lilguy": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a lilguy job the gates held past SHOP_LILGUY_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
     new_ok = lambda: auto_continue(root) is not None and not running(project, "run-all") and claimable(root)
