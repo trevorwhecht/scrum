@@ -260,7 +260,7 @@ def t_text(a):
     to = notify_to()
     if not to:
         raise ToolError("no recipient set: put Trevor's phone number or Apple ID in ~/.claude/trevskills-scrum/notify-to")
-    argv = ["osascript"] + [x for line in SEND_SCRIPT for x in ("-e", line)] + [msg, to]
+    argv = ["osascript"] + [x for line in SEND_SCRIPT for x in ("-e", line)] + ["--", msg, to]  # --: a message starting with -e would run as script
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:

@@ -194,6 +194,7 @@ class BridgeTest(unittest.TestCase):
             self.assertFalse(r["isError"])
             self.assertEqual(calls[-1][-2:], ['hi "there" & end tell', "+15555550100"])
             self.assertNotIn("hi", " ".join(calls[-1][:-2]))
+            self.assertEqual(calls[-1][-3], "--")  # or osascript reads a message starting with -e as script
             self.assertTrue(self.call("send_me_text", {"message": "x" * 2000})["isError"])
             self.assertTrue(self.call("send_me_text", {"message": " "})["isError"])
             os.environ["SCRUM_NOTIFY_TO"] = ""
