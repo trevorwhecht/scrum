@@ -13456,6 +13456,53 @@ class CheckReuseTest(unittest.TestCase):
         board.cmd_set(self.root, self.job, ["round=1"])
         self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
 
+    PARTIAL = ("CHECK: PASS\nTest: exit 0\n```\nOK\n```\nBuild: exit 0\n```\nbuilt\n```\n"
+               "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\nLint: exit 0\n")
+
+    def commit(self, rel, text="x = 1\n"):
+        f = self.wt / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        self.git(self.wt, "add", rel)
+        self.git(self.wt, "commit", "-q", "-m", rel)
+
+    def test_tests_only_change_reuses_build_and_e2e(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertFalse(self.r2().exists())
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\nBuild: exit 0\n```\nbuilt\n```\n"
+                         "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\n")
+
+    def test_source_file_in_the_change_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("tests/test_a.py")
+        self.commit("b.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_e2e_folder_file_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("e2e/home.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_playwright_test_dir_file_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { testDir: './specs' }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("specs/a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_failed_round_is_not_partly_reused(self):
+        (self.r1 / "check.md").write_text("CHECK: FAIL\n" + self.PARTIAL.split("\n", 1)[1])
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_no_build_or_e2e_section_runs_everything(self):
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
 
 class RelatedTestsTest(unittest.TestCase):
     """board.py related-tests: the test files a fast-lane Check gate runs for a non-jest Test (job 1534)."""
