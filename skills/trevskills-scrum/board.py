@@ -11623,6 +11623,7 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
         if option is None:
             raise SystemExit(f"no option {key!r}; the question offers {', '.join(o['key'] for o in job['options'])}")
         entry = {"date": now(), "job": job_id, "pick": option["label"]}
+        check_item_length(note or "")
         if note := clean(note or "", ITEM_MAX):
             entry["note"] = note
         if auto:
@@ -11729,6 +11730,7 @@ def cmd_project_line(root, line) -> dict:
 def log_note(root, job_id, action, text):
     """Append Trevor's typed rework or discuss text to questions.log as a `kind: note` line; blank text logs nothing.
     Takes the board's flock only, like serve.py `refused`: board.json is left as it was."""
+    check_item_length(text or "")
     if not (note := clean(text or "", ITEM_MAX)):
         return
     with open(Path(root) / ".board.lock", "w") as guard:
