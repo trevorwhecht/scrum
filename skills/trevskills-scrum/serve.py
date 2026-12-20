@@ -5255,9 +5255,18 @@ def flag_stalled(root, job, msg):
 SPENT = "auto-resume spent in "  # the needs-human question of a stall whose automatic retries ran out
 MASS_SPENT_SECS, MASS_SPENT_MIN = 15 * 60, 3  # job 2523: this many jobs spent on one last log line this recently is a machine-wide stall
 MASS_SPENT: dict[str, tuple[float, str]] = {}  # "<repo>/<job id>" -> (epoch, last run-log line) of each recent park_spent arrival
-MASS_HELD: set[str] = set()  # "project/job id" held once by mass_spent_hold: its next park_spent parks
-MASS_TEXTED: dict[str, float] = {}  # last run-log line -> epoch of its mass_spent text (one per line per window)
+MASS_HELD: dict[str, float] = {}  # "project/job id" -> epoch held once by mass_spent_hold: its next park_spent parks (until MASS_SPENT_SECS pass)
+MASS_TEXTED: dict[str, float] = {}  # mass_line_key of the last run-log line -> epoch of its mass_spent text (one per line per window)
 MASS_LOCK = threading.Lock()
+MASS_NOISE = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?|\b\d\d:\d\d:\d\d\b|\b\d{10,}\b"
+                        r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+                        r"|\brequest_id[=: ]\s*\S+|\breq_[A-Za-z0-9]+")
+
+
+def mass_line_key(line: str) -> str:
+    """A run-log line with its timestamps (ISO, HH:MM:SS, 10+ digit epochs) and request ids (req_<id>, request_id <token>,
+    UUIDs) cut and its whitespace collapsed, so stalls that differ only by those count as one."""
+    return " ".join(MASS_NOISE.sub(" ", line).split())
 
 
 def mass_spent_hold(root, job, stage, project):
@@ -5275,17 +5284,20 @@ def mass_spent_hold(root, job, stage, project):
             MASS_SPENT.pop(k, None)
         for ln in [ln for ln, t in MASS_TEXTED.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
             MASS_TEXTED.pop(ln, None)
+        for k in [k for k, t in MASS_HELD.items() if not 0 <= now - t <= MASS_SPENT_SECS]:
+            MASS_HELD.pop(k, None)
         if not line or not project:
             return False
-        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, line)
-        n = sum(ln == line for _, ln in MASS_SPENT.values())
+        lkey = mass_line_key(line) or line  # a line of nothing but ids and times keeps its raw form
+        MASS_SPENT[f"{Path(root).resolve()}/{job['id']}"] = (now, lkey)
+        n = sum(ln == lkey for _, ln in MASS_SPENT.values())
         if n < MASS_SPENT_MIN or key in MASS_HELD:
-            MASS_HELD.discard(key)
+            MASS_HELD.pop(key, None)
             return False
-        MASS_HELD.add(key)
-        text = line not in MASS_TEXTED
+        MASS_HELD[key] = now
+        text = lkey not in MASS_TEXTED
         if text:
-            MASS_TEXTED[line] = now
+            MASS_TEXTED[lkey] = now
     note_stall_hold(root, job["id"], "mass_spent")
     tries, due = AUTO_RESUME.get(key, [0, 0.0])
     AUTO_RESUME[key] = [min(tries, AUTO_RESUME_MAX - 1), due]
@@ -13924,9 +13936,9 @@ def digest_grows_agent_file(prop: dict, where: tuple[Path, str]) -> bool:
 def digest_queue_repo_edit(digest_id: str, prop: dict, where: tuple[Path, str] | None = None, reason: str | None = None) -> None:
     """Queue an edit to a registered repo's file as a backlog item in that repo's scrum/, with its pre-written spec.
     where: its (repo, rel) as resolved before digest_apply, whose fast-forward may have re-pointed the target.
-    reason: a `contract tests failed: <test>` hold, whose test name goes in the item text."""
+    reason: a `contract tests failed: <test>` or `agent file over ...` hold, named in the item text."""
     repo, rel = where or repo_of(prop["target"])
-    named = f" ({reason})" if reason and reason.startswith("contract tests failed: ") else ""
+    named = f" ({reason})" if reason and reason.startswith(("contract tests failed: ", "agent file over ")) else ""
     queue_digest_item(repo / "scrum", f"Apply digest {digest_id} {prop['id']} to {rel}{named}: {prop['why']}",
                       digest_item_spec(digest_id, prop, rel, repo=repo))
 

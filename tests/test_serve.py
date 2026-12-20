@@ -7773,7 +7773,7 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(out["skipped"], [])
         self.assertEqual(self.statuses()[0], "queued")  # the mocked digest_apply sets no status for the rest
         self.assertEqual([i["text"].split(":")[0] for i in self.board.backlog_items(self.scrum)],
-                         ["Apply digest 001 p1 to agents/scrum-big.md"])
+                         ["Apply digest 001 p1 to agents/scrum-big.md (agent file over 25,000 bytes"])
 
     def test_revert_route_unknown_proposal_is_404(self):
         rule = self.rule("keep A\nnew line\nkeep B\n")
@@ -12134,6 +12134,32 @@ class MassSpentTest(unittest.TestCase):
         self.assertEqual(live["stage"], "needs-human")
         self.assertTrue((root / "jobs" / "jc" / "stop.md").exists())
         self.assertEqual(self.holds(root, "jc").count("mass_spent"), 1)
+
+    def test_old_held_entry_expires(self):
+        s = self.serve
+        s.MASS_HELD["c/jc"] = time.time() - 16 * 60
+        s.MASS_SPENT["a/ja"] = (time.time(), self.LINE)
+        s.MASS_SPENT["b/jb"] = (time.time(), self.LINE)
+        parked, live, _ = self.arrive("c", "jc")
+        self.assertFalse(parked, "an expired hold gives the job its one hold again")
+        self.assertEqual(live["stage"], "spec")
+
+    def test_lines_differing_by_id_and_time_count_together(self):
+        a = "API Error: 529 Overloaded request_id req_01AAA 2026-12-18T10:00:01Z"
+        b = "API Error: 529 Overloaded request_id req_01BBB 2026-12-18T10:00:09Z"
+        c = "API Error: 529 Overloaded request_id req_01CCC 2026-12-18T10:00:15Z"
+        self.arrive("a", "ja", a); self.arrive("b", "jb", b)
+        parked, _, _ = self.arrive("c", "jc", c)
+        self.assertFalse(parked)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("req_01CCC", self.sent[0], "the text shows the raw line")
+
+    def test_mass_line_key_strips_ids_and_times(self):
+        k = self.serve.mass_line_key
+        self.assertEqual(k("x  12:30:05 y 1766052000 z 123e4567-e89b-12d3-a456-426614174000"), "x y z")
+        self.assertEqual(k("err request_id=abc123 end"), "err end")
+        self.assertEqual(k("err req_01AB end"), "err end")
+        self.assertNotEqual(k("Error: spawn ENOMEM"), k("Traceback: KeyError"))
 
     def test_auto_resume_holds_a_spent_spec_stall_in_a_mass_window(self):
         s = self.serve
@@ -23758,6 +23784,24 @@ class ReinstallBackgroundTest(unittest.TestCase):
         self.assertEqual(self.order, ["spawn"])
 
 
+class DigestQueueRepoEditTest(unittest.TestCase):
+    """digest_queue_repo_edit names a hold reason in the item text for a contract-test or agent-cap hold only."""
+
+    def queued(self, reason):
+        import serve
+        prop = {"id": "p1", "target": "x", "why": "because"}
+        with mock.patch.object(serve, "queue_digest_item") as q, mock.patch.object(serve, "digest_item_spec", return_value="spec"):
+            serve.digest_queue_repo_edit("258", prop, (Path("/tmp/repo"), "agents/a.md"), reason=reason)
+        return q.call_args[0][1]
+
+    def test_agent_cap_reason_in_item_text(self):
+        r = "agent file over 25,000 bytes: merge into an existing line"
+        self.assertEqual(self.queued(r), f"Apply digest 258 p1 to agents/a.md ({r}): because")
+
+    def test_other_reason_not_named(self):
+        self.assertEqual(self.queued("uncommitted changes"), "Apply digest 258 p1 to agents/a.md: because")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -27232,3 +27276,4 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             "free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "machine_ok", "machine_usage", "cooling_down",
             "live_sessions", "cpu_busy_pct", "restart_blockers_cached", "shop_stats", "memory_holders_cached", "ttd_status",
             "credit_status"]))
+
