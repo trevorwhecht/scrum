@@ -18932,7 +18932,8 @@ class E2eFullTest(unittest.TestCase):
         self.assertEqual([{k: line.get(k) for k in ("result", "pid", "port")} for line in lines],
                          [{"result": "busy", "pid": 62501, "port": 61566}])
         self.assertEqual(self.open_items(), [])
-        self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + 1))
+        with mock.patch.object(self.serve.board, "pid_gone", return_value=True):  # fixture pid 62501 may be real
+            self.assertTrue(self.serve.e2e_full_due(rec, rec["head"], 0, rec["at"] + 1))
         # the next tick on this head (retried=True) neither stops nor retries the lock: error, as an early exit is
         rec, runs, calls, _, _ = self.run_attempts([lock], [1], retried=True)
         self.assertEqual((rec["result"], runs, calls), ("error", 1, []))
