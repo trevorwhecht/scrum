@@ -76,6 +76,13 @@ def walk(folder):
     return out
 
 
+def hidden_or_skipped(real, reals):
+    """True when `real` sits under a hidden or skipped folder, or is a hidden file, inside the root it is under (a link
+    named like a plain note must not list what walk() would skip)."""
+    inside = [real.relative_to(r).parts for r in reals if claude_map.under(real, r) and r != real]
+    return bool(inside) and all(any(x.startswith(".") or x in claude_map.SKIP_DIRS for x in parts) for parts in inside)
+
+
 def note_files():
     """{~/... path: real file} of every note a chat may search or read."""
     rs = [(p, d) for p, d in roots() if (p.is_dir() if d else p.is_file())]
@@ -85,6 +92,8 @@ def note_files():
     for p, d in rs:
         for f in walk(p) if d else [p]:
             real = claude_map.realpath(f)
+            if d and f != real and hidden_or_skipped(real, reals):
+                continue
             if (real in seen or real.suffix != ".md" or not real.is_file()
                     or not any(claude_map.under(real, r) for r in reals) or any(claude_map.under(real, s) for s in scrum)):
                 continue
@@ -212,6 +221,9 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
     if not folder.is_dir():
         raise ToolError(f"no memory folder at {shown(folder)}; nothing was saved")
     note, index = folder / f"{name}.md", folder / "MEMORY.md"
+    for path in (note, index):  # a link there would be followed and its target overwritten
+        if not claude_map.under(claude_map.realpath(path), claude_map.realpath(folder)):
+            raise ToolError(f"{shown(path)} leads outside the memory folder; nothing was saved")
     with locked(folder):
         old, idx = load(note), load(index) or ""
         if old is None:
