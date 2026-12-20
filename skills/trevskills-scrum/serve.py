@@ -3654,8 +3654,10 @@ def auto_resume(project, root, jobs):
                 and GUARD_RETRIED.get(f"{project}/{job['id']}") != job.get("updatedAt") and not running(project, job["id"]):
             opt = next((o for o in job.get("options") or [] if isinstance(o, dict)
                         and (option_command(o.get("command")) or ("",))[0] == "resume"), None)
-            if opt and not solo_run and main_guard_clear(root.parent, (job.get("base") or "main").removeprefix("origin/")) \
-                    and resume_refusal(project, root, job) is None and take_room():
+            guard_ok = bool(opt) and not solo_run and main_guard_clear(root.parent, (job.get("base") or "main").removeprefix("origin/"))
+            if opt and not solo_run and not guard_ok:
+                note_stall_hold(root, job["id"], "main_guard")  # job 2801: the timing table names what holds it
+            if guard_ok and refused(job) is None and room(job):
                 GUARD_RETRIED[f"{project}/{job['id']}"] = job.get("updatedAt")
                 busy = True
                 answer_job(project, root, job, jobs, opt.get("key"))
