@@ -37,7 +37,7 @@ CLAUDE_ENTRIES = ("CLAUDE.md", "settings.json", "settings.local.json", "rules", 
                   "commands", "scrum-map.md", "projects", "trevskills-scrum")
 AREAS = ("hooks", "scripts", "commands")
 HUBS = ("index", "home repo", "claude home", "skills", "agents", "memory", "print and shop", "phone connector",
-        "other repos", "suggested moves")
+        "other repos", "suggested moves", "what lives where")
 PRINT_WORDS = re.compile(r"\b(?:print\w*|screenprint\w*|inks?|screens?|blanks?|shops?|digitiz\w*)\b", re.I)
 END = r"(?=[.,;:!?)]*(?:\s|$))"  # a URL or domain stops before trailing punctuation
 CONTACT = re.compile(  # an email, URL, bare domain or phone number in a description becomes [removed]
@@ -494,6 +494,7 @@ class Builder:
         self.render_connector()
         self.render_other_repos()
         self.render_moves()
+        self.render_where()
         self.render_index()
 
     def render_projects(self):
@@ -913,6 +914,33 @@ class Builder:
             self.add(name, None, "Nothing to flag: no repeated text, no name defined twice, no oversized file and no "
                                  "memory note missing from its MEMORY.md.")
 
+    def render_where(self):
+        name = "what lives where"
+        self.note(name, "Where a fact, preference, rule or piece of knowledge is kept, so a Claude app chat, Claude Code "
+                        "and the scrum all read one copy. The local files on the Mac are the source of truth. Back to "
+                        "[[index]].")
+        self.add(name, "Trevor's setup",
+                 "- Short facts and preferences go to a memory note in the home repo's memory folder "
+                 f"(`~/.claude/projects/{enc(self.home_repo)}/memory`, see [[memory]]); from an app chat, the "
+                 "connector's `memory_save` writes it.",
+                 "- Shop, pricing, business and code knowledge goes to the matching repo or skill `.md` (see "
+                 "[[print and shop]] and [[skills]]): a chat queues it with `scrum_add` as `Lane: lilguy — knowledge "
+                 "save`, and it is never hand edited in a scrum repo.",
+                 "- Rules go in CLAUDE.md, a rules file or a skill (see [[home repo]]).",
+                 "- Secrets are never saved in any note or in chat memory: no password, key or token.",
+                 "- claude.ai memory holds only what a chat needs to find things, as pointers to these places (the "
+                 "phone connector, `notes_search`, this note), never the facts themselves.",
+                 "- On a conflict the local file wins: fix the pointer, never the file from chat memory.",
+                 "- An app chat finds and reads these files with `notes_search` and `notes_read`, see [[phone connector]].")
+        self.add(name, "botwork (Trevor's friends and family)",
+                 "- The same split. A friend's memory is `~/ClaudeProjects/knowledge.md` and each project's "
+                 "`knowledge.md`; rules are in their CLAUDE.md and skills; secrets are never saved in a note.",
+                 "- Trevor's updates ship through the botwork template and `deploy.sh`, without overwriting their "
+                 "`knowledge.md`, `backlog.md` or `jobs/`.",
+                 "- Local: more powerful and portable, but needs a computer awake and Trevor's support.",
+                 "- App only: no setup, but limited memory, no structure from Trevor, no autonomy.",
+                 "- The botwork connector is not built yet, so a friend's app chat cannot read or save these files.")
+
     def render_index(self):
         self.note("index", "Where everything in Trevor's Claude setup lives, built from this Mac's files by "
                            "`claude_map.py`. Each note names files and links; none copies a file.")
@@ -925,7 +953,8 @@ class Builder:
                 ("print and shop", "print, ink, screen, blank, shop and digitizing notes"),
                 ("phone connector", "the MCP connector that serves this map to a chat"),
                 ("other repos", "repo-map folders that are not scrum projects"),
-                ("suggested moves", "repeated text, names defined twice, oversized files and memory gaps")]
+                ("suggested moves", "repeated text, names defined twice, oversized files and memory gaps"),
+                ("what lives where", "which facts, preferences, rules and knowledge go where, here and on botwork")]
         self.add("index", "Areas", *[f"- [[{n}]]: {d}" for n, d in hubs])
         for p in self.projects:
             missing = "" if p.exists else " (missing)"
