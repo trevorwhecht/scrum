@@ -12517,18 +12517,19 @@ def mark_solo_run(root, job_id) -> None:
         job["soloRun"], job["soloAt"] = job.get("stage"), now()
 
 
-def solo_hold(root=None, jobs=None, waiting=True) -> str | None:
+def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None:
     """`<project>/<id> runs alone` for the first solo holder on root's board (`jobs` when given) or any registered
     project's, else, only when `waiting`, `<project>/<id> waits for a solo run` for the first solo waiter, else None
     (job 1361). A holder has soloRun equal to its stage (not needs-human, done or aborted), is not paused, has a soloAt
     at most SOLO_RUN_MAX_S old, and is not stalled, or still stalled on its LOAD_SOLO_WAIT reason (resumed, its session
-    has not cleared the stall yet). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun and resume_waits."""
+    has not cleared the stall yet). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun and resume_waits. `read` loads
+    a project board (serve.py passes cached_board, which raises OSError or ValueError instead of SystemExit)."""
     here = Path(root).resolve() if root else None
     first_wait = None
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
-            js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
-        except SystemExit:
+            js = jobs if jobs is not None and scrum == here else read(scrum)["jobs"]
+        except (SystemExit, OSError, ValueError):
             continue
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:

@@ -466,7 +466,7 @@ def cpu_first():
     best, solo, fin = None, [], []  # solo: [board.solo_hold(waiting=False)], fin: [board.finish_first(root)], each read once on first need
 
     def solo_held():
-        solo or solo.append(board.solo_hold(waiting=False))
+        solo or solo.append(board.solo_hold(waiting=False, read=cached_board))
         return bool(solo[0])
     for rank, (project, repo) in enumerate(board.projects().items()):
         root = repo / "scrum"
@@ -1146,13 +1146,13 @@ def resume_budget() -> int:
     SOLO_HOLDER keeps the id of the holder a 0 is returned for (job 2197), else None."""
     global RESUME_ONLY, SOLO_HOLDER
     RESUME_ONLY = SOLO_HOLDER = None
-    holder = board.solo_hold(waiting=False)
+    holder = board.solo_hold(waiting=False, read=cached_board)
     if holder:
         holder_id = holder.removesuffix(" runs alone").rsplit("/", 1)[-1]
         for repo in board.projects().values():
             scrum = (repo / "scrum").resolve()
             try:
-                jobs = board.read_board(scrum)["jobs"]
+                jobs = cached_board(scrum)["jobs"]
             except (SystemExit, OSError, ValueError, KeyError):
                 continue
             for j in jobs:
@@ -2540,7 +2540,7 @@ def e2e_full_tick(project, repo, root) -> None:
     if sweep and sweep.get("result") == "running" and (now - (sweep.get("at") or 0) < E2E_FULL_STALE or (
             sweep.get("dir") and board.session_alive_fn()({"id": sweep["dir"]}))):
         return
-    if not e2e_queue_free() or e2e_job_waiting() or board.solo_hold() or board.live_sessions() \
+    if not e2e_queue_free() or e2e_job_waiting() or board.solo_hold(read=cached_board) or board.live_sessions() \
             or board._git(repo, "status", "--porcelain", "--untracked-files=no").strip():
         return
     record = e2e_full_record(root)
@@ -3447,7 +3447,7 @@ def ui_sweep_tick(project, repo, root) -> None:
                 return
         except (SystemExit, OSError, ValueError, KeyError):
             continue
-    if not e2e_queue_free() or e2e_job_waiting() or board.solo_hold() or board.live_sessions() \
+    if not e2e_queue_free() or e2e_job_waiting() or board.solo_hold(read=cached_board) or board.live_sessions() \
             or board._git(repo, "status", "--porcelain", "--untracked-files=no").strip() \
             or board.machine_ok(root, claim=True) or board.vm_pressure_reason():
         return
