@@ -643,3 +643,34 @@ class IdleClaimCpuFirstOncePerTickTest(unittest.TestCase):
                 mock.patch.object(serve, "claim_picked", return_value=True):
             self.assertIs(serve.idle_claim("p", "/tmp/scrum-2737", jobs), True)
         self.assertEqual(memo, [])
+
+
+class IdleClaimRunsOnCacheTest(unittest.TestCase):
+    """Job 2790: idle_claim's shop filter goes through cached_runs_on, so a second pass over unchanged feature.md
+    files reads none of them."""
+
+    def test_second_pass_reads_no_feature_md(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            jobs = [{"id": "11"}, {"id": "12"}]
+            for j in jobs:
+                d = Path(root) / "jobs" / j["id"]
+                d.mkdir(parents=True)
+                (d / "feature.md").write_text("Runs on: main\n\nbody\n")
+            serve.RUNS_ON_CACHE.clear()
+            self.addCleanup(serve.RUNS_ON_CACHE.clear)
+            real = serve.board.stored_runs_on
+            with mock.patch.object(serve, "held_work", return_value=jobs), \
+                    mock.patch.object(serve.board, "stored_runs_on", side_effect=real) as reads, \
+                    mock.patch.object(serve.board, "heavy_cap_reason", return_value=None), \
+                    mock.patch.object(serve, "shop_may_send", return_value=False):
+                for _ in range(2):
+                    try:
+                        serve.idle_claim("app", root, jobs)
+                    except Exception:
+                        pass  # only the filter's reads matter here
+                    if _ == 0:
+                        first = reads.call_count
+                self.assertEqual(first, 2)
+                self.assertEqual(reads.call_count, first)

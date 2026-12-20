@@ -1649,7 +1649,7 @@ def idle_claim(project, root, jobs) -> bool:
     started, timed = time.monotonic(), step_timer(calls, project)
     try:
         held = timed("held_work", held_work, project, jobs)
-        held = timed("stored_runs_on", lambda: [j for j in held if board.stored_runs_on(root, j) != "shop"])
+        held = timed("stored_runs_on", lambda: [j for j in held if cached_runs_on(root, j) != "shop"])
         # job 1314: at this Mac's heavy cap a heavy start waits for the shop
         # one cap read per pass: a held job is never in heavy_ids, so the per-job skip changed nothing (job 2201)
         # job 2227: the cap read is timed here, and each child's parent lane comes from the `jobs` in hand, not board.json
