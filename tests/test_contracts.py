@@ -3797,7 +3797,7 @@ class ContractTest(unittest.TestCase):
         migrate1 = migrate[:migrate.index("2. On a stop")] if "2. On a stop" in migrate else migrate
         self.assertIn("`$F/jobs/$ID/prod-migrate-started.md`", migrate1)
         self.assertLess(migrate1.index("`$F/jobs/$ID/prod-migrate-started.md`"), migrate1.index("invoke `/trevskills-migrate`"))
-        self.assertIn("which needs `prod-migrate-started.md` absent", rollback)
+        self.assertIn("needing `prod-migrate-started.md` absent", rollback)
         self.assertIn("never retry the rollback and never edit `down.sql`", rollback)
         # job 2775 round 1: `migrate resolve --rolled-back` refuses a finished migration (P3012), so the row is deleted in the same transaction
         self.assertNotIn("migrate resolve --rolled-back", migrate)
