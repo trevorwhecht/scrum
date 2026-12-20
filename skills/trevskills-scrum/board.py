@@ -8783,7 +8783,6 @@ def save_limits(path, limits, probe=False):
     write carries the stored probed_at forward."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(f"{path.name}.lock")
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # pid: several sessions may write at once
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # read old, merge, write as one step
         probed = None
@@ -8800,8 +8799,7 @@ def save_limits(path, limits, probe=False):
         out = {"rate_limits": merged, "written_at": now}
         if is_num(probed):
             out["probed_at"] = probed
-        tmp.write_text(json.dumps(out))
-        os.replace(tmp, path)
+        _write_json(path, out, indent=None)
         # ponytail: unlinking under the lock can let a racing session lock a new inode; the worst case is one lost merge
         lock.unlink(missing_ok=True)
 
@@ -10168,7 +10166,6 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
     malformed record starts over; a write error never blocks the queue."""
     folder = Path(root) / "jobs" / job_id
     path = folder / CURRENT_GATES
-    tmp = folder / f"{CURRENT_GATES}.{os.getpid()}.tmp"
     try:
         with open(folder / ".current-gates.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -10200,11 +10197,7 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
             else:
                 spans.append([now, now])
             seen[head] = {"at": now, "text": reason or gate, **({"held": held} if held else {}), "spans": spans}
-            try:
-                tmp.write_text(json.dumps(seen), encoding="utf-8")
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            _write_json(path, seen, indent=None)
     except (OSError, ValueError):
         pass
 
