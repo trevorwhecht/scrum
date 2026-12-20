@@ -6409,6 +6409,12 @@ def _strip_js_comments(text) -> str:
                 j += 2 if text[j] == "\\" else 1
             out.append(text[i:j + 1])
             i = j + 1
+        elif c == "/" and not text.startswith(("//", "/*"), i) and ("".join(out).rstrip()[-1:] or ":") in ":,([=!":
+            j = i + 1  # a regex literal: copy it through its unescaped closing slash, so `\/\/` is no comment
+            while j < n and text[j] not in "/\n":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
         elif text.startswith("//", i):
             j = text.find("\n", i)
             i = n if j < 0 else j

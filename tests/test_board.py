@@ -13589,6 +13589,10 @@ class CheckReuseTest(unittest.TestCase):
         for cfg in ("export default { testDir: './e2e' + '/x' }\n", "export default { testDir: `./e2e` + sub }\n"):
             self.assertEqual(self._reuse_with_config(cfg, "apps/web/other/a.spec.ts"), {"reused": None}, cfg)
 
+    def test_regex_literal_with_escaped_slash_keeps_projects_guard(self):
+        cfg = "export default { testDir: './specs', testIgnore: /fixtures\\//, projects: [{}, {}] }\n"
+        self.assertEqual(self._reuse_with_config(cfg, "apps/web/other/a.spec.ts"), {"reused": None})
+
     def test_url_slashes_do_not_hide_test_dir(self):
         cfg = "export default { use: { baseURL: 'http://localhost:3000' }, testDir: './specs' }\n"
         self.assertEqual(self._reuse_with_config(cfg, "specs/a.spec.ts", "playwright.config.ts"), {"reused": None})
