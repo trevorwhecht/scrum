@@ -188,6 +188,38 @@ class NotesTest(unittest.TestCase):
             notes.save(**good)
         self.assertFalse(self.mem.exists())
 
+    def test_memory_save_appends_replaces_and_is_safe_to_retry(self):
+        note, index = self.mem / "rounding-pref.md", self.mem / "MEMORY.md"
+        head = "---\nname: rounding-pref\ndescription: how Trevor likes quotes rounded\nmetadata:\n  type: feedback\n---\n\n"
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            reply = notes.save("rounding-pref", "Never round a deposit.")
+            self.assertNotIn("already saved", reply)
+            self.assertEqual(note.read_text(), head + "Round zebra quotes up.\n\n2026-03-04: Never round a deposit.\n")
+            self.assertEqual(index.read_text(), self.INDEX)
+            before = self.files()
+            self.assertIn("already saved", notes.save("rounding-pref", "Never round a deposit."))
+            self.assertEqual(self.files(), before)
+            notes.save("rounding-pref", "Round zebra quotes to the dollar.", replace="Round zebra quotes up.")
+            self.assertEqual(note.read_text(),
+                             head + "Round zebra quotes to the dollar.\n\n2026-03-04: Never round a deposit.\n")
+            before = self.files()
+            self.assertIn("already saved", notes.save("rounding-pref", "Round zebra quotes to the dollar.",
+                                                      replace="Round zebra quotes up."))
+            self.assertEqual(self.files(), before)
+            notes.save("rounding-pref", "Never round a deposit. Not even a cent.", replace="Never round a deposit.")
+            text = note.read_text()
+            self.assertEqual(text, head + "Round zebra quotes to the dollar.\n\n2026-03-04: Never round a deposit. Not "
+                                          "even a cent.\n")
+            self.assertIn("already saved", notes.save("rounding-pref", "Never round a deposit. Not even a cent.",
+                                                      replace="Never round a deposit."))
+            self.assertEqual(note.read_text(), text)
+            before = self.files()
+            for missing in ("not in the note", "quotes"):  # zero matches, then two
+                with self.assertRaises(mcp_bridge.ToolError, msg=missing):
+                    notes.save("rounding-pref", "Something new.", replace=missing)
+            self.assertEqual(self.files(), before)
+            self.assertEqual(index.read_text(), self.INDEX)
+
 
 if __name__ == "__main__":
     unittest.main()

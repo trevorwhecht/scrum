@@ -143,6 +143,10 @@ def read(path, part=1):
     return f"[{path}: part {part} of {total}{more}]\n" + text[(part - 1) * PART:part * PART]
 
 
+def today():
+    return datetime.date.today().isoformat()
+
+
 def one_line(text):
     return " ".join(str(text or "").split())
 
@@ -204,10 +208,22 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
                 raise ToolError("a new note needs title, description and type")
             text = (f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\nmetadata:\n"
                     f"  type: {type}\n---\n\n{fact}\n")
+        elif replace:
+            rest = old.replace(fact, "")
+            if fact in old and replace not in rest:
+                text = old  # this replace was already made (a retried call)
+            elif old.count(replace) != 1:
+                raise ToolError(f"replace must occur exactly once in {name}.md; it occurs {old.count(replace)} times, "
+                                "so nothing was saved")
+            else:
+                text = old.replace(replace, fact)
         else:
-            raise ToolError(f"{name} already exists")
+            text = old if fact in old else old.rstrip("\n") + f"\n\n{today()}: {fact}\n"
         listed = f"]({name}.md)" in idx
-        write(note, text)
+        if text == old and listed:
+            return f"Nothing changed: this fact is already saved in {shown(note)}."
+        if text != old:
+            write(note, text)
         if not listed:
             idx = (idx if not idx or idx.endswith("\n") else idx + "\n") + f"- [{title}]({name}.md) — {description}\n"
             write(index, idx)
