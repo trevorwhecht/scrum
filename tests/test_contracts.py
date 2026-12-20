@@ -5244,7 +5244,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         check = self.section(skill_text(), "## Check gate", "## Review (WAIT FOR ALL)")
         for phrase in ("B e2e-specs $ID", "`E2E: skipped, no spec covers the diff`", "`E2E specs: <spec files>|all`",
                        "B check-reuse $ID", "go straight to step 5",
-                       "runs Build and E2E again, never appending `check-reused.md`"):
+                       "(`partial` no longer applies)"):
             self.assertIn(phrase, check, phrase)
         self.assertLess(check.index("B check-reuse $ID"), check.index("2. **Runtime files**"))
         self.assertNotIn("a full run outlasts the 600 s Bash timeout", check)
