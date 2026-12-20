@@ -2968,6 +2968,15 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual((got, out, err), (True, f"shop: mm: {want}: started on shopmac (pid 4242, account owa)\n", ""))
                 self.assertEqual(self.job(root, want)["stage"], "cloud")
 
+    def test_held_lilguy_job_goes_before_older_fast_job(self):
+        """A lilguy job shop_excluded let through (board lane lilguy, as a stand-in) is sent before an older fast one."""
+        root = self.project("mm", [self.queued("050-f", lane="fast", likely=["src/b.py"]),
+                                   self.queued("060-l", lane="lilguy", likely=["src/a.py"])])
+        with mock.patch.object(self.board, "shop_excluded", return_value=False):
+            got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 060-l: started on shopmac (pid 4242, account owa)\n", ""))
+        self.assertEqual(self.job(root, "050-f")["stage"], "spec")
+
     def test_heavy_cap_worker_with_heavy_job_gets_light_one(self):
         """A worker running one heavy job skips the heavy job in the pool and takes the first light one."""
         self.two_live()
