@@ -11360,6 +11360,30 @@ class CloudSyncTest(unittest.TestCase):
         self.assertNotIn("homeFallback", job)
         self.assertFalse(board.cmd_home_options(self.root, self.job))
 
+    def test_cloud_sync_worker_ask_comes_home_with_its_own_options(self):
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}):
+            board.cmd_ask(self.root, self.job, "Which colour should the badge be?",
+                          ["Blue=rework " + self.job + ' "blue"', "Red=rework " + self.job + ' "red"'],
+                          recommend=("b", "red matches the brand"), title="PRODUCT_QUESTION")
+        folder = self.root / "jobs" / self.job
+        self.assertTrue((folder / "ask.json").exists())
+        with board.locked_board(self.root) as b:  # the Artifacts push brings only jobs/<id>/ home: the board loses the ask
+            j = board.live(b, self.job)
+            for k in ("options", "recommend", "question", "stopTitle"):
+                j.pop(k, None)
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual([o["label"] for o in job["options"]], ["Blue", "Red"])
+        self.assertEqual((job["stopTitle"], job["recommend"]["key"], job["question"]),
+                         ("PRODUCT_QUESTION", "b", "Which colour should the badge be?"))
+        self.assertNotIn("homeFallback", job)
+
+    def test_cloud_sync_no_ask_json_keeps_try_again_remove(self):
+        self.needs_human([{"user": self.TREV, "body": "Build check failed" + self.MARK}], None)
+        self.assertFalse((self.root / "jobs" / self.job / "ask.json").exists())
+        self.assertEqual([o["label"] for o in self.get()["options"]], ["Try again", "Remove this job"])
+        self.assertTrue(self.get()["homeFallback"])
+
     def test_cloud_sync_guard_ask_titles(self):
         for reason, title in (("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
                               ("repo main checkout is on dev, not main, so this job cannot go live.", "WRONG_BRANCH")):
