@@ -28,7 +28,7 @@
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
                                    any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
-                                   attachments/stray-<time>-<id>.patch, undo it there and backlog a --top lilguy item to
+                                   attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top lilguy item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
                                    or FAIL <why> (exit 1, the tree restored)
   board.py wait-until <id> <UTC ISO time>
@@ -200,7 +200,7 @@
                                    git marks as moved (SKILL.md Review MOVE_ONLY); else exit 1 and print {"ok": false, "error"}
   board.py lane-read <part>        print one line `read: <sed -n commands>` for one part of the lane files a fast or standard
                                    job runs (`start`: lanes/newjob.md from step 2 and review.md; `merge`: merge.md from
-                                   step 3), or `read: none`
+                                   step 3; `cloud-job`: lanes/cloud.md step 2 only), or `read: none`
   board.py lilguy-fit <id>         print {"fit","why"} (+ "read": a sed command for the lane parts a lilguy job runs, when fit): whether the job is tiny (backlog points 1 or 2, or jev.log's last model
                                    answer score < 1.5 at confidence >= 0.7, or feature.md names a file path, or names
                                    none and quotes a text or dollar amount it changes from that 1-10 repo files hold) with no
@@ -6787,6 +6787,10 @@ PIPELINE_READ_PARTS = {
     "merge": (
         ("merge.md", r"3\. \*\*PR\.\*\*", None),
     ),
+    # a cloud-job session reads only Cloud lane step 2 (Dispatch and Sync run at home)
+    "cloud-job": (
+        ("cloud.md", r"2\. \*\*Cloud job\*\*", r"3\. \*\*Sync\*\*"),
+    ),
 }
 
 
@@ -6796,7 +6800,7 @@ def lilguy_read(lane_dir: Path | None = None) -> str | None:
 
 
 def pipeline_read(part: str, lane_dir: Path | None = None) -> str | None:
-    """The same for one PIPELINE_READ_PARTS part (`start` or `merge`) of the lane files a fast or standard job runs, or
+    """The same for one PIPELINE_READ_PARTS part (`start`, `merge` or `cloud-job`) of the lane files a fast or standard job runs, or
     None when one of that part's files or anchors is missing."""
     return _read_parts(PIPELINE_READ_PARTS[part], lane_dir)
 
@@ -9026,9 +9030,11 @@ def bare_name_paths(text, tracked):
 
 def shared_files(a, b):
     """The paths of a that clash with b: equal, or one is a folder holding the other (`src/app/` holds `src/app/x.ts`).
-    Of each clashing pair the longer path is kept."""
+    Of each clashing pair the longer path is kept. A path with a folder segment named `scrum` is skipped on both sides:
+    no job commits under the board's own scrum/ folder (job 2815)."""
     under = lambda p, q: q.startswith(p.rstrip("/") + "/")
-    return {max(p, q, key=len) for p in a for q in b if p == q or under(p, q) or under(q, p)}
+    skip = lambda p: "scrum" in p.split("/")[:-1]
+    return {max(p, q, key=len) for p in a if not skip(p) for q in b if not skip(q) and (p == q or under(p, q) or under(q, p))}
 
 
 def likely_files(spec_text):
@@ -11244,7 +11250,7 @@ STRAY_FRESH_S = 30 * 60  # an edit on main touched within this long may still be
 def cmd_main_heal(root, job_id) -> int:
     """Merge guard (job 2758): the main checkout (parent of root) holds uncommitted edits to tracked files. None listed:
     print CLEAN. Any listed file modified within STRAY_FRESH_S: print WAIT <file> and change nothing (a deleted file has no
-    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch,
+    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch (`-2`, `-3` … when that name is taken),
     check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top lilguy backlog
     item that applies the patch; print HEALED <patch> <item id>. A failing check restores the tree and deletes the patch:
     print FAIL <why>, return 1. The job's worktree is never touched."""
@@ -11280,14 +11286,24 @@ def cmd_main_heal(root, job_id) -> int:
         if fresh:
             print(f"WAIT {f}")
             return 0
-    name = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}.patch"
-    patch = Path(root) / "attachments" / name
-    patch.parent.mkdir(parents=True, exist_ok=True)
+    stamp = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}"
     d = git("diff", "--binary", "HEAD", "--", *files)
     if d.returncode or not d.stdout:
         print(f"FAIL git diff gave no patch: {err(d)}")
         return 1
-    patch.write_bytes(d.stdout)
+    (Path(root) / "attachments").mkdir(parents=True, exist_ok=True)
+    for n in range(1, 1000):  # exclusive creation: a heal in the same minute never overwrites an earlier patch
+        name = f"{stamp}.patch" if n == 1 else f"{stamp}-{n}.patch"
+        patch = Path(root) / "attachments" / name
+        try:
+            with open(patch, "xb") as f:
+                f.write(d.stdout)
+            break
+        except FileExistsError:
+            continue
+    else:
+        print("FAIL no free patch name")
+        return 1
     cleaned = False
 
     def fail(why):

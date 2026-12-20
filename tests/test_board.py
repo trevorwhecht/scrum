@@ -2747,6 +2747,17 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.slot_conflict(job("k"), [job("unread")], files, big=big)[1], ["unread"])
         self.assertEqual(board.slot_conflict(job("k"), [job("b1", False)], files, big=big)[1], ["b1"])
 
+    def test_shared_files_skips_scrum_paths(self):
+        """Job 2815: nothing commits under the board's own scrum/ folder, so a brief named in two jobs never clashes."""
+        brief = "/abs/repo/scrum/briefs/x.md"
+        for p in ("scrum/briefs/x.md", brief, "scrum/"):
+            self.assertEqual(board.shared_files({p}, {p}), set(), p)
+        self.assertEqual(board.shared_files({brief}, {"scrum/"}), set())
+        self.assertEqual(board.shared_files({brief}, {brief}), set())
+        self.assertEqual(board.shared_files({"components/x.tsx", brief}, {"components/x.tsx", brief}), {"components/x.tsx"})
+        bp = "skills/trevskills-scrum/board.py"
+        self.assertEqual(board.shared_files({bp, "scrum/a.md"}, {bp}), {bp})
+
     @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
     def test_cmd_ready_project_shared_files(self):
         parent = self.plan(self.ticket(1), self.ticket(2), self.ticket(3),
@@ -14998,6 +15009,29 @@ class LilguyFitTest(unittest.TestCase):
         for bad in ("# Merge\n", "2. **Base:**", "## Fast lane", "## Approve"):
             self.assertNotIn(bad, res.stdout)
 
+    def test_pipeline_read_cloud_job_part(self):
+        """Job 2815: a cloud-job session reads only lanes/cloud.md step 2, never Dispatch or Sync."""
+        cmd = board.pipeline_read("cloud-job")
+        self.assertIsNotNone(cmd)
+        res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0)
+        for want in ("2. **Cloud job**", "**Needs-human:**", "**Artifacts:**", "**API job:**"):
+            self.assertIn(want, res.stdout)
+        for bad in ("1. **Dispatch**", "3. **Sync**"):
+            self.assertNotIn(bad, res.stdout)
+        tmp = Path(self.tmp.name) / "lanes3"
+        tmp.mkdir()
+        text = (board.LANE_DIR / "cloud.md").read_text()
+        for old in ("2. **Cloud job**", "3. **Sync**"):
+            (tmp / "cloud.md").write_text(text.replace(old, "X. **Other**"))
+            self.assertIsNone(board.pipeline_read("cloud-job", tmp), old)
+            out = io.StringIO()
+            with mock.patch.object(board, "LANE_DIR", tmp), redirect_stdout(out):
+                board.main(["--dir", str(self.root), "lane-read", "cloud-job"])
+            self.assertEqual(out.getvalue(), "read: none\n", old)
+        (tmp / "cloud.md").write_text(text)
+        self.assertIsNotNone(board.pipeline_read("cloud-job", tmp))
+
     def test_pipeline_read_ranges_start_at_headings(self):
         want = {"start": [("newjob.md", r"2\. \*\*Base:\*\*"), ("review.md", r"# Review")],
                 "merge": [("merge.md", r"3\. \*\*PR\.\*\*")]}
@@ -21412,6 +21446,44 @@ class MainHealTest(unittest.TestCase):
 
     def dirty(self):
         return self.git("status", "--porcelain", "--untracked-files=no").stdout
+
+    def test_two_heals_one_minute_keep_both_patches(self):
+        """Job 2815: a second heal in the same minute never overwrites the first patch."""
+        fixed = mock.Mock(wraps=datetime)
+        fixed.now.return_value = datetime(2026, 1, 2, 3, 4, 5)
+        with mock.patch.object(board, "datetime", fixed):
+            (self.repo / "a.txt").write_text("two\n")
+            self.age("a.txt")
+            code1, out1 = self.heal()
+            (self.repo / "a.txt").write_text("three\n")
+            self.age("a.txt")
+            code2, out2 = self.heal()
+            self.assertEqual((code1, code2), (0, 0), (out1, out2))
+            att = self.root / "attachments"
+            first, second = att / "stray-20260102-0304-2758-x.patch", att / "stray-20260102-0304-2758-x-2.patch"
+            self.assertIn("+two", first.read_text())
+            self.assertIn("+three", second.read_text())
+            self.assertRegex(out1, r"^HEALED \S+stray-20260102-0304-2758-x\.patch ")
+            self.assertRegex(out2, r"^HEALED \S+stray-20260102-0304-2758-x-2\.patch ")
+            items = (self.root / "backlog.md").read_text()
+            self.assertIn("attachments/stray-20260102-0304-2758-x.patch:", items)
+            self.assertIn("attachments/stray-20260102-0304-2758-x-2.patch:", items)
+            # a third heal whose check fails removes only its own patch
+            before = (first.read_bytes(), second.read_bytes())
+            (self.repo / "a.txt").write_text("four\n")
+            self.age("a.txt")
+            real = board.subprocess.run
+
+            def run(cmd, *a, **k):
+                if "--check" in cmd and "-R" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"nope")
+                return real(cmd, *a, **k)
+
+            with mock.patch.object(board.subprocess, "run", run):
+                code3, out3 = self.heal()
+            self.assertEqual(code3, 1, out3)
+            self.assertFalse((att / "stray-20260102-0304-2758-x-3.patch").exists())
+            self.assertEqual((first.read_bytes(), second.read_bytes()), before)
 
     def test_stale_edit_heals(self):
         (self.repo / "a.txt").write_text("two\n")
