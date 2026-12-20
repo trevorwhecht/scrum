@@ -9940,6 +9940,19 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(self.mg_sweep([job], **kw)[1].call_args_list, [])
         self.assertEqual(len(self.mg_sweep([job])[1].call_args_list), 1, "not marked spent")
 
+    def test_main_guard_stop_notes_main_guard_hold_when_dirty(self):
+        """Job 2801: a guard ask left parked on a dirty main checkout shows the main_guard hold."""
+        with mock.patch.object(self.serve, "note_stall_hold") as hold:
+            self.assertEqual(self.mg_sweep([self.mg_job()], clear=False)[1].call_args_list, [])
+        hold.assert_called_once_with(self.root, "mg", "main_guard")
+
+    def test_main_guard_stop_notes_machine_gate_when_held_on_ram(self):
+        refusal = self.serve.board.MACHINE_WAIT + "free RAM 5%"
+        with mock.patch.object(self.serve, "note_stall_hold") as hold:
+            self.assertEqual(self.mg_sweep([self.mg_job()], refusal=refusal)[1].call_args_list, [])
+        hold.assert_called_once_with(self.root, "mg", self.serve.held_gate(refusal))
+        self.assertNotEqual(hold.call_args.args[2], "main_guard")
+
     def test_main_guard_stop_retried_once_per_ask(self):
         job = self.mg_job()
         self.assertEqual(len(self.mg_sweep([job])[1].call_args_list), 1)
