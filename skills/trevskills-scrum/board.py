@@ -5120,6 +5120,19 @@ def _project_idle(root, board) -> bool:
     return any(claimable_lines(root, board))
 
 
+def _band_split(fits, jobs) -> dict:
+    """Band jobs (board `band` true: they ran at BAND_PCT+ weekly) against the rest, each {jobs, first_pass_rate,
+    rework_rounds}, and `worse` true when the band's first pass rate is under the rest's, so a worse rate shows."""
+    def stats(group):
+        return {"jobs": len(group), "rework_rounds": sum(f["fix_rounds"] for f in group),
+                "first_pass_rate": round(sum(f["fix_rounds"] == 0 for f in group) / len(group), 3) if group else None}
+    band = stats([f for f in fits if jobs[f["id"]].get("band")])
+    rest = stats([f for f in fits if not jobs[f["id"]].get("band")])
+    worse = band["first_pass_rate"] is not None and rest["first_pass_rate"] is not None \
+        and band["first_pass_rate"] < rest["first_pass_rate"]
+    return {"band": band, "rest": rest, "worse": worse}
+
+
 def _scorecard(root, e, t, board, questions, acc=None):
     """The scorecard dict for one remembered window entry `e` (resets_at <= t) of account `acc` (default: the first).
     Only that account's jobs (a job with no `account` is the first account's) and transcripts are counted."""
@@ -5245,6 +5258,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
         "points_done": points_done, "done_jobs": done_jobs, "tokens": tokens, "cost_usd": cost_usd,
         "tokens_per_point": round(total / points_done, 3) if tokens is not None and points_done else None,
         "first_pass_rate": round(sum(f["fix_rounds"] == 0 for f in fits) / len(fits), 3) if fits else None,
+        "band": _band_split(fits, jobs),
         "cache_hit_rate": round(cache_read / (fresh + cache_read), 3) if rows and fresh + cache_read else None,
         "model_mix": model_mix,
         "wasted_jobs": wasted, "wasted_tokens": share(wasted), "wasted_pct": pct(share(wasted)),

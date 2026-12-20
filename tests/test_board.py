@@ -17705,6 +17705,18 @@ class WindowReportTest(unittest.TestCase):
         self.assertEqual(c["model_mix"], {"main": {"claude-opus": 500, "claude-sonnet": 100},
                                           "scrum-review-code": {"claude-opus": 100}})
 
+    def test_window_report_band_split(self):
+        self.scoring_fixture()
+        self.board(("101-a", "done", self.R - 100, {"band": True}), ("102-b", "done", self.R - 200, {"lane": "fast", "band": True}),
+                   ("103-c", "done", self.R - 300))
+        b = self.card()["band"]
+        self.assertEqual(b["band"], {"jobs": 2, "rework_rounds": 1, "first_pass_rate": 0.5})
+        self.assertEqual(b["rest"], {"jobs": 1, "rework_rounds": 0, "first_pass_rate": 1.0})
+        self.assertTrue(b["worse"])
+        none = board._band_split([{"id": "x", "fix_rounds": 2}], {"x": {}})  # no band job: nothing to compare
+        self.assertEqual(none["band"], {"jobs": 0, "rework_rounds": 0, "first_pass_rate": None})
+        self.assertFalse(none["worse"])
+
     def test_window_report_cost_usd(self):
         self.scoring_fixture()
         self.board(("101-a", "done", self.R - 100), ("102-b", "done", self.R - 200, {"lane": "fast"}),
