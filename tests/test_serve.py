@@ -21998,6 +21998,40 @@ class StuckAlertTest(unittest.TestCase):
         self.quiet_run(20)
         self.assertEqual(self.sent, [], "a running shop job")
 
+    HOLD = "no account has room: main limited until 16:00; owa reserve 7d 92% used (keeps 90%)"
+
+    def usage_hold(self):
+        """Job 2819: two claimable items, one shop job running, pick_account holding every account."""
+        (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] One\n- [ ] Two\n")
+        self.put_board([{"id": "003-c", "title": "On the shop", "stage": "cloud", "shop": "123"}], project_md="- Auto continue: 1\n")
+        return mock.patch.object(self.serve.board, "pick_account",
+                                 lambda *a, **k: (None, self.serve.board.Allowance(0, self.HOLD)))
+
+    def test_usage_hold_with_claimable_work_texts_once_while_a_shop_job_runs(self):
+        want = f"Nothing starts on this Mac though 2 items could start: {self.HOLD}; 1 jobs run on the shop"
+        with self.usage_hold():
+            self.alert(0, why=None)
+            self.assertEqual(self.sent, [], "one pulse: silent")
+            self.alert(60, why=None)
+            self.assertEqual(self.sent, [[str(self.script), "alert-handle", want]])
+            for m in range(2, 40):
+                self.alert(m * 60, why=None)
+            self.assertEqual(len(self.sent), 1, "same hold episode: no second text")
+        self.assertNotRegex(self.sent[0][2], r"^\S+:")
+
+    def test_usage_hold_with_cool_down_or_no_claimable_work_texts_nothing(self):
+        flag = self.base / "cooldown"
+        flag.write_text("")
+        with self.usage_hold(), mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            for m in range(0, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual(self.sent, [], "cool down")
+        with self.usage_hold():
+            (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n")
+            for m in range(0, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual(self.sent, [], "nothing claimable")
+
     def test_own_full_e2e_or_a_ui_sweep_running_sends_no_idle_text(self):
         """2026-11-27 07:07: the idle text fired while serve.py's own Full E2E and a UI sweep ran with 0 sessions."""
         with mock.patch.dict(self.serve.E2E_FULL, {"running": "app"}):
