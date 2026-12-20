@@ -155,6 +155,14 @@ def run_main(argv, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
+def seen(items, want, within=15):
+    """True once `want` is in `items` (the server thread appends), polled up to `within` seconds."""
+    deadline = time.monotonic() + within
+    while want not in items and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return want in items
+
+
 def gone(pid, within):
     """True once pid no longer exists, polled up to `within` seconds."""
     deadline = time.monotonic() + within
@@ -868,7 +876,7 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         m = json.loads((self.out / "manifest.json").read_text())
         self.assertEqual(m["cookies"], "loaded 1")
-        self.assertIn(f"session-652={SENTINEL}", self.srv.cookies)  # the page loaded signed in
+        self.assertTrue(seen(self.srv.cookies, f"session-652={SENTINEL}"), self.srv.cookies)  # the page loaded signed in
         for blob in [out, err] + [p.read_bytes().decode("latin-1") for p in self.out.iterdir()]:
             self.assertNotIn(SENTINEL, blob)
             self.assertNotIn("session-652", blob)
