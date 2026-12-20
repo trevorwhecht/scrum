@@ -1923,6 +1923,11 @@ class WorkerBacklogTest(unittest.TestCase):
         self.addCleanup(env.stop)
         for var in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE", "SCRUM_API_WORKER"):
             os.environ.pop(var, None)
+        self.gate = board.jev_gate()  # add files get the dupe check: never a real Jev call, and no match unless stubbed
+        for p in (mock.patch.object(board, "jev_gate", return_value=self.gate),
+                  mock.patch.object(self.gate.jev, "rank", lambda t, items, q: [0.0] * len(items))):
+            p.start()
+            self.addCleanup(p.stop)
 
     def cli(self, *args, worker="SCRUM_SHOP"):
         """B backlog-add in process (no detached estimate spawns) with worker ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE",
@@ -1950,6 +1955,104 @@ class WorkerBacklogTest(unittest.TestCase):
 
     def open_lines(self, repo):
         return [line for line in (repo / "scrum" / "backlog.md").read_text().splitlines() if line.startswith("- [ ]")]
+
+    # --- job 2812: worker adds get the dupe check; a marked dupe closes with its twin ---
+    TWIN = "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n"
+    MARKED = "Split the designer file (possible dupe of Split garmentDesigner)"
+
+    def jev_twin(self):
+        """Jev stubbed to answer `dupe <twin>` whenever the twin's line is among the open items."""
+        rank = lambda t, items, q: [0.9 if i.startswith("Split garmentDesigner") else 0.1 for i in items]
+        patch = mock.patch.object(self.gate.jev, "rank", rank)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def file_followup(self, text, twin=TWIN):
+        (self.root / "backlog.md").write_text(twin)
+        self.jev_twin()
+        self.write_add("add-1.md", f"Backlog: add\nItem: {text}\n")
+        return board.cmd_backlog_spec(self.root, self.JOB)
+
+    def claim(self, index=0):
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            return board.cmd_next(self.root, index=index)["id"]
+
+    def items(self):
+        return {i["text"]: i for i in board.backlog_items(self.root)}
+
+    def test_backlog_spec_add_matching_open_item_is_marked(self):
+        out = self.file_followup("Split the designer file (from 095-bigboy)")
+        item = self.items()[self.MARKED + " (from 095-bigboy)"]
+        self.assertEqual((item["needs"], item["done"]), (["tw01"], False))
+        self.assertEqual(out["added"], [self.MARKED + " (from 095-bigboy) {needs #tw01}"])
+
+    def test_backlog_spec_add_marked_dupe_of_held_split_still_lands(self):
+        out = self.file_followup("Split the designer file (from 095-bigboy)",
+                                 twin="# Backlog\n- [ ] Split garmentDesigner.tsx under check:file-size\n")
+        marked = "Split the designer file (possible dupe of Split garmentDesigner.tsx under check:file-size) (from 095-bigboy)"
+        self.assertEqual(out["added"], [marked])
+        self.assertFalse(self.items()[marked]["done"])
+
+    def test_backlog_spec_add_marked_rerun_adds_no_copy(self):
+        for text in ("Split the designer file (from 095-bigboy)", "Split the designer file"):
+            with self.subTest(text=text):
+                self.file_followup(text)
+                before = self.backlog(self.home)
+                self.assertEqual(board.cmd_backlog_spec(self.root, self.JOB)["added"], [])
+                self.assertEqual(self.backlog(self.home), before)
+
+    def test_backlog_spec_add_marked_rerun_after_claim_adds_no_copy(self):
+        self.file_followup("Split the designer file (from 095-bigboy)")
+        board.cmd_abort(self.root, self.claim(), False, "Aborted by Trevor")  # the twin ends, so the marked item is claimable
+        self.claim(index=1)
+        self.assertEqual(board.cmd_backlog_spec(self.root, self.JOB)["added"], [])
+        self.assertEqual(len(board.backlog_items(self.root)), 2)
+
+    def test_abort_already_fixed_closes_marked_dupes(self):
+        for reason in ("looks already fixed: split landed in #12", "obsolete: file is gone"):
+            with self.subTest(reason=reason):
+                (self.root / "backlog.md").write_text(
+                    "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n"
+                    "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01}\n"
+                    "- [ ] Third split (possible dupe of Split it again (possible dupe of Split garmentDesigner)) {#du02}"
+                    " {needs #du01}\n"
+                    "- [ ] Follow on work {#fo01} {needs #tw01}\n")
+                board.cmd_abort(self.root, self.claim(), False, reason)
+                items = {i["id"]: i for i in board.backlog_items(self.root)}
+                self.assertEqual([(items[n]["done"], items[n]["why"]) for n in ("du01", "du02")], [(True, reason)] * 2)
+                self.assertEqual((items["fo01"]["done"], items["fo01"]["waits"]), (False, []))
+
+    def test_abort_closes_a_dupe_only_through_the_twin_its_mark_names(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n- [ ] Other prereq {#pb01}\n"
+            "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01 #pb01}\n")
+        board.cmd_abort(self.root, self.claim(index=1), False, "looks already fixed: prereq landed")
+        dupe = "Split it again (possible dupe of Split garmentDesigner)"
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (False, None))
+        board.cmd_abort(self.root, self.claim(index=0), False, "looks already fixed: split landed")
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (True, "looks already fixed: split landed"))
+
+    def test_abort_already_fixed_closes_dupe_of_a_twin_with_an_apostrophe(self):
+        self.file_followup("Split the designer file", twin="# Backlog\n- [ ] Split garmentDesigner's file {#tw01}\n")
+        board.cmd_abort(self.root, self.claim(), False, "looks already fixed: split landed")
+        item = self.items()["Split the designer file (possible dupe of Split garmentDesigners file)"]
+        self.assertEqual((item["done"], item["why"]), (True, "looks already fixed: split landed"))
+
+    def test_cloud_abort_already_fixed_closes_marked_dupe(self):
+        self.file_followup("Split the designer file")
+        job_id = self.claim()
+        board.cmd_set(self.root, job_id, ["stage=cloud"])
+        board._cloud_abort(self.root, job_id, "https://github.com/o/r/pull/1", False, "looks already fixed: done")
+        item = self.items()[self.MARKED]
+        self.assertEqual((item["done"], item["why"]), (True, "looks already fixed: done"))
+
+    def test_abort_other_reason_or_requeue_keeps_dupe_open(self):
+        for requeue, reason in ((False, "Aborted by Trevor"), (False, "duplicate of x"), (True, "looks already fixed: x")):
+            with self.subTest(requeue=requeue, reason=reason):
+                self.file_followup("Split the designer file")
+                board.cmd_abort(self.root, self.claim(), requeue, reason)
+                self.assertFalse(self.items()[self.MARKED]["done"])
+                (self.followups() / "add-1.md").unlink()
 
     # --- criterion 1: the refusal ---
     def test_worker_backlog_add_refused_without_job(self):
@@ -2243,7 +2346,7 @@ class AddDateTest(unittest.TestCase):
     def test_add_stamps_today_and_round_trips(self):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         board.backlog_op(self.root, "add", text="Fresh idea", by="t")
-        self.assertIn(f"Fresh idea {{#", self.text())
+        self.assertIn("Fresh idea {#", self.text())
         self.assertRegex(self.text(), r"Fresh idea \{#[a-z0-9]{4}\} \{p:\d\} \{by:t\} \{on:" + today + r"\}")
         item = next(i for i in board.read_backlog(self.root)[1] if i["text"] == "Fresh idea")
         self.assertEqual(item["added"], today)

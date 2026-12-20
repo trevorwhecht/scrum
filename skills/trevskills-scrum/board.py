@@ -783,12 +783,12 @@ FROM_JOB_RE = re.compile(r"[ \t]\(from \d+-[\w-]+\)")
 def held_from_prefix(items, text):
     """True when an open or claimed (`→ <job>`) item's text starts with `text` up to and including its last
     ` (from <job id>)` (job 1726: a resumed job re-filing its follow-ups). False when text has no such suffix."""
-    t = clean(text or "", ITEM_MAX)
+    t = unmarked(clean(text or "", ITEM_MAX))
     ms = list(FROM_JOB_RE.finditer(t))
     if not ms:
         return False
     key = t[:ms[-1].end()]
-    return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
+    return any(unmarked(i["text"]).startswith(key) for i in items if not i["done"] or i["job"])
 
 
 LINT_CHECK_RE = re.compile(r"check[:-]file-size|\b1500[- ](?:lines?|limit)\b")
@@ -860,7 +860,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             check_item_length(text)
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
-            if held_from_prefix(items, text) or held_same_work(items, text, board):
+            if held_from_prefix(items, text) or held_same_work(items, unmarked(text), board):  # never the twin's file names
                 return None
             if points is not KEEP:
                 check_points(points)
@@ -1306,7 +1306,8 @@ def late_clash(root, job_id) -> str | None:
 def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
     """Mark a job aborted (terminal). Optionally put its full feature text back on the backlog as an open item.
     With cascade, also abort every waiting, needs-human, paused or play-queued job that depends_on an aborted one,
-    transitively (a Run-all child is requeued). Returns the aborted ids, the root first."""
+    transitively (a Run-all child is requeued). A CLOSED_DONE reason without requeue also closes the backlog items
+    marked possible dupes of this job's item (close_dupes, in abort_job). Returns the aborted ids, the root first."""
     with locked_board(root) as board:
         job = find(board, check_id(job_id))
         if job["stage"] in ("done", "aborted"):
@@ -1377,7 +1378,27 @@ def abort_job(root, job, requeue, reason):
     file_features_to(root, job["id"], feature, reason)
     if requeue:
         requeue_job(root, job, folder, feature)
+    elif str(reason).startswith(CLOSED_DONE):
+        close_dupes(root, job["id"], reason)
     job["files"] = job_files(folder)  # after the spec move, so it never names a file that left the folder
+
+
+def close_dupes(root, job_id, reason):
+    """Job 2812: job_id's work turned out done (a CLOSED_DONE reason), so close with that reason each open item whose
+    {needs} names job_id's backlog item and whose mark names that item's text, as dupe_mark writes it, and the dupes
+    of those, instead of releasing them to run. A dupe of another item that only also needs this one stays open.
+    Caller holds the lock."""
+    lines, items = read_backlog(root)
+    twins, closed = {i["id"]: i["text"] for i in items if i["job"] == job_id and i["id"]}, False
+    while twins:
+        hits = [i for i in items if not i["done"] and any(
+            n in twins and f"{DUPE_OPEN}{twins[n].replace(chr(39), '')})" in i["text"] for n in i["needs"])]
+        for i in hits:
+            i.update(done=True, why="; ".join(filter(None, [clean(reason), i["why"]])))
+            lines[i["line"]] = format_item(i)
+        twins, closed = {i["id"]: i["text"] for i in hits if i["id"]}, closed or bool(hits)
+    if closed:
+        write_backlog(root, lines)
 
 
 def requeue_after(root, job):
@@ -1644,6 +1665,18 @@ def migrate_backlog_sources():
     return done
 
 
+DUPE_OPEN = " (possible dupe of "  # how dupe_mark's mark starts
+
+
+def unmarked(text):
+    """text without dupe_mark's ` (possible dupe of <item>)` and any trailing {needs} marker, its ` (from <id>)` kept, so
+    a rerun of a follow-up still finds the copy that landed marked."""
+    body, origin = re.sub(r" \{needs(?: #[a-z0-9]{4})+\}\s*\Z", "", text), ""
+    if m := re.search(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", body):
+        body, origin = body[:m.start()], m[0]
+    return re.sub(re.escape(DUPE_OPEN) + r".*\)\Z", "", body) + origin
+
+
 def dupe_mark(root, text):
     """text with ` (possible dupe of <item>)` added when jev-gate's dupe step matches an open item (logged to the
     board's jev.log); text itself on `add`, any Jev error, or when the mark would push it over ITEM_MAX. The mark goes
@@ -1662,7 +1695,7 @@ def dupe_mark(root, text):
     if m := re.search(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", body):
         body, origin = body[:m.start()], m[0].rstrip()
     twin = decision[5:]
-    marked = f"{body} (possible dupe of {twin.replace(chr(39), '')}){origin}"
+    marked = f"{body}{DUPE_OPEN}{twin.replace(chr(39), '')}){origin}"
     twin_id = next((i["id"] for i in read_backlog(root)[1] if not i["done"] and i["id"] and i["text"] == twin), None)
     if twin_id:
         marked += f" {{needs #{twin_id}}}"
@@ -1676,8 +1709,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     source and priority (see backlog_op). unless_open skips an item while an open item's text contains it (checked
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
     the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
-    need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667) marks an item that
-    Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
+    need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667, and backlog-spec for its
+    "Backlog: add" files, job 2812) marks an item that Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
     An item starting `Manual check:` (any case) goes to manual-checks.md through cmd_manual_add, never backlog.md."""
     check_source(by, priority, top, critical)
     if setup is not None:
@@ -1691,7 +1724,7 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
             if MANUAL_CHECK_RE.match(clean(item)):  # a human's check, never a job a claim could start (castatsea jobs 090, 133)
                 added += cmd_manual_add(root, [item])
                 continue
-            if dupe and unless_open is None:
+            if dupe:
                 item = dupe_mark(root, item)
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
                           unless_open=unless_open, later_of=later_of) is not None:
@@ -2174,7 +2207,7 @@ def cmd_backlog_spec(root, job_id):
     """Ingest jobs/<id>/followups/*.md under the lock: each file adds an item (or matches an open one by exact text)
     and stores its spec at spec_path. Appends lines itself: backlog_op would flock .board.lock again and deadlock.
     "Backlog: add" files (worker_add, job 1504) are filed after that lock is released, each through cmd_backlog_add with
-    its flags and unless_open=<its text> (E2E_SLOW_ITEM for that item), so a rerun adds no copy: in add_target's backlog,
+    its flags, dupe=True (job 2812: Jev marks a match of an open item) and unless_open=<its text> (E2E_SLOW_ITEM for that item), so a rerun adds no copy: in add_target's backlog,
     listed under "moved" as {"project", "text"} when that is another project, else here under "added"; an unregistered
     Project is filed here as "<text> (for <folder>: not a registered project)". On a worker (on_worker) they are left
     alone and counted nowhere. "moved" is in the result only when something was filed in another project.
@@ -2231,7 +2264,7 @@ def cmd_backlog_spec(root, job_id):
         text = clean(text, ITEM_MAX)
         filed = cmd_backlog_add(target, [text], opts["setup"], opts["priority"], opts["top"], opts["by"],
                                 opts["critical"], unless_open=E2E_SLOW_ITEM if text.startswith(E2E_SLOW_ITEM) else text,
-                                later_of=opts["later_of"])
+                                later_of=opts["later_of"], dupe=True)
         if target == Path(root):
             out["added"] += filed
         elif filed:
