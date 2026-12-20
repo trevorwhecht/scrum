@@ -4213,10 +4213,7 @@ def offload_skip_log(project, repo, reason, now):
     board.log_process("Cloud jobs", "offload skipped", repo=str(repo), reason=reason)
     if path:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps([[*k, t] for k, t in OFFLOAD_SKIP_LOGGED.items() if now - t < OFFLOAD_SKIP_DAY]))
-            os.replace(tmp, path)
+            replay.write_text(path, json.dumps([[*k, t] for k, t in OFFLOAD_SKIP_LOGGED.items() if now - t < OFFLOAD_SKIP_DAY]))
         except OSError as e:
             print(f"offload: {project}: skip times: {e}", file=sys.stderr, flush=True)
 
@@ -12910,9 +12907,7 @@ def _drain_spool(root) -> None:
                     lines = []
                 if line in lines:  # the head, since only this drain removes lines and adds append
                     lines.remove(line)
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text("".join(f"{l}\n" for l in lines))
-                os.replace(tmp, path)
+                replay.write_text(path, "".join(f"{l}\n" for l in lines))
     except BaseException:
         with SPOOL_LOCK:
             SPOOL_DRAINING.discard(str(root))
