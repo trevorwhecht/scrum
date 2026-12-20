@@ -4173,7 +4173,7 @@ def cloud_tick(project, root, jobs, now=None):
 
 
 
-OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM, disk and CPU gates
+OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load", "usage_allowance"})  # held_gate tokens of the RAM, disk and CPU gates, and no account having room
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
 OFFLOAD_SETUP_AT: dict[str, float] = {}  # account -> time.time() of offload_tick's last cloud_runner.setup run for it
 SETUP_ACCOUNT_RE = re.compile(r"use the (\w+) API credit")  # the account a CLOUD_SETUP stop's question names
@@ -4357,7 +4357,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full or shop_heavy gate, with
+    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
