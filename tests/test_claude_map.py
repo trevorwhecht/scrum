@@ -1,5 +1,5 @@
 """claude_map.py: the linked map of the Claude structure, built from a made-up home in a temp folder (never the real one)."""
-import builtins, json, os, re, subprocess, sys, tempfile, unittest  # noqa: E401
+import builtins, fcntl, json, os, re, subprocess, sys, tempfile, threading, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -360,6 +360,93 @@ class ClaudeMapTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             claude_map.write({"index": "# index\n"}, worktree / "map")
         self.assertEqual([p.name for p in worktree.iterdir()], [".git"])
+
+    def test_bad_sources_do_not_stop_build(self):
+        hr, acme = self.dev / "home", self.dev / "repos" / "acme"
+        put(hr / "claude" / "settings.json", "{not json")
+        put(self.home / ".claude" / "settings.local.json",
+            json.dumps({"hooks": {"Stop": [{"hooks": 5}, 7, {"hooks": [{"command": 9}]}], "PreToolUse": "x"}}))
+        put(acme / "CLAUDE.md", b"# acme\n\xff\xfe bad \x80 bytes\n")
+        put(hr / "claude" / "skills" / "bare" / "SKILL.md", "---\nname: bare\n---\nno description here\n")
+        put(hr / "claude" / "skills" / "open" / "SKILL.md", "---\nname: open\ndescription: NEVER CLOSED\n")
+        put(hr / "claude" / "agents" / "odd.md", "no frontmatter at all\n")
+        link(hr / "claude" / "rules" / "loop-a.md", hr / "claude" / "rules" / "loop-b.md")
+        link(hr / "claude" / "rules" / "loop-b.md", hr / "claude" / "rules" / "loop-a.md")
+        for p in (acme / ".claude" / "rules" / "api.md", acme / ".claude" / "skills", self.home / ".claude" / "projects"):
+            p.chmod(0)
+            self.addCleanup(p.chmod, 0o755)
+        n = self.build()
+        self.assertIn("[[acme]]", n["index"])
+        self.assertIn("CLAUDE.md (acme)", n)
+        self.assertIn("api.md (acme claude rules)", n)
+        self.assertIn("could not be read as JSON", n["home repo"])
+        self.assertIn("  - Stop: no script file", n["claude home"])
+        self.assertIn("  - PreToolUse: no script file", n["claude home"])
+        self.assertIn("[[skill bare]]", n["skills"])
+        self.assertIn("[[skill open]]", n["skills"])
+        self.assertIn("**odd**", n["agents"])
+        broken = n["index"].split("## Broken links", 1)[1]
+        for way in ("~/Developer/home/claude/rules/loop-a.md", "~/Developer/home/claude/skills/dead"):
+            self.assertIn(f"`{way}`", broken)
+        self.assertNotIn("NEVER CLOSED", "\n".join(n.values()))
+        self.assertFalse([k for k in n if k.startswith("memory (")])
+        for text in (b"[not json", b'{"a": 1}', b"\xff[", json.dumps([1, None, "relative/x", "/no\u0000pe", str(acme)])):
+            put(self.registry, text)
+            n = self.build()
+            self.assertIn("[[home repo]]", n["index"])
+        projects = n["index"].split("## Projects", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(projects.strip(), "- [[acme]]: `~/Developer/repos/acme`")
+        n = claude_map.build(self.root / "nobody")  # a home with nothing in it
+        self.assertIn("[[suggested moves]]", n["index"])
+
+    def test_concurrent_writes_are_locked(self):
+        self.out.mkdir()
+        notes = {"index": "# index\n", "a": "# a\n"}
+        entered, result = threading.Event(), []
+        real_flock = fcntl.flock
+
+        def spy_flock(fd, op):
+            entered.set()
+            return real_flock(fd, op)
+
+        def run():
+            try:
+                result.append(claude_map.write(notes, self.out))
+            except BaseException as e:  # noqa: BLE001 - reported by the assert below
+                result.append(e)
+        held = open(self.out / ".claude-map.lock", "a")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)  # another run holds the folder
+        with mock.patch.object(fcntl, "flock", spy_flock):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(30), "write() never took the folder's lock")
+            self.assertEqual(list(self.out.glob("*.md")), [])  # it waits for the other run
+            held.close()
+            t.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [[]])
+        self.assertEqual(sorted(p.name for p in self.out.glob("*.md")), ["a.md", "index.md"])
+        replaced, opened = [], []
+        real_replace, real_open = os.replace, builtins.open
+
+        def spy_replace(src, dst, *a, **k):
+            replaced.append((Path(src), Path(dst)))
+            return real_replace(src, dst, *a, **k)
+
+        def spy_open(f, mode="r", *a, **k):
+            opened.append((str(f), mode))
+            return real_open(f, mode, *a, **k)
+        notes = {"index": "# index, changed\n", "a": "# a, changed\n"}
+        with mock.patch("os.replace", spy_replace), mock.patch("builtins.open", spy_open), mock.patch("io.open", spy_open):
+            claude_map.write(notes, self.out)
+        self.assertEqual({d.name for _s, d in replaced} & {"index.md", "a.md"}, {"index.md", "a.md"})
+        for src, dst in replaced:
+            self.assertEqual(src.parent, dst.parent)
+            self.assertTrue(src.name.startswith(".tmp-"), src)
+        self.assertEqual([f for f, mode in opened if f.endswith(".md") and set(mode) & set("wax+")], [])
+        self.assertEqual((self.out / "a.md").read_text(), "# a, changed\n")
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".tmp-")], [])
 
 
 if __name__ == "__main__":

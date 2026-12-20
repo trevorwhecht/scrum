@@ -16,7 +16,7 @@ run wrote (its manifest) that are gone now; a file it did not write (and .obsidi
 name such a file holds is refused. A folder inside a git work tree is refused before anything is written. The phone
 connector's scrum_map tool returns one note by name (start at index), built fresh, writing nothing.
 """
-import argparse, contextlib, json, os, re, sys, tempfile  # noqa: E401
+import argparse, contextlib, fcntl, json, os, re, sys, tempfile  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,7 @@ SECTION_ORDER = ("Instructions", "Above the repos", "Rules linked in", "`~/.clau
 VID = Path("Developer") / "vid-img-editing"
 OUT = Path("Developer") / "claude-map"  # under home; CLAUDE_MAP_DIR or --out overrides it
 MANIFEST = ".claude-map-manifest.json"  # the note files an earlier run wrote, so only those are ever removed
+LOCK = ".claude-map.lock"  # held while a run writes, so two runs on one folder take turns
 CONNECTOR = Path(".claude") / "skills" / "trevskills-scrum" / "mcp_bridge.py"
 
 
@@ -106,6 +107,14 @@ def clean(name):
     """A note name Obsidian can link to and the Mac can store: no `\\ / : # ^ [ ] |`, no leading dot, at most 120 chars."""
     name = re.sub(r"\s+", " ", BAD_NAME.sub("-", str(name))).strip(" .")
     return name[:120].rstrip(" .") or "note"
+
+
+def fsize(path):
+    """A file's size for a note, or "size unknown" when it cannot be read."""
+    try:
+        return size(os.stat(path).st_size)
+    except OSError:
+        return "size unknown"
 
 
 def size(n):
@@ -251,7 +260,8 @@ class Builder:
         for hub in HUBS:
             self.names.take(hub)
         self.items, self.broken, self.texts, self.notes = {}, {}, {}, {}
-        paths = [p for p in dict.fromkeys(board.read_registry()) if os.path.isabs(os.path.expanduser(p))]
+        paths = [p for p in dict.fromkeys(board.read_registry())
+                 if "\x00" not in p and os.path.isabs(os.path.expanduser(p))]
         self.projects = [Project(os.path.expanduser(p)) for p in paths]
         for p in self.projects:
             p.note = self.names.take(p.path.name, f"{p.path.name} ({p.path.parent.name})")
@@ -285,7 +295,7 @@ class Builder:
                     except OSError:
                         target = "?"
                     key = realpath(path.parent) / path.name
-                    self.broken.setdefault(key, (self.show(path), self.show(target)))
+                    self.broken.setdefault(key, (self.show(key), self.show(target)))
                 return None
         except OSError:
             return None
@@ -382,7 +392,11 @@ class Builder:
             if folder in seen:
                 continue
             seen.add(folder)
-            for name in sorted(os.listdir(folder)) if folder.is_dir() else []:
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                names = []
+            for name in names:
                 if "--claude-worktrees-" in name or name.startswith("."):
                     continue
                 mem = d / "projects" / name / "memory"
@@ -462,7 +476,7 @@ class Builder:
                 name = self.names.take(f"docs logic ({p.note})")
                 self.note(name, f"`{self.show(p.path / 'docs' / 'logic')}`: {count(len(logic), 'note')} for [[{p.note}]]. "
                                 "See [[print and shop]].")
-                self.add(name, "Notes", *[f"- `{f.name}` ({size(f.stat().st_size)})" for f in logic])
+                self.add(name, "Notes", *[f"- `{plain(f.name)}` ({fsize(f)})" for f in logic])
                 self.add(p.note, "Print and shop", f"- [[{name}]]: {count(len(logic), 'note')}, see [[print and shop]]")
                 self.add("print and shop", "docs/logic notes", f"- [[{name}]]: {count(len(logic), 'note')} for [[{p.note}]]")
 
@@ -514,7 +528,7 @@ class Builder:
             self.note(item.note, *([item.desc] if item.desc else []))
             skill_md = item.real / "SKILL.md"
             self.add(item.note, None, f"- Folder: `{self.show(item.real)}` (SKILL.md "
-                                      f"{size(skill_md.stat().st_size)}, {count(files_in(item.real), 'file')})")
+                                      f"{fsize(skill_md)}, {count(files_in(item.real), 'file')})")
             if item.via:
                 self.add(item.note, None, f"- Reached from: {self.ways(item)}")
             self.add(item.note, None, f"- Loaded in: {self.loaded(item)}", f"- Lives in: [[{owner}]]")
@@ -567,7 +581,7 @@ class Builder:
                         self.add(owner, title, f"- `{plain(e.name)}` links to {self.stat_line(item)}, in "
                                                f"[[{self.where(item.real)[0]}]]")
                     else:
-                        self.add(owner, title, f"- `{plain(e.name)}` ({size(item.real.stat().st_size)})")
+                        self.add(owner, title, f"- `{plain(e.name)}` ({fsize(item.real)})")
 
     def hook_lines(self, item):
         text = self.text(item.real)
@@ -582,7 +596,8 @@ class Builder:
                 continue
             scripts = []
             for g in groups if isinstance(groups, list) else []:
-                for h in (g.get("hooks") if isinstance(g, dict) else None) or []:
+                hooks_in = g.get("hooks") if isinstance(g, dict) else None
+                for h in hooks_in if isinstance(hooks_in, list) else []:
                     cmd = h.get("command") if isinstance(h, dict) else None
                     scripts += self.script_paths(cmd) if isinstance(cmd, str) else []
             shown = ", ".join(f"`{s}`" for s in dict.fromkeys(scripts)) or "no script file"
@@ -681,7 +696,7 @@ class Builder:
             for f in notes:
                 desc = describe(frontmatter(self.text(f)).get("description", ""))
                 gap = " (not listed in MEMORY.md)" if f.name in self.unlisted(item) else ""
-                self.add(item.note, "Notes", f"- `{plain(f.name)}` ({size(f.stat().st_size)}){gap}"
+                self.add(item.note, "Notes", f"- `{plain(f.name)}` ({fsize(f)}){gap}"
                                              + (f": {desc}" if desc else ""))
 
     def render_print(self):
@@ -693,10 +708,7 @@ class Builder:
         p = self.project_of(realpath(vid)) if vid.is_dir() else None
         title = f"vid-img-editing notes (`{self.show(vid)}`" + (f", [[{p.note}]])" if p else ")")
         for f in sorted(found, key=lambda f: str(f.relative_to(vid))):
-            try:
-                self.add("print and shop", title, f"- `{plain(f.relative_to(vid))}` ({size(f.stat().st_size)})")
-            except OSError:
-                continue
+            self.add("print and shop", title, f"- `{plain(f.relative_to(vid))}` ({fsize(f)})")
         if p:
             self.add(p.note, "Print and shop", "- Its notes are listed in [[print and shop]]")
         for item in self.of_kind("skill"):
@@ -919,6 +931,13 @@ def write(notes, out_dir):
         raise SystemExit(f"claude_map: refusing to write into {out}: it is inside the git work tree {repo}. "
                          "Pick a folder outside git with --out or CLAUDE_MAP_DIR.")
     out.mkdir(parents=True, exist_ok=True)
+    with open(out / LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return write_locked(notes, out)
+
+
+def write_locked(notes, out):
+    """write()'s body, run while this process holds the output folder's lock."""
     try:
         ours = json.loads((out / MANIFEST).read_text())
     except (OSError, ValueError):
