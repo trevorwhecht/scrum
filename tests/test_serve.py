@@ -27459,13 +27459,13 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
                 mock.patch.object(s, "auto_off", return_value=None), \
                 mock.patch.object(s, "claim_hold_text", return_value=None):
             s.board_with_activity(root, "repo")
-        names = [n for _, n, _ in s.SLOW_CALLS.calls]
+        names = [n for _, n, *_ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "digest_alerts",
             "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
             "cached_board"] + ["orchestrator_model", "stored_runs_on", "held_by", "cpu_held"] * 2))
-        self.assertEqual({p for p, _, _ in s.SLOW_CALLS.calls}, {"repo"})
+        self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):
         s, b = self.serve, self.serve.board
@@ -27481,7 +27481,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             for k in ("free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "cpu_busy_pct"):
                 m[k].return_value = 50.0
             s.machine_status()
-        self.assertEqual(sorted(n for _, n, _ in s.SLOW_CALLS.calls), sorted([
+        self.assertEqual(sorted(n for _, n, *_ in s.SLOW_CALLS.calls), sorted([
             "free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "machine_ok", "machine_usage", "cooling_down",
             "live_sessions", "cpu_busy_pct", "restart_blockers_cached", "shop_stats", "memory_holders_cached", "ttd_status",
             "credit_status"]))
