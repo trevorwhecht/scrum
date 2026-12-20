@@ -144,6 +144,50 @@ class NotesTest(unittest.TestCase):
                 notes.read("~/Developer/repos/acme/docs/long.md", bad)
         self.assertEqual(notes.read("~/Developer/repos/acme/README.md", 1), "# README.md\nzebra README.md\n")
 
+    # ---- memory_save ----
+
+    INDEX = "- [Rounding pref](rounding-pref.md) — how Trevor likes quotes rounded\n"
+
+    def files(self):
+        """{name: text} of the memory folder, to show a refused save wrote nothing."""
+        return {p.name: p.read_bytes() for p in sorted(self.mem.iterdir())}
+
+    def test_memory_save_new_note_and_index_line(self):
+        reply = notes.save("quote-deposit", "Deposits are 50% before printing.", title="Quote\ndeposit",
+                           description="deposit owed\r\nbefore a print run", type="project")
+        self.assertIn("quote-deposit.md", reply)
+        self.assertNotIn("will not load", reply)
+        self.assertEqual((self.mem / "quote-deposit.md").read_text(),
+                         '---\nname: quote-deposit\ndescription: "deposit owed before a print run"\nmetadata:\n'
+                         "  type: project\n---\n\nDeposits are 50% before printing.\n")
+        self.assertEqual((self.mem / "MEMORY.md").read_text(),
+                         self.INDEX + "- [Quote deposit](quote-deposit.md) — deposit owed before a print run\n")
+        self.assertEqual([r["path"] for r in notes.search("deposits printing")], [f"{self.mem_shown}/quote-deposit.md"])
+        self.assertEqual(notes.read(f"{self.mem_shown}/quote-deposit.md"), (self.mem / "quote-deposit.md").read_text())
+        (self.mem / "MEMORY.md").write_text("- filler\n" * 199)
+        self.assertNotIn("will not load", notes.save("ink-brand", "Use the plastisol brand on the shelf.", title="Ink brand",
+                                                     description="which ink to order", type="reference"))
+        reply = notes.save("screen-mesh", "160 mesh for halftones.", title="Screen mesh", description="mesh counts",
+                           type="reference")
+        self.assertEqual(len((self.mem / "MEMORY.md").read_text().splitlines()), 201)
+        self.assertIn("will not load until the index is trimmed", reply)
+
+    def test_memory_save_refuses_bad_input(self):
+        good = {"name": "new-fact", "fact": "A fact.", "title": "New fact", "description": "a new fact", "type": "user"}
+        before = self.files()
+        for bad in ({"name": "Bad Name"}, {"name": "a" * 81}, {"name": "memory"}, {"name": "../x"}, {"name": ""},
+                    {"name": "x.md"}, {"type": "other"}, {"type": ""}, {"fact": ""}, {"fact": "   "},
+                    {"fact": "x" * 4001}, {"title": ""}, {"description": ""}):
+            with self.assertRaises(mcp_bridge.ToolError, msg=bad):
+                notes.save(**{**good, **bad})
+            self.assertEqual(self.files(), before, bad)
+        notes.save(**{**good, "name": "a" * 80, "fact": "y" * 4000})  # the limits themselves pass
+        self.assertTrue((self.mem / ("a" * 80 + ".md")).is_file())
+        self.mem.rename(self.mem.with_name("moved"))
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save(**good)
+        self.assertFalse(self.mem.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

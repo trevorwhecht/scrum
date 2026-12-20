@@ -27,6 +27,9 @@ SEARCH_MAX = 20  # notes in one search reply
 LINES_MAX = 3  # matching lines shown for each note
 PROJECT_ENTRIES = ("CLAUDE.md", "AGENTS.md", "README.md", ".claude", "docs", "skills", "agents")
 PART = mcp_bridge.MAP_MAX - 300  # characters of a long note in one notes_read reply, leaving room for its header
+NAME = re.compile(r"[a-z0-9_-]{1,80}")  # a memory note's file name, without .md
+TYPES = ("user", "feedback", "project", "reference")
+FACT_MAX = 4000  # characters in one saved fact
 
 
 def home():
@@ -138,3 +141,79 @@ def read(path, part=1):
         raise ToolError(f"part is 1 to {total} for {path}")
     more = f"; call notes_read with part {part + 1} for the next" if part < total else "; this is the last"
     return f"[{path}: part {part} of {total}{more}]\n" + text[(part - 1) * PART:part * PART]
+
+
+def one_line(text):
+    return " ".join(str(text or "").split())
+
+
+def load(path):
+    """A file's text, or None when there is no file; a file that exists but cannot be read is an error, so it is
+    never overwritten."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        return Path(path).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ToolError(f"could not read {shown(path)} ({e.__class__.__name__}); nothing was saved")
+
+
+def write(path, text):
+    """Replace the real file `path` leads to whole (claude_map.replace), keeping its mode (0644 for a new one)."""
+    real = claude_map.realpath(path)
+    try:
+        mode = real.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    try:
+        claude_map.replace(real, text)
+        os.chmod(real, mode)
+    except OSError as e:
+        raise ToolError(f"could not write {shown(path)} ({e.__class__.__name__}); ask again to finish the save")
+
+
+@contextlib.contextmanager
+def locked(folder):
+    """One save at a time per memory folder: an exclusive flock on the folder itself, so no lock file is left there."""
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def save(name, fact, title="", description="", type="", replace="", force=False):  # noqa: A002 - the tool's field name
+    """Save `fact` as the memory note `name` in the home memory folder and list it in MEMORY.md; returns the reply."""
+    if not isinstance(name, str) or not NAME.fullmatch(name) or name == "memory":
+        raise ToolError("name takes 1 to 80 of a-z, 0-9, _ and -, and is never memory")
+    fact = fact.strip() if isinstance(fact, str) else ""
+    if not 1 <= len(fact) <= FACT_MAX:
+        raise ToolError(f"fact is 1 to {FACT_MAX} characters")
+    if type and type not in TYPES:
+        raise ToolError(f"type is one of {', '.join(TYPES)}")
+    title, description = one_line(title), one_line(description)
+    folder = memory_dir()
+    if not folder.is_dir():
+        raise ToolError(f"no memory folder at {shown(folder)}; nothing was saved")
+    note, index = folder / f"{name}.md", folder / "MEMORY.md"
+    with locked(folder):
+        old, idx = load(note), load(index) or ""
+        if old is None:
+            if not (title and description and type):
+                raise ToolError("a new note needs title, description and type")
+            text = (f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\nmetadata:\n"
+                    f"  type: {type}\n---\n\n{fact}\n")
+        else:
+            raise ToolError(f"{name} already exists")
+        listed = f"]({name}.md)" in idx
+        write(note, text)
+        if not listed:
+            idx = (idx if not idx or idx.endswith("\n") else idx + "\n") + f"- [{title}]({name}.md) — {description}\n"
+            write(index, idx)
+    reply = f"Saved {shown(note)}" + ("." if listed else " and added its line to MEMORY.md.")
+    lines = len(idx.splitlines())
+    if lines > claude_map.MEMORY_INDEX_MAX_LINES:
+        reply += (f" MEMORY.md now has {lines} lines and Claude Code loads only the first "
+                  f"{claude_map.MEMORY_INDEX_MAX_LINES}, so the new line will not load until the index is trimmed.")
+    return reply
