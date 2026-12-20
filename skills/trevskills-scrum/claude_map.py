@@ -29,6 +29,7 @@ BIG_FILE_CHARS = 20_000  # a CLAUDE.md or rules file longer than this is a sugge
 MEMORY_INDEX_MAX_LINES = 200  # Claude Code loads only this many lines of a MEMORY.md
 DESCRIPTION_MAX = 300  # characters of a description kept in a note
 READ_MAX = 5 << 20  # bytes read of any one file
+MAP_MAX = mcp_bridge.MAP_MAX  # the connector's cap on one reply; a longer note is split into linked numbered parts
 SKIP_DIRS = {".git", "node_modules", ".trash", "synced", "worktrees", "__pycache__", ".next", ".venv", "venv"}
 NEVER_OPEN = re.compile(r"\.env.*|\.credentials\.json|\.claude\.json|mcp-secret|mcp-public-url")  # whole file name
 BAD_NAME = re.compile(r'[\\/:#^\[\]|*"<>?\x00-\x1f]+')  # characters a note name (a file name and a link) cannot hold
@@ -202,6 +203,29 @@ def blocks(text):
         cur.append(s)
     flush()
     return out
+
+
+def cut(line, room):
+    """`line` in pieces of at most `room` characters, broken after a space and never inside a [[link]]."""
+    if len(line) <= room:
+        return [line]
+    atoms = []
+    for part in re.split(r"(\[\[[^\]]*\]\])", line):
+        atoms += [part] if part.startswith("[[") else [w for w in re.split(r"(?<= )", part) if w]
+    out, cur = [], ""
+    for a in atoms:
+        while len(a) > room:  # one word longer than a whole piece
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(a[:room])
+            a = a[room:]
+        if len(cur) + len(a) > room:
+            out.append(cur)
+            cur = a
+        else:
+            cur += a
+    return out + ([cur] if cur else [])
 
 
 def lines_of(ns):
@@ -890,7 +914,30 @@ class Builder:
             for title, lines in sorted(n["sections"].items(), key=lambda kv: rank(kv[0])):
                 parts += ["", f"## {title}", ""] if title else [""]
                 parts += lines
-            out[name] = "\n".join(parts).rstrip() + "\n"
+            out.update(self.split(name, "\n".join(parts).rstrip() + "\n"))
+        return out
+
+    def split(self, name, text):
+        """{name: text} when the note fits in MAP_MAX characters, else its numbered parts (`<name> part 2`, ...), each
+        within MAP_MAX, joined by Continued in / Part N of links, so the connector never has to cut one."""
+        if len(text) <= MAP_MAX:
+            return {name: text}
+        room = max(MAP_MAX - 3 * len(name) - 120, 200)  # what a part's own title and links leave for its lines
+        pieces, cur = [], ""
+        for line in text.rstrip("\n").split("\n"):
+            for chunk in cut(line, room):
+                if cur and len(cur) + 1 + len(chunk) > room:
+                    pieces.append(cur)
+                    cur = chunk
+                else:
+                    cur = f"{cur}\n{chunk}" if cur else chunk
+        pieces.append(cur)
+        names = [name] + [self.names.take(f"{name} part {i}") for i in range(2, len(pieces) + 1)]
+        out = {}
+        for i, (part, piece) in enumerate(zip(names, pieces)):
+            head = f"# {part}\n\nPart {i + 1} of [[{name}]].\n\n" if i else ""
+            tail = f"\n\nContinued in [[{names[i + 1]}]].\n" if i + 1 < len(names) else "\n"
+            out[part] = head + piece.strip("\n") + tail
         return out
 
 

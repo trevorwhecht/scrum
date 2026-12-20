@@ -448,6 +448,31 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual((self.out / "a.md").read_text(), "# a, changed\n")
         self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".tmp-")], [])
 
+    def test_long_note_is_split(self):
+        self.assertEqual(claude_map.MAP_MAX, claude_map.mcp_bridge.MAP_MAX)  # the connector's cap, so it never cuts
+        for i in range(40):
+            put(self.dev / "home" / "claude" / "skills" / f"s{i:02d}" / "SKILL.md",
+                f"---\nname: s{i:02d}\ndescription: {'Helps with a made-up chore. ' * 11}\n---\n")
+        for cap in (2000, 400):  # at 400 a skill's line is longer than a part, so the line itself is broken up
+            with mock.patch.object(claude_map, "MAP_MAX", cap):
+                n = self.build()
+            for name, text in n.items():
+                self.assertLessEqual(len(text), cap, name)
+                self.assertEqual(text.count("[["), text.count("]]"), name)  # no link broken across parts
+                for target in LINK.findall(text):
+                    self.assertIn(target, n, f"{name} links to a note that does not exist: {target}")
+            self.assertIn("skills part 2", n)
+            self.assertIn("[[skills part 2]]", n["skills"])
+            self.assertIn("[[skills]]", n["skills part 2"])
+            self.assertTrue(n["skills part 2"].startswith("# skills part 2\n"))
+            parts = "\n".join(t for k, t in n.items() if k == "skills" or k.startswith("skills part "))
+            for i in range(40):
+                self.assertIn(f"[[skill s{i:02d}]]", parts)
+            if cap == 2000:  # lines fit, so each description (cut to DESCRIPTION_MAX) is kept whole
+                self.assertEqual(parts.count("Helps with a made-up chore."), 40 * 10)
+        n = self.build()
+        self.assertNotIn("skills part 2", n)
+
 
 if __name__ == "__main__":
     unittest.main()
