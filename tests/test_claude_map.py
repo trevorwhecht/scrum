@@ -1,0 +1,221 @@
+"""claude_map.py: the linked map of the Claude structure, built from a made-up home in a temp folder (never the real one)."""
+import json, os, re, sys, tempfile, unittest  # noqa: E401
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent / "skills" / "trevskills-scrum"
+sys.path.insert(0, str(SKILL))
+import claude_map  # noqa: E402
+
+LINK = re.compile(r"\[\[([^\]]*)\]\]")
+PARA = "Always run the focused tests before a commit and write the result line into the build notes file today."
+PARA2 = "Keep every price in whole cents and round only when the total is shown on the screen to the customer."
+
+
+def put(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    (path.write_bytes if isinstance(text, bytes) else path.write_text)(text)
+    return path
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+def enc(path):
+    """How Claude Code names a project's folder under ~/.claude/projects: every other character becomes a dash."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def make_home(root):
+    """A made-up home: home repo, ~/.claude and ~/.claude-owa linked into it, three registered projects (one with
+    no scrum folder, one missing), memory folders, print notes and secrets files. Returns (home, registry path)."""
+    h = Path(root) / "home"
+    dev, c, o = h / "Developer", h / ".claude", h / ".claude-owa"
+    hr = dev / "home"
+    put(hr / ".git" / "HEAD", "ref\n")
+    put(hr / "CLAUDE.md", "# Home\n\n## Repo map\n- lab (a made-up lab): ~/Developer/lab. More words.\n"
+                          "- ghost: ~/Developer/ghost\n- acme: ~/Developer/repos/acme\n\n## Other\nHOME BODY CANARY\n")
+    put(hr / "claude" / "CLAUDE.md", "# Global\n\nGLOBAL BODY CANARY\n")
+    put(hr / "claude" / "rules" / "style.md", "Keep it short. STYLE BODY CANARY\n")
+    put(hr / "claude" / "skills" / "alpha" / "SKILL.md", "---\nname: alpha\ndescription: Alpha helper\n---\nALPHA BODY CANARY\n")
+    put(hr / "claude" / "skills" / "alpha" / "notes.txt", "x\n")
+    put(hr / "claude" / "skills" / ".trash" / "t1" / "old-skill" / "SKILL.md", "---\nname: old-skill\n---\n")
+    put(hr / "claude" / "skills" / "synced" / "u1" / "synced-skill" / "SKILL.md", "---\nname: synced-skill\n---\n")
+    link(hr / "claude" / "skills" / "zskill", dev / "repos" / "zeta" / "skills" / "zskill")
+    link(hr / "claude" / "skills" / "dead", hr / "claude" / "skills" / "nowhere")
+    put(hr / "claude" / "hooks" / "guard.py", "print('x')\n")
+    put(hr / "claude" / "scripts" / "tool.sh", "echo\n")
+    put(hr / "claude" / "agents" / "helper.md", "---\nname: helper\ndescription: Helps out.\n---\nHELPER BODY CANARY\n")
+    link(hr / "claude" / "agents" / "zagent.md", dev / "repos" / "zeta" / "agents" / "zagent.md")
+    put(hr / "claude" / "commands" / "go.md", "go\n")
+    put(hr / "claude" / "scrum-map.md", "# map\n")
+    put(hr / "claude" / "settings.json", json.dumps({
+        "permissions": {"allow": ["SETTINGS CANARY"]}, "env": {"TOKEN": "SETTINGS CANARY"},
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "python3 ~/.claude/hooks/guard.py --flag SETTINGS-CANARY"}]}]}}))
+    put(hr / "repos" / "CLAUDE.md", "# repos\n")
+    link(dev / "repos" / "CLAUDE.md", hr / "repos" / "CLAUDE.md")
+    put(dev / "repos" / ".claude" / "rules" / "naming.md", "names\n")
+    for n in ("CLAUDE.md", "rules", "skills", "agents", "hooks", "scripts", "commands", "scrum-map.md", "settings.json"):
+        link(c / n, hr / "claude" / n)
+    put(c / "settings.local.json", json.dumps({"permissions": {"allow": ["LOCAL CANARY"]}}))
+    put(c / ".credentials.json", "CRED CANARY")
+    put(h / ".claude.json", "CLAUDEJSON CANARY")
+    put(c / "trevskills-scrum" / "mcp-secret", "SECRET CANARY")
+    put(c / "trevskills-scrum" / "mcp-public-url", "https://secret.example.org/URL-CANARY")
+    for n in ("CLAUDE.md", "skills", "settings.json"):
+        link(o / n, c / n)
+    acme, zeta, vid = dev / "repos" / "acme", dev / "repos" / "zeta", dev / "vid-img-editing"
+    put(acme / ".git" / "HEAD", "ref\n")
+    put(acme / "CLAUDE.md", "# acme\n\nACME BODY CANARY\n")
+    put(acme / ".claude" / "rules" / "api.md", "api rules\n")
+    put(acme / ".claude" / "skills" / "printy" / "SKILL.md", "---\nname: printy\ndescription: Screen print quotes.\n---\n")
+    put(acme / "docs" / "logic" / "pricing.md", "LOGIC BODY CANARY\n")
+    put(acme / ".env", "ENV CANARY")
+    put(acme / "scrum" / "backlog.md", "- [ ] one\n- [ ] two\n- [x] done\n")
+    (acme / "scrum" / "jobs" / "001-a").mkdir(parents=True)
+    put(zeta / "CLAUDE.md", "# zeta\n")
+    put(zeta / "skills" / "zskill" / "SKILL.md", "---\nname: zskill\ndescription: Zeta skill.\n---\n")
+    put(zeta / "agents" / "zagent.md", "---\nname: zagent\ndescription: Zeta agent.\n---\n")
+    (zeta / "scrum").mkdir()
+    put(vid / "one-current-version.md", "v\n")
+    put(vid / "motion" / "notes" / "clip.md", "c\n")
+    (vid / "scrum").mkdir()
+    put(dev / "repos" / "noscrum" / "CLAUDE.md", "# no scrum\n")
+    put(dev / "repos" / "unlisted" / "CLAUDE.md", "# not registered\n")
+    put(dev / "lab" / ".git" / "HEAD", "ref\n")
+    real = h.resolve()
+    mem = c / "projects" / enc(real / "Developer" / "repos" / "acme") / "memory"
+    put(mem / "MEMORY.md", "- [Pref](pref.md) — a pref\n")
+    put(mem / "pref.md", "---\nname: pref\ndescription: Prefers short answers.\n---\nMEMORY BODY CANARY\n")
+    put(c / "projects" / enc(real / "Developer" / "repos" / "zeta") / "memory" / "MEMORY.md", "- [Z](z.md)\n")
+    put(c / "projects" / enc(real / "Developer" / "repos" / "zeta") / "memory" / "z.md", "---\nname: z\n---\nz\n")
+    put(c / "projects" / enc(real / "Developer" / "repos" / "acme" / ".claude" / "worktrees" / "wt1") / "memory" / "wt.md", "w\n")
+    put(c / "projects" / "-tmp-empty" / "memory" / "readme.txt", "x\n")
+    registry = put(Path(root) / "projects.json", json.dumps(
+        [str(acme), str(zeta), str(vid), str(dev / "repos" / "gone"), str(dev / "repos" / "noscrum")]))
+    return h, registry
+
+
+def register(registry, *paths):
+    registry.write_text(json.dumps(json.loads(registry.read_text()) + [str(p) for p in paths]))
+
+
+class ClaudeMapTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home, self.registry = make_home(self.root)
+        self.dev = self.home / "Developer"
+        self.out = self.root / "out"
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home), "SCRUM_REGISTRY": str(self.registry),
+                                           "CLAUDE_MAP_DIR": str(self.out)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def build(self):
+        return claude_map.build(self.home)
+
+    def test_build_covers_every_area(self):
+        n = self.build()
+        for name in ("index", "home repo", "claude home", "skills", "agents", "memory", "print and shop",
+                     "phone connector", "suggested moves", "other repos", "acme", "zeta", "vid-img-editing",
+                     "memory (acme)", "CLAUDE.md (acme)", "skill alpha", "docs logic (acme)"):
+            self.assertIn(name, n)
+        for part in ("[[style.md (home repo claude rules)]]", "guard.py", "tool.sh", "go.md", "scrum-map.md",
+                     "[[skills]]", "[[agents]]", "PreToolUse", "[[CLAUDE.md (home repo claude)]]"):
+            self.assertIn(part, n["home repo"])
+        for entry in ("`~/.claude/CLAUDE.md`", "`~/.claude/settings.json`", "`~/.claude/skills`", "`~/.claude/agents`",
+                      "`~/.claude/hooks`", "`~/.claude/rules`", "`~/.claude-owa/skills`"):
+            self.assertIn(entry, n["claude home"])
+        acme = n["acme"]
+        for part in ("`~/Developer/repos/acme` (git repo)", "[[CLAUDE.md (acme)]]", "[[api.md (acme claude rules)]]",
+                     "`~/Developer/repos/acme/scrum`", "1 job", "2 open backlog items", "[[skill printy]]"):
+            self.assertIn(part, acme)
+        self.assertIn("zagent", n["zeta"])
+        self.assertNotIn("unlisted", "\n".join(n.values()))  # only registered projects (SCRUM_REGISTRY) get a note
+        self.assertIn("[[skill printy]]", n["print and shop"])
+        self.assertIn("[[docs logic (acme)]]", n["print and shop"])
+        self.assertIn("`motion/notes/clip.md`", n["print and shop"])
+        self.assertIn("`one-current-version.md`", n["print and shop"])
+        self.assertIn("`pricing.md`", n["docs logic (acme)"])
+        self.assertIn("Prefers short answers.", n["memory (acme)"])
+        self.assertIn("scrum_map", n["phone connector"])
+        self.assertIn("`~/Developer/lab`", n["other repos"])
+        self.assertNotIn("ghost", n["other repos"])  # a repo-map line whose folder does not exist
+        self.assertNotIn("`~/Developer/repos/acme`", n["other repos"])  # registered, so it has its own note
+
+    def test_missing_project_is_marked(self):
+        n = self.build()
+        self.assertIn("- Repo: `~/Developer/repos/gone` (missing: no such folder)", n["gone"])
+        self.assertIn("- Scrum folder: `~/Developer/repos/noscrum/scrum` (missing: no such folder)", n["noscrum"])
+        self.assertIn("- Repo: `~/Developer/repos/noscrum` (folder)", n["noscrum"])
+        self.assertIn("[[gone]]", n["index"])
+
+    def test_links_resolve_and_no_orphans(self):
+        n = self.build()
+        linked = set()
+        for name, text in n.items():
+            self.assertIsNone(re.search(r"[\\/:#^\[\]|]", name), name)
+            for target in LINK.findall(text):
+                self.assertIn(target, n, f"{name} links to a note that does not exist: {target}")
+                if target != name:
+                    linked.add(target)
+        self.assertEqual(set(n) - linked - {"index"}, set())
+        for a, b in (("acme", "memory (acme)"), ("acme", "print and shop"), ("zeta", "skill zskill"),
+                     ("vid-img-editing", "print and shop")):
+            self.assertIn(f"[[{b}]]", n[a], f"{a} does not link {b}")
+            self.assertIn(f"[[{a}]]", n[b], f"{b} does not link {a}")
+
+    def test_same_names_get_distinct_notes(self):
+        other = self.dev / "clients" / "acme"
+        put(other / "CLAUDE.md", "# the other acme\n")
+        (other / "scrum").mkdir()
+        put(self.home / ".claude" / "projects" / enc(other.resolve()) / "memory" / "MEMORY.md", "- none\n")
+        put(self.dev / "repos" / "Skills" / "CLAUDE.md", "# a project named like a hub\n")
+        register(self.registry, other, self.dev / "repos" / "Skills")
+        n = self.build()
+        self.assertEqual(len({k.casefold() for k in n}), len(n))
+        rows = {path: LINK.findall(line)[0] for line in n["index"].splitlines()
+                for path in ("`~/Developer/repos/acme`", "`~/Developer/clients/acme`", "`~/Developer/repos/Skills`")
+                if path in line}
+        self.assertEqual(len(rows), 3)
+        self.assertNotEqual(rows["`~/Developer/repos/acme`"], rows["`~/Developer/clients/acme`"])
+        self.assertNotEqual(rows["`~/Developer/repos/Skills`"].casefold(), "skills")
+        self.assertEqual(len([k for k in n if k.startswith("CLAUDE.md (acme")]), 2)
+        self.assertEqual(len([k for k in n if k.startswith("memory (acme")]), 2)
+
+    def test_symlinks_listed_once(self):
+        n = self.build()
+        every = "\n".join(n.values())
+        for real, ways in (("~/Developer/home/claude/CLAUDE.md", ["~/.claude/CLAUDE.md", "~/.claude-owa/CLAUDE.md"]),
+                           ("~/Developer/repos/zeta/skills/zskill",
+                            ["~/Developer/home/claude/skills/zskill", "~/.claude/skills/zskill"]),
+                           ("~/Developer/repos/zeta/agents/zagent.md", ["~/Developer/home/claude/agents/zagent.md"])):
+            self.assertEqual(every.count(f"`{real}`"), 1, real)
+            holder = next(t for t in n.values() if f"`{real}`" in t)
+            for way in ways:
+                self.assertIn(f"`{way}`", holder)
+        for name in ("zagent", "zskill", "CLAUDE.md (home repo claude)"):
+            self.assertNotIn(name, n["suggested moves"])
+
+    def test_skipped_folders(self):
+        acme = self.dev / "repos" / "acme"
+        put(acme / "node_modules" / "skills" / "nm-skill" / "SKILL.md", "---\nname: nm-skill\n---\n")
+        put(acme / "wt-copy" / ".git", "gitdir: elsewhere\n")
+        put(acme / "wt-copy" / "CLAUDE.md", "# a worktree copy\n")
+        put(acme / "wt-copy" / "skills" / "wt-skill" / "SKILL.md", "---\nname: wt-skill\n---\n")
+        put(acme / ".git" / "skills" / "git-skill" / "SKILL.md", "---\nname: git-skill\n---\n")
+        n = self.build()
+        every = "\n".join(n.values())
+        for name in ("old-skill", "synced-skill", "nm-skill", "wt-skill", "git-skill", "wt-copy", "wt.md", "-tmp-empty"):
+            self.assertNotIn(name, every)
+        self.assertEqual({k for k in n if k.startswith("memory (")}, {"memory (acme)", "memory (zeta)"})
+
+
+if __name__ == "__main__":
+    unittest.main()
