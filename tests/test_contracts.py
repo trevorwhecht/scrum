@@ -1312,7 +1312,7 @@ class ContractTest(unittest.TestCase):
                        "a folder whose job is null, a job with `\"waits_on_me\": false` or a non-zero `dev-orphans` exit "
                        "takes step 3's path"):
             self.assertIn(phrase, step1)
-        self.assertLess(step1.index("accept-drift=<folder>"), step1.index("takes step 3's path"))
+        self.assertLess(step1.index("accept-drift=<folder>"), step1.index("a folder whose job is null"))
         self.assertIn("Steps 0-7 only (never Step 8", step1)
         self.assertIn("never writes `migrated.md`", sec)
 
