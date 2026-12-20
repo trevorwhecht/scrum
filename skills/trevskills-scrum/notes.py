@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""The local notes a Claude app chat may search, read and add to through the phone connector (mcp_bridge.py).
+
+The local files on the Mac are the source of truth (the structure map's note "what lives where" has the rule):
+short facts and preferences are memory notes in the home repo's memory folder, everything else is a repo or skill
+.md that a chat changes only through a scrum knowledge save job (scrum_add).
+
+note_files() lists the .md files a chat may reach, by their ~/... path: the home memory folder; ~/Developer/home
+(CLAUDE.md, claude/, repos/); ~/.claude/scrum-map.md; each folder linked from ~/.claude/skills; ~/Developer/repos/.claude
+and ~/Developer/repos/nextjs/.claude; and, for each registered project (board.read_registry(), so SCRUM_REGISTRY
+applies), CLAUDE.md, AGENTS.md, README.md, .claude/, docs/, skills/ and agents/. A file reached by two paths is listed
+once; a secrets file, a file under a project's scrum/ and a link whose real file is outside every root never are.
+search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
+folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
+"""
+import contextlib, datetime, fcntl, json, os, re, sys  # noqa: E401
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import board  # noqa: E402
+import claude_map  # noqa: E402
+import mcp_bridge  # noqa: E402
+from mcp_bridge import ToolError  # noqa: E402
+
+SEARCH_MAX = 20  # notes in one search reply
+LINES_MAX = 3  # matching lines shown for each note
+PROJECT_ENTRIES = ("CLAUDE.md", "AGENTS.md", "README.md", ".claude", "docs", "skills", "agents")
+PART = mcp_bridge.MAP_MAX - 300  # characters of a long note in one notes_read reply, leaving room for its header
+
+
+def home():
+    return Path.home()
+
+
+def shown(path):
+    """`~/...` for a path under home, else the path."""
+    s, h = str(path), str(home())
+    return "~/" + s[len(h) + 1:] if s.startswith(h + os.sep) else s
+
+
+def memory_dir():
+    """The home repo's memory folder: ~/.claude/projects/<enc(~/Developer/home)>/memory."""
+    hr = home() / "Developer" / "home"
+    folders = home() / ".claude" / "projects"
+    for name in dict.fromkeys((claude_map.enc(hr), claude_map.enc(claude_map.realpath(hr)))):
+        if (folders / name / "memory").is_dir():
+            return folders / name / "memory"
+    return folders / claude_map.enc(hr) / "memory"
+
+
+def roots():
+    """(path, is a folder) of every root a chat may reach, in search order; missing ones are left out later."""
+    h = home()
+    out = [(memory_dir(), True), (h / "Developer" / "home" / "CLAUDE.md", False),
+           (h / "Developer" / "home" / "claude", True), (h / "Developer" / "home" / "repos", True),
+           (h / ".claude" / "scrum-map.md", False)]
+    out += [(e, True) for e in claude_map.entries(h / ".claude" / "skills", dirs=True)]
+    out += [(h / "Developer" / "repos" / ".claude", True), (h / "Developer" / "repos" / "nextjs" / ".claude", True)]
+    for p in projects():
+        out += [(p / e, not e.endswith(".md")) for e in PROJECT_ENTRIES]
+    return out
+
+
+def projects():
+    return [Path(os.path.expanduser(p)) for p in dict.fromkeys(board.read_registry())
+            if "\x00" not in p and os.path.isabs(os.path.expanduser(p))]
+
+
+def walk(folder):
+    """Every .md path under `folder`, sorted, without hidden or skipped folders and without following folder links."""
+    out = []
+    for dirpath, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in claude_map.SKIP_DIRS and not d.startswith("."))
+        out += [Path(dirpath) / f for f in sorted(files) if f.endswith(".md") and not f.startswith(".")]
+    return out
+
+
+def note_files():
+    """{~/... path: real file} of every note a chat may search or read."""
+    rs = [(p, d) for p, d in roots() if (p.is_dir() if d else p.is_file())]
+    reals = [claude_map.realpath(p) for p, _d in rs]
+    scrum = [claude_map.realpath(p / "scrum") for p in projects()]
+    out, seen = {}, set()
+    for p, d in rs:
+        for f in walk(p) if d else [p]:
+            real = claude_map.realpath(f)
+            if (real in seen or real.suffix != ".md" or not real.is_file() or claude_map.secret(f)
+                    or not any(claude_map.under(real, r) for r in reals) or any(claude_map.under(real, s) for s in scrum)):
+                continue
+            seen.add(real)
+            out[shown(f)] = real
+    return out
+
+
+def search(query):
+    """At most SEARCH_MAX notes matching `query` (mcp_bridge.matches on the path and text), each with up to LINES_MAX
+    lines holding a query word; notes whose path holds the words come first."""
+    q = mcp_bridge.words(query)
+    if not q:
+        raise ToolError("query needs at least one real word")
+    hits = []
+    for path, real in note_files().items():
+        text = claude_map.read(real) or ""
+        if not mcp_bridge.matches(query, f"{path}\n{text}"):
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
+        hits.append((-len(q & mcp_bridge.words(path)), -len(lines), {"path": path, "lines": lines[:LINES_MAX]}))
+    hits.sort(key=lambda h: h[:2])
+    return [h[2] for h in hits[:SEARCH_MAX]]
