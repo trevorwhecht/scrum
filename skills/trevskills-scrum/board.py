@@ -11073,6 +11073,8 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
         raise SystemExit("wait-on needs at least one blocker")
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
+        if then and not job.get("worktree"):  # its Try again is `approve`, which commands.md refuses without a worktree
+            raise SystemExit(f"job {job_id} has no worktree, so --then \"approve {job_id}\" could never run; wait without --then")
         ids = [j["id"] for j in board["jobs"]]
         dep_ids = []
         for b in blockers:
