@@ -12850,6 +12850,18 @@ class E2eDirTest(unittest.TestCase):
         self.assertEqual(self.e2e_dir(None), "tests")
 
 
+class StripJsCommentsRegexClassTest(unittest.TestCase):
+    """board._strip_js_comments: a `/` inside a regex literal's `[...]` class does not close it (job 2920)."""
+
+    def test_slash_in_class_keeps_scanning(self):
+        for rx in ("/[///]/", "/[/]x/", "/[\\]/]/", "/a[/]b/"):
+            cfg = "x = {\n  ignore: %s, // note\n  testDir: './e2e',\n}\n" % rx
+            self.assertEqual(board._strip_js_comments(cfg), "x = {\n  ignore: %s, \n  testDir: './e2e',\n}\n" % rx, rx)
+
+    def test_slash_outside_class_still_closes(self):
+        self.assertEqual(board._strip_js_comments("a = /x/ // c\n"), "a = /x/ \n")
+
+
 class E2eSpecsTest(unittest.TestCase):
     """board.py e2e-specs: the diff's UI files mapped to the E2E specs that cover their routes (job 613)."""
 
