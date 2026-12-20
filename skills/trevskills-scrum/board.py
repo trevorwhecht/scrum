@@ -11364,6 +11364,7 @@ def cmd_unblock_log(root, job_id):
 
 STUCK_KIND = "stuck"  # job 2761: the unblock kind of serve.py stuck_tick's pass on a stop auto-answer left open
 STUCK_QUESTION_MAX = 120  # characters of the stop's question quoted in the stuck backlog item
+STUCK_EVIDENCE_MAX = 600  # characters of the unblocker's verdict file (else stop.md) quoted in the stuck backlog item
 
 
 def _stuck_refusal(job, job_id, cmd):
@@ -11400,7 +11401,7 @@ def cmd_stuck_escalate(root, job_id):
     session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
     second time) on the needs-human job (its question stays open) and adds one --top backlog
     item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
-    the repo files it changes` to the trevskills-scrum board (add_target; this board when none is registered), skipped
+    the repo files it changes. Project: <name>[. Evidence (<file>): <first STUCK_EVIDENCE_MAX chars of jobs/<id>/unblock-<unblocks>.md, else stop.md>]` to the trevskills-scrum board (add_target; this board when none is registered), skipped
     while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
     Refuses (SystemExit) a job not at needs-human or in the edit lane. Returns {"stuck": True, "added": [texts]}."""
     with locked_board(root) as board:
@@ -11412,8 +11413,18 @@ def cmd_stuck_escalate(root, job_id):
         title = job.get("stopTitle") or "UNTITLED"
         question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
         question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
+        evidence = ""
+        for name in (f"unblock-{job.get('unblocks', 0)}.md", "stop.md"):  # job 2804: the stop's own evidence
+            try:
+                text = (Path(root) / "jobs" / job_id / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            evidence = " ".join(re.sub(r"[{}→]", " ", text[:STUCK_EVIDENCE_MAX]).split())
+            if evidence:
+                break
     key = f"stop {title} on job {job_id} parked as stuck"
-    item = f"Fix at its source: {key} ({question}); name the repo files it changes"
+    item = (f"Fix at its source: {key} ({question}); name the repo files it changes"
+            f". Project: {Path(root).resolve().parent.name}" + (f". Evidence ({name}): {evidence}" if evidence else ""))
     target = add_target(root, "trevskills-scrum") or Path(root)
     return {"stuck": True, "added": cmd_backlog_add(target, [item], top=True, unless_open=key)}
 
