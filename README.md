@@ -76,7 +76,14 @@ tailscale funnel --bg --https=8443 http://127.0.0.1:8766                # expose
 python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url      # the connector URL, secret included
 ```
 
-In Claude: Settings → Connectors → Add custom connector, then paste that URL. Tools: `scrum_waiting`, `scrum_job`, `scrum_answer`, `scrum_job_action` (approve, rework, resume, pause), `scrum_board`, `scrum_backlog`, `scrum_add`, `scrum_run_next`, `scrum_projects`, `scrum_map` (reads `~/.claude/scrum-map.md`), `scrum_find` and `send_me_text`. `scrum_add` refuses an item that looks like open work already queued or running and returns the matches, unless `force` is true. `send_me_text` sends an iMessage from the Mac's Messages app, and only to the number or Apple ID saved in `~/.claude/trevskills-scrum/notify-to` (for example `echo '+1…' > ~/.claude/trevskills-scrum/notify-to`). The first send asks macOS to let the bridge control Messages. To turn it off, run `tailscale funnel --https=8443 off`.
+In Claude: Settings → Connectors → Add custom connector, then paste that URL. Tools: `scrum_waiting`, `scrum_job`, `scrum_answer`, `scrum_job_action` (approve, rework, resume, pause), `scrum_board`, `scrum_backlog`, `scrum_add`, `scrum_run_next`, `scrum_projects`, `scrum_map` (reads `~/.claude/scrum-map.md`; with `note` set it returns that note of the Claude structure map instead, so a chat starts at note `index`), `scrum_find` and `send_me_text`. `scrum_add` refuses an item that looks like open work already queued or running and returns the matches, unless `force` is true. `send_me_text` sends an iMessage from the Mac's Messages app, and only to the number or Apple ID saved in `~/.claude/trevskills-scrum/notify-to` (for example `echo '+1…' > ~/.claude/trevskills-scrum/notify-to`). The first send asks macOS to let the bridge control Messages. To turn it off, run `tailscale funnel --https=8443 off`.
+
+The Claude structure map is a set of linked notes on where every CLAUDE.md, rules file, skill, agent, hook, setting and memory folder lives, for the home repo, `~/.claude` and each registered project, plus a `suggested moves` note (repeated text, names defined twice, oversized files, memory notes MEMORY.md does not list). It names files, links them and keeps the one-line description from their frontmatter; it copies no file body and never opens secrets files. The connector builds it fresh on each `scrum_map` call with a `note` and writes nothing. To browse it in Obsidian, write it to a folder outside any git repo (it refuses one inside), then open that folder as a vault; run it again to refresh it. It removes only notes an earlier run wrote, and leaves your own files and `.obsidian/` alone:
+
+```bash
+python3 ~/.claude/skills/trevskills-scrum/claude_map.py               # writes ~/Developer/claude-map (or CLAUDE_MAP_DIR)
+python3 ~/.claude/skills/trevskills-scrum/claude_map.py --out ~/Notes/claude-map
+```
 
 ## Change the scrum
 
