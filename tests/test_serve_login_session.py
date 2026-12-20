@@ -15,8 +15,9 @@ class LoginSessionTest(unittest.TestCase):
     def test_pid_lookup(self):
         with mock.patch.object(serve.subprocess, "run", return_value=mock.Mock(stdout="955\n")):
             self.assertEqual(serve.loginwindow_pid(), 955)
-        with mock.patch.object(serve.subprocess, "run", return_value=mock.Mock(stdout="")):
+        with mock.patch.object(serve.subprocess, "run", return_value=mock.Mock(stdout="")) as run:
             self.assertIsNone(serve.loginwindow_pid())
+        self.assertEqual(run.call_args[0][0], ["pgrep", "-x", "-U", str(os.getuid()), "loginwindow"])
         with mock.patch.object(serve.subprocess, "run", side_effect=OSError):
             self.assertIsNone(serve.loginwindow_pid())
 
