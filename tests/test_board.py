@@ -11907,6 +11907,21 @@ class ReviewPlanTest(unittest.TestCase):
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
         self.assertEqual(out["spawn"], ["security", "ui", "code"])
 
+    def test_review_plan_behind_main_inferred_from_rework_md_and_approve(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        (self.root / "jobs" / self.job / "rework.md").write_text("Auto-rework: behind main\n")
+        (self.rdir(1) / "decision.md").write_text("APPROVE\nok\n")
+        out = board.cmd_review_plan(self.root, self.job)  # no --behind-main flag
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        with self.subTest("no APPROVE in round 1"):
+            (self.rdir(1) / "decision.md").write_text("REWORK\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
+        with self.subTest("no marker line"):
+            (self.rdir(1) / "decision.md").write_text("APPROVE\n")
+            (self.root / "jobs" / self.job / "rework.md").write_text("fix the thing\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
+
     def test_review_plan_behind_main_cli(self):
         since = self.round_one(self.PASS_ALL)
         self.main_edit("other.py", "o = 1\n")
@@ -17444,6 +17459,20 @@ class ProcessHealthTest(unittest.TestCase):
         m = self.run_health("001")["metrics"]
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
+
+    def test_spent_ask_after_sign_out_is_not_a_stop(self):
+        """Digest 076's jobs 105 and 713: a spent ask whose run log holds only the sign-out line is no stop."""
+        ids = ("101-a", "102-b", "103-c")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        self.put("logs/out.log", "Not logged in \u00b7 Please run /login\n")
+        self.put("logs/ok.log", "built the thing\n")
+        for i, log in (("101-a", "logs/out.log"), ("102-b", "logs/ok.log"), ("103-c", "logs/gone.log")):
+            self.put(f"jobs/{i}/stop.md", f"# Stop\n- Last run log: {log}\n- Last reason: x\n")
+        self.lines("questions.log", [
+            {"job": i, "kind": "ask", "question": "auto-resume spent in check: its retries ran out.",
+             "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]} for i in ids])
+        self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b", "103-c"])
 
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""

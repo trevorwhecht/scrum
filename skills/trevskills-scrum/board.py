@@ -4028,6 +4028,7 @@ def resume_abort_only(commands):
     return bool(commands) and all(isinstance(c, str) and c.startswith(("resume ", "abort ")) for c in commands)
 
 
+LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
@@ -4123,6 +4124,18 @@ def _flag_weekly(weekly, flagged):
 FIT_RANK = {"lilguy": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
 
 
+def _spent_signed_out(root, job) -> bool:
+    """True when jobs/<job>/stop.md's `- Last run log:` file (path relative to the scrum root) holds the sign-out line."""
+    try:
+        stop = (Path(root) / "jobs" / str(job) / "stop.md").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^- Last run log:[ \t]*(\S[^\n]*?)[ \t]*$", stop, re.M)
+        if not m or m[1] == "none":
+            return False
+        return bool(LOGIN_RE.search(Path(root, m[1]).read_text(encoding="utf-8", errors="replace")))
+    except (OSError, ValueError):
+        return False
+
+
 def cmd_process_health(root, digest_id: str) -> dict:
     """{"digest", "previous", "metrics", "auto_stalls"}: HEALTH_LIMITS' metrics over the jobs in digests/<NNN>/jobs.txt, from
     questions.log, each job's routing.log, fable.log and round reviews, the digest's pipeline-fit.json and windows.json,
@@ -4180,6 +4193,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
+        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job):
+            continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
         if not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
@@ -6373,7 +6388,8 @@ def _output_hit(root, files) -> bool:
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
     """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
-    board.json. behind_main (the Merge step's `Auto-rework: behind main` round) implies incremental and also spawns
+    board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
+    round-(N-1)/decision.md) implies incremental and also spawns
     `code`, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
     job = live(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
@@ -6386,6 +6402,13 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    if not behind_main and n >= 2:  # a stall resume at Review may not pass --behind-main: read the merge's marker
+        try:
+            marked = any(l.startswith("Auto-rework: behind main") for l in
+                         (Path(root) / "jobs" / job_id / "rework.md").read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            marked = False
+        behind_main = marked and first_word(rd.parent / f"round-{n - 1}" / "decision.md", ("APPROVE",)) == "APPROVE"
     incremental = incremental or behind_main
     try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
         incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
