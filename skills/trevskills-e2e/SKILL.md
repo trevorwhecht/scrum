@@ -47,8 +47,8 @@ For each failing spec:
 2. Retry that spec once. When it passes on the retry, its verdict is `flake`. Never call a failure a flake without that retry.
 3. Otherwise decide:
    - `real bug`: the app does the wrong thing (the asserted content is wrong or missing because of the code).
-   - `stale test`: the app is right and the spec's expectation is out of date (renamed label, moved route, intended copy change). Update the locator or the expected value to the new intended behaviour and re-run it.
-   - `flake`: it passed on the retry, or the failure is timing/environment only.
+   - `stale test`: the app is right, the spec out of date (renamed label, moved route, new copy). Fix the spec and re-run it.
+   - `flake`: the failure is timing/environment only, like a `does not exist in the current database` error for a column the branch's migrations create (dev DB drift).
 
 An assertion is never weakened or deleted to make a test pass: a `stale test` fix changes what is asserted to the new correct value, never removes the check. When in doubt, the verdict is `real bug`.
 
