@@ -13570,6 +13570,31 @@ class CheckReuseTest(unittest.TestCase):
             self.commit("specs/a.spec.ts", test_dir)
             self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, test_dir)
 
+    def _reuse_with_config(self, cfg, changed, path="apps/web/playwright.config.ts"):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit(path, cfg + f"// {time.time_ns()}\n")  # a new line each call, so the commit is never empty
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit(changed, str(time.time_ns()))
+        return board.cmd_check_reuse(self.root, self.job)
+
+    def test_commented_test_dir_is_ignored(self):
+        for cfg in ("export default {\n  // testDir: './unit',\n}\n", "export default { /* testDir: 'unit' */ }\n"):
+            self.assertEqual(self._reuse_with_config(cfg, "apps/web/x.spec.ts"), {"reused": None}, cfg)
+
+    def test_commented_test_dir_beside_computed_one_runs_everything(self):
+        cfg = "export default {\n  // testDir: './unit',\n  testDir: path.join(__dirname, 'specs'),\n}\n"
+        self.assertEqual(self._reuse_with_config(cfg, "apps/web/specs/a.spec.ts"), {"reused": None})
+
+    def test_concatenated_test_dir_runs_everything(self):
+        for cfg in ("export default { testDir: './e2e' + '/x' }\n", "export default { testDir: `./e2e` + sub }\n"):
+            self.assertEqual(self._reuse_with_config(cfg, "apps/web/other/a.spec.ts"), {"reused": None}, cfg)
+
+    def test_url_slashes_do_not_hide_test_dir(self):
+        cfg = "export default { use: { baseURL: 'http://localhost:3000' }, testDir: './specs' }\n"
+        self.assertEqual(self._reuse_with_config(cfg, "specs/a.spec.ts", "playwright.config.ts"), {"reused": None})
+        self.assertEqual(self._reuse_with_config(cfg, "tests/test_a.py", "playwright.config.ts"),
+                         {"reused": None, "partial": 1})
+
     def test_nested_playwright_config_leaves_other_tests_reusable(self):
         (self.r1 / "check.md").write_text(self.PARTIAL)
         self.commit("apps/admin/playwright.config.ts", "export default {}\n")

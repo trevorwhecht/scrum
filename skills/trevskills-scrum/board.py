@@ -6398,6 +6398,43 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
     return out
 
 
+def _strip_js_comments(text) -> str:
+    """`text` with `//` and `/* */` comments removed; quoted strings (', " and `) are kept whole, so `'http://x'` stays."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _pw_test_dirs(text):
+    """The `testDir` literals of a Playwright config after comment removal; None when one is not a single plain string
+    literal followed by `,`, `}` or the end of the line (`'a' + 'b'`, `a + 'b'`)."""
+    text = _strip_js_comments(text)
+    dirs = []
+    for m in re.finditer(r"\btestDir\s*:", text):
+        v = re.match(r"""\s*(['"`])([^'"`\n]+)\1[ \t]*(?=[,}\n]|$)""", text[m.end():])
+        if not v:
+            return None
+        dirs.append(v[2])
+    return dirs
+
+
 def _tests_only_since(wt, head) -> bool:
     """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) that cannot
     be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
@@ -6410,7 +6447,11 @@ def _tests_only_since(wt, head) -> bool:
     dirs = []
     for cfg in cfgs:
         text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
-        test_dirs = [t.strip() for t in PW_TEST_DIR_RE.findall(text)]
+        test_dirs = _pw_test_dirs(text)
+        if test_dirs is None:
+            return False
+        test_dirs = [t.strip() for t in test_dirs]
+        text = _strip_js_comments(text)
         if test_dirs and re.search(r"\bprojects\b", text):
             return False
         for t in test_dirs or ["."]:
