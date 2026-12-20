@@ -4818,7 +4818,15 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     except OSError:
         held = []
     if held:
-        cells[10] += f" (held: {', '.join(held)})"
+        try:  # note_queue_gate's stall-gates.json: held seconds per head, longest first (ties in file order)
+            seen = json.loads((folder / STALL_GATES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen = None
+        seen = seen if isinstance(seen, dict) else {}
+        rec = {t: seen.get(t.split("(", 1)[0]) for t in held}
+        secs = lambda t: rec[t]["held"] if isinstance(rec[t], dict) and type(rec[t].get("held")) in (int, float) and rec[t]["held"] > 0 else 0
+        named = lambda t: f"{t.split('(', 1)[0]} {_mins(secs(t))}" if isinstance(rec[t], dict) else t
+        cells[10] += f" (held: {', '.join(named(t) for t in sorted(held, key=lambda t: -secs(t)))})"
     return cells, wall, len(rounds), len(same), waits, resume
 
 
@@ -10195,18 +10203,22 @@ CURRENT_GATES = "current-gates.json"  # {gate head: {"at": epoch seconds last hi
 GATE_HELD_GAP_SECS = 600  # note_current_gate: a hit this soon after the head's last one adds the gap to its "held" secs (job 1485)
 
 
-def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -> None:
+STALL_GATES = "stall-gates.json"  # note_queue_gate's stall-holds.txt heads in current-gates.json's shape; _timing_row's Stalls cell prints their held time
+
+
+def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, name: str = CURRENT_GATES) -> None:
     """Stamp `gate`'s head (text before `(`) with {"at": time now, "text": reason, else the full gate string} in
     jobs/<id>/current-gates.json, so serve.py gate_heads and held_by name only gates hit lately while queue-gates.txt
     stays the cumulative log. When the head's last hit was under GATE_HELD_GAP_SECS ago, the gap is added to its
     "held" seconds (kept only once above 0; a malformed one starts over), which _timing_row's Queue gate cell prints
     (job 1485). Read, set and os.replace run under one
     flock on jobs/<id>/.current-gates.lock, so a board.py and a serve.py writer never drop each other's entry. A
-    malformed record starts over; a write error never blocks the queue."""
+    malformed record starts over; a write error never blocks the queue. `name` is the file written (stall-gates.json
+    for stall holds), with its own lock."""
     folder = Path(root) / "jobs" / job_id
-    path = folder / CURRENT_GATES
+    path = folder / name
     try:
-        with open(folder / ".current-gates.lock", "w") as lock:
+        with open(folder / f".{Path(name).stem}.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 seen = json.loads(path.read_text(encoding="utf-8"))
@@ -10259,6 +10271,8 @@ def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
         pass
     if name == "queue-gates.txt":
         note_current_gate(root, job_id, gate, reason)
+    elif name == "stall-holds.txt":
+        note_current_gate(root, job_id, gate, reason, STALL_GATES)
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
