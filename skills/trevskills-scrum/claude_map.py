@@ -783,16 +783,23 @@ class Builder:
                 and not re.search(r"(?<![\w.-])" + re.escape(f.name) + r"(?![\w-])", index)]
 
     def sources(self):
-        """(real path, note that names it, scope, is global) of every instruction, SKILL.md and memory file."""
-        out = []
+        """(real path, note that names it, scope, is global) of every instruction, SKILL.md and memory file, each real
+        file once however many paths (a linked SKILL.md or memory note) reach it."""
+        out, seen = [], set()
+
+        def add(path, note, scope, glob):
+            real = realpath(path)
+            if real not in seen:
+                seen.add(real)
+                out.append((real, note, scope, glob))
         for item in self.of_kind("instruction"):
             glob = any(w.startswith(("~/.claude/", "~/.claude-owa/")) for w in [*item.via, self.show(item.real)])
-            out.append((item.real, item.note, self.where(item.real)[1], glob))
+            add(item.real, item.note, self.where(item.real)[1], glob)
         for item in self.of_kind("skill"):
-            out.append((item.real / "SKILL.md", item.note, self.where(item.real)[1], False))
+            add(item.real / "SKILL.md", item.note, self.where(item.real)[1], False)
         for item in self.of_kind("memory"):
-            scope = item.project.note if item.project else item.note
-            out += [(item.real / f.name, item.note, scope, False) for f in item.files]
+            for f in item.files:
+                add(item.real / f.name, item.note, item.project.note if item.project else item.note, False)
         return out
 
     def repeated(self):
@@ -838,10 +845,13 @@ class Builder:
             for item in self.of_kind(kind):
                 by.setdefault(item.fm_name.casefold(), []).append(item)
             for name, items in sorted(by.items()):
-                if len(items) > 1:
-                    files = " and ".join(f"`{self.show(i.real / 'SKILL.md' if kind == 'skill' else i.real)}`"
-                                         + (f" ([[{i.note}]])" if i.note else "") for i in sorted(items, key=lambda i: str(i.real)))
-                    out.append(f"- **{label} name `{plain(items[0].fm_name)}`** is defined by {files}. Move: keep one, "
+                files = {}  # real file → the first item it defines, so a linked SKILL.md is one file, not two
+                for i in sorted(items, key=lambda i: str(i.real)):
+                    files.setdefault(realpath(i.real / "SKILL.md" if kind == "skill" else i.real), i)
+                if len(files) > 1:
+                    shown = " and ".join(f"`{self.show(f)}`" + (f" ([[{i.note}]])" if i.note else "")
+                                         for f, i in files.items())
+                    out.append(f"- **{label} name `{plain(items[0].fm_name)}`** is defined by {shown}. Move: keep one, "
                                "and delete or rename the other.")
         return out
 

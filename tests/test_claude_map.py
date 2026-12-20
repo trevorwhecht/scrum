@@ -230,7 +230,19 @@ class ClaudeMapTest(unittest.TestCase):
 
     def test_symlinks_listed_once(self):
         put(self.dev / "home" / "claude" / "CLAUDE.md", f"# Global\n\n{PARA}\n")  # reached by three paths, one file
+        hr, acme, zeta = self.dev / "home", self.dev / "repos" / "acme", self.dev / "repos" / "zeta"
+        put(hr / "claude" / "skills" / "beta" / "SKILL.md", f"---\nname: beta\ndescription: Beta.\n---\n{PARA2}\n")
+        link(acme / ".claude" / "skills" / "beta-copy" / "SKILL.md", hr / "claude" / "skills" / "beta" / "SKILL.md")
+        amem, zmem = (self.home / ".claude" / "projects" / enc(p.resolve()) / "memory" for p in (acme, zeta))
+        put(amem / "shared.md", "---\nname: shared\n---\nWrite each new fixture into a temp folder so that no test "
+                                "ever reads or changes the real home folder of the Mac.\n")
+        link(zmem / "shared.md", amem / "shared.md")  # one memory note, linked into a second memory folder
+        put(amem / "MEMORY.md", "- [Pref](pref.md) — a pref\n- [Shared](shared.md)\n")
+        put(zmem / "MEMORY.md", "- [Z](z.md)\n- [Shared](shared.md)\n")
         n = self.build()
+        self.assertIn("[[skill beta-copy]]", n["skills"])
+        self.assertIn("`shared.md`", n["memory (zeta)"])
+        self.assertIn("Nothing to flag", n["suggested moves"])  # one real SKILL.md and one real memory note
         every = "\n".join(n.values())
         for real, ways in (("~/Developer/home/claude/CLAUDE.md", ["~/.claude/CLAUDE.md", "~/.claude-owa/CLAUDE.md"]),
                            ("~/Developer/repos/zeta/skills/zskill",
