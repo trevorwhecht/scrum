@@ -1667,7 +1667,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
     the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
     need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667) marks an item that
-    Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added."""
+    Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
+    An item starting `Manual check:` (any case) goes to manual-checks.md through cmd_manual_add, never backlog.md."""
     check_source(by, priority, top, critical)
     if setup is not None:
         setup_steps(setup)
@@ -1677,6 +1678,9 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     added = []
     for item in items:
         if clean(item):
+            if MANUAL_CHECK_RE.match(clean(item)):  # a human's check, never a job a claim could start (castatsea jobs 090, 133)
+                added += cmd_manual_add(root, [item])
+                continue
             if dupe and unless_open is None:
                 item = dupe_mark(root, item)
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
@@ -1737,6 +1741,7 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
 
 # --- manual-checks.md: "- [ ] text" follow-ups only a human can do; Trevor ticks them on the dashboard ---
 MANUAL_HEADER = "# Manual checks"
+MANUAL_CHECK_RE = re.compile(r"manual check:", re.I)  # cmd_backlog_add sends these items to manual-checks.md
 MANUAL_RE = re.compile(r"^- \[( |x)\] (.*?)\s*$")
 # job 1922: a manual check's trailing {reply: <sender domain> [<YYYY-MM-DD>]} marker; serve.py reply_tick watches Gmail for it
 REPLY_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"

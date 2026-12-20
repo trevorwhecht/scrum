@@ -75,6 +75,14 @@ class BacklogTest(unittest.TestCase):
         self.assertIn("some note the user wrote\n", self.plain())
         self.assertRegex(board.backlog_items(self.root)[-1]["id"], r"^[a-z0-9]{4}$")
 
+    def test_manual_check_item_goes_to_manual_checks_not_backlog(self):
+        board.cmd_backlog_add(self.root, ["manual check: look at the footer reel (from 078)", "Normal item"])
+        self.assertNotIn("footer reel", self.plain())
+        self.assertIn("Normal item", self.plain())
+        manual = (self.root / "manual-checks.md").read_text()
+        self.assertIn("manual check: look at the footer reel", manual)
+        self.assertNotIn("Normal item", manual)
+
     def test_add_rejects_empty_and_strips_comment_markers_and_newlines(self):
         with self.assertRaises(SystemExit):
             board.backlog_op(self.root, "add", text="   ")
