@@ -65,6 +65,8 @@ def read_event(path: Path) -> dict | None:
         return None
     largest = max(procs, key=lambda p: number(p.get("rpages")))
     coalition = largest.get("coalition")
+    beside_claude = coalition is not None and any(
+        str(p.get("name") or "").startswith("claude") and p.get("coalition") == coalition for p in procs)
     apps: dict[str, float] = {}
     for p in procs:
         apps[app_name(p.get("name"))] = apps.get(app_name(p.get("name")), 0.0) + number(p.get("rpages"))
@@ -72,15 +74,15 @@ def read_event(path: Path) -> dict | None:
     return {"app": app, "app_gb": apps[app] * page / 1e9, "at": at, "pid": largest.get("pid"), "name": str(largest.get("name") or "?"), "gb": number(largest.get("rpages")) * page / 1e9,
             "started": at - number(largest.get("age")) / AGE_TICKS_PER_S,
             "node_gb": sum(number(p.get("rpages")) for p in procs if p.get("name") == "node") * page / 1e9,
-            "scrum_node": largest.get("name") == "node" and coalition is not None and any(
-                str(p.get("name") or "").startswith("claude") and p.get("coalition") == coalition for p in procs)}
+            "scrum_node": largest.get("name") == "node" and beside_claude, "beside_claude": beside_claude}
 
 
 def events(since: float | None = None) -> list[dict]:
     """One entry per JetsamEvent-*.ips report in reports_dir() dated at or after `since` (every one when None), oldest
     first: `at` (the body's `date`, epoch s), the largest process (most `rpages`) as `name`, `gb` (rpages * pageSize /
     1e9) and `started` (at minus its `age` / 24e6 s), `node_gb` (every `node` process summed) and `scrum_node` (the
-    largest is `node` and a process named `claude*` shares its `coalition`). A missing folder or a report read_event
+    largest is `node` and a process named `claude*` shares its `coalition`) and `beside_claude` (the same test for a largest
+    process of any name). A missing folder or a report read_event
     cannot read is skipped. Under unittest with no SCRUM_JETSAM_DIR: [] (no test reads this Mac's reports)."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_JETSAM_DIR"):
         return []
@@ -149,8 +151,11 @@ def steps_at(at: float) -> list[dict]:
 def cause(event: dict, steps: list[dict]) -> str:
     """What made `event`: `scrum node in <stem> <folder>`, naming the latest-started of `steps` that began no more
     than START_SLACK_S after its largest process did, when that process is a scrum node; `scrum node outside any heavy
-    step` when no step qualifies; else `<name> (not a scrum process)`."""
+    step` when no step qualifies; else `<name> beside a claude session (job window or chat)` when another process shares a claude* coalition; else
+    `<name> (not a scrum process)`."""
     if not event["scrum_node"]:
+        if event.get("beside_claude"):
+            return f"{event['name']} beside a claude session (job window or chat)"
         return f"{event['name']} (not a scrum process)"
     began = [s for s in steps if s["start"] <= event["started"] + START_SLACK_S]
     if not began:
@@ -172,7 +177,7 @@ def line(event: dict, steps: list[dict], jobs: list[str] | None = None) -> str:
         parts.append("jobs: " + (", ".join(jobs) or "none"))
     why = cause(event, steps)
     parts.append("cause: " + why)
-    if why == "scrum node outside any heavy step" or why.endswith("(not a scrum process)"):
+    if why == "scrum node outside any heavy step" or why.endswith(("(not a scrum process)", "beside a claude session (job window or chat)")):
         cmd = holder_command(event.get("pid"), event["at"])
         if cmd:
             parts.append("cmd: " + cmd[:CMD_MAX])
