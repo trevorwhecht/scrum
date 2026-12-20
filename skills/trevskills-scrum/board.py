@@ -858,7 +858,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             if not clean(text or ""):
                 raise SystemExit("backlog item text is empty")
             check_item_length(text)
-            if unless_open and any(unless_open in t for i in items if not i["done"] for t in (i["text"], unmarked(i["text"]))):
+            if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
             if held_from_prefix(items, text) or held_same_work(items, unmarked(text), board):  # never the twin's file names
                 return None
