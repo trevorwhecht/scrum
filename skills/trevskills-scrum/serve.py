@@ -9395,9 +9395,9 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
     the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable.
-    Job 2819 adds a third: no `why`, 0 sessions, cool down off and a usage hold (stuck_usage_hold) on STUCK_ALERT_PULSES pulses in a row with
+    Job 2819 adds a third: 0 sessions, cool down off and a usage hold (stuck_usage_hold) on STUCK_ALERT_PULSES pulses in a row with
     claimable work (shop or cloud jobs may run) texts `Nothing starts on this Mac though <n> items could start: <hold>; <k> jobs run on the
-    shop` once per hold episode (state keys `uheld`, `uclear`, `usent`; STUCK_ALERT_CLEAR pulses without the hold end it)."""
+    shop` once per hold episode (state keys `uheld`, `uclear`, `usent`; STUCK_ALERT_CLEAR pulses without the hold end it); a `why` pulse counts the hold but texts only the why text (job 2826)."""
     global STUCK_SEND
     path = board.pulse_path().parent / "stuck-alert.json"
     with STUCK_LOCK:
@@ -9416,15 +9416,16 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
         isent = None if sessions > 0 else num("isent")
         idle_fire = quiet and not fire and now - idle >= STUCK_IDLE_S and (isent is None or now - isent >= STUCK_IDLE_REPEAT_S)
-        # job 2819: a usage hold with claimable work texts once per hold episode, even while shop or cloud jobs run
-        usage = stuck_usage_hold(now) if not why and sessions == 0 else None
+        # job 2819: a usage hold with claimable work texts once per hold episode, even while shop or cloud jobs run; job 2826: the
+        # hold is computed while a machine gate supplies `why` too (that text goes out alone), so a gate lifting inside one hold does not text twice
+        usage = stuck_usage_hold(now) if sessions == 0 else None
         uheld = min((num("uheld") or 0) + 1, STUCK_ALERT_PULSES) if usage else 0
         tracked = any(num(k) for k in ("uheld", "uclear", "usent"))  # an episode is open: count its clear pulses (else write nothing)
         uclear = 0 if uheld or not tracked else min((num("uclear") or 0) + 1, STUCK_ALERT_CLEAR)
         usent = None if uclear >= STUCK_ALERT_CLEAR else num("usent")
         uclear = 0 if uclear >= STUCK_ALERT_CLEAR else uclear  # the episode is over: drop its keys
         usage_text = None
-        if uheld >= STUCK_ALERT_PULSES and usent is None:
+        if uheld >= STUCK_ALERT_PULSES and usent is None and not why:
             try:
                 uclaim = stuck_idle_facts(now)[0]
             except (Exception, SystemExit):

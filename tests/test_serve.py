@@ -22034,6 +22034,26 @@ class StuckAlertTest(unittest.TestCase):
             self.assertEqual(len(self.sent), 1, "same hold episode: no second text")
         self.assertNotRegex(self.sent[0][2], r"^\S+:")
 
+    def test_a_machine_gate_lifting_inside_one_usage_hold_does_not_text_twice(self):
+        """Job 2826: why set for more than STUCK_ALERT_CLEAR pulses inside a hold used to end the episode, so the text came again."""
+        with self.usage_hold():
+            self.alert(0, why=None), self.alert(60, why=None)
+            self.assertEqual(len(self.sent), 1)
+            for m in range(2, 12):
+                self.alert(m * 60, why="free RAM 5%", sessions=0)
+            for m in range(12, 40):
+                self.alert(m * 60, why=None)
+        self.assertEqual([t[2] for t in self.sent if t[2].startswith("Nothing starts")], [self.sent[0][2]], "one usage text")
+
+    def test_a_machine_gate_inside_a_usage_hold_sends_the_why_text_alone_then_the_usage_text_once(self):
+        with self.usage_hold():
+            self.alert(0), self.alert(150)
+            self.assertEqual(self.sent[0][2], self.LEFTOVER, "the why text, no usage text beside it")
+            for m in range(3, 10):
+                self.alert(m * 60, why=None)
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][2].startswith("Nothing starts on this Mac"))
+
     def test_usage_hold_with_cool_down_or_no_claimable_work_texts_nothing(self):
         flag = self.base / "cooldown"
         flag.write_text("")
