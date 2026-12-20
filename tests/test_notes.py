@@ -327,6 +327,35 @@ class NotesTest(unittest.TestCase):
         self.assertIn("already saved", notes.save("gamma-fact", "Gamma."))
         self.assertEqual(index.read_text().count("](gamma-fact.md)"), 1)
 
+    def test_memory_save_refuses_a_link_out_of_the_memory_folder(self):
+        link(self.mem / "escape.md", self.outside)
+        before = self.outside.read_text()
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save("escape", "Overwrite.")
+        self.assertEqual(self.outside.read_text(), before)
+        idx = self.mem / "MEMORY.md"
+        keep = idx.read_text()
+        idx.unlink()
+        idx.symlink_to(self.outside)
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save("rounding-pref", "Round zebra quotes up. Again.")
+        self.assertEqual(self.outside.read_text(), before)
+        idx.unlink()
+        idx.write_text(keep)
+
+    def test_note_files_lists_no_link_to_a_hidden_or_skipped_file(self):
+        acme = self.acme
+        link(acme / "docs" / "to-draft.md", acme / "docs" / ".draft.md")
+        link(acme / "docs" / "to-hidden.md", acme / "docs" / ".hidden" / "h.md")
+        link(acme / "docs" / "to-wt.md", acme / ".claude" / "worktrees" / "wt" / "CLAUDE.md")
+        put(acme / "skills" / "alpha" / "node_modules" / "m.md", "zebra module\n")
+        link(acme / "docs" / "to-module.md", acme / "skills" / "alpha" / "node_modules" / "m.md")
+        link(acme / "docs" / "to-pricing.md", acme / "docs" / "logic" / "pricing.md")
+        shown = set(notes.note_files())
+        for n in ("to-draft", "to-hidden", "to-wt", "to-module"):
+            self.assertNotIn(f"{notes.shown(acme)}/docs/{n}.md", shown)
+        self.assertIn(f"{notes.shown(acme)}/docs/to-pricing.md", shown)
+
 
 if __name__ == "__main__":
     unittest.main()
