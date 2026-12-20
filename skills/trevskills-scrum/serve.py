@@ -1644,7 +1644,8 @@ def idle_claim(project, root, jobs) -> bool:
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
     stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
-    machine_ok, busy_files, child_files, cpu_first, cpu_hot, take_room, spawn, cmd_ready) is logged as a Watchdog
+    machine_ok, launched_since, busy_files, child_files, overlap_note (job 2828: one call per held job, busy_blocker plus board.note_queue_gate), cpu_first,
+    reserve_launch, cpu_hot, cpu_hot_note and take_room_note (job 2828: each board.note_queue_gate), take_room, spawn, cmd_ready, claim_cause, release_launch) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
     True when one started."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
@@ -1672,7 +1673,7 @@ def idle_claim(project, root, jobs) -> bool:
             return False
         now = time.time()
         since = IDLE_SINCE.setdefault(project, now)
-        if launched_since(project, since):  # something started meanwhile: the slot was not idle
+        if timed("launched_since", launched_since, project, since):  # something started meanwhile: the slot was not idle
             IDLE_SINCE[project] = now
             return False
         if now - since < IDLE_CLAIM_SECS:
@@ -1681,16 +1682,18 @@ def idle_claim(project, root, jobs) -> bool:
         busy = [f for _, f in busy_by_job]
         files = {j["id"]: timed("child_files", board.child_files, jobs_dir, j["id"]) for j in held}
         ok = [j for j in held if clear_of_busy(files[j["id"]], busy)]
-        for j in held:  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
+        def overlap_note(j):  # job 2220: a held job on a running job's files names that hold in its queue-gates.txt
             if holder := busy_blocker(files[j["id"]], busy_by_job):
                 board.note_queue_gate(root, j["id"], board.overlap_gate(holder, files[j["id"]], dict(busy_by_job)[holder]))
+        for j in held:  # job 2828: one timed call per held job, so a slow note_queue_gate names itself
+            timed("overlap_note", overlap_note, j)
         if not ok:
             return False
         pick = min(ok, key=lambda j: (len(files[j["id"]]), j["id"]))
         head = timed("cpu_first", cpu_first_pass)  # job 2737: one scan per watchdog tick's idle pass; spawn holds every other start behind it, so it must be a job some path starts (job 1222)
         if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
             pick = lead
-        if pick.get("queued_launch") and not reserve_launch(root, pick["id"]):
+        if pick.get("queued_launch") and not timed("reserve_launch", reserve_launch, root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
             if claimed := claim_picked(project, root, pick, timed, ok):
@@ -1699,7 +1702,7 @@ def idle_claim(project, root, jobs) -> bool:
             return claimed
         finally:
             if pick.get("queued_launch"):
-                release_launch(root, pick["id"])  # job 1932
+                timed("release_launch", release_launch, root, pick["id"])  # job 1932
     finally:
         log_slowest("idle_claim", calls, started)
 
@@ -1712,26 +1715,26 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
         for j in {pick["id"]: 0, **{o["id"]: 0 for o in ok}}:  # job 2454: every ready job, not just the pick
-            board.note_queue_gate(root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself
+            timed("cpu_hot_note", board.note_queue_gate, root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself; job 2828: timed
         return False
     if not timed("take_room", take_room, root, pick["id"]):
         if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
             for j in {pick["id"]: pick, **{o["id"]: o for o in ok}}.values():  # job 2454: every ready job
-                board.note_queue_gate(root, j["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j),
-                                      reason=MACHINE_WHY)  # the tick's budget is spent: queue time is never unnamed
+                timed("take_room_note", board.note_queue_gate, root, j["id"],
+                      held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j), reason=MACHINE_WHY)  # job 2828: timed; the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
         started = timed("spawn", spawn, project, root, pick["id"], launch["action"], launch["prompt"],
                         manual=bool(pick.get("play_queued_manual")), idle=True) is not None
         if started:
-            claim_cause(pick["id"], project)  # job 1640
+            timed("claim_cause", claim_cause, pick["id"], project)  # job 1640
         return started
     out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
     started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
                                                      idle=True) is not None]
     if started:
-        claim_cause(started[0], project)  # job 1640
+        timed("claim_cause", claim_cause, started[0], project)  # job 1640
     return bool(started)
 
 

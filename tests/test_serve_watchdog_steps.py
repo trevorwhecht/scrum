@@ -674,3 +674,36 @@ class IdleClaimRunsOnCacheTest(unittest.TestCase):
                         first = reads.call_count
                 self.assertEqual(first, 2)
                 self.assertEqual(reads.call_count, first)
+
+
+class IdleClaimOverlapNoteSlowStepTest(unittest.TestCase):
+    """Job 2828: idle_claim times the held-job overlap loop (busy_blocker plus board.note_queue_gate) as overlap_note, so a
+    slow note_queue_gate is named in the slow step and leaves no `untimed` field. A fake clock advances by each call's cost."""
+
+    def test_slow_note_queue_gate_names_overlap_note(self):
+        now = [1000.0]
+
+        def slow_note(*a, **kw):
+            now[0] += 35.0
+        job = {"id": "7", "parent": "1"}
+        self.addCleanup(serve.IDLE_SINCE.pop, "app", None)
+        serve.IDLE_SINCE["app"] = 0.0  # held long enough: the claim reaches the overlap loop
+        with mock.patch.object(serve, "held_work", return_value=[job]), \
+                mock.patch.object(serve, "cached_runs_on", return_value=None), \
+                mock.patch.object(serve.board, "heavy_cap_reason", return_value=None), \
+                mock.patch.object(serve, "shop_may_send", return_value=False), \
+                mock.patch.object(serve.board, "finish_first", return_value=False), \
+                mock.patch.object(serve.board, "live_sessions", return_value=0), \
+                mock.patch.object(serve.board, "machine_ok", return_value=None), \
+                mock.patch.object(serve, "launched_since", return_value=False), \
+                mock.patch.object(serve, "busy_jobs", return_value=[("9", ["a.py"])]), \
+                mock.patch.object(serve.board, "child_files", return_value=["a.py"]), \
+                mock.patch.object(serve.board, "overlap_gate", return_value="gate"), \
+                mock.patch.object(serve.board, "note_queue_gate", side_effect=slow_note), \
+                mock.patch.object(serve.board, "log_process") as log, \
+                mock.patch.object(serve.time, "time", return_value=10 ** 6), \
+                mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertIs(getattr(serve.idle_claim, "__wrapped__", serve.idle_claim)("app", "/tmp/scrum-2828", [job]), False)
+        log.assert_called_once_with("Watchdog", "slow step", step="idle_claim", call="overlap_note", project="app",
+                                    secs=35, n=1, total=35)
+        self.assertNotIn("untimed", log.call_args.kwargs)
