@@ -7631,7 +7631,8 @@ def cmd_build_criteria(root, job_id) -> dict:
     """{"missing": [{"n", "why"}]}: each numbered item of spec.md's `## Acceptance criteria` with no same-numbered line in
     build.md's `## Acceptance criteria` (why "no build.md line"), whose line says `partial` ("partial"), or says `NOT RUN`
     with no backticked command ("NOT RUN without a command"), or whose spec line is a lone `grep` that `prints nothing`
-    but prints in the job's worktree ("grep printed <k> lines"). SystemExit for a job not on the board."""
+    but prints in the job's worktree ("grep printed <k> lines"), plus {"n": "prompt growth", "why": <refusal text>} when
+    prompt_growth_refusal says the branch grows a prompt .md file. SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job["id"]
 
@@ -7655,6 +7656,8 @@ def cmd_build_criteria(root, job_id) -> dict:
         else:
             continue
         missing.append({"n": n, "why": why})
+    if (growth := prompt_growth_refusal(folder, job)):
+        missing.append({"n": "prompt growth", "why": growth})
     return {"missing": missing}
 
 
