@@ -10351,6 +10351,12 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or only and k["id"] != only \
                     or shop and k["id"] != shop:
                 continue
+            if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
+                live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
+                if live:
+                    hold["ids"] = live
+                else:
+                    k.pop("overlap_hold")
             tag = stored_runs_on(root, k) or "any"  # never Jev under the lock: untagged counts as any
             if tag == ("main" if shop else "shop"):
                 left.append(k["id"])

@@ -2057,6 +2057,29 @@ class BoardTest(unittest.TestCase):
         parent, c1, out = self.held_pair("needs-human")
         self.assertEqual(board.cmd_ready(self.root, parent, live=[out])["ready"], [])
 
+    def test_ready_no_room_pass_drops_finished_overlap_holders(self):
+        # Job 2806: a pass that skips the overlap check (no room) kept the ids of the last pass that ran it.
+        parent, (c1, c2, c3) = self.three()
+        self.spec(c1, "src/a.py")
+        self.spec(c2, "src/a.py")
+        board.cmd_ready(self.root, parent)
+        board.cmd_set(self.root, c1, ["stage=build"])
+        board.cmd_ready(self.root, parent)
+        since = self.child(c2)["overlap_hold"]["since"]
+        with board.locked_board(self.root) as b:
+            board.find(b, c2)["overlap_hold"]["ids"] = [c1, "999-live"]
+            board.find(b, c1)["stage"] = "done"
+            b["jobs"].append({"id": "999-live", "title": "x", "stage": "build"})
+        with mock.patch.object(board, "ram_room", return_value=0):
+            board.cmd_ready(self.root, parent)
+        self.assertEqual(self.child(c2)["overlap_hold"]["ids"], ["999-live"])
+        self.assertEqual(self.child(c2)["overlap_hold"]["since"], since)
+        with board.locked_board(self.root) as b:
+            board.find(b, "999-live")["stage"] = "aborted"
+        with mock.patch.object(board, "ram_room", return_value=0):
+            board.cmd_ready(self.root, parent)
+        self.assertNotIn("overlap_hold", self.child(c2))
+
     def test_ready_overlap_hold_keeps_since(self):
         parent, c1, out = self.held_pair()
         board.cmd_ready(self.root, parent)
