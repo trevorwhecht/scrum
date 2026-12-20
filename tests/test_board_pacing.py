@@ -1039,5 +1039,41 @@ class HardStopStaleTest(AccountEnv):
         self.assertIsNone(board.hard_stop("main", now), "a missing written_at is stale")
 
 
+class BandEffortTest(AccountEnv):
+    """Trevor 2026-12-19: a spawn on an account at 90%+ weekly runs at medium effort; below, stale or unknown, nothing changes."""
+    def spawn_argv(self, seven, written_at=None):
+        now = time.time()
+        self.write(self.main, seven=seven, written_at=now if written_at is None else written_at)
+        root = Path(self.tmp.name) / "repo" / "scrum"
+        (root / "jobs" / "999-band-job").mkdir(parents=True, exist_ok=True)
+        (root / "board.json").write_text(json.dumps({"jobs": [{"id": "999-band-job", "stage": "build", "lane": "standard", "band": True}]}))
+        with mock.patch.object(board.subprocess, "Popen") as popen, \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda job: False), \
+                mock.patch.object(board, "pick_account", return_value=("main", None)), \
+                mock.patch.object(board, "hard_stop", return_value=None):
+            popen.return_value.pid = 4242424
+            board.spawn(root, "999-band-job", "resume", "/p", model="sonnet")
+        argv = popen.call_args.args[0]
+        return json.loads(argv[argv.index("--settings") + 1]), board.find(board.read_board(root), "999-band-job")
+
+    def test_89_percent_has_no_effort_key(self):
+        settings, job = self.spawn_argv((89, 5000))
+        self.assertNotIn("effortLevel", settings)
+        self.assertFalse(job.get("band"))  # a stale band: true is cleared
+
+    def test_90_percent_runs_medium_and_records_band(self):
+        settings, job = self.spawn_argv((90, 5000))
+        self.assertEqual(settings["effortLevel"], "medium")
+        self.assertIs(job["band"], True)
+
+    def test_stale_usage_has_no_effort_key(self):
+        settings, _ = self.spawn_argv((95, 5000), written_at=time.time() - board.USAGE_STALE_SECS - 60)
+        self.assertNotIn("effortLevel", settings)
+
+    def test_reset_window_has_no_effort_key(self):
+        settings, _ = self.spawn_argv((95, -5000))
+        self.assertNotIn("effortLevel", settings)
+
+
 if __name__ == "__main__":
     unittest.main()
