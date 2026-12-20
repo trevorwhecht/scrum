@@ -13637,7 +13637,8 @@ def _remove_node_modules(nm: Path) -> None:
 def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> int:
     """Under the project lock: fill `key` once from target's package.json (root `scripts` removed), package-lock.json
     and .npmrc in a `.fill-*` temp dir (Install with --ignore-scripts, then `npm rebuild` for dependency install
-    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the failing code."""
+    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the Install step's failing
+    code; a failing `npm rebuild` raises OSError (cmd_install then falls back to the plain Install)."""
     if (key / "node_modules").is_dir() and not (key / "node_modules").is_symlink():
         os.utime(key)
         return 0
@@ -13653,6 +13654,8 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
         for cmd, shell in ((f"{install} --ignore-scripts", True), (["npm", "rebuild"], False)):
             rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
             if rc != 0:
+                if cmd == ["npm", "rebuild"]:  # optional native builds can fail; plain Install only warns
+                    raise OSError(f"npm rebuild exited {rc}")
                 return rc
         (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill
         if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
