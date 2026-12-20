@@ -1,5 +1,5 @@
 """claude_map.py: the linked map of the Claude structure, built from a made-up home in a temp folder (never the real one)."""
-import builtins, json, os, re, sys, tempfile, unittest  # noqa: E401
+import builtins, json, os, re, subprocess, sys, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -119,6 +119,31 @@ class ClaudeMapTest(unittest.TestCase):
 
     def build(self):
         return claude_map.build(self.home)
+
+    def run_script(self, *args):
+        env = {**os.environ, "HOME": str(self.home), "SCRUM_REGISTRY": str(self.registry), "CLAUDE_MAP_DIR": str(self.out)}
+        return subprocess.run([sys.executable, str(SKILL / "claude_map.py"), *args], env=env, capture_output=True,
+                              text=True, timeout=120)
+
+    def snapshot(self):
+        """Every path under the temp folder outside the output folder, with its bytes, link target and mtime."""
+        out = {}
+        for dirpath, dirs, files in os.walk(self.root):
+            d = Path(dirpath)
+            if d == self.out or self.out in d.parents:
+                dirs[:] = []
+                continue
+            for name in dirs + files:
+                p = d / name
+                if p == self.out:
+                    continue
+                if p.is_symlink():
+                    out[p] = ("link", os.readlink(p))
+                elif p.is_file():
+                    out[p] = ("file", p.read_bytes(), p.stat().st_mtime_ns)
+                else:
+                    out[p] = ("dir",)
+        return out
 
     def test_build_covers_every_area(self):
         n = self.build()
@@ -295,6 +320,46 @@ class ClaudeMapTest(unittest.TestCase):
         for name in (".env", ".credentials.json", ".claude.json", "mcp-secret", "mcp-public-url"):
             self.assertNotIn(name, names)
         self.assertFalse([f for f in opened if f.endswith("keys.md")])
+
+    def test_write_is_rerunnable_and_keeps_user_files(self):
+        before = self.snapshot()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.snapshot(), before)  # nothing outside the output folder changed
+        notes = self.build()
+        self.assertEqual({p.name for p in self.out.glob("*.md")}, {f"{k}.md" for k in notes})
+        self.assertEqual((self.out / "index.md").read_text(), notes["index"])
+        put(self.out / "my notes.md", "mine\n")
+        put(self.out / ".obsidian" / "app.json", "{}\n")
+        self.registry.write_text(json.dumps([str(self.dev / "repos" / "acme"), str(self.dev / "repos" / "newproj")]))
+        (self.dev / "repos" / "newproj").mkdir()
+        put(self.out / "newproj.md", "my own note\n")
+        stamp = (self.out / "skill alpha.md").stat().st_mtime_ns
+        before = self.snapshot()
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("newproj.md", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.out / "newproj.md").read_text(), "my own note\n")
+        self.assertEqual((self.out / "my notes.md").read_text(), "mine\n")
+        self.assertEqual((self.out / ".obsidian" / "app.json").read_text(), "{}\n")
+        self.assertFalse((self.out / "zeta.md").exists())  # written by the first run, stale now
+        self.assertNotIn("[[zeta]]", (self.out / "index.md").read_text())
+        self.assertEqual((self.out / "skill alpha.md").stat().st_mtime_ns, stamp)  # unchanged, so not rewritten
+        self.assertEqual({p.name for p in self.out.glob("*.md")}, {f"{k}.md" for k in self.build()} | {"my notes.md"})
+
+    def test_refuses_output_inside_git(self):
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        r = self.run_script("--out", str(repo / "sub" / "map"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("git work tree", r.stderr)
+        self.assertFalse((repo / "sub").exists())
+        worktree = self.root / "wt"
+        put(worktree / ".git", "gitdir: elsewhere\n")
+        with self.assertRaises(SystemExit):
+            claude_map.write({"index": "# index\n"}, worktree / "map")
+        self.assertEqual([p.name for p in worktree.iterdir()], [".git"])
 
 
 if __name__ == "__main__":

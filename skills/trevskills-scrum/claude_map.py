@@ -10,8 +10,13 @@ the print and shop notes and the phone connector, and returns {note name: Markdo
 paths (a symlink) is listed once, with the paths that lead to it. Notes hold only names, paths, sizes, counts, links
 and a one-line description: no file body is copied, secrets files are never opened, and from settings.json only the
 hook event names and hook script paths are read.
+
+write(notes, out) writes one <name>.md per note, rewriting only notes that changed and removing only notes an earlier
+run wrote (its manifest) that are gone now; a file it did not write (and .obsidian/) is left alone, and a note whose
+name such a file holds is refused. A folder inside a git work tree is refused before anything is written. The phone
+connector's scrum_map tool returns one note by name (start at index), built fresh, writing nothing.
 """
-import json, os, re, sys  # noqa: E401
+import argparse, contextlib, json, os, re, sys, tempfile  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -45,6 +50,8 @@ SCRIPT_EXT = (".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".zsh", ".bash"
 SECTION_ORDER = ("Instructions", "Above the repos", "Rules linked in", "`~/.claude`", "`~/.claude-owa`", "Skills", "Agents",
                  "Memory", "Print and shop", "Hooks", "Scripts", "Commands", "Settings", "Scrum map")
 VID = Path("Developer") / "vid-img-editing"
+OUT = Path("Developer") / "claude-map"  # under home; CLAUDE_MAP_DIR or --out overrides it
+MANIFEST = ".claude-map-manifest.json"  # the note files an earlier run wrote, so only those are ever removed
 CONNECTOR = Path(".claude") / "skills" / "trevskills-scrum" / "mcp_bridge.py"
 
 
@@ -882,3 +889,78 @@ def build(home=None):
     b.name_all()
     b.render()
     return b.markdown()
+
+
+def git_tree(path):
+    """The nearest folder at or above `path` that holds .git (a work tree or a worktree), or None."""
+    p = Path(os.path.abspath(path))
+    return next((d for d in (p, *p.parents) if os.path.lexists(d / ".git")), None)
+
+
+def replace(path, text):
+    """Write `text` to a temp file beside `path`, then rename it over `path` in one step."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write(notes, out_dir):
+    """Write one <name>.md per note into out_dir and return the names refused because a file the map did not write
+    already holds that name. Raises SystemExit, writing nothing, when out_dir is inside a git work tree."""
+    out = Path(out_dir).expanduser()
+    repo = git_tree(out)
+    if repo:
+        raise SystemExit(f"claude_map: refusing to write into {out}: it is inside the git work tree {repo}. "
+                         "Pick a folder outside git with --out or CLAUDE_MAP_DIR.")
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        ours = json.loads((out / MANIFEST).read_text())
+    except (OSError, ValueError):
+        ours = []
+    ours = [n for n in ours if isinstance(n, str) and n == Path(n).name and n.endswith(".md")
+            and not n.startswith(".")] if isinstance(ours, list) else []
+    mine = {n.casefold() for n in ours}
+    written, refused = [], []
+    for name, text in notes.items():
+        f = out / f"{name}.md"
+        if f.is_dir() or (os.path.lexists(f) and f.name.casefold() not in mine):
+            refused.append(name)
+            continue
+        written.append(f.name)
+        try:
+            same = not f.is_symlink() and f.read_text() == text
+        except (OSError, UnicodeDecodeError):
+            same = False
+        if not same:
+            replace(f, text)
+    keep = {n.casefold() for n in written}
+    for n in ours:
+        stale = out / n
+        if n.casefold() not in keep and stale.is_file() and not stale.is_symlink():
+            stale.unlink()
+    replace(out / MANIFEST, json.dumps(sorted(written), indent=1) + "\n")
+    return refused
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Write the linked map of the Claude structure as Markdown notes.")
+    ap.add_argument("--out", help="output folder (default: CLAUDE_MAP_DIR, else ~/Developer/claude-map)")
+    args = ap.parse_args(argv)
+    out = Path(args.out or os.environ.get("CLAUDE_MAP_DIR") or Path.home() / OUT).expanduser()
+    notes = build()
+    refused = write(notes, out)
+    for name in refused:
+        print(f"claude_map: refused {name}.md: a file of that name is already in {out} and this script did not "
+              "write it. Rename or move it, then run again.", file=sys.stderr)
+    print(f"claude_map: wrote {len(notes) - len(refused)} notes to {out}")
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
