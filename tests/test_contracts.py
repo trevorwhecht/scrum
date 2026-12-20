@@ -3793,6 +3793,11 @@ class ContractTest(unittest.TestCase):
         # job 2775: a null gone or down, or a folder already rolled back once, falls through to the ask, so it never loops
         self.assertIn("whose `gone` or `down` is null, or one already listed in `dev-rollback.md`, is never rolled back: fall through", rollback)
         self.assertIn("on a non-zero rollback exit, fall through", rollback)
+        # job 2795: migrated.md is written only after the prod migrate, so a marker written before it gates `gone`
+        migrate1 = migrate[:migrate.index("2. On a stop")] if "2. On a stop" in migrate else migrate
+        self.assertIn("`$F/jobs/$ID/prod-migrate-started.md`", migrate1)
+        self.assertLess(migrate1.index("`$F/jobs/$ID/prod-migrate-started.md`"), migrate1.index("invoke `/trevskills-migrate`"))
+        self.assertIn("needing `prod-migrate-started.md` absent", rollback)
         self.assertIn("never retry the rollback and never edit `down.sql`", rollback)
         # job 2775 round 1: `migrate resolve --rolled-back` refuses a finished migration (P3012), so the row is deleted in the same transaction
         self.assertNotIn("migrate resolve --rolled-back", migrate)
