@@ -13429,6 +13429,51 @@ class RelatedTestsTest(unittest.TestCase):
         self.assertIn("board.py related-tests <id>", board.__doc__)
 
 
+class GuardTestsTest(unittest.TestCase):
+    """board.py guard-tests: the tracked test files naming `.baseline.json`, whatever the diff holds (job 2774)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.repo, self.wt = base / "repo", base / "wt"
+        self.root = self.repo / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(base / "no-projects.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        files = {"src/app/aGuard.test.ts": "read('aGuard.baseline.json')\n", "src/lib/a.ts": "export const a = 1\n",
+                 "src/lib/b.test.ts": "expect(1).toBe(1)\n", "src/app/aGuard.baseline.json": "{}\n"}
+        for f, text in files.items():
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text(text)
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "base")
+        self.job = board.cmd_new(self.root, "Guard")
+        self.git(self.repo, "worktree", "add", "-q", "-b", f"scrum/{self.job}", str(self.wt))
+        board.cmd_set(self.root, self.job, [f"worktree={self.wt}", "base=main"])
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_prints_the_guard_test_for_a_diff_touching_only_a_source_file(self):
+        (self.wt / "src/lib/a.ts").write_text("export const a = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\n")
+
+    def test_prints_nothing_without_a_guard(self):
+        self.git(self.wt, "rm", "-q", "src/app/aGuard.test.ts")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_usage_names_the_command(self):
+        self.assertIn("board.py guard-tests <id>", board.__doc__)
+
+
 class LilguyTestsTest(unittest.TestCase):
     """board.py lilguy-tests: the test files a lilguy Check runs, mechanically (job 2073)."""
 
