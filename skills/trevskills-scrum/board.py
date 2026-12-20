@@ -6388,7 +6388,7 @@ def _tests_only_since(wt, head) -> bool:
     be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
     testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything."""
     wt = Path(wt)
-    files = [f for f in _git(wt, "diff", "--no-renames", "--name-only", head, "HEAD").decode().splitlines() if f]
+    files = _git(wt, "diff", "--no-renames", "--name-only", "--end-of-options", head, "HEAD").decode().splitlines()
     cfgs = {c for c in _git(wt, "ls-files", "--", "*playwright.config.*").decode().splitlines()
             if Path(c).name.startswith("playwright.config.")} | {p.name for p in wt.glob("playwright.config.*")}
     dirs = []
@@ -6446,7 +6446,7 @@ def cmd_check_reuse(root, job_id) -> dict:
         try:
             if not _tests_only_since(job["worktree"], head):
                 return {"reused": None}
-        except (OSError, subprocess.SubprocessError):
+        except (ValueError, OSError, subprocess.SubprocessError):
             return {"reused": None}
         sections = _check_sections([l for l in lines[1:] if not l.startswith("Check: reused")])
         if not sections:

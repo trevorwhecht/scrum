@@ -13519,6 +13519,24 @@ class CheckReuseTest(unittest.TestCase):
             self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
             self.assertFalse((self.r2().parent / "check-reused.md").exists())
 
+    def test_untracked_root_playwright_config_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.wt / "playwright.config.ts").write_text("export default {}\n")
+        self.commit("home.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_unknown_head_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.r1 / "head.txt").write_text("0123456789abcdef0123456789abcdef01234567\n")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_option_like_head_is_not_read_as_a_git_option(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        out = Path(self.tmp.name) / "diff-out.txt"
+        (self.r1 / "head.txt").write_text(f"--output={out}\n")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse(out.exists())
+
     def test_nested_e2e_folder_runs_everything(self):
         (self.r1 / "check.md").write_text(self.PARTIAL)
         self.commit("apps/web/e2e/a.spec.ts")
