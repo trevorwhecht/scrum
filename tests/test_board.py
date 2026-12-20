@@ -13563,6 +13563,7 @@ class CheckReuseTest(unittest.TestCase):
     def test_nested_playwright_config_leaves_other_tests_reusable(self):
         (self.r1 / "check.md").write_text(self.PARTIAL)
         self.commit("apps/admin/playwright.config.ts", "export default {}\n")
+        self.commit("old-playwright.config.ts", "export default {}\n")
         self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
         self.commit("tests/test_a.py")
         self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})

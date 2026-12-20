@@ -6389,8 +6389,8 @@ def _tests_only_since(wt, head) -> bool:
     testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything."""
     wt = Path(wt)
     files = _git(wt, "diff", "--no-renames", "--name-only", "--end-of-options", head, "HEAD").decode().splitlines()
-    cfgs = {c for c in _git(wt, "ls-files", "--", "*playwright.config.*").decode().splitlines()
-            if Path(c).name.startswith("playwright.config.")} | {p.name for p in wt.glob("playwright.config.*")}
+    cfgs = {*_git(wt, "ls-files", "--", ":(glob)**/playwright.config.*").decode().splitlines(),
+            *(p.name for p in wt.glob("playwright.config.*"))}
     dirs = []
     for cfg in cfgs:
         text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
