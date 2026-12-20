@@ -19473,7 +19473,7 @@ Your local migration history and the migrations table from your database are dif
 The last common migration is: 20270102000000_add_order_state_account_title
 
 The migration have not yet been applied:
-20991231000000_scrum_probe
+99999999999999_scrum_dev_orphans_probe
 
 The migrations from the database are not found locally in prisma/migrations:
 20261218000000_shop_notes_order_target
@@ -19486,7 +19486,7 @@ Your local migration history and the migrations table from your database are dif
 The last common migration is: 20270102000000_add_order_state_account_title
 
 The migration have not yet been applied:
-20991231000000_scrum_probe
+99999999999999_scrum_dev_orphans_probe
 
 The migration from the database are not found locally in prisma/migrations:
 20261218000000_shop_notes_order_target
@@ -19592,7 +19592,40 @@ class DevOrphansTest(ScratchBoardCase):
             self.assertIsNone(board.migrate_status_text(wt))
 
     def test_up_to_date_prints_empty_list_and_exits_zero(self):
-        self.assertEqual(self.run_orphans("Database schema is up to date!", {}), [])
+        self.assertEqual(self.run_orphans("Database schema is up to date!\n99999999999999_scrum_dev_orphans_probe", {}), [])
+        with self.assertRaises(SystemExit):
+            self.run_orphans("Database schema is up to date!", {})
+
+    def test_hyphenated_folder_is_listed(self):
+        text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target", "20261218000000_add-shop-notes")
+        self.assertEqual(board.parse_missing_migrations(text), ["20261218000000_add-shop-notes"])
+        out = self.run_orphans(text, {"020-open": ["prisma/migrations/20261218000000_add-shop-notes/migration.sql"]})
+        self.assertEqual(out, [{"folder": "20261218000000_add-shop-notes", "job": "020-open"}])
+
+    def test_unreadable_list_line_is_an_error(self):
+        text = STATUS_MISSING.replace("20270102000000_add_blank_cost_history", "odd name folder")
+        with self.assertRaises(SystemExit):
+            self.run_orphans(text, {})
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"})
+        buf = io.StringIO()
+        with mock.patch.object(board, "migrate_status_text", return_value=text), redirect_stdout(buf), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
+        self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+
+    def test_status_without_probe_is_an_error(self):
+        text = STATUS_MISSING.replace("99999999999999_scrum_dev_orphans_probe", "20991231000000_scrum_probe")
+        with self.assertRaises(SystemExit):
+            self.run_orphans(text, {})
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"})
+        buf = io.StringIO()
+        with mock.patch.object(board, "migrate_status_text", return_value=text), redirect_stdout(buf), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                board.main(["--dir", str(self.root), "dev-orphans", "010-me"])
+        self.assertEqual((json.loads(buf.getvalue()), e.exception.code), ([], 1))
+        self.assertEqual(len(self.run_orphans(STATUS_MISSING, {})), 2)
 
     def test_substring_folder_is_not_matched(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
