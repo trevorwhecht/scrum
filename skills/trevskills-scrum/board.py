@@ -10967,16 +10967,20 @@ MIGRATE_STATUS_MARKERS = ("migrations found in", "Database schema is up to date"
 
 def parse_missing_migrations(text) -> list:
     """The folders `prisma migrate status` lists under "The migration(s) from the database are not found locally in
-    prisma/migrations:" (Prisma 5.22 and 6.19, printed when local and dev histories diverge), one per line, in order."""
+    prisma/migrations:" (Prisma 5.22 and 6.19, printed when local and dev histories diverge), one per line, in order.
+    A name is letters, digits, `_` and `-`; the list ends at a blank line, and any other line inside it raises ValueError."""
     out, on = [], False
     for line in (text or "").splitlines():
         t = line.strip()
         if any(h in t for h in MISSING_LOCALLY):
             on = True
-        elif on and re.fullmatch(r"\w+", t):
+        elif on and not t:
+            if out:
+                on = False  # the list ended
+        elif on:
+            if not re.fullmatch(r"[\w-]+", t):
+                raise ValueError(f"unreadable line in the dev-only migration list: {t!r}")
             out.append(t)
-        elif on and out:
-            on = False  # the list ended
     return out
 
 
@@ -11024,7 +11028,12 @@ def cmd_dev_orphans(root, job_id) -> list:
     `/<folder>/`, else None. Raises SystemExit (main prints [] and exits 1) when status fails or is unrecognisable."""
     job = worktree_job(root, job_id)
     text = migrate_status_text(job["worktree"])
-    folders = parse_missing_migrations(text)
+    if text is not None and DEV_ORPHANS_PROBE not in text:
+        raise SystemExit("prisma migrate status did not name the probe folder, so its listing cannot be trusted")
+    try:
+        folders = parse_missing_migrations(text)
+    except ValueError as e:
+        raise SystemExit(str(e))
     if not folders and not (text and any(m in text for m in MIGRATE_STATUS_MARKERS)):
         raise SystemExit("prisma migrate status gave no recognisable output")
     if not folders and any(h in text for h in MISSING_LOCALLY):
