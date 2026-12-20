@@ -10315,6 +10315,7 @@ class AutoResumeTest(unittest.TestCase):
     def held_sweep(self, jobs):
         """auto_resume over `jobs` written to board.json, with board.spawn's Popen mocked: [(id, env)] it started."""
         s = self.serve
+        ServeTest.calm_machine(self)  # the resume gates read RAM, CPU and live sessions: pin them, never time a load-sensitive start
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
         self.addCleanup(lambda: [s.RUNS.pop(f"p/{j['id']}", None) for j in jobs])
         with mock.patch.object(s.board.subprocess, "Popen") as popen, mock.patch.object(s, "running", return_value=False), \
