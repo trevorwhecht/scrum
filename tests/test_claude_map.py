@@ -50,12 +50,14 @@ def make_home(root):
     put(hr / "claude" / "scripts" / "tool.sh", "echo\n")
     put(hr / "claude" / "agents" / "helper.md", "---\nname: helper\ndescription: Helps out.\n---\nHELPER BODY CANARY\n")
     link(hr / "claude" / "agents" / "zagent.md", dev / "repos" / "zeta" / "agents" / "zagent.md")
+    put(hr / "claude" / "agents" / "README.md", "---\nname: readme-agent\ndescription: About this folder.\n---\n")
     put(hr / "claude" / "commands" / "go.md", "go\n")
     put(hr / "claude" / "scrum-map.md", "# map\n")
     put(hr / "claude" / "settings.json", json.dumps({
         "permissions": {"allow": ["SETTINGS CANARY"]}, "env": {"TOKEN": "SETTINGS CANARY"},
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": "python3 ~/.claude/hooks/guard.py --flag SETTINGS-CANARY"}]}]}}))
+            {"type": "command", "command": "python3 ~/.claude/hooks/guard.py --flag SETTINGS-CANARY"}]}],
+                  "not an EVENT CANARY": [{"hooks": [{"type": "command", "command": "~/.claude/hooks/guard.py"}]}]}}))
     put(hr / "repos" / "CLAUDE.md", "# repos\n")
     link(dev / "repos" / "CLAUDE.md", hr / "repos" / "CLAUDE.md")
     put(dev / "repos" / ".claude" / "rules" / "naming.md", "names\n")
@@ -165,6 +167,9 @@ class ClaudeMapTest(unittest.TestCase):
                      "`~/Developer/repos/acme/scrum`", "1 job", "2 open backlog items", "[[skill printy]]"):
             self.assertIn(part, acme)
         self.assertIn("zagent", n["zeta"])
+        self.assertNotIn("readme-agent", n["agents"])  # an agents folder's README.md is not an agent
+        self.assertIn("- [[agents]]: 2 agents", n["index"])
+        self.assertIn("- 2 agent files in", n["home repo"])
         self.assertNotIn("unlisted", "\n".join(n.values()))  # only registered projects (SCRUM_REGISTRY) get a note
         self.assertIn("[[skill printy]]", n["print and shop"])
         self.assertIn("[[docs logic (acme)]]", n["print and shop"])
@@ -345,7 +350,8 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertIn("Alpha helper. Mail [removed], call [removed] or [removed], see [removed] or [removed] or "
                       "[removed]", n["skill alpha"])
         self.assertIn("  - PreToolUse: `~/.claude/hooks/guard.py`", n["home repo"])
-        acme = n["acme"].split("## Settings", 1)[1]  # a registered project's own settings, under its note
+        self.assertNotIn("EVENT", every)  # a hooks key that is not an event name is never copied
+        acme =n["acme"].split("## Settings", 1)[1]  # a registered project's own settings, under its note
         self.assertIn("`~/Developer/repos/acme/.claude/settings.json`", acme)
         self.assertIn("  - PostToolUse: `$CLAUDE_PROJECT_DIR/.claude/hooks/lint.sh`", acme)
         self.assertIn("`~/Developer/repos/acme/.claude/settings.local.json`", acme)
