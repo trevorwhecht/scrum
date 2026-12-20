@@ -5889,6 +5889,18 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("run its `read` command", start)
         self.assertNotIn("awk '", start)
 
+    def test_cloud_job_reads_its_lane_part(self):
+        """Job 2815: cloud-job reads its Cloud job part; the other cloud commands still run the whole Cloud lane."""
+        lines = (SKILL_DIR / "lanes" / "commands.md").read_text().splitlines()
+        job = next(l for l in lines if l.startswith("- **`/trevskills-scrum cloud-job <id>"))
+        for phrase in ("run `B lane-read cloud-job`", "the command after `read:`", "with `read: none`, read the whole file"):
+            self.assertIn(phrase, job)
+        whole = next(l for l in lines if l.startswith("- **`/trevskills-scrum cloud [N]`**"))
+        for cmd in ("cloud [N]", "cloud-sync", "cloud-home <id>"):
+            self.assertIn(cmd, whole)
+        self.assertIn("run the **Cloud lane**", whole)
+        self.assertNotIn("cloud-job", whole)
+
     # --- job 1387: a fast or standard session reads only the lane parts it runs ---
     def test_start_reads_pipeline_lane_parts(self):
         lanes = SKILL_DIR / "lanes"
