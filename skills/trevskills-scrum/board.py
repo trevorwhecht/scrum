@@ -6386,7 +6386,8 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
 def _tests_only_since(wt, head) -> bool:
     """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) that cannot
     be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
-    testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything."""
+    testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything.
+    A config with `projects` and a testDir runs everything: which project inherits which testDir is not readable."""
     wt = Path(wt)
     files = _git(wt, "diff", "--no-renames", "--name-only", "--end-of-options", head, "HEAD").decode().splitlines()
     cfgs = {*_git(wt, "ls-files", "--", ":(glob)**/playwright.config.*").decode().splitlines(),
@@ -6394,7 +6395,10 @@ def _tests_only_since(wt, head) -> bool:
     dirs = []
     for cfg in cfgs:
         text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
-        for t in [t.strip() for t in PW_TEST_DIR_RE.findall(text)] or ["."]:
+        test_dirs = [t.strip() for t in PW_TEST_DIR_RE.findall(text)]
+        if test_dirs and re.search(r"\bprojects\b", text):
+            return False
+        for t in test_dirs or ["."]:
             dirs.append(os.path.normpath(os.path.join(os.path.dirname(cfg), "." if "$" in t else t)))
     if any(d == "." or d.startswith(("..", "/")) for d in dirs):
         return False
