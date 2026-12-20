@@ -24360,6 +24360,17 @@ class AsyncBacklogAddTest(_OwnServer, unittest.TestCase):
         self.assertIn(f"{{#{out['id']}}}", (self.root / "backlog.md").read_text(), "the reply's id is the item's id")
         self.assertTrue(self.wait_for(lambda: self.estimated == ["New thing"]), "no points: estimated as the sync path does")
 
+    def test_async_add_over_cap_is_refused_not_spooled(self):
+        before = (self.root / "backlog.md").read_text()
+        code, out = self.call_json("POST", "/api/p/repo/backlog", {"op": "add", "async": True, "text": "w" * 2001})
+        self.assertEqual(code, 400)
+        self.assertIn("2001 characters, over the 2000 cap", out["error"])
+        self.assertFalse(self.spool.exists())
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        code, out = self.call_json("POST", "/api/p/repo/backlog", {"op": "add", "async": True, "text": "w" * 2000})
+        self.assertEqual(code, 202)
+        self.assertEqual(len(self.spooled()), 1)
+
     def test_empty_text_is_400_and_not_spooled(self):
         for body, error in (({"text": "   "}, "backlog item text is empty"),
                             ({"text": "X", "urgency": "soon"}, "urgency must be now, next or later"),
