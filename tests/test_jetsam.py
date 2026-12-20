@@ -59,7 +59,7 @@ class JetsamTest(unittest.TestCase):
             proc("Spotify", 1000, 3)])
 
     def assertEvent(self, got, at, name, gb, started, node_gb, scrum_node):
-        self.assertEqual(sorted(got), ["app", "app_gb", "at", "gb", "name", "node_gb", "pid", "scrum_node", "started"])
+        self.assertEqual(sorted(got), ["app", "app_gb", "at", "beside_claude", "gb", "name", "node_gb", "pid", "scrum_node", "started"])
         self.assertEqual((got["name"], got["scrum_node"]), (name, scrum_node))
         for key, want in (("at", at), ("gb", gb), ("started", started), ("node_gb", node_gb)):
             self.assertAlmostEqual(got[key], want, places=4, msg=key)
@@ -196,6 +196,20 @@ class JetsamTest(unittest.TestCase):
         spotify, node = jetsam.events()
         self.assertEqual(jetsam.cause(spotify, jetsam.steps_at(spotify["at"])), "Spotify Helper (Renderer) (not a scrum process)")
         self.assertEqual(jetsam.cause(node, jetsam.steps_at(node["at"])), "node (not a scrum process)")
+
+    def test_cause_beside_a_claude_session(self):
+        self.report("py", "2026-12-17 19:19:00 +0000", [
+            proc("python3.13", 90000, 30), proc("claude.exe", 1, 30), proc("claude.exe", 1, 31)])
+        self.report("alone", "2026-12-17 19:30:00 +0000", [proc("python3.13", 90000, 40), proc("claude.exe", 1, 41)])
+        self.report("nocoal", "2026-12-17 19:40:00 +0000", [proc("python3.13", 90000, None), proc("claude.exe", 1, None)])
+        py, alone, nocoal = jetsam.events()
+        self.assertTrue(py["beside_claude"] and not py["scrum_node"])
+        self.assertEqual(jetsam.cause(py, []), "python3.13 beside a claude session (job window or chat)")
+        self.assertEqual(jetsam.cause(alone, []), "python3.13 (not a scrum process)")
+        self.assertEqual(jetsam.cause(nocoal, []), "python3.13 (not a scrum process)")
+        self.holder_log(f"{self.stamp(py['at'] - 5)} 1 python3 /x/tool.py")
+        self.assertTrue(jetsam.line(py, []).endswith(
+            " · cause: python3.13 beside a claude session (job window or chat) · cmd: python3 /x/tool.py"))
 
     # --- criterion 2: digest-start writes timing.md's `## Out of memory` ---
     def projects(self):
