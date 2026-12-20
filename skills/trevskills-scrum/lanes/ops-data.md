@@ -1,6 +1,6 @@
 # Ops lane: data run
 
-Read after `lanes/ops.md`, for `Kind: ops-data`. Dev runs first, then prod, every prod command gated by `B prod-ok`. The ledger is `$F/jobs/$ID/runs.md` (ops.md **Ledger**). The shape, schema refusal, record format and error-scan rules (`jev-gate.py prod-error` included) are those of merge.md's **Prod runs** sub-step (Prod check step 2); this file never restates them. Every run is from `$REPO`, which is the working dir (no worktree).
+Read after `lanes/ops.md`, for `Kind: ops-data`. Dev runs first, then prod, every prod command gated by `B prod-ok`. The ledger is `$F/jobs/$ID/runs.md` (ops.md **Ledger**). The shape, schema refusal, record format and error-scan rules (`jev-gate.py prod-error` included) are those of prodcheck.md's **Prod runs** sub-step (Prod check step 2); this file never restates them. Every run is from `$REPO`, which is the working dir (no worktree).
 
 1. **Scripts.** Read the `Run: npm run <script>:prod` lines of `$F/jobs/$ID/feature.md`, each with an optional ` -- <args>`. A `Datafix:` line whose text names an `npm run <script>:prod` key of `$REPO/package.json` `scripts` (with its ` -- <args>`) is that `Run:` line: append `Run: npm run <script>:prod [-- <args>]` to feature.md and go on as for a `Run:` line, never to the DATA_RUN ask. For each line build five bullets in order, and write them to `runs.md` (created now):
    - dev dry run: `<script>` with `:prod` stripped, the args without `--apply` or `--prod`

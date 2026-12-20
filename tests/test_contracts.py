@@ -34,7 +34,7 @@ def builder_text():  # builder rules live in agents/shared/builder-rules.md (job
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
-MOVED = ("setup", "commands", "newjob", "review", "merge", "routing")  # lanes/ files holding sections moved out of SKILL.md
+MOVED = ("setup", "commands", "newjob", "review", "merge", "routing", "migrate")  # lanes/ files holding sections moved out of SKILL.md
 POINTER = re.compile(r"^Read `\$HOME/\.claude/skills/trevskills-scrum/lanes/(\w+)\.md` when this section runs\.$", re.M)
 
 
@@ -455,7 +455,7 @@ class ContractTest(unittest.TestCase):
 
     def test_merge_prod_check_before_done(self):
         text = self.lane("merge")
-        step = self.section(text, "**Prod check**", "**Mark done, only now**")
+        step = self.lane("prodcheck")
         for phrase in ("stage=deploying", "deployments?sha=", "## Prod runs", "prod.md", "--title PROD_CHECK_FAILED",
                        "Try again=resume $ID", '--c "File the fix as a follow-up=followup $ID \\"<the fix, one sentence, no double quotes>\\""', "prod run command not allowed", "package.json", "no deploy, no prod runs",
                        "https://", "whether or not a Deploy URL is set", "nothing pending",
@@ -468,6 +468,9 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("Without a Deploy URL, the check is the last", step)
         self.assertLess(text.index("**Restart.**"), text.index("**Prod check**"))
         self.assertLess(text.index("**Prod check**"), text.index("**Mark done, only now**"))
+        stub = text[text.index("- **Prod check**"):text.index("- **Mark done, only now.**")]
+        self.assertIn("lanes/prodcheck.md", stub)
+        self.assertLess(len(stub), 400)
         self.assertIn("- Deploy: <", self.lane("setup"))
 
     def test_merge_closes_the_parked_job_it_redid(self):
@@ -1241,9 +1244,41 @@ class ContractTest(unittest.TestCase):
                        "a one way door is not a hard stop and never a reason to ESCALATE"):
             self.assertIn(phrase, para, phrase)
 
+    def test_merge_md_under_fact_check_limit(self):
+        merge = self.lane("merge")
+        self.assertLess(len(merge), 25500)
+        self.assertNotIn("## Migrate (Merge's schema guard)", merge)
+        self.assertNotIn("## Dev migrate (Check gate)", merge)
+        self.assertIn("\n## Resuming the builder\n", merge)
+
+    def test_prod_check_and_migrate_moved(self):
+        prod, migrate = self.lane("prodcheck"), self.lane("migrate")
+        for phrase in ("1. **Deploy.**", "2. **Prod runs.**", "3. **Smoke check**", "4. **prod.md.**",
+                       "5. On any failure, run `B ask $ID 'prod check:", "--title PROD_CHECK_FAILED"):
+            self.assertIn(phrase, prod, phrase)
+        self.assertIn("## Migrate (Merge's schema guard)", migrate)
+        self.assertIn("## Dev migrate (Check gate)", migrate)
+        for phrase in ("--title PROD_APPROVAL", "--title DATABASE_CHANGE", "Steps 0-7 only", "dev-migrated.md"):
+            self.assertIn(phrase, migrate, phrase)
+        merge = self.lane("merge")
+        for phrase in ("--title PROD_CHECK_FAILED", "--title DATABASE_CHANGE", "dev-migrated.md"):
+            self.assertNotIn(phrase, merge, phrase)
+
+    def test_migrate_pointers(self):
+        skill = (SKILL_DIR / "SKILL.md").read_text()
+        sec = skill.split("## Migrate (Merge's schema guard)")[1].split("\n## ")[0]
+        self.assertIn("lanes/migrate.md", sec)
+        self.assertNotIn("lanes/merge.md", sec)
+        self.assertIn("migrate.md's **Dev migrate (Check gate)**", self.lane("newjob"))
+        self.assertNotIn("merge.md's **Dev migrate", self.lane("newjob"))
+        board = (SKILL_DIR / "board.py").read_text()
+        self.assertNotIn("lanes/merge.md Migrate", board)
+        for path in [SKILL_DIR / "SKILL.md", SKILL_DIR / "board.py", *sorted((SKILL_DIR / "lanes").glob("*.md"))]:
+            self.assertNotRegex(path.read_text(), r"merge\.md['\"`]?s? \*{0,2}(Migrate|Dev migrate|Prod check)", path.name)
+
     def test_check_gate_dev_migrate(self):
         newjob = (SKILL_DIR / "lanes" / "newjob.md").read_text()
-        merge = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        merge = (SKILL_DIR / "lanes" / "migrate.md").read_text()
         self.assertIn("**Dev migrate (Check gate)**", newjob)
         self.assertIn("holds it in check as a queue wait, not a stall and not a stop, that serve.py starts when the lock frees", newjob)
         self.assertNotIn("into a stall", newjob)
@@ -1255,7 +1290,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn(phrase, sec)
 
     def test_dev_migrate_schema_only_inspects_sql(self):
-        sec = (SKILL_DIR / "lanes" / "merge.md").read_text().split("## Dev migrate (Check gate)")[1].split("\n## ")[0]
+        sec = (SKILL_DIR / "lanes" / "migrate.md").read_text().split("## Dev migrate (Check gate)")[1].split("\n## ")[0]
         for phrase in ("\"needs_sql\": true", "prisma migrate diff --from-schema-datasource", "--script", "--sql",
                        "a failed generation"):
             self.assertIn(phrase, sec)
@@ -3820,7 +3855,7 @@ class ContractTest(unittest.TestCase):
         self.assertLess(start, migrate.index("On any other stop"))
 
     def test_prod_approval_ask_has_own_title(self):
-        lane = self.lane("merge")
+        lane = self.lane("migrate")
         self.assertIn("\"Remove this job=abort $ID --cascade\" --title PROD_APPROVAL --recommend <key> '<why>'` and stop. If the stop names", lane)
         self.assertIn("'migrate stopped: the database update stopped; we should <what to change> because <why>.' --a \"Try again=approve $ID\" "
                       "--b \"Remove this job=abort $ID --cascade\" --title DATABASE_CHANGE --recommend <key> '<why>'", lane)
@@ -5875,7 +5910,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
 
     # --- job 1777: Merge's Migrate note covers a prod that is already migrated ---
     def test_merge_migrate_baseline_line(self):
-        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "merge.md").read_text()
+        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "migrate.md").read_text()
         migrate = self.section(text, "## Migrate (Merge's schema guard)", "## Dev migrate (Check gate)")
         lines = [l for l in migrate.splitlines() if "baseline" in l.lower()]
         self.assertEqual(len(lines), 1)
@@ -5888,8 +5923,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
 
     # --- job 832: Dev migrate never writes the prod marker ---
     def test_dev_migrate_never_writes_migrated_md(self):
-        text = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "merge.md").read_text()
-        dev = self.section(text, "## Dev migrate (Check gate)", "## Resuming the builder")
+        dev = self.lane("migrate").split("## Dev migrate (Check gate)")[1]
         self.assertIn("never writes `migrated.md`", dev)
         self.assertIn("dev-migrated.md", dev)
         self.assertIn("Only Migrate step 3, after Step 8 succeeded on prod, writes `migrated.md`", dev)
@@ -5898,7 +5932,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_lilguy_reads_only_its_lane_parts(self):
         lanes = SKILL_DIR / "lanes"
         line = next(l for l in (lanes / "lilguy.md").read_text().splitlines() if l.startswith("Every Bash call"))
-        for phrase in ("run the `read` command `B lilguy-fit` printed", "with no `read`", "`sed -n '1,/^## Migrate/p' lanes/merge.md`"):
+        for phrase in ("run the `read` command `B lilguy-fit` printed", "with no `read`", "`sed -n '1,/^## Resuming the builder/p' lanes/merge.md` and `lanes/prodcheck.md`"):
             self.assertIn(phrase, line)
         start = next(l for l in (lanes / "commands.md").read_text().splitlines() if l.startswith("- **`/trevskills-scrum start <id>`**"))
         self.assertIn("run its `read` command", start)

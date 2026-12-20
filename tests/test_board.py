@@ -14945,10 +14945,11 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(out.getvalue().count("\n"), 1)
         self.assertNotIn("read", json.loads((self.jd / "lilguy-fit.json").read_text()))
         lane = str(board.LANE_DIR)
-        self.assertEqual(got["read"].count("sed -n "), 2)
+        self.assertEqual(got["read"].count("sed -n "), 3)
         self.assertIn("; sed -n ", got["read"])
         self.assertTrue(got["read"].startswith("sed -n ") and shlex.quote(lane + "/newjob.md") in got["read"]
-                        and got["read"].endswith(shlex.quote(lane + "/merge.md")))
+                        and got["read"].endswith(shlex.quote(lane + "/prodcheck.md")))
+        self.assertIn(shlex.quote(lane + "/merge.md"), got["read"])
 
     def _parts(self, read):
         out = []
@@ -14959,25 +14960,26 @@ class LilguyFitTest(unittest.TestCase):
 
     def test_lilguy_read_ranges_start_at_headings(self):
         want = [("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"), ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
-                ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "), ("merge.md", r"3\. \*\*PR\.\*\*", r"## Migrate")]
+                ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "), ("merge.md", r"3\. \*\*PR\.\*\*", r"## Resuming the builder"),
+                ("prodcheck.md", r"# Prod check", None)]
         parts = self._parts(board.lilguy_read())
-        self.assertEqual(len(parts), 4)
+        self.assertEqual(len(parts), 5)
         for (name, a, b), (wname, ws, we) in zip(parts, want):
             lines = (board.LANE_DIR / name).read_text().splitlines()
             self.assertEqual(name, wname)
             self.assertRegex(lines[a - 1], "^" + ws)
-            self.assertRegex(lines[b], "^" + we)
+            self.assertRegex(lines[b], "^" + we) if we else self.assertEqual(b, len(lines))
 
     def test_lilguy_read_prints_only_lilguy_parts(self):
         read = board.lilguy_read()
         res = subprocess.run(read, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
         for want in ("2. **Base:**", "4. **Worktree:**", "2. **Runtime files**", "Write `round-$N/check.md`", "3. **PR.**",
-                     "7. **Clean up:**"):
+                     "7. **Clean up:**", "1. **Deploy.**", "5. On any failure, run `B ask $ID 'prod check:"):
             self.assertIn(want, res.stdout)
-        for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
+        for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Steps 0-7 only", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
-        whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md"))
+        whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md", "prodcheck.md"))
         self.assertLess(len(res.stdout), whole * 2 / 3)
 
     def test_lilguy_fit_false_prints_no_read(self):
@@ -14996,6 +14998,8 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIsNone(board.lilguy_read(tmp))
         for n in ("newjob.md", "merge.md"):
             shutil.copy(board.LANE_DIR / n, tmp / n)
+        self.assertIsNone(board.lilguy_read(tmp))  # prodcheck.md missing
+        shutil.copy(board.LANE_DIR / "prodcheck.md", tmp / "prodcheck.md")
         self.assertIsNotNone(board.lilguy_read(tmp))
         text = (tmp / "newjob.md").read_text()
         (tmp / "newjob.md").write_text(text.replace("4. **Worktree:**", "4. **Tree:**"))
@@ -15020,12 +15024,12 @@ class LilguyFitTest(unittest.TestCase):
         for bad in ("1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         merge = board.pipeline_read("merge")
-        self.assertEqual(merge.count("sed -n "), 1)
+        self.assertEqual(merge.count("sed -n "), 2)
         res = subprocess.run(merge, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
-        for want in ("3. **PR.**", "7. **Clean up:**", "## Migrate", "## Resuming the builder"):
+        for want in ("3. **PR.**", "7. **Clean up:**", "1. **Deploy.**", "## Resuming the builder"):
             self.assertIn(want, res.stdout)
-        for bad in ("# Merge\n", "2. **Base:**", "## Fast lane", "## Approve"):
+        for bad in ("## Migrate", "## Dev migrate", "# Merge\n", "2. **Base:**", "## Fast lane", "## Approve"):
             self.assertNotIn(bad, res.stdout)
 
     def test_pipeline_read_cloud_job_part(self):
@@ -15053,7 +15057,7 @@ class LilguyFitTest(unittest.TestCase):
 
     def test_pipeline_read_ranges_start_at_headings(self):
         want = {"start": [("newjob.md", r"2\. \*\*Base:\*\*"), ("review.md", r"# Review")],
-                "merge": [("merge.md", r"3\. \*\*PR\.\*\*")]}
+                "merge": [("merge.md", r"3\. \*\*PR\.\*\*"), ("prodcheck.md", r"# Prod check")]}
         for part, wants in want.items():
             parts = self._parts(board.pipeline_read(part))
             self.assertEqual(len(parts), len(wants), part)
@@ -15068,7 +15072,7 @@ class LilguyFitTest(unittest.TestCase):
         tmp.mkdir()
         for part in ("start", "merge"):
             self.assertIsNone(board.pipeline_read(part, tmp), part)
-        for n in ("newjob.md", "review.md", "merge.md"):
+        for n in ("newjob.md", "review.md", "merge.md", "prodcheck.md"):
             shutil.copy(board.LANE_DIR / n, tmp / n)
         for part in ("start", "merge"):
             self.assertIsNotNone(board.pipeline_read(part, tmp), part)
@@ -15087,7 +15091,7 @@ class LilguyFitTest(unittest.TestCase):
 
     def test_lane_read_prints_read_line(self):
         shape = {"start": r"^read: sed -n \S+ \S+/lanes/newjob\.md; sed -n \S+ \S+/lanes/review\.md\n$",
-                 "merge": r"^read: sed -n \S+ \S+/lanes/merge\.md\n$"}
+                 "merge": r"^read: sed -n \S+ \S+/lanes/merge\.md; sed -n \S+ \S+/lanes/prodcheck\.md\n$"}
         for part, pattern in shape.items():
             out = io.StringIO()
             with redirect_stdout(out):

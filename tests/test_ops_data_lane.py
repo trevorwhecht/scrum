@@ -61,7 +61,7 @@ class OpsDataLane(unittest.TestCase):
             self.assertNotIn(p, text, p)
 
     def test_merge_prod_refused_offers_ops_data(self):
-        text = (LANE.parent / "merge.md").read_text()
+        text = (LANE.parent / "prodcheck.md").read_text()
         s = text[text.index("     5. On any failure"):]
         s = s[:s.index("\n") if "\n" in s else len(s)]
         for p in ("prod run refused", 'followup $ID \\"Kind: ops-data run: npm run <script>:prod -- <args>; ...\\"',
@@ -74,7 +74,7 @@ class OpsDataLane(unittest.TestCase):
         import board
         cmd = 'followup 1475-hand-existing-stops "Kind: ops-data run: npm run fix-x:prod -- --limit=5; npm run fix-y:prod"'
         self.assertTrue(board.ASK_COMMAND_RE.fullmatch(cmd))
-        text = (LANE.parent / "merge.md").read_text()
+        text = (LANE.parent / "prodcheck.md").read_text()
         self.assertIn("Kind: ops-data run: npm run <script>:prod -- <args>; ...", text)
         self.assertNotIn('"', "Kind: ops-data run: npm run <script>:prod -- <args>; ...")
 
