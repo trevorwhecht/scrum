@@ -10123,6 +10123,16 @@ def dep_met(job) -> bool:
                           or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
 
 
+def requeued_dep(root, dep):
+    """For an aborted job whose request is open again on the backlog (its `requeued` item_key): the item's job id once a
+    new job claimed it, "" while it waits there, None when `dep` was not requeued or the item is gone (Trevor removed
+    it). A job waiting on `dep` waits on the request, never on the dead job id (jobs 2852, 2867)."""
+    if dep.get("stage") != "aborted" or not dep.get("requeued"):
+        return None
+    item = next((i for i in read_backlog(root)[1] if item_key(i) == dep["requeued"]), None)
+    return None if item is None else (item.get("job") or "")
+
+
 def drop_dead_deps(root, job_id) -> list[str]:
     """Remove from the job's depends_on each id that is missing from the board or aborted without dep_met (the "gone"
     test of wake_waiting); Trevor's answer that runs the job is the decision to go without it. Returns the dropped ids."""
@@ -11086,7 +11096,7 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
                 raise SystemExit(f"job {job_id} cannot wait on itself")
             if dep["id"] == job.get("parent"):
                 raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
-            if dep["stage"] in ("done", "aborted"):
+            if dep["stage"] == "done" or dep["stage"] == "aborted" and requeued_dep(root, dep) is None:
                 raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
             seen, todo = set(), [dep["id"]]
             while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
@@ -11381,8 +11391,15 @@ def wake_waiting(root, room=None, hold=None) -> dict:
         stage = {j["id"]: j["stage"] for j in board["jobs"]}
         by_id = {j["id"]: j for j in board["jobs"]}
         for j in filter(parked_waiting, board["jobs"]):
+            for n, d in enumerate(j.get("depends_on") or []):  # a requeued blocker: wait on the job that took its item
+                if (new := requeued_dep(root, by_id.get(d) or {})) and new in by_id and new not in j["depends_on"]:
+                    j["depends_on"][n] = new
             deps = j.get("depends_on") or []
-            gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))]
+            gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))
+                    and requeued_dep(root, by_id.get(d) or {}) is None]
+            pending = [d for d in deps if stage.get(d) == "aborted" and requeued_dep(root, by_id[d]) is not None]
+            if pending:
+                continue  # its request is on the backlog again: wait for the job that runs it
             if gone:
                 lost[j["id"]] = (gone[0], j.pop("wake", None))
             elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
@@ -13077,7 +13094,8 @@ def dead_wait_cause(job, by_id):
     if parent and (by_id.get(parent) or {}).get("stage") in (None, "done", "aborted"):
         return f"its parent {parent} is {(by_id.get(parent) or {}).get('stage') or 'gone'}"
     gone = next((d for d in job.get("depends_on") or ()
-                 if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))), None)
+                 if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))
+                 and not (by_id.get(d) or {}).get("requeued")), None)
     return f"{gone} was aborted or removed" if gone else None
 
 

@@ -9638,6 +9638,37 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertIn("wait-on <id> <blocker>", board.__doc__)
 
+    def requeued_board(self, item_line):
+        """001-first aborted and requeued with its item on the backlog as `item_line`; 002-second waits on it."""
+        (self.root / "backlog.md").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "backlog.md").write_text(item_line + "\n")
+        key = board.item_key(board.read_backlog(self.root)[1][0])
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "requeue: x", "requeued": key},
+                        {"id": "002-second", "stage": "build", "worktree": "/tmp/wt-002"},
+                        {"id": "003-third", "stage": "waiting", "depends_on": ["001-first"], "reason": "waiting"})
+
+    def test_requeued_blocker_is_waited_on_and_not_lost(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        self.assertEqual(board.cmd_wait_on(self.root, "002-second", "001-first")["waiting_on"], "001-first")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[2]["stage"], "waiting")
+
+    def test_requeued_blocker_claimed_again_moves_the_wait_to_the_new_job(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        (self.root / "backlog.md").write_text("- [x] Add the ruined shirt section → 004-new\n")
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"].append({"id": "004-new", "stage": "build", "updatedAt": "2026-01-01T00:00:00+00:00"})
+        (self.root / "board.json").write_text(json.dumps(data))
+        board.wake_waiting(self.root)
+        self.assertEqual(self.jobs()[2]["depends_on"], ["004-new"])
+
+    def test_requeued_blocker_whose_item_is_gone_is_lost(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        (self.root / "backlog.md").write_text("")
+        self.assertEqual(board.wake_waiting(self.root)["lost"], ["003-third"])
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_on(self.root, "002-second", "001-first")
+
     def test_wake_waiting_claims_when_dependency_done(self):
         self.wait_board({"id": "001-first", "stage": "done"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"],
