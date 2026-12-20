@@ -26,7 +26,7 @@
                                    neither migrated.md nor prod-migrate-started.md (and a jobs/<id>/ folder) and the
                                    folder not on its base ("gone"), plus "down", its
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
-                                   any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
+                                   any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
                                    attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top lilguy item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
@@ -6782,7 +6782,8 @@ LILGUY_READ_PARTS = (
     ("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"),
     ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
     ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "),
-    ("merge.md", r"3\. \*\*PR\.\*\*", r"## Migrate"),
+    ("merge.md", r"3\. \*\*PR\.\*\*", r"## Resuming the builder"),
+    ("prodcheck.md", r"# Prod check", None),
 )
 
 
@@ -6796,6 +6797,7 @@ PIPELINE_READ_PARTS = {
     ),
     "merge": (
         ("merge.md", r"3\. \*\*PR\.\*\*", None),
+        ("prodcheck.md", r"# Prod check", None),
     ),
     # a cloud-job session reads only Cloud lane step 2 (Dispatch and Sync run at home)
     "cloud-job": (
@@ -11058,7 +11060,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
 def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
     """Park a builder-blocked job at stage waiting on other jobs on this board (SKILL.md New job step 5), so
     wake_waiting restarts it once all have merged. blocker is a full id or a number matching one id's NNN- start, or a
-    list of them (lanes/merge.md Migrate step 2): every blocker passes every check before anything changes.
+    list of them (lanes/migrate.md Migrate step 2): every blocker passes every check before anything changes.
     then="approve <job_id>" keeps the worktree and records it as `wake`: wake_waiting then
     parks the job at needs-human with Try again, and serve.py spawns approve. Appends `<epoch> <blocker>` to
     dep-waits.txt and a `depends_on:<blocker>` queue gate per blocker, for timing.md. Returns waiting_on as the id

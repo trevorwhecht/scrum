@@ -1935,7 +1935,7 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
     `npm run` (its own session, output appended to jobs/<id>/dev-output.md). Every prod bullet first passes
     board.cmd_prod_ok (`B prod-ok`); each run is recorded in prod.md as `- run: <bullet> exit <code>` plus its last
     DATA_RUN_TAIL output lines indented 4 spaces, and one line in runs.md. The whole output of the run, not only that
-    tail, is scanned for the word error (merge.md Prod runs). A hit in a bullet that exited 0 goes to `gate` (default
+    tail, is scanned for the word error (prodcheck.md Prod runs). A hit in a bullet that exited 0 goes to `gate` (default
     data_run_gate: jev-gate.py prod-error); `handled` adds `    error found in output (Jev: handled): <first hit>` and
     the run goes on; `real`, a failed gate or a timeout adds Merge's plain `    error found in output: ` marker (the
     first matching line, trimmed to 200 chars) and fails the run. A non-zero exit never asks Jev, and nor does a run
