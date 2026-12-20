@@ -16,6 +16,10 @@ part of the scrum on the public internet. Every request must carry the secret, e
 (/mcp/<secret>, the form a claude.ai custom connector URL can hold) or as `Authorization: Bearer <secret>`. The
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
+scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+knows which repo or folder Trevor means before it hands work off. scrum_find searches every project's jobs and
+backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
+force is true, so the same work is not done twice.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -181,8 +185,53 @@ def t_add(a):
         raise ToolError("urgency must be now, next or later")
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
+    if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
+        return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
+                                          "force=true only if he says it is different", "matches": dupes}
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                        {"op": "add", "text": a["text"], "urgency": urgency}))
+
+
+MAP_MAX = 60_000
+STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
+
+
+def t_map(_a):
+    f = Path(os.environ.get("SCRUM_MAP") or Path.home() / ".claude" / "scrum-map.md")
+    if not f.is_file():
+        raise ToolError(f"no scrum map at {f}")
+    text = f.read_text(errors="replace")
+    return text if len(text) <= MAP_MAX else text[:MAP_MAX] + f"\n\n[cut at {MAP_MAX} characters]"
+
+
+def words(s):
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in s or "").split() if w not in STOP_WORDS and len(w) > 1}
+
+
+def matches(query, text):
+    """True when most of the query's words are in text: every word for 1-2 words, all but one for more."""
+    q, t = words(query), words(text)
+    return bool(q) and len(q & t) >= (len(q) if len(q) <= 2 else len(q) - 1)
+
+
+def open_work(project, query):
+    out = []
+    for j in jobs_of(project):
+        if j.get("stage") not in ("done", "aborted") and matches(query, j.get("title", "")):
+            out.append({"project": project, "kind": "job", **brief(j)})
+    status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
+    for i in items if status < 400 and isinstance(items, list) else []:
+        if isinstance(i, dict) and not i.get("done") and matches(query, i.get("text", "")):
+            out.append({"project": project, "kind": "backlog", "text": i.get("text"), "points": i.get("points"),
+                        "id": i.get("id")})
+    return out
+
+
+def t_find(a):
+    if not words(a.get("query")):
+        raise ToolError("query needs at least one real word")
+    found = [m for name in ([a["project"]] if a.get("project") else project_names()) for m in open_work(name, a["query"])]
+    return found or "No open job or backlog item matches."
 
 
 def t_run_next(a):
@@ -245,9 +294,16 @@ TOOLS = {
                          ["project", "job_id", "action"], RW),
     "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
                       {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
+                  "handing work off, so the right project and folder are named.", {}, [], RO),
+    "scrum_find": (t_find, "Search every project's open jobs and backlog for a phrase, to see whether the work is "
+                   "already queued or running. Omit project for all projects.",
+                   {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
     "scrum_add": (t_add, "Add a backlog item. urgency later (default) puts it at the bottom, next at the top, now "
-                  "starts a job for it at once.", {"project": PROJECT, "text": {"type": "string"},
-                                                   "urgency": {"type": "string", "enum": ["later", "next", "now"]}},
+                  "starts a job for it at once. It refuses work that looks already queued or running and returns the "
+                  "matches; force=true adds it anyway, only once Trevor says it is different.",
+                  {"project": PROJECT, "text": {"type": "string"},
+                   "urgency": {"type": "string", "enum": ["later", "next", "now"]}, "force": {"type": "boolean"}},
                   ["project", "text"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
@@ -286,8 +342,10 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read a job's question "
-                                  "and options to him and confirm before scrum_answer, approve or run."}
+                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
+                                  "the right project or folder, and scrum_find before adding work, so nothing runs "
+                                  "twice. Read a job's question and options to him and confirm before scrum_answer, "
+                                  "approve or run."}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

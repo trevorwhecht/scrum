@@ -76,7 +76,7 @@ tailscale funnel --bg --https=8443 http://127.0.0.1:8766                # expose
 python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url      # the connector URL, secret included
 ```
 
-In Claude: Settings → Connectors → Add custom connector, then paste that URL. Tools: `scrum_waiting`, `scrum_job`, `scrum_answer`, `scrum_job_action` (approve, rework, resume, pause), `scrum_board`, `scrum_backlog`, `scrum_add`, `scrum_run_next`, `scrum_projects` and `send_me_text`. `send_me_text` sends an iMessage from the Mac's Messages app, and only to the number or Apple ID saved in `~/.claude/trevskills-scrum/notify-to` (for example `echo '+1…' > ~/.claude/trevskills-scrum/notify-to`). The first send asks macOS to let the bridge control Messages. To turn it off, run `tailscale funnel --https=8443 off`.
+In Claude: Settings → Connectors → Add custom connector, then paste that URL. Tools: `scrum_waiting`, `scrum_job`, `scrum_answer`, `scrum_job_action` (approve, rework, resume, pause), `scrum_board`, `scrum_backlog`, `scrum_add`, `scrum_run_next`, `scrum_projects`, `scrum_map` (reads `~/.claude/scrum-map.md`), `scrum_find` and `send_me_text`. `scrum_add` refuses an item that looks like open work already queued or running and returns the matches, unless `force` is true. `send_me_text` sends an iMessage from the Mac's Messages app, and only to the number or Apple ID saved in `~/.claude/trevskills-scrum/notify-to` (for example `echo '+1…' > ~/.claude/trevskills-scrum/notify-to`). The first send asks macOS to let the bridge control Messages. To turn it off, run `tailscale funnel --https=8443 off`.
 
 ## Change the scrum
 

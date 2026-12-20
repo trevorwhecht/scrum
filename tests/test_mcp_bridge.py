@@ -36,7 +36,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
         if self.path.endswith("/board.json"):
             return self.send_json(200, BOARD)
         if self.path.endswith("/backlog"):
-            return self.send_json(200, [{"text": "a", "done": False}, {"text": "b", "done": True}])
+            return self.send_json(200, [{"text": "a", "done": False}, {"text": "b", "done": True},
+                                        {"text": "Vanguard dark mode toggle", "done": False, "id": "x1"}])
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -150,11 +151,35 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(FakeDashboard.seen, [])
 
     def test_add_and_backlog(self):
-        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "dark mode", "urgency": "next"})["isError"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "dark mode", "urgency": "next"})
+        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "next"})
         self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
-        self.assertEqual([i["text"] for i in items], ["a"])
+        self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
+
+    def test_add_refuses_duplicates_unless_forced(self):
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
+        self.assertFalse(out["added"])
+        self.assertEqual(out["matches"][0]["id"], "x1")
+        self.assertFalse(any(s[0] == "POST" for s in FakeDashboard.seen))
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "Fix the vanguard LOGIN"})["content"][0]["text"])
+        self.assertEqual(out["matches"][0]["id"], "101")  # an open job, not only the backlog
+        self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "force": True})
+        self.assertEqual(FakeDashboard.seen[-1][0], "POST")
+
+    def test_find_skips_done_work_and_searches_all_projects(self):
+        out = json.loads(self.call("scrum_find", {"query": "dark mode"})["content"][0]["text"])
+        self.assertEqual({m["project"] for m in out}, {"vanguard", "owner/repo"})
+        self.assertEqual(self.call("scrum_find", {"query": "old"})["content"][0]["text"], "No open job or backlog item matches.")
+        self.assertTrue(self.call("scrum_find", {"query": "the a"})["isError"])
+
+    def test_map(self):
+        f = Path(self.tmp.name) / "map.md"
+        f.write_text("# Map\nvanguard: ~/Developer/repos/vanguard\n")
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_MAP": str(f)}):
+            self.assertIn("vanguard:", self.call("scrum_map")["content"][0]["text"])
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_MAP": str(f) + ".missing"}):
+            self.assertTrue(self.call("scrum_map")["isError"])
 
     def test_send_me_text_passes_message_as_argument(self):
         calls = []
