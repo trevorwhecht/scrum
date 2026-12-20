@@ -2001,9 +2001,10 @@ $("blList").addEventListener("click", e => {
     return;
   }
   b.disabled = true;
+  const item = act === "delete" && (backlogs[blProject()] || []).find(i => i.index === index), key = item && blDraftKey(item);
   backlogCall(url => act === "run" ? post(`${url}/run`, {index, cooldown_bypass: true}).then(() => $("backlog").close())
     : post(url, act === "delete" ? {op: "delete", index} : act === "setup-done" ? {op: "setup-done", index}
-      : {op: "move", index, to: openIndexes().at(act === "up" ? 0 : -1)}));
+      : {op: "move", index, to: openIndexes().at(act === "up" ? 0 : -1)}).then(r => { if (key) blDrafts.delete(key); return r; }));  // a deleted item's refused-edit draft goes with it
 });
 $("blList").addEventListener("change", e => {
   const index = +e.target.closest("li").dataset.i;
