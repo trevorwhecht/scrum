@@ -624,6 +624,28 @@ class ClaudeMapTest(unittest.TestCase):
         n = self.build()
         self.assertNotIn("skills part 2", n)
 
+    def test_what_lives_where_note_is_linked_from_index(self):
+        n = self.build()
+        self.assertIn("- [[what lives where]]: ", n["index"])
+        note = n["what lives where"]
+        self.assertEqual(claude_map.mcp_bridge.map_note("what lives where"), note)  # scrum_map with that note
+        mine, botwork = note.split("## botwork", 1)
+        for phrase in ("Short facts and preferences go to a memory note", "`memory_save`",
+                       "Shop, pricing, business and code knowledge goes to the matching repo or skill `.md`",
+                       "`scrum_add` as `Lane: lilguy — knowledge save`", "never hand edited in a scrum repo",
+                       "Rules go in CLAUDE.md, a rules file or a skill",
+                       "Secrets are never saved in any note or in chat memory",
+                       "claude.ai memory holds only what a chat needs to find things, as pointers to these places",
+                       "On a conflict the local file wins"):
+            self.assertIn(phrase, mine)
+        for phrase in ("`~/ClaudeProjects/knowledge.md`", "each project's `knowledge.md`",
+                       "the botwork template and `deploy.sh`",
+                       "without overwriting their `knowledge.md`, `backlog.md` or `jobs/`",
+                       "- Local: more powerful and portable, but needs a computer awake and Trevor's support.",
+                       "- App only: no setup, but limited memory, no structure from Trevor, no autonomy.",
+                       "The botwork connector is not built yet"):
+            self.assertIn(phrase, botwork)
+
 
 if __name__ == "__main__":
     unittest.main()
