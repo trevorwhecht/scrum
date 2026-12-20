@@ -5337,7 +5337,7 @@ def park_spent(root, job, stage, used, project=None):
             if not live or live.get("paused") or live.get("stage") != job["stage"] or live.get("queued_launch") \
                     or not (board.stalled(live) or live.get("limitResetAt")):
                 raise board._Gone
-            board.park(root, live, question, parsed, "BUILDER_BLOCKED", why)
+            board.park(root, live, question, parsed, "BUILDER_BLOCKED", why, runlog=job.get("runlog") or None)
     except board._Gone:
         return False
     board.play(board.sound("needs-human"))

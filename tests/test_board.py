@@ -17474,6 +17474,32 @@ class ProcessHealthTest(unittest.TestCase):
              "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]} for i in ids])
         self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b", "103-c"])
 
+    def test_spent_ask_uses_its_own_runlog_not_stop_md(self):
+        """Job 2797: an ask line's runlog beats stop.md; a legacy line (no runlog) still reads stop.md."""
+        ids = ("101-a", "102-b", "103-c")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        self.put("logs/out.log", "Not logged in \u00b7 Please run /login\n")
+        self.put("logs/ok.log", "built the thing\n")
+        for i, log in (("101-a", "logs/ok.log"), ("102-b", "logs/out.log"), ("103-c", "logs/out.log")):
+            self.put(f"jobs/{i}/stop.md", f"# Stop\n- Last run log: {log}\n- Last reason: x\n")
+        own = {"101-a": "logs/out.log", "102-b": "logs/ok.log"}
+        self.lines("questions.log", [
+            dict({"job": i, "kind": "ask", "question": "auto-resume spent in check: its retries ran out.",
+                  "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]},
+                 **({"runlog": own[i]} if i in own else {})) for i in ids])
+        self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b"])
+
+    def test_park_records_runlog_only_when_given(self):
+        for given, want in (("logs/a.log", "logs/a.log"), (None, None)):
+            with tempfile.TemporaryDirectory() as d:
+                job = {"id": "101-a", "stage": "build"}
+                (Path(d) / "scrum").mkdir()
+                board.park(Path(d) / "scrum", job, "q?", [], "T", runlog=given)
+                line = json.loads((Path(d) / "scrum" / "questions.log").read_text().splitlines()[-1])
+                self.assertEqual(line.get("runlog"), want)
+                self.assertEqual("runlog" in line, given is not None)
+
     def stops_flag(self, stops):
         """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
         ids = ("101-a", "102-b", "103-c")

@@ -4125,14 +4125,19 @@ def _flag_weekly(weekly, flagged):
 FIT_RANK = {"lilguy": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
 
 
-def _spent_signed_out(root, job) -> bool:
-    """True when jobs/<job>/stop.md's `- Last run log:` file (path relative to the scrum root) holds the sign-out line."""
+def _spent_signed_out(root, job, runlog=None) -> bool:
+    """True when the run log (path relative to the scrum root) holds the sign-out line: `runlog`, the one the ask's
+    questions.log line recorded, else jobs/<job>/stop.md's `- Last run log:` (a legacy line has no runlog)."""
     try:
-        stop = (Path(root) / "jobs" / str(job) / "stop.md").read_text(encoding="utf-8", errors="replace")
-        m = re.search(r"^- Last run log:[ \t]*(\S[^\n]*?)[ \t]*$", stop, re.M)
-        if not m or m[1] == "none":
-            return False
-        return bool(LOGIN_RE.search(Path(root, m[1]).read_text(encoding="utf-8", errors="replace")))
+        if runlog:
+            path = str(runlog)
+        else:
+            stop = (Path(root) / "jobs" / str(job) / "stop.md").read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^- Last run log:[ \t]*(\S[^\n]*?)[ \t]*$", stop, re.M)
+            if not m or m[1] == "none":
+                return False
+            path = m[1]
+        return bool(LOGIN_RE.search(Path(root, path).read_text(encoding="utf-8", errors="replace")))
     except (OSError, ValueError):
         return False
 
@@ -4194,7 +4199,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
-        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job):
+        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job, q.get("runlog")):
             continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
         if not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
@@ -10810,9 +10815,10 @@ def is_guard_ask(reason) -> bool:
     return reason.startswith(GUARD_ASK_PREFIXES) or GUARD_ASK_WRONG_BRANCH in reason[:80]
 
 
-def park(root, job, question, parsed, title, recommend=None, auto=False):
+def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None):
     """The needs-human field update and questions.log line of cmd_ask. Caller holds the board lock and plays the sound.
-    auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true."""
+    auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true.
+    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check."""
     if job.get("reason") != question:
         job.pop("outcome", None)  # a new blocker: the last run's outcome no longer applies
     job.update(stage="needs-human", reason=question, question=question, options=parsed, stopTitle=title,
@@ -10826,6 +10832,8 @@ def park(root, job, question, parsed, title, recommend=None, auto=False):
              "kind": "bigboy" if question.startswith(("bigboy review: main not updated", BLOCKED)) else "ask"}
     if auto or is_guard_ask(question):
         entry["auto"] = True  # the scrum resumes or answers it itself: no stop for process_health
+    if runlog:
+        entry["runlog"] = runlog
     if recommend:
         job["recommend"] = entry["recommend"] = recommend
     else:
