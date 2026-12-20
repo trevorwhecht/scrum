@@ -25,7 +25,7 @@ send_me_text sends an iMessage from this Mac's Messages app to the one number or
 goes to osascript as an argument, never pasted into the script.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -129,14 +129,39 @@ def t_projects(_a):
     return project_names()
 
 
+BOARDS_WAIT = 20  # seconds for the whole answer when a tool reads every project at once
+
+
+def each_board(names, fn):
+    """(results of fn(name) for each board that answered within BOARDS_WAIT, a line for each that did not)."""
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
+    futs = {ex.submit(fn, n): n for n in names}
+    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT)
+    ex.shutdown(wait=False, cancel_futures=True)
+    got, missed = [], []
+    for f, n in futs.items():
+        if f not in done:
+            missed.append(f"{n} did not answer in time, ask again")
+        elif f.exception() and len(names) == 1:
+            raise f.exception()
+        elif f.exception():
+            missed.append(f"{n} failed: {f.exception()}")
+        else:
+            got.append(f.result())
+    return got, missed
+
+
+def with_missed(found, missed, empty):
+    """The list as before when every board answered (`empty` text when none); else what the others held beside who did not."""
+    if not missed:
+        return found or empty
+    return {"found": found, "not answered": missed}
+
+
 def t_waiting(a):
     names = [a["project"]] if a.get("project") else project_names()
-    out = []
-    for name in names:
-        for j in jobs_of(name):
-            if j.get("stage") == "needs-human":
-                out.append({"project": name, **brief(j)})
-    return out or "Nothing is waiting on Trevor."
+    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n) if j.get("stage") == "needs-human"])
+    return with_missed([j for jobs in got for j in jobs], missed, "Nothing is waiting on Trevor.")
 
 
 def t_board(a):
@@ -230,8 +255,8 @@ def open_work(project, query):
 def t_find(a):
     if not words(a.get("query")):
         raise ToolError("query needs at least one real word")
-    found = [m for name in ([a["project"]] if a.get("project") else project_names()) for m in open_work(name, a["query"])]
-    return found or "No open job or backlog item matches."
+    got, missed = each_board([a["project"]] if a.get("project") else project_names(), lambda n: open_work(n, a["query"]))
+    return with_missed([m for found in got for m in found], missed, "No open job or backlog item matches.")
 
 
 def t_run_next(a):
