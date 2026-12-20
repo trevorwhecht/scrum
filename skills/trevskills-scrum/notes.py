@@ -245,7 +245,8 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
             else:
                 text = old.replace(replace, fact)
         else:
-            text = old if fact in old else old.rstrip("\n") + f"\n\n{today()}: {fact}\n"
+            entry = r"(?:^|\n\n)(?:\d{4}-\d{2}-\d{2}: )?" + re.escape(fact) + r"(?=\n\n|\n*\Z)"  # a whole entry, not a substring
+            text = old if re.search(entry, old) else old.rstrip("\n") + f"\n\n{today()}: {fact}\n"
         listed = f"]({name}.md)" in idx
         if text == old and listed:
             return f"Nothing changed: this fact is already saved in {shown(note)}."

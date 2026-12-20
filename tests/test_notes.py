@@ -236,6 +236,15 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(self.files(), before)
             self.assertEqual(index.read_text(), self.INDEX)
 
+    def test_memory_save_already_saved_matches_whole_entries(self):
+        note = self.mem / "rounding-pref.md"
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            notes.save("rounding-pref", "Round zebra quotes up to the quarter.")
+            self.assertNotIn("already saved", notes.save("rounding-pref", "Round zebra quotes up"))
+            self.assertIn("2026-03-04: Round zebra quotes up\n", note.read_text())
+            self.assertIn("already saved", notes.save("rounding-pref", "Round zebra quotes up"))
+            self.assertIn("already saved", notes.save("rounding-pref", "Round zebra quotes up to the quarter."))
+
     def test_memory_save_points_at_the_existing_note(self):
         before = self.files()
         out = notes.save("quote-rounding", "Round to the dollar.", title="Rounding quotes",
