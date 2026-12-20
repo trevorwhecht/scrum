@@ -20032,6 +20032,38 @@ class StuckEscalateTest(_StuckBase):
         self.assertIn(f"parked as stuck ({'w' * 120}); name the repo files it changes", self.items()[0])
         self.assertNotIn("w" * 121, self.items()[0])
 
+    def test_item_names_project_and_unblock_excerpt(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "unblock-1.md").write_text("VERDICT: ESCALATE\n{odd} cause \u2192 migration drift " + "z" * 700)
+        (d / "stop.md").write_text("STOPFILE")
+        board.cmd_stuck_escalate(self.root, job_id)
+        item = self.items()[0]
+        self.assertIn(f"stop DATABASE_CHANGE on job {job_id} parked as stuck (", item)
+        self.assertIn(f". Project: {self.root.resolve().parent.name}", item)
+        self.assertIn("Evidence (unblock-1.md): VERDICT: ESCALATE odd cause migration drift zzz", item)
+        self.assertNotIn("STOPFILE", item)
+        self.assertEqual(item.count("z"), 600 - len("VERDICT: ESCALATE\n{odd} cause \u2192 migration drift "))
+        self.assertNotIn("\u2192", item)
+        self.assertNotIn("{odd}", item)
+
+    def test_item_falls_back_to_stop_md(self):
+        job_id = self.parked()
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stop.md").write_text("STOPFILE body")
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIn("Evidence (stop.md): STOPFILE body", self.items()[0])
+
+    def test_item_with_no_evidence_file_has_project_only(self):
+        job_id = self.parked()
+        board.cmd_stuck_escalate(self.root, job_id)
+        item = self.items()[0]
+        self.assertIn(f"; name the repo files it changes. Project: {self.root.resolve().parent.name} {{", item)
+        self.assertNotIn("Evidence", item)
+
     def test_item_goes_to_the_trevskills_scrum_board(self):
         pipe = Path(self.tmp.name) / "pipe"
         (pipe / "scrum").mkdir(parents=True)
