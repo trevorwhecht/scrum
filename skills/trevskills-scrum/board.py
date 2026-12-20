@@ -20,12 +20,13 @@
                                    for one blocker, a list for several); one bad blocker changes nothing.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
-  board.py dev-orphans <id>        print [{"folder","job","gone","down"}]: the migration folders the dev database holds that
+  board.py dev-orphans <id>        print [{"folder","job","gone","down","waits_on_me"}]: the migration folders the dev database holds that
                                    the job's worktree lacks (npx prisma migrate status), the open job whose branch has each
                                    (null when none), and when job is null the aborted job whose branch has it, with no
                                    neither migrated.md nor prod-migrate-started.md (and a jobs/<id>/ folder) and the
                                    folder not on its base ("gone"), plus "down", its
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
+                                   "waits_on_me" is true when that job's depends_on chain reaches <id> (wait-on would refuse it);
                                    any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
                                    attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top lilguy item to
@@ -11067,6 +11068,20 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
     return parsed
 
 
+def _waits_on(jobs: list, start: str, target: str) -> bool:
+    """True when following depends_on from job `start` (itself included), directly or through other jobs, reaches
+    `target`. A loop that never reaches it ends the walk."""
+    seen, todo = set(), [start]
+    while todo:
+        i = todo.pop()
+        if i == target:
+            return True
+        if i not in seen:
+            seen.add(i)
+            todo += next((j.get("depends_on") or [] for j in jobs if j["id"] == i), [])
+    return False
+
+
 def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
     """Park a builder-blocked job at stage waiting on other jobs on this board (SKILL.md New job step 5), so
     wake_waiting restarts it once all have merged. blocker is a full id or a number matching one id's NNN- start, or a
@@ -11098,14 +11113,8 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
                 raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
             if dep["stage"] == "done" or dep["stage"] == "aborted" and requeued_dep(root, dep) is None:
                 raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
-            seen, todo = set(), [dep["id"]]
-            while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
-                i = todo.pop()
-                if i == job_id:
-                    raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
-                if i not in seen:
-                    seen.add(i)
-                    todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
+            if _waits_on(board["jobs"], dep["id"], job_id):  # reaching job_id would leave the whole cycle waiting for good
+                raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
             if dep["id"] not in dep_ids:
                 dep_ids.append(dep["id"])
         job.update(stage="waiting", depends_on=dep_ids, reason=f"waiting on {', '.join(dep_ids)}", updatedAt=now(),
@@ -11203,14 +11212,14 @@ def _on_ref(wt, ref, path):
 
 
 def cmd_dev_orphans(root, job_id) -> list:
-    """[{"folder", "job", "gone", "down"}] for each migration folder dev holds that the job's worktree lacks (parsed from
+    """[{"folder", "job", "gone", "down", "waits_on_me"}] for each migration folder dev holds that the job's worktree lacks (parsed from
     `prisma migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
     `/<folder>/`, else None. With job None, gone is the first aborted job whose branch tree has that path, whose
     jobs/<gone>/ folder exists with neither migrated.md nor prod-migrate-started.md (Merge writes the latter before the
     prod migrate, so a missing migrated.md alone is no proof it never reached prod) and whose base lacks prisma/migrations/<folder>/
     migration.sql; down is `scrum/<gone>:prisma/migrations/<folder>/down.sql` when that branch has it. A git failure
     reading a gone job's tree or base leaves both None. Raises SystemExit (main prints [] and exits 1) when status fails
-    or is unrecognisable."""
+    or is unrecognisable. waits_on_me is True when job is set and _waits_on(job, job_id) holds (the cmd_wait_on circle)."""
     job = worktree_job(root, job_id)
     text = migrate_status_text(job["worktree"])
     if text is not None and DEV_ORPHANS_PROBE not in text:
@@ -11253,7 +11262,8 @@ def cmd_dev_orphans(root, job_id) -> list:
             if f"prisma/migrations/{f}/down.sql" in tree(i):
                 down = f"scrum/{i}:prisma/migrations/{f}/down.sql"
             break
-        out.append({"folder": f, "job": owner, "gone": gone, "down": down})
+        out.append({"folder": f, "job": owner, "gone": gone, "down": down,
+                    "waits_on_me": owner is not None and _waits_on(jobs, owner, job_id)})
     return out
 
 

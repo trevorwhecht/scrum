@@ -3870,6 +3870,21 @@ class ContractTest(unittest.TestCase):
                       "--a \"Try again=approve $ID\" "
                       "--b \"Remove this job=abort $ID --cascade\" --title DATABASE_CHANGE --recommend <key> '<why>'`", migrate)
 
+    def test_migrate_accepts_drift_of_jobs_waiting_on_this_one(self):
+        migrate = self.section(skill_text(), "## Migrate", "## Merge")
+        wait = migrate.index('`B wait-on $ID <every job> --then "approve $ID"`')
+        self.assertIn('only the jobs whose entry has `"waits_on_me": false`', migrate)
+        circle = migrate[wait:migrate.index("**dev rollback**")]
+        for phrase in ('every folder has a job with `"waits_on_me": true`', "`<folder> <job>`", "`$F/jobs/$ID/drift-accepted.md`",
+                       "re-run **Migrate** from step 1 once, with no `B ask`, no `wait-on`",
+                       "no change to the dev database", "already listed in `drift-accepted.md`", "fall through",
+                       "never recommend undoing"):
+            self.assertIn(phrase, circle)
+        for phrase in ("accept-drift=<folder>,<folder>", "drift-accepted.md", "git show scrum/<job>:prisma/migrations/<folder>/migration.sql",
+                       "Steps 0c, 3, 6.4 and 7", "still a stop", "Step 8 is unchanged"):
+            self.assertIn(phrase, migrate)
+        self.assertLess(migrate.index("accept-drift="), wait)
+
     def test_migrate_rolls_back_aborted_job_dev_folder(self):
         migrate = self.section(skill_text(), "## Migrate", "## Merge")
         wait = '`B wait-on $ID <every job> --then "approve $ID"`'
