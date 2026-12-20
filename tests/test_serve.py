@@ -21022,6 +21022,21 @@ class UiSweepTickTest(unittest.TestCase):
         (self.other / "scrum" / "ui-sweep.json").write_text(json.dumps({"at": time.time() - 600, "result": "running"}))
         self.assert_skipped()
 
+    def test_stuck_running_record_becomes_error(self):
+        """Job 2823: an old `running` record with a dead session is rewritten as `error` (since kept) with one UI sweep
+        processes line; a young one, or one whose session lives, is left alone."""
+        old = time.time() - self.serve.E2E_FULL_STALE - 60
+        for at, alive, want in ((old, False, "error"), (time.time() - 60, False, "running"), (old, True, "running")):
+            self.record(at=at, since="s1", head="h", dir="/x/ui-sweep/20261216T000600Z", result="running")
+            with mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: alive), \
+                    mock.patch.object(self.serve.board, "log_process") as log:
+                self.dirty = b" M x\n"  # stops after the rewrite: no new sweep
+                self.tick()
+            self.assertEqual((self.read()["result"], self.read()["since"]), (want, "s1"))
+            self.assertEqual(log.call_count, int(want == "error"))
+            if want == "error":
+                self.assertEqual(log.call_args.args[:2], ("UI sweep", "error"))
+
     def test_skip_held_work_on_any_board(self):
         """Job 1876: held work (a queued launch) on another project's board stops the sweep; none lets it go on."""
         job = {"id": "j1", "stage": "build", "queued_launch": {"stage": "build"}}
