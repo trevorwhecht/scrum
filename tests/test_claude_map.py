@@ -157,7 +157,10 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertIn("[[gone]]", n["index"])
 
     def test_links_resolve_and_no_orphans(self):
+        put(self.dev / "repos" / "zeta" / "agents" / "zagent.md",
+            "---\nname: zagent\ndescription: See [[ghost note]] and ![[embed]] for more.\n---\n")  # copied text, no link
         n = self.build()
+        self.assertIn("See ((ghost note)) and !((embed)) for more.", n["agents"])
         linked = set()
         for name, text in n.items():
             self.assertIsNone(re.search(r"[\\/:#^\[\]|]", name), name)
