@@ -1815,6 +1815,7 @@ def approve_job(project, root, job_id, migrated=False):
 
 def rework_job(project, root, job_id, feedback):
     """The Send back button, and a `rework` answer."""
+    board.check_item_length(feedback or "")  # refuse, never cut
     feedback = board.clean(feedback or "", board.ITEM_MAX)
     if not feedback:
         raise SystemExit("feedback is empty")
@@ -2098,6 +2099,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
             and board.cooling_down():
         return 409, {"error": board.COOLDOWN_CHAT}
+    board.check_item_length(note or "")
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     typed.update({"by": by} if by else {})
@@ -15659,6 +15661,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == "approve":
             started = approve_job(project, root, job_id, bool(body.get("migrated")))
         elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS
+            board.check_item_length(body.get("feedback") or "")
             note = board.clean(body.get("feedback") or "", board.ITEM_MAX)
             board.log_note(root, job_id, "discuss", note)  # blank logs nothing
             prompt = f"/trevskills-scrum discuss {job_id}" + (f" {json.dumps(note)}" if note else "")

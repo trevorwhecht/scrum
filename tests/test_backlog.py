@@ -77,6 +77,16 @@ class BacklogTest(unittest.TestCase):
         out = board.cmd_backlog_spec(self.root, self.JOB)
         self.assertEqual(out["added"], ["Short one (from 095-bigboy)", "Shortened (from 095-bigboy)"])
 
+    def test_job_notes_refuse_over_cap(self):
+        job = board.cmd_new(self.root, "noted")
+        long = "n" * (board.ITEM_MAX + 1)
+        for action in ("rework", "discuss"):
+            with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+                board.log_note(self.root, job, action, long)
+        self.assertFalse((self.root / "questions.log").exists())
+        board.log_note(self.root, job, "rework", "n" * board.ITEM_MAX)
+        self.assertTrue((self.root / "questions.log").exists())
+
     def test_reopen_and_roadmap_insert_refuse_over_cap(self):
         old = board.cmd_new(self.root, "old")
         board.cmd_abort(self.root, old, False)
