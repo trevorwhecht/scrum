@@ -4165,7 +4165,7 @@ def cloud_tick(project, root, jobs, now=None):
 
 
 
-OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load"})  # held_gate tokens of the RAM, disk and CPU gates
+OFFLOAD_GATES = frozenset({"ram", "vm_pressure", "swap", "disk", "cpu_busy", "cpu_load", "usage_allowance"})  # held_gate tokens of the RAM, disk and CPU gates, and no account having room
 OFFLOAD_RETRY_AT: dict[str, float] = {}  # project -> time.time() before which offload_tick claims nothing (a failed start)
 OFFLOAD_SETUP_AT: dict[str, float] = {}  # account -> time.time() of offload_tick's last cloud_runner.setup run for it
 SETUP_ACCOUNT_RE = re.compile(r"use the (\w+) API credit")  # the account a CLOUD_SETUP stop's question names
