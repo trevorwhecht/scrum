@@ -3314,8 +3314,8 @@ def write_tokens(root, digest_id):
     per job with rows, costliest first (lane, added lines from _fit_diff, usd, tokens, tokens per added line or `-`) and
     one indented line per (agent, round, model), costliest first; then each job with no rows, in listed order, which
     says so and never reads its diff. `## Flagged`: the jobs _token_reasons flags, costliest first, each with
-    _costliest_detail. A job's lane median is scaled up by its changed files over the lane's median file count (never down; unscaled when either is unknown). A lane's median leaves out jobs whose board entry has shop, worker or cloud (None when the lane
-    has no other job). Under unittest with no SCRUM_TRANSCRIPTS it reads no transcripts (job_costs' guard), and an
+    _costliest_detail. A job's lane median is scaled up by its changed files over the lane's median file count (never down; unscaled when either is unknown). A lane has two medians: local jobs, and jobs whose board entry has shop, worker or cloud (each job gets its own kind's;
+    None when fewer than 3 jobs feed it). Under unittest with no SCRUM_TRANSCRIPTS it reads no transcripts (job_costs' guard), and an
     unregistered root reads none. Overwrites the file on every run."""
     d = Path(root) / "digests" / digest_id
     listed = list(dict.fromkeys(l.strip() for l in (d / "jobs.txt").read_text().splitlines() if l.strip()))
@@ -3371,12 +3371,14 @@ def write_tokens(root, digest_id):
             out.append(f"  - {agent} · round {'-' if rnd is None else rnd} · {model or 'unknown'} · ${u:.2f} · {t:,} tokens")
     ranked = sorted(costs, key=lambda j: (-costs[j][1], j))
     top = {j for j in ranked[:TOKENS_FLAG["top"]] if costs[j][1] > 0}
-    medians = {}
-    for ln in set(lane.values()):  # a shop, worker or cloud run's agents are not in these transcripts: no median input
-        vals = sorted(costs[j][1] for j in costs if lane[j] == ln
-                      and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud")))
-        mid = len(vals) // 2
-        medians[ln] = None if not vals else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    def remote(j):
+        return any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))
+    medians = {}  # (lane, ran remotely) -> median usd, None under 3 jobs (a shop run's agents are not in these transcripts)
+    for ln in set(lane.values()):
+        for rem in (False, True):
+            vals = sorted(costs[j][1] for j in costs if lane[j] == ln and remote(j) == rem)
+            mid = len(vals) // 2
+            medians[ln, rem] = None if len(vals) < 3 else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
     file_medians = {ln: statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
                     and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))]) else None
                     for ln in set(lane.values())}
@@ -3384,7 +3386,7 @@ def write_tokens(root, digest_id):
     for j in ranked:
         fm = file_medians[lane[j]]
         scale = files[j] / fm if j in files and fm else 1.0  # size-driven cost is not waste: only scaled up
-        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j]], top, scale) + _two_sessions(by_job[j]) \
+        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j], remote(j)], top, scale) + _two_sessions(by_job[j]) \
             + _two_agents(by_job[j])
         if reasons:
             out.append(f"- {j} · ${costs[j][1]:.2f} · " + "; ".join(reasons))
