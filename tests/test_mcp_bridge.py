@@ -17,6 +17,7 @@ BOARD = {"jobs": [
 
 class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
+    hang = threading.Event()
 
     def log_message(self, *a):
         pass
@@ -33,6 +34,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
         FakeDashboard.seen.append(("GET", self.path, dict(self.headers), None))
         if self.path == "/api/projects":
             return self.send_json(200, [{"name": "vanguard"}, {"name": "owner/repo"}])
+        if self.path == "/p/slow/board.json":
+            FakeDashboard.hang.wait(10)
         if self.path.endswith("/board.json"):
             return self.send_json(200, BOARD)
         if self.path.endswith("/backlog"):
@@ -124,6 +127,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([j["id"] for j in out], ["101"])
         self.assertEqual(out[0]["question"], "Which auth?")
         self.assertEqual(out[0]["options"], [{"key": "a", "label": "Approve"}, {"key": "b", "label": "Rework"}])
+
+    def test_waiting_answers_from_the_boards_that_replied_and_names_the_slow_one(self):
+        FakeDashboard.hang.clear()
+        self.addCleanup(FakeDashboard.hang.set)
+        with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=["slow", "vanguard"]), \
+                unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
+            out = json.loads(self.call("scrum_waiting")["content"][0]["text"])
+        self.assertEqual([j["id"] for j in out["found"]], ["101"])
+        self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
 
     def test_board_hides_done_and_quotes_slash_names(self):
         out = json.loads(self.call("scrum_board", {"project": "owner/repo"})["content"][0]["text"])
