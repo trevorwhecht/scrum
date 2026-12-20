@@ -11480,6 +11480,7 @@ CLOUD_PULLS = "repos/{owner}/{repo}/pulls?state=all&per_page=100&sort=created&di
 CLOUD_MARK = "<!-- scrum needs-human -->"  # second line of the cloud session's needs-human comment
 CLOUD_LABEL = "scrum:needs-human"
 CLOUD_CLOSED = "requeue: cloud PR closed without merging"
+CLOUD_CLOSED_GRACE_S = 300  # a closed, unmerged PR younger than this may be a merge in flight (messageManager job 384)
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
 CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
 CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
@@ -11689,6 +11690,9 @@ def _cloud_plan(repo, job_id, prs, ended=False):
     if pr.get("merged_at"):
         return "MERGED", ["stage=done", f"pr={url}", "reason="] + lane, None, False, None, head
     if pr.get("state") == "closed":
+        closed = free_reset_epoch(pr.get("closed_at"))  # no or unparsable closed_at: closed long ago
+        if closed is not None and time.time() - closed < CLOUD_CLOSED_GRACE_S:
+            return None  # merged_at may not be set yet: the next poll reads it again
         return "CLOSED", [f"pr={url}"] + lane, CLOUD_CLOSED, False, (True, None), head
     if CLOUD_LABEL not in [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)]:
         return _cloud_home_plan(job_id, head, url, (pr.get("base") or {}).get("ref")) if ended else None

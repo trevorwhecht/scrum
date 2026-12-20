@@ -11099,6 +11099,14 @@ class CloudSyncTest(unittest.TestCase):
                 plan = board._cloud_plan(self.root.parent, self.job, [pr])
             self.assertEqual((plan[0], plan[2]), ("ABORTED", want))
 
+    def test_recently_closed_pr_without_merged_at_waits(self):
+        def closed(seconds):
+            when = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+            return self.pr(state="closed", closed_at=when.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        fresh, old = closed(2), closed(600)
+        self.assertIsNone(board._cloud_plan(self.root.parent, self.job, [fresh]))
+        self.assertEqual(board._cloud_plan(self.root.parent, self.job, [old])[0], "CLOSED")
+
     def test_negated_self_abort_prefix_stays_needs_human(self):
         pr = self.pr(labels=[{"name": "scrum:needs-human"}])
         with self.gh([pr], [{"user": self.TREV, "body": "Not obsolete: still needed\n<!-- scrum needs-human -->"}]):
