@@ -64,6 +64,20 @@ The server listens on localhost only and refuses requests from other websites.
 
 The first run writes `scrum/project.md` (stack, test/lint/build commands, convention files). Edit it if detection got something wrong. To run several jobs at once, open several Claude sessions; each job gets its own worktree.
 
+## Phone connector (MCP)
+
+`skills/trevskills-scrum/mcp_bridge.py` lets a Claude chat (phone, voice, web) see what's waiting on you, answer a stopped job's question, approve or rework it, and add or start backlog items. It forwards every call to the dashboard's own JSON API, so the dashboard's checks still apply.
+
+Claude's connectors call in from Anthropic's servers, which can't reach the tailnet, so this one port goes on the public internet through Tailscale Funnel. The dashboard on :8765 stays tailnet-only. Every request needs the secret in `~/.claude/trevskills-scrum/mcp-secret` (made on first run, 0600). Anyone with the URL can start jobs and merge PRs, so keep it private. To rotate it, delete the file and restart.
+
+```bash
+python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --launchagent    # runs it now and at login, on 127.0.0.1:8766
+tailscale funnel --bg --https=8443 http://127.0.0.1:8766                # expose only that port
+python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url      # the connector URL, secret included
+```
+
+In Claude: Settings → Connectors → Add custom connector, then paste that URL. Tools: `scrum_waiting`, `scrum_job`, `scrum_answer`, `scrum_job_action` (approve, rework, resume, pause), `scrum_board`, `scrum_backlog`, `scrum_add`, `scrum_run_next`, `scrum_projects`, `scrum_map` (reads `~/.claude/scrum-map.md`), `scrum_find` and `send_me_text`. `scrum_add` refuses an item that looks like open work already queued or running and returns the matches, unless `force` is true. `send_me_text` sends an iMessage from the Mac's Messages app, and only to the number or Apple ID saved in `~/.claude/trevskills-scrum/notify-to` (for example `echo '+1…' > ~/.claude/trevskills-scrum/notify-to`). The first send asks macOS to let the bridge control Messages. To turn it off, run `tailscale funnel --https=8443 off`.
+
 ## Change the scrum
 
 - Agents: `agents/scrum-*.md` (including `scrum-review-e2e`, which loads the `trevskills-e2e` skill). A repo can override one with its own `.claude/agents/<same name>.md`.
