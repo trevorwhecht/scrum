@@ -23726,8 +23726,10 @@ class ReinstallBackgroundTest(unittest.TestCase):
         (self.wt / "package.json").write_text("{}\n")
         self.release, self.entered, self.order = threading.Event(), threading.Event(), []
         self.addCleanup(self.release.set)
-        for p in (mock.patch.object(serve.board, "ram_room", return_value=5),
-                  mock.patch.object(serve.board, "cpu_load_pct", return_value=0.0),
+        for p in (*(mock.patch.object(serve.board, n, return_value=v) for n, v in (  # what calm_machine pins
+                    ("free_ram_pct", 60), ("swap_used_pct", 0), ("vm_pressure_reason", None), ("free_disk_gb", 500),
+                    ("cpu_load_pct", 0.0), ("live_sessions", 0), ("ram_room", 5), ("solo_hold", None))),
+                  mock.patch.dict(os.environ, SCRUM_CPU_BUSY_PCT="1"),
                   mock.patch.object(serve.board, "caller_claude_pid", return_value=None),
                   mock.patch.object(serve, "net_down", return_value=False),
                   mock.patch.dict(serve.RUNS)):  # a started session's RUNS entry (Mock proc) never reaches a later test
