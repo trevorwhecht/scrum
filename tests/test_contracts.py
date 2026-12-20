@@ -3874,6 +3874,7 @@ class ContractTest(unittest.TestCase):
         migrate = self.section(skill_text(), "## Migrate", "## Merge")
         wait = migrate.index('`B wait-on $ID <every job> --then "approve $ID"`')
         self.assertIn('only the jobs whose entry has `"waits_on_me": false`', migrate)
+        self.assertIn('has a job and at least one has `"waits_on_me": false`, run', migrate[:wait])
         circle = migrate[wait:migrate.index("**dev rollback**")]
         for phrase in ('every folder has a job with `"waits_on_me": true`', "`<folder> <job>`", "`$F/jobs/$ID/drift-accepted.md`",
                        "re-run **Migrate** from step 1 once, with no `B ask`, no `wait-on`",
