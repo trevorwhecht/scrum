@@ -1,4 +1,4 @@
-import importlib.util, json, re, shutil, subprocess, unittest
+import ast, importlib.util, json, re, shutil, subprocess, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2087,6 +2087,44 @@ class ContractTest(unittest.TestCase):
         line = next(l for l in reader.splitlines() if l.startswith("Exempt from the 2 or more different jobs rule"))
         for heading in headings:
             self.assertIn(f"`{heading}`", line, heading)
+
+    def test_digest_reader_leaves_out_every_queue_gate(self):
+        # job 2882: the reader's leave-out list fell behind the gate tokens the code writes
+        def literals(node):
+            if isinstance(node, ast.Constant):
+                return [node.value] if isinstance(node.value, str) else []
+            if isinstance(node, ast.JoinedStr):
+                return literals(node.values[0])
+            if isinstance(node, ast.IfExp):
+                return literals(node.body) + literals(node.orelse)
+            if isinstance(node, ast.BoolOp):
+                return [s for v in node.values for s in literals(v)]
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "next":
+                return literals(node.args[1])
+            return []
+
+        found = []
+        for name in ("board.py", "serve.py"):
+            for node in ast.walk(ast.parse((SKILL_DIR / name).read_text())):
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "PULSE_GATES":
+                    found += [tok for _, tok in ast.literal_eval(node.value)]
+                if isinstance(node, ast.FunctionDef) and node.name in ("budget_gate", "held_gate"):
+                    found += [s for r in ast.walk(node) if isinstance(r, ast.Return) for s in literals(r.value)]
+                if isinstance(node, ast.Call):
+                    parts = [node.func, *node.args]  # also timed("...", board.note_queue_gate, root, id, gate)
+                    for i, part in enumerate(parts):
+                        if "note_queue_gate" in (getattr(part, "id", None), getattr(part, "attr", None)):
+                            found += literals(parts[i + 3])
+        tokens = {re.split(r"[:(]", s)[0] for s in found}
+        self.assertLessEqual({"ram", "other", "tick_budget", "overlap_skipped", "hard_stop", "spec_not_home"}, tokens)
+        reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
+        block = reader[reader.index("For `## Time sinks`"):]
+        block = block[:block.index("For `## Trevor asked`")]
+        rules = "\n".join(l for l in block.splitlines() if l.startswith("- Leave out"))
+        kept = {"other", "unnamed", "hard_stop", "spec_not_home"}  # real waits the reader reports on purpose
+        missing = sorted(t for t in tokens - kept if not re.search(rf"`{t}(?=[`:(<])", rules))
+        self.assertEqual(missing, [])
+        self.assertIn("with a `held:` prefix", rules)
 
     def test_digest_reader_reads_timing(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
