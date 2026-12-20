@@ -39,6 +39,7 @@ class NotesTest(unittest.TestCase):
         hr, repos = h / "Developer" / "home", h / "Developer" / "repos"
         self.acme = acme = repos / "acme"
         put(self.mem / "MEMORY.md", "- [Rounding pref](rounding-pref.md) — how Trevor likes quotes rounded\n")
+        (self.mem / "MEMORY.md").chmod(0o640)
         put(self.mem / "rounding-pref.md", "---\nname: rounding-pref\ndescription: how Trevor likes quotes rounded\n"
                                           "metadata:\n  type: feedback\n---\n\nRound zebra quotes up.\n")
         put(hr / "CLAUDE.md", "# Home\nzebra home rules\n")
@@ -66,7 +67,13 @@ class NotesTest(unittest.TestCase):
         put(acme / ".env", "zebra=1\n")
         put(acme / "docs" / "config.txt", "zebra text file\n")
         put(acme / ".claude" / "worktrees" / "wt" / "CLAUDE.md", "zebra worktree copy\n")
-        registry = put(self.root / "projects.json", json.dumps([str(acme), str(repos / "gone")]))
+        link(acme / "docs" / "env-link.md", acme / ".env")
+        link(acme / "docs" / "dead.md", acme / "docs" / "nowhere.md")
+        put(acme / "docs" / ".draft.md", "zebra hidden draft\n")
+        put(acme / "docs" / ".hidden" / "h.md", "zebra hidden folder\n")
+        inner = hr / "repos" / "inner"  # a project inside a root: its jobs stay out all the same
+        put(inner / "scrum" / "jobs" / "002-b" / "spec.md", "zebra inner job\n")
+        registry = put(self.root / "projects.json", json.dumps([str(acme), str(repos / "gone"), str(inner)]))
         env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(registry)})
         env.start()
         self.addCleanup(env.stop)
@@ -111,7 +118,10 @@ class NotesTest(unittest.TestCase):
                    "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/scrum/jobs/001-a/spec.md",
                    "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
                    "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
-                   "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "", "~/nope.md")
+                   "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
+                   "~/Developer/repos/acme/docs/dead.md", "~/Developer/repos/acme/docs/.draft.md",
+                   "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md",
+                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
         with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
             for path in refused:
                 with self.assertRaises(mcp_bridge.ToolError, msg=path):
@@ -121,7 +131,8 @@ class NotesTest(unittest.TestCase):
         for path in refused:
             self.assertNotIn(path, listed)
         every = json.dumps(notes.search("zebra"))
-        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "not a root"):
+        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "not a root",
+                     "hidden", "inner job"):
             self.assertNotIn(word, every)
 
     def test_notes_read_returns_long_file_in_parts(self):
@@ -156,6 +167,8 @@ class NotesTest(unittest.TestCase):
         reply = notes.save("quote-deposit", "Deposits are 50% before printing.", title="Quote\ndeposit",
                            description="deposit owed\r\nbefore a print run", type="project")
         self.assertIn("quote-deposit.md", reply)
+        self.assertEqual((self.mem / "quote-deposit.md").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.mem / "MEMORY.md").stat().st_mode & 0o777, 0o640)  # kept as it was
         self.assertNotIn("will not load", reply)
         self.assertEqual((self.mem / "quote-deposit.md").read_text(),
                          '---\nname: quote-deposit\ndescription: "deposit owed before a print run"\nmetadata:\n'

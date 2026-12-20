@@ -9,7 +9,8 @@ note_files() lists the .md files a chat may reach, by their ~/... path: the home
 (CLAUDE.md, claude/, repos/); ~/.claude/scrum-map.md; each folder linked from ~/.claude/skills; ~/Developer/repos/.claude
 and ~/Developer/repos/nextjs/.claude; and, for each registered project (board.read_registry(), so SCRUM_REGISTRY
 applies), CLAUDE.md, AGENTS.md, README.md, .claude/, docs/, skills/ and agents/. A file reached by two paths is listed
-once; a secrets file, a file under a project's scrum/ and a link whose real file is outside every root never are.
+once; a file whose real name is not .md (a secrets file), a hidden file, a file under a project's scrum/
+and a link whose real file is outside every root never are.
 search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
 folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
 """
@@ -88,7 +89,7 @@ def note_files():
     for p, d in rs:
         for f in walk(p) if d else [p]:
             real = claude_map.realpath(f)
-            if (real in seen or real.suffix != ".md" or not real.is_file() or claude_map.secret(f)
+            if (real in seen or real.suffix != ".md" or not real.is_file()
                     or not any(claude_map.under(real, r) for r in reals) or any(claude_map.under(real, s) for s in scrum)):
                 continue
             seen.add(real)
@@ -122,8 +123,6 @@ def read(path, part=1):
     path = path.strip()
     if path.startswith(str(home()) + os.sep):
         path = shown(path)
-    if ".." in Path(path).parts:
-        raise ToolError("path may not hold '..'; use a ~/... path that notes_search returned")
     real = note_files().get(path)
     if real is None:
         raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned")
