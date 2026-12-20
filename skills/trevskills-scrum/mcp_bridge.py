@@ -230,9 +230,7 @@ def map_note(note):
         raise ToolError('note takes a note name from the Claude structure map, not a path: start at note "index" and '
                         "follow its [[links]] by name")
     try:
-        if str(HERE) not in sys.path:
-            sys.path.insert(0, str(HERE))
-        import claude_map
+        import claude_map  # beside this file, so on sys.path when the connector runs as a script
         notes = claude_map.build()
     except Exception as e:  # noqa: BLE001 - any failure is the tool's error, never the server's
         raise ToolError(f"could not build the Claude structure map ({e.__class__.__name__}: {e})")

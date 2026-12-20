@@ -254,7 +254,7 @@ class BridgeTest(unittest.TestCase):
             opened.append(str(f))
             return real_open(f, *a, **k)
         with unittest.mock.patch("builtins.open", spy), unittest.mock.patch("io.open", spy):
-            for note in ("no such note", str(canary), "../../canary.md", "..\\canary", f"~/{canary.name}", 7):
+            for note in ("no such note", str(canary), "../../canary.md", "..\\canary", f"~/{canary.name}", 7, "x" * 201):
                 r = self.call("scrum_map", {"note": note})
                 self.assertTrue(r["isError"], note)
                 self.assertNotIn("CANARY", r["content"][0]["text"])

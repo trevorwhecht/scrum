@@ -28,9 +28,8 @@ DUP_MIN_CHARS = 80  # a paragraph or bullet this long, found in two files, is a 
 BIG_FILE_CHARS = 20_000  # a CLAUDE.md or rules file longer than this is a suggested move
 MEMORY_INDEX_MAX_LINES = 200  # Claude Code loads only this many lines of a MEMORY.md
 DESCRIPTION_MAX = 300  # characters of a description kept in a note
-READ_MAX = 5 << 20  # bytes read of any one file
 MAP_MAX = mcp_bridge.MAP_MAX  # the connector's cap on one reply; a longer note is split into linked numbered parts
-SKIP_DIRS = {".git", "node_modules", ".trash", "synced", "worktrees", "__pycache__", ".next", ".venv", "venv"}
+SKIP_DIRS = {".git", "node_modules", ".trash", "synced", "worktrees", "__pycache__"}  # never scanned or counted
 NEVER_OPEN = re.compile(r"\.env.*|\.credentials\.json|\.claude\.json|mcp-secret|mcp-public-url")  # whole file name
 BAD_NAME = re.compile(r'[\\/:#^\[\]|*"<>?\x00-\x1f]+')  # characters a note name (a file name and a link) cannot hold
 CLAUDE_DIRS = (".claude", ".claude-owa")
@@ -68,7 +67,7 @@ def read(path):
         return None
     try:
         with open(path, "rb") as f:
-            data = f.read(READ_MAX)
+            data = f.read()
     except OSError:
         return None
     return data.decode("utf-8", errors="replace")
@@ -161,14 +160,12 @@ def subdirs(folder):
     return [d for d in entries(folder, dirs=True) if not os.path.lexists(d / ".git")]
 
 
-def files_in(folder, limit=10_000):
+def files_in(folder):
     """How many files a folder holds, not counting skipped folders."""
     n = 0
     for _root, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
         n += len(files)
-        if n >= limit:
-            break
     return n
 
 
@@ -995,12 +992,12 @@ def write_locked(notes, out):
     written, refused = [], []
     for name, text in notes.items():
         f = out / f"{name}.md"
-        if f.is_dir() or (os.path.lexists(f) and f.name.casefold() not in mine):
+        if f.is_dir() or f.is_symlink() or (os.path.lexists(f) and f.name.casefold() not in mine):
             refused.append(name)
             continue
         written.append(f.name)
         try:
-            same = not f.is_symlink() and f.read_text() == text
+            same = f.read_text() == text
         except (OSError, UnicodeDecodeError):
             same = False
         if not same:

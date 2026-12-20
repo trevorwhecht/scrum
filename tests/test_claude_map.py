@@ -184,11 +184,17 @@ class ClaudeMapTest(unittest.TestCase):
     def test_links_resolve_and_no_orphans(self):
         put(self.dev / "repos" / "zeta" / "agents" / "zagent.md",
             "---\nname: zagent\ndescription: See [[ghost note]] and ![[embed]] for more.\n---\n")  # copied text, no link
+        skills = self.dev / "home" / "claude" / "skills"
+        put(skills / 'we^ird [x] #1|a:b\\c*d?"e<f>' / "SKILL.md", "---\nname: weird\ndescription: Odd name.\n---\n")
+        put(skills / ("w" * 150) / "SKILL.md", "---\nname: long\ndescription: Long name.\n---\n")
         n = self.build()
         self.assertIn("See ((ghost note)) and !((embed)) for more.", n["agents"])
+        self.assertIn("skill we-ird -x- -1-a-b-c-d-e-f-", n)
+        self.assertIn("skill " + "w" * 114, n)
         linked = set()
         for name, text in n.items():
-            self.assertIsNone(re.search(r"[\\/:#^\[\]|]", name), name)
+            self.assertIsNone(re.search(r'[\\/:#^\[\]|*"<>?]', name), name)
+            self.assertLessEqual(len(name), 120, name)
             for target in LINK.findall(text):
                 self.assertIn(target, n, f"{name} links to a note that does not exist: {target}")
                 if target != name:
@@ -205,6 +211,9 @@ class ClaudeMapTest(unittest.TestCase):
         (other / "scrum").mkdir()
         put(self.home / ".claude" / "projects" / enc(other.resolve()) / "memory" / "MEMORY.md", "- none\n")
         put(self.dev / "repos" / "Skills" / "CLAUDE.md", "# a project named like a hub\n")
+        acme = self.dev / "repos" / "acme"
+        for folder in (acme / ".claude" / "skills", acme / "skills", acme / "tools" / "skills"):
+            put(folder / "dup" / "SKILL.md", "---\nname: dup\ndescription: Same folder name.\n---\n")
         register(self.registry, other, self.dev / "repos" / "Skills")
         n = self.build()
         self.assertEqual(len({k.casefold() for k in n}), len(n))
@@ -216,6 +225,8 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertNotEqual(rows["`~/Developer/repos/Skills`"].casefold(), "skills")
         self.assertEqual(len([k for k in n if k.startswith("CLAUDE.md (acme")]), 2)
         self.assertEqual(len([k for k in n if k.startswith("memory (acme")]), 2)
+        self.assertEqual(sorted(k for k in n if k.startswith("skill dup")),
+                         ["skill dup", "skill dup (acme)", "skill dup (acme) 2"])
 
     def test_symlinks_listed_once(self):
         put(self.dev / "home" / "claude" / "CLAUDE.md", f"# Global\n\n{PARA}\n")  # reached by three paths, one file
@@ -239,10 +250,14 @@ class ClaudeMapTest(unittest.TestCase):
         put(acme / "wt-copy" / "CLAUDE.md", "# a worktree copy\n")
         put(acme / "wt-copy" / "skills" / "wt-skill" / "SKILL.md", "---\nname: wt-skill\n---\n")
         put(acme / ".git" / "skills" / "git-skill" / "SKILL.md", "---\nname: git-skill\n---\n")
+        put(acme / "worktrees" / "skills" / "wt2-skill" / "SKILL.md", "---\nname: wt2-skill\n---\n")
+        put(self.dev / "home" / "claude" / "skills" / "alpha" / "__pycache__" / "x.pyc", b"\0")
         n = self.build()
         every = "\n".join(n.values())
-        for name in ("old-skill", "synced-skill", "nm-skill", "wt-skill", "git-skill", "wt-copy", "wt.md", "-tmp-empty"):
+        for name in ("old-skill", "synced-skill", "nm-skill", "wt-skill", "git-skill", "wt2-skill", "wt-copy", "wt.md",
+                     "-tmp-empty"):
             self.assertNotIn(name, every)
+        self.assertIn("2 files)", n["skill alpha"])  # SKILL.md and notes.txt, not __pycache__
         self.assertEqual({k for k in n if k.startswith("memory (")}, {"memory (acme)", "memory (zeta)"})
 
     def test_suggested_moves_each_kind(self):
@@ -334,19 +349,35 @@ class ClaudeMapTest(unittest.TestCase):
         self.registry.write_text(json.dumps([str(self.dev / "repos" / "acme"), str(self.dev / "repos" / "newproj")]))
         (self.dev / "repos" / "newproj").mkdir()
         put(self.out / "newproj.md", "my own note\n")
+        victim, mine = put(self.root / "victim.md", "keep\n"), put(self.root / "mine.txt", "mine\n")
+        put(self.out / "sub" / "x.md", "keep\n")
+        manifest = self.out / ".claude-map-manifest.json"
+        manifest.write_text(json.dumps(json.loads(manifest.read_text()) + ["../victim.md", "sub/x.md", "/etc/x.md"]))
+        (self.out / "agents.md").unlink()
+        (self.out / "agents.md").mkdir()  # a folder where a note was
+        for name in ("skills.md", "memory (zeta).md"):  # a link where a live note and a stale note were
+            (self.out / name).unlink()
+            (self.out / name).symlink_to(mine)
         stamp = (self.out / "skill alpha.md").stat().st_mtime_ns
         before = self.snapshot()
         r = self.run_script()
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("newproj.md", r.stderr)
+        for name in ("newproj.md", "agents.md", "skills.md"):
+            self.assertIn(f"refused {name}", r.stderr)
+        self.assertNotIn("memory (zeta).md", r.stderr)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual((victim.read_text(), (self.out / "sub" / "x.md").read_text(), mine.read_text()),
+                         ("keep\n", "keep\n", "mine\n"))
+        self.assertTrue((self.out / "agents.md").is_dir())
+        self.assertEqual([os.readlink(self.out / n) for n in ("skills.md", "memory (zeta).md")], [str(mine)] * 2)
         self.assertEqual((self.out / "newproj.md").read_text(), "my own note\n")
         self.assertEqual((self.out / "my notes.md").read_text(), "mine\n")
         self.assertEqual((self.out / ".obsidian" / "app.json").read_text(), "{}\n")
         self.assertFalse((self.out / "zeta.md").exists())  # written by the first run, stale now
         self.assertNotIn("[[zeta]]", (self.out / "index.md").read_text())
         self.assertEqual((self.out / "skill alpha.md").stat().st_mtime_ns, stamp)  # unchanged, so not rewritten
-        self.assertEqual({p.name for p in self.out.glob("*.md")}, {f"{k}.md" for k in self.build()} | {"my notes.md"})
+        self.assertEqual({p.name for p in self.out.glob("*.md")},
+                         {f"{k}.md" for k in self.build()} | {"my notes.md", "memory (zeta).md"})
 
     def test_refuses_output_inside_git(self):
         repo = self.root / "repo"
