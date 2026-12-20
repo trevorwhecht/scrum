@@ -22045,6 +22045,25 @@ class StuckAlertTest(unittest.TestCase):
                 self.alert(m * 60, why=None)
         self.assertEqual([t[2] for t in self.sent if t[2].startswith("Nothing starts")], [self.sent[0][2]], "one usage text")
 
+    def test_usage_hold_episode_ends_after_clear_pulses_and_a_new_hold_texts_again(self):
+        """Job 2827: STUCK_ALERT_CLEAR pulses without the hold drop uheld, uclear and usent; the next hold texts again."""
+        state = self.base / "stuck-alert.json"
+        usage_keys = ("uheld", "uclear", "usent")
+        with self.usage_hold():
+            self.alert(0, why=None), self.alert(60, why=None)
+            self.assertEqual(len(self.sent), 1)
+            self.assertTrue(json.loads(state.read_text()).get("usent"), "the text marked its episode")
+        clear = self.serve.STUCK_ALERT_CLEAR
+        for m in range(2, 2 + clear - 1):  # one short of the end: the episode is still open
+            self.alert(m * 60, why=None)
+        self.assertTrue(json.loads(state.read_text()).get("usent"), "a short dip keeps the episode")
+        self.alert((2 + clear - 1) * 60, why=None)
+        self.assertEqual([k for k in usage_keys if k in json.loads(state.read_text())], [], "the episode is over: its keys are dropped")
+        with self.usage_hold():
+            for m in range(20, 24):
+                self.alert(m * 60, why=None)
+        self.assertEqual([t[2] for t in self.sent], [self.sent[0][2]] * 2, "the new hold texts again")
+
     def test_a_machine_gate_inside_a_usage_hold_sends_the_why_text_alone_then_the_usage_text_once(self):
         with self.usage_hold():
             self.alert(0), self.alert(150)
