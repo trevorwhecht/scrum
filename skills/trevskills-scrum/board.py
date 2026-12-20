@@ -13389,6 +13389,39 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
 
 NPM_INSTALL_RE = re.compile(r"^npm (ci|install)( |$)")
 NODE_CACHE_KEEP = 2
+SHELL_OP_RE = re.compile(r"&&|\|\||[;|]")
+LOCAL_DEP_RE = re.compile(r"^(file|link):")
+
+
+def _node_version(env=None) -> str:
+    """The `node --version` text ('' when node is missing): part of the cache key, since native modules built by one node
+    major fail under another."""
+    try:
+        r = subprocess.run(["node", "--version"], capture_output=True, text=True, env=env, timeout=30)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _cache_unsafe(pkg_path: Path) -> bool:
+    """True when package.json cannot be installed once and cloned: unreadable, root preinstall/install hooks, workspaces,
+    or a file:/link: dependency (each depends on the target's own tree, which the cache fill does not have)."""
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(pkg, dict):
+        return True
+    scripts = pkg.get("scripts")
+    if isinstance(scripts, dict) and any(k in scripts for k in ("preinstall", "install")):
+        return True
+    if pkg.get("workspaces"):
+        return True
+    for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        deps = pkg.get(field)
+        if isinstance(deps, dict) and any(isinstance(v, str) and LOCAL_DEP_RE.match(v.strip()) for v in deps.values()):
+            return True
+    return False
 
 
 def node_cache_root() -> Path:
@@ -13458,9 +13491,10 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
 
 def cmd_install(root: Path, target: Path, home: str | None = None) -> int:
     """Job 2549: run project.md `Install` in `target`. An `npm ci`/`npm install` with a package-lock.json fills (once per
-    lockfile sha, under `<cache root>/<project>/.lock`) a shared install and APFS-clones it (`cp -cR`) into
+    lockfile sha plus node version, under `<cache root>/<project>/.lock`) a shared install and APFS-clones it (`cp -cR`) into
     `target/node_modules`, replacing any there, then runs the root postinstall and prepare scripts in `target`. A failed
-    clone or cache step falls back to the Install in `target`. Any other Install runs in `target` unchanged; `none` or
+    clone or cache step falls back to the Install in `target`; so does an Install with a shell operator, and a package.json
+    with root preinstall/install scripts, workspaces or file:/link: dependencies (never cached). Any other Install runs in `target` unchanged; `none` or
     empty runs nothing. `home` sets HOME, CLAUDE_HOME and CODEX_HOME for the npm subprocesses only. Returns the exit code."""
     target = Path(target).resolve()
     try:
@@ -13476,7 +13510,8 @@ def cmd_install(root: Path, target: Path, home: str | None = None) -> int:
         env = {**os.environ, "HOME": home, "CLAUDE_HOME": str(Path(home) / ".claude"),
                "CODEX_HOME": str(Path(home) / ".codex")}
     lock_file = target / "package-lock.json"
-    if not NPM_INSTALL_RE.match(install) or not lock_file.is_file():
+    if (not NPM_INSTALL_RE.match(install) or SHELL_OP_RE.search(install) or not lock_file.is_file()
+            or _cache_unsafe(target / "package.json")):
         return subprocess.run(install, shell=True, cwd=target, env=env).returncode
     project = Path(root).resolve().parent.name
     nm = target / "node_modules"
@@ -13484,7 +13519,7 @@ def cmd_install(root: Path, target: Path, home: str | None = None) -> int:
     try:
         proj = node_cache_root() / project
         proj.mkdir(parents=True, exist_ok=True)
-        key = proj / hashlib.sha256(lock_file.read_bytes()).hexdigest()
+        key = proj / hashlib.sha256(lock_file.read_bytes() + b"\0" + _node_version(env).encode()).hexdigest()
         with open(proj / ".lock", "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             if (key / "node_modules").is_dir():

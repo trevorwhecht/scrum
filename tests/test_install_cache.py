@@ -53,6 +53,10 @@ class InstallCacheTest(unittest.TestCase):
         for k in ("FAKE_NPM_FAIL", "FAKE_RUN_FAIL", "FAKE_CP_FAIL", "FAKE_NPM_EMPTY"):
             os.environ.pop(k, None)
         self.project("npm ci")
+        nv = mock.patch.object(board, "_node_version", side_effect=lambda env=None: self.node_version)
+        self.node_version = "v22.1.0"
+        nv.start()
+        self.addCleanup(nv.stop)
 
     def project(self, install):
         (self.root / "project.md").write_text(f"# Project\n- Stack: x\n- Install: {install}\n- Test: npm test\n")
@@ -77,8 +81,9 @@ class InstallCacheTest(unittest.TestCase):
             rc = board.cmd_install(self.root, d, home)
         return rc, out.getvalue()
 
-    def key(self, lock='{"lockfileVersion": 3}'):
-        return self.cache / "billmeez" / hashlib.sha256(lock.encode()).hexdigest()
+    def key(self, lock='{"lockfileVersion": 3}', node=None):
+        node = self.node_version if node is None else node
+        return self.cache / "billmeez" / hashlib.sha256(lock.encode() + b"\0" + node.encode()).hexdigest()
 
     def test_miss_fills_once_then_clones(self):
         d = self.target("a")
@@ -126,6 +131,53 @@ class InstallCacheTest(unittest.TestCase):
         self.assertEqual(len([c for c in self.calls() if c.endswith("|ci --ignore-scripts")]), 2)
         self.assertTrue((self.key() / "node_modules").is_dir())
         self.assertTrue((self.key('{"lockfileVersion": 3, "x": 1}') / "node_modules").is_dir())
+
+    def test_node_version_keys_cache(self):
+        self.run_install(self.target("a"))
+        self.node_version = "v24.0.0"
+        d = self.target("b")
+        self.run_install(d)
+        self.assertEqual(len([c for c in self.calls() if c.endswith("|ci --ignore-scripts")]), 2)
+        self.assertTrue((self.key(node="v22.1.0") / "node_modules").is_dir())
+        self.assertTrue((self.key(node="v24.0.0") / "node_modules").is_dir())
+
+    def assert_plain(self, d, install):
+        self.assertFalse((self.cache / "billmeez").exists())
+        self.assertFalse(self.cp_log.exists())
+        return [c for c in self.calls() if c.startswith(f"{d}|")]
+
+    def test_shell_operator_install_runs_plain(self):
+        for n, install in enumerate(("npm ci && npm run gen", "npm ci; true", "npm ci | cat", "npm ci || npm install")):
+            with self.subTest(install=install):
+                self.project(install)
+                d = self.target(f"op{n}")
+                with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                    rc, _ = self.run_install(d)
+                self.assertEqual(rc, 0)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], install)
+                self.assertEqual(run.call_args.kwargs["cwd"], d)
+                self.assertTrue(run.call_args.kwargs["shell"])
+                self.assertFalse((self.cache / "billmeez").exists())
+
+    def test_unsafe_package_json_skips_cache(self):
+        cases = {"preinstall": {"scripts": {"preinstall": "x"}}, "install": {"scripts": {"install": "x"}},
+                 "workspaces": {"workspaces": ["packages/*"]},
+                 "file": {"dependencies": {"a": "file:../a"}}, "link": {"devDependencies": {"a": "link:../a"}}}
+        for name, extra in cases.items():
+            with self.subTest(name=name):
+                d = self.target(name)
+                (d / "package.json").write_text(json.dumps({"name": "x", **extra}))
+                rc, _ = self.run_install(d)
+                self.assertEqual(rc, 0)
+                self.assertEqual([c.split("|")[-1] for c in self.assert_plain(d, "npm ci")], ["ci"])
+
+    def test_postinstall_and_registry_deps_still_cached(self):
+        d = self.target("ok")
+        (d / "package.json").write_text(json.dumps({"name": "x", "scripts": {"postinstall": "p", "prepare": "q"},
+                                                    "dependencies": {"a": "^1", "b": "github:o/r"}}))
+        self.run_install(d)
+        self.assertTrue((self.key() / "node_modules").is_dir())
 
     def test_postinstall_runs_in_target(self):
         d = self.target("a")
