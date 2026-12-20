@@ -36,6 +36,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
             return self.send_json(200, [{"name": "vanguard"}, {"name": "owner/repo"}])
         if self.path == "/p/slow/board.json":
             FakeDashboard.hang.wait(10)
+        if self.path == "/p/nope/board.json":
+            return self.send_json(404, {"error": "no such project"})
         if self.path.endswith("/board.json"):
             return self.send_json(200, BOARD)
         if self.path.endswith("/backlog"):
@@ -136,6 +138,11 @@ class BridgeTest(unittest.TestCase):
             out = json.loads(self.call("scrum_waiting")["content"][0]["text"])
         self.assertEqual([j["id"] for j in out["found"]], ["101"])
         self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
+
+    def test_waiting_one_failed_board_is_a_tool_error_not_a_timeout(self):
+        res = self.call("scrum_waiting", {"project": "nope"})
+        self.assertTrue(res["isError"])
+        self.assertNotIn("did not answer", res["content"][0]["text"])
 
     def test_board_hides_done_and_quotes_slash_names(self):
         out = json.loads(self.call("scrum_board", {"project": "owner/repo"})["content"][0]["text"])

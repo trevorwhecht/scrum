@@ -140,10 +140,14 @@ def each_board(names, fn):
     ex.shutdown(wait=False, cancel_futures=True)
     got, missed = [], []
     for f, n in futs.items():
-        if f in done and not f.exception():
-            got.append(f.result())
-        else:
+        if f not in done:
             missed.append(f"{n} did not answer in time, ask again")
+        elif f.exception() and len(names) == 1:
+            raise f.exception()
+        elif f.exception():
+            missed.append(f"{n} failed: {f.exception()}")
+        else:
+            got.append(f.result())
     return got, missed
 
 
