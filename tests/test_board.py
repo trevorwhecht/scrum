@@ -9704,13 +9704,22 @@ class BoardTest(unittest.TestCase):
                          {"id": "002-second", "stage": "waiting", "worktree": "/tmp/wt-002", "branch": "scrum/002-second",
                           "round": 2, "files": ["build.md"], "reason": "waiting on 001-first",
                           "depends_on": ["001-first"], "wake": "approve 002-second"})
-        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "build"})
+        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "build", "worktree": "/w"})
         buf = io.StringIO()
         with redirect_stdout(buf):
             board.main(["--dir", str(self.root), "wait-on", "002-second", "001", "--then", "approve 002-second"])
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertEqual(self.jobs()[1]["wake"], "approve 002-second")
         self.assertIn('wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]', board.__doc__)
+
+    def test_wait_on_then_refuses_a_job_with_no_worktree(self):
+        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "spec"})
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_wait_on(self.root, "002-second", "001-first", then="approve 002-second")
+        self.assertIn("no worktree", e.exception.code)
+        self.assertEqual((self.root / "board.json").read_text(), before)
+        self.assertEqual(board.cmd_wait_on(self.root, "002-second", "001-first"), {"id": "002-second", "waiting_on": "001-first"})
 
     def test_wait_on_then_rejects_other_command(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "approve", "worktree": "/w"})
