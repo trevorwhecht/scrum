@@ -34,6 +34,12 @@ AREAS = ("hooks", "scripts", "commands")
 HUBS = ("index", "home repo", "claude home", "skills", "agents", "memory", "print and shop", "phone connector",
         "other repos", "suggested moves")
 PRINT_WORDS = re.compile(r"\b(?:print\w*|screenprint\w*|inks?|screens?|blanks?|shops?|digitiz\w*)\b", re.I)
+END = r"(?=[.,;:!?)]*(?:\s|$))"  # a URL or domain stops before trailing punctuation
+CONTACT = re.compile(  # an email, URL, bare domain or phone number in a description becomes [removed]
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    r"|(?:https?|ftp)://\S+?" + END + r"|\bwww\.\S+?" + END +
+    r"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|ai|app|dev|co|us|me|shop|store|info|biz|xyz)\b(?:/\S*?" + END + ")?"
+    r"|(?<![\w+-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}(?![\w-])", re.I)
 SCRIPT_PATH = re.compile(r"(?<![\w:/.])(?:~|\$\{?HOME\}?|\$\{?CLAUDE_PROJECT_DIR\}?)?/[\w./@+-]+")
 SCRIPT_EXT = (".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".rb", ".zsh", ".bash", ".pl")
 SECTION_ORDER = ("Instructions", "Above the repos", "Rules linked in", "`~/.claude`", "`~/.claude-owa`", "Skills", "Agents",
@@ -84,8 +90,8 @@ def plain(text):
 
 
 def describe(text):
-    """A description as one short line."""
-    text = plain(text or "")
+    """A description as one short line, with emails, phone numbers and URLs replaced by [removed]."""
+    text = CONTACT.sub("[removed]", plain(text or ""))
     return text if len(text) <= DESCRIPTION_MAX else text[:DESCRIPTION_MAX - 1].rstrip() + "…"
 
 
@@ -388,7 +394,7 @@ class Builder:
         for item in sorted(self.of_kind("skill"), key=lambda i: str(i.real)):
             fm = frontmatter(self.text(item.real / "SKILL.md"))
             item.desc, item.fm_name = describe(fm.get("description", "")), fm.get("name") or item.name
-            item.print = bool(PRINT_WORDS.search(f"{item.name} {item.fm_name} {fm.get('description', '')}"))
+            item.print = bool(PRINT_WORDS.search(f"{item.name} {item.fm_name} {item.desc}"))
             item.note = self.names.take(f"skill {item.name}", f"skill {item.name} ({self.where(item.real)[1]})")
         for item in self.of_kind("agent"):
             fm = frontmatter(self.text(item.real))

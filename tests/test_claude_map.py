@@ -1,5 +1,5 @@
 """claude_map.py: the linked map of the Claude structure, built from a made-up home in a temp folder (never the real one)."""
-import json, os, re, sys, tempfile, unittest  # noqa: E401
+import builtins, json, os, re, sys, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -261,6 +261,37 @@ class ClaudeMapTest(unittest.TestCase):
         m = self.build()["suggested moves"]
         self.assertIn("Nothing to flag", m)
         self.assertNotIn("Move:", m)
+
+    def test_no_secrets_or_bodies_in_notes(self):
+        hr = self.dev / "home"
+        put(hr / "claude" / "skills" / "alpha" / "SKILL.md",
+            "---\nname: alpha\ndescription: Alpha helper. Mail ann@example.com, call (208) 555-0147 or +1 208 555 0148, see "
+            "https://example.com/x or www.example.net/y or shop.example.io\n---\nALPHA BODY CANARY\n")
+        link(hr / "claude" / "rules" / "keys.md", self.home / ".claude" / ".credentials.json")
+        opened = []
+        real_open, real_os_open = builtins.open, os.open
+
+        def spy(f, *a, **k):
+            opened.append(str(f))
+            return real_open(f, *a, **k)
+
+        def spy_os(f, *a, **k):
+            opened.append(str(f))
+            return real_os_open(f, *a, **k)
+        with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
+            n = self.build()
+        every = "\n".join(n.values())
+        self.assertNotIn("CANARY", every)
+        for contact in ("ann@example.com", "555-0147", "555 0148", "example.com", "example.net", "example.io"):
+            self.assertNotIn(contact, every)
+        self.assertIn("Alpha helper. Mail [removed], call [removed] or [removed], see [removed] or [removed] or "
+                      "[removed]", n["skill alpha"])
+        self.assertIn("  - PreToolUse: `~/.claude/hooks/guard.py`", n["home repo"])
+        names = {Path(f).name for f in opened}
+        self.assertIn("SKILL.md", names)  # the spy sees the files the map does read
+        for name in (".env", ".credentials.json", ".claude.json", "mcp-secret", "mcp-public-url"):
+            self.assertNotIn(name, names)
+        self.assertFalse([f for f in opened if f.endswith("keys.md")])
 
 
 if __name__ == "__main__":
