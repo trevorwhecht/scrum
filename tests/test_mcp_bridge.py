@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request  # noqa: E401
+import json, os, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -155,6 +155,31 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a"])
+
+    def test_send_me_text_passes_message_as_argument(self):
+        calls = []
+
+        class R:
+            returncode, stderr = 0, ""
+        orig = mcp_bridge.subprocess.run
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append(argv) or R()
+        os.environ["SCRUM_NOTIFY_TO"] = "+15555550100"
+        try:
+            r = self.call("send_me_text", {"message": 'hi "there" & end tell'})
+            self.assertFalse(r["isError"])
+            self.assertEqual(calls[-1][-2:], ['hi "there" & end tell', "+15555550100"])
+            self.assertNotIn("hi", " ".join(calls[-1][:-2]))
+            self.assertTrue(self.call("send_me_text", {"message": "x" * 2000})["isError"])
+            self.assertTrue(self.call("send_me_text", {"message": " "})["isError"])
+            os.environ["SCRUM_NOTIFY_TO"] = ""
+            with unittest.mock.patch.object(mcp_bridge.Path, "home", return_value=Path(self.tmp.name)):
+                r = self.call("send_me_text", {"message": "hi"})
+            self.assertTrue(r["isError"])
+            self.assertIn("notify-to", r["content"][0]["text"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            mcp_bridge.subprocess.run = orig
+            os.environ.pop("SCRUM_NOTIFY_TO", None)
 
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]

@@ -16,6 +16,9 @@ part of the scrum on the public internet. Every request must carry the secret, e
 (/mcp/<secret>, the form a claude.ai custom connector URL can hold) or as `Authorization: Bearer <secret>`. The
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
+send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
+~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
+goes to osascript as an argument, never pasted into the script.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
@@ -186,6 +189,38 @@ def t_run_next(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
 
 
+TEXT_MAX = 1500
+SEND_SCRIPT = ['on run argv', 'tell application "Messages"',
+               'set svc to 1st account whose service type = iMessage',
+               'send (item 1 of argv) to participant (item 2 of argv) of svc', 'end tell', 'end run']
+
+
+def notify_to():
+    if v := (os.environ.get("SCRUM_NOTIFY_TO") or "").strip():
+        return v
+    f = Path.home() / ".claude" / "trevskills-scrum" / "notify-to"
+    return f.read_text().strip() if f.is_file() else ""
+
+
+def t_text(a):
+    msg = (a.get("message") or "").strip()
+    if not msg:
+        raise ToolError("message is required")
+    if len(msg) > TEXT_MAX:
+        raise ToolError(f"message is over {TEXT_MAX} characters; shorten it")
+    to = notify_to()
+    if not to:
+        raise ToolError("no recipient set: put Trevor's phone number or Apple ID in ~/.claude/trevskills-scrum/notify-to")
+    argv = ["osascript"] + [x for line in SEND_SCRIPT for x in ("-e", line)] + [msg, to]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run osascript ({e.__class__.__name__}); this tool only works on the Mac")
+    if r.returncode != 0:
+        raise ToolError("Messages refused the send: " + ((r.stderr or "").strip()[:300] or f"osascript exited {r.returncode}"))
+    return "Sent."
+
+
 PROJECT = {"type": "string", "description": "Project name, as scrum_projects lists it"}
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -214,6 +249,9 @@ TOOLS = {
                   "starts a job for it at once.", {"project": PROJECT, "text": {"type": "string"},
                                                    "urgency": {"type": "string", "enum": ["later", "next", "now"]}},
                   ["project", "text"], RW),
+    "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
+                     "to be texted something, such as a handoff to open on his Mac.",
+                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
