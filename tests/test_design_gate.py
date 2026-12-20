@@ -1,4 +1,5 @@
 import importlib.util, json, tempfile, unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,6 +81,52 @@ class DesignGateTest(unittest.TestCase):
         self.shot("about-1920.png")
         self.assertEqual(dg.check(self.spec, self.render, self.out), 1)
         self.assertTrue(self.out.read_text().splitlines()[1].startswith("- D-01 /about FAIL"))
+
+    def test_table_rows_parse(self):
+        self.spec.write_text("## Design rows\n| ID | Route | Design |\n|---|---|---|\n"
+                             "| D-01 | /about | design/about.png:3 |\n| D-02 | route: /shop/new | design/m.html |\n")
+        self.assertEqual(dg.parse(self.spec)["rows"], [
+            {"id": "D-01", "route": "/about", "design": "design/about.png:3"},
+            {"id": "D-02", "route": "/shop/new", "design": "design/m.html"}])
+
+    def html_row(self, fake):
+        (self.tmp / "design").mkdir()
+        (self.tmp / "design" / "m.html").write_text("<p>hi</p>")
+        self.spec.write_text("## Design rows\n| D-01 | /about | design/m.html |\n")
+        self.manifest([{"path": "/about", "status": "ok", "shots": ["about-1920.png"]}],
+                      {"pages": [{"path": "/about", "shot": "about-430-webkit.png", "status": "ok"}]})
+        self.shot("about-1920.png"); self.shot("about-430-webkit.png")
+        with mock.patch.object(dg.render_py, "render", side_effect=fake) as r:
+            return dg.check(self.spec, self.render, self.out), r
+
+    def test_html_design_rendered_beside_build_shot(self):
+        def fake(url, out_dir, paths, *a, **k):
+            out_dir.mkdir(parents=True)
+            for w in (1920, 430):
+                (out_dir / f"m.html-{w}.png").write_bytes(b"d%d" % w)
+            return {"pages": [{"path": paths[0], "status": "ok"}]}
+        code, r = self.html_row(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(r.call_args.args[0], "file://" + str((self.tmp / "design").resolve()))
+        self.assertEqual(r.call_args.args[2], ["/m.html"])
+        self.assertEqual((self.render / "about-D-01-design-1920.png").read_bytes(), b"d1920")
+        self.assertEqual((self.render / "about-D-01-design-430.png").read_bytes(), b"d430")
+        self.assertIn("about-D-01-design-430.png", self.out.read_text())
+
+    def test_html_design_render_failure_fails_row(self):
+        code, _ = self.html_row(lambda *a, **k: {"pages": [], "error": "Chrome failed to start"})
+        self.assertEqual(code, 1)
+        line = self.out.read_text().splitlines()[1]
+        self.assertIn("- D-01 /about FAIL design render failed", line)
+        self.assertFalse((self.render / "about-D-01-design-1920.png").exists())
+
+    def test_html_design_missing_file_fails_row(self):
+        self.spec.write_text("## Design rows\n| D-01 | /about | design/none.html |\n")
+        self.manifest([{"path": "/about", "status": "ok", "shots": ["about-1920.png"]}],
+                      {"pages": [{"path": "/about", "shot": "about-430-webkit.png", "status": "ok"}]})
+        self.shot("about-1920.png"); self.shot("about-430-webkit.png")
+        self.assertEqual(dg.check(self.spec, self.render, self.out), 1)
+        self.assertIn("not found", self.out.read_text())
 
     def test_no_section_is_na(self):
         self.spec.write_text("## Criteria\n1. x\n")
