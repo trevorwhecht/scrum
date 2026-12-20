@@ -5702,10 +5702,13 @@ def _route_re(route, prefix):
     return re.compile(rf"['\"`]{body or '/'}/?{end}")
 
 
+PW_TEST_DIR_RE = re.compile(r"""testDir\s*:\s*['"`]([^'"`]+)""")
+
+
 def _e2e_dir(wt):
     """testDir from playwright.config.*, else e2e/, else tests/ (repo-relative, no trailing slash)."""
     for cfg in sorted(wt.glob("playwright.config.*")):
-        if m := re.search(r"""testDir\s*:\s*['"`]([^'"`]+)""", cfg.read_text(encoding="utf-8", errors="replace")):
+        if m := PW_TEST_DIR_RE.search(cfg.read_text(encoding="utf-8", errors="replace")):
             return m[1].strip().removeprefix("./").rstrip("/")
     return "e2e" if (wt / "e2e").is_dir() else "tests"
 
@@ -6381,23 +6384,31 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
 
 
 def _tests_only_since(wt, head) -> bool:
-    """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) and none
-    sits under the E2E folder (_e2e_dir, only when the repo has Playwright config or an e2e/ folder)."""
+    """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) that cannot
+    be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
+    testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything."""
     wt = Path(wt)
     files = [f for f in _git(wt, "diff", "--no-renames", "--name-only", head, "HEAD").decode().splitlines() if f]
-    e2e = _e2e_dir(wt) if list(wt.glob("playwright.config.*")) or (wt / "e2e").is_dir() else None
-    if e2e in ("", "."):  # testDir at the repo root: any test file may be an E2E spec
+    cfgs = {c for c in _git(wt, "ls-files", "--", "*playwright.config.*").decode().splitlines()
+            if Path(c).name.startswith("playwright.config.")} | {p.name for p in wt.glob("playwright.config.*")}
+    dirs = []
+    for cfg in cfgs:
+        text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
+        for t in [t.strip() for t in PW_TEST_DIR_RE.findall(text)] or ["."]:
+            dirs.append(os.path.normpath(os.path.join(os.path.dirname(cfg), "." if "$" in t else t)))
+    if any(d == "." or d.startswith(("..", "/")) for d in dirs):
         return False
-    return bool(files) and all(is_test_path(f) and not (e2e and (f == e2e or f.startswith(e2e + "/"))) for f in files)
+    return bool(files) and all(is_test_path(f) and "e2e" not in f.split("/")[:-1]
+                               and not any(f.startswith(d + "/") for d in dirs) for f in files)
 
 
 def _check_sections(lines):
     """The lines of check.md's Build and E2E sections: a first line `Build: exit 0` or `## E2E (exit 0)`, plus the fenced
-    block that follows it. [] unless both have a result line (`E2E specs:` alone is none)."""
+    block that follows it. [] unless both have a result line (`E2E specs:` and `Build criteria:` are none)."""
     out, found, keep, fence = [], set(), False, False
     for l in lines:
         if not fence and l.strip() and not l.startswith("```"):
-            m = re.match(r"(?:#+ +)?(Build|E2E)\b(?! specs:)", l, re.I)
+            m = re.match(r"(?:#+ +)?(Build|E2E)\b(?! specs:| criteria)", l, re.I)
             if m:
                 found.add(m[1].lower())
             keep = bool(m) or l.startswith("E2E specs:")

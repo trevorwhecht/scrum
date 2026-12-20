@@ -13510,6 +13510,53 @@ class CheckReuseTest(unittest.TestCase):
         self.commit("a.spec.ts")
         self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
 
+    def test_playwright_config_without_test_dir_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { use: { baseURL: 'http://localhost:3000' } }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        for spec in ("home.spec.ts", "src/x.spec.ts"):
+            self.commit(spec)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
+            self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_nested_e2e_folder_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/web/e2e/a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_nested_playwright_config_runs_everything_under_it(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/web/playwright.config.ts", "export default { testDir: './specs' }\n")
+        self.commit("apps/admin/playwright.config.ts", "export default {}\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        for spec in ("apps/web/specs/home.spec.ts", "apps/admin/src/x.spec.ts"):
+            self.commit(spec)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
+
+    def test_nested_playwright_config_leaves_other_tests_reusable(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/admin/playwright.config.ts", "export default {}\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+
+    def test_build_criteria_line_is_not_carried(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\n\nBuild criteria: passed (no gaps).\n\n"
+                                          + self.PARTIAL.split("\n", 1)[1])
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\nBuild: exit 0\n```\nbuilt\n```\n"
+                         "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\n")
+
+    def test_build_criteria_is_not_a_build_result(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\nBuild criteria: passed\nE2E: exit 0\n```\n3 passed\n```\n"
+                                          "## npm run build (exit 0)\n```\nbuilt\n```\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
     def test_heading_sections_are_carried(self):
         (self.r1 / "check.md").write_text("CHECK: PASS\n\n## test (exit 0)\n```\nOK\n```\n## Build (exit 0)\n\n```\n"
                                           "built\n```\n## E2E (exit 0)\n```\n3 passed\n```\n")
