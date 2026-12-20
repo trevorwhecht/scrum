@@ -4524,6 +4524,17 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                       merge)
         self.assertLess(merge.index("brew install gh"), merge.index("gh auth login"))
 
+    def test_merge_pr_create_refusal_asks_merge_blocked(self):
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        step3 = self.section(text, "3. **PR.**", "\n4. **Checks.**")
+        rule = "A failed create asks as step 6's refused merge does (fix: write access for the signed-in account), no `pr=`."
+        self.assertIn(rule, step3)
+        self.assertLess(step3.index("gh pr create --base"), step3.index(rule))
+        self.assertLess(step3.index(rule), step3.index("Then `B set $ID pr=<url>`"))
+        step6 = self.section(text, "6. **Merge:**", "\n7. ")
+        self.assertIn("If the merge fails", step6)
+        self.assertIn("--title MERGE_BLOCKED", step6)
+
     def test_merge_ci_billing_refusal_stalls_on_second_refusal(self):
         text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         step4 = self.section(text, "4. **Checks.**", "\n5. **Conflicts.**")
