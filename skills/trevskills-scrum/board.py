@@ -196,7 +196,8 @@
   board.py build-criteria <id>     print {"missing": [{"n","why"}]}: spec.md acceptance criteria with no build.md line, a
                                    `partial` line or a `NOT RUN` line with no backticked command (Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
-                                   round-(n-1)/head.txt, else null (Check gate step 1)
+                                   round-(n-1)/head.txt, else null (Check gate step 1); a tests-only change since then
+                                   prints "partial" and writes its Build and E2E sections to round-n/check-reused.md
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
                                    git marks as moved (SKILL.md Review MOVE_ONLY); else exit 1 and print {"ok": false, "error"}
   board.py lane-read <part>        print one line `read: <sed -n commands>` for one part of the lane files a fast or standard
@@ -5715,10 +5716,13 @@ def _route_re(route, prefix):
     return re.compile(rf"['\"`]{body or '/'}/?{end}")
 
 
+PW_TEST_DIR_RE = re.compile(r"""testDir\s*:\s*['"`]([^'"`]+)""")
+
+
 def _e2e_dir(wt):
     """testDir from playwright.config.*, else e2e/, else tests/ (repo-relative, no trailing slash)."""
     for cfg in sorted(wt.glob("playwright.config.*")):
-        if m := re.search(r"""testDir\s*:\s*['"`]([^'"`]+)""", cfg.read_text(encoding="utf-8", errors="replace")):
+        if m := PW_TEST_DIR_RE.search(cfg.read_text(encoding="utf-8", errors="replace")):
             return m[1].strip().removeprefix("./").rstrip("/")
     return "e2e" if (wt / "e2e").is_dir() else "tests"
 
@@ -6393,9 +6397,52 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
     return out
 
 
+def _tests_only_since(wt, head) -> bool:
+    """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) that cannot
+    be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
+    testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything.
+    A config with `projects` and a testDir runs everything: which project inherits which testDir is not readable."""
+    wt = Path(wt)
+    files = _git(wt, "diff", "--no-renames", "--name-only", "--end-of-options", head, "HEAD").decode().splitlines()
+    cfgs = {*_git(wt, "ls-files", "--", ":(glob)**/playwright.config.*").decode().splitlines(),
+            *(p.name for p in wt.glob("playwright.config.*"))}
+    dirs = []
+    for cfg in cfgs:
+        text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
+        test_dirs = [t.strip() for t in PW_TEST_DIR_RE.findall(text)]
+        if test_dirs and re.search(r"\bprojects\b", text):
+            return False
+        for t in test_dirs or ["."]:
+            dirs.append(os.path.normpath(os.path.join(os.path.dirname(cfg), "." if "$" in t else t)))
+    if any(d == "." or d.startswith(("..", "/")) for d in dirs):
+        return False
+    return bool(files) and all(is_test_path(f) and "e2e" not in f.split("/")[:-1]
+                               and not any(f.startswith(d + "/") for d in dirs) for f in files)
+
+
+def _check_sections(lines):
+    """The lines of check.md's Build and E2E sections: a first line `Build: exit 0` or `## E2E (exit 0)`, plus the fenced
+    block that follows it. [] unless both have a result line (`E2E specs:` and `Build criteria:` are none)."""
+    out, found, keep, fence = [], set(), False, False
+    for l in lines:
+        if not fence and l.strip() and not l.startswith("```"):
+            m = re.match(r"(?:#+ +)?(Build|E2E)\b(?! specs:| criteria)", l, re.I)
+            if m:
+                found.add(m[1].lower())
+            keep = bool(m) or l.startswith("E2E specs:")
+        if l.startswith("```"):
+            fence = not fence
+        if keep:
+            out.append(l)
+    return out if found == {"build", "e2e"} else []
+
+
 def cmd_check_reuse(root, job_id) -> dict:
     """{"reused": n-1} after writing round-n/check.md from round-(n-1)'s when that round passed at the worktree's current
-    HEAD (round-(n-1)/head.txt); else {"reused": None} and nothing written (Check gate step 1)."""
+    HEAD (round-(n-1)/head.txt); else {"reused": None} and nothing written (Check gate step 1). When HEAD moved but every
+    changed file is a unit test file (_tests_only_since), it also writes round-n/check-reused.md (the note line
+    `Check: reused Build and E2E from round <n-1>, tests-only change` plus round-(n-1)'s Build and E2E sections) and
+    returns {"reused": None, "partial": n-1}: the gate re-runs only Test, Typecheck and Lint and appends that file."""
     job = find(read_board(root), check_id(job_id))
     try:
         n = int(job.get("round") or 0)
@@ -6411,8 +6458,22 @@ def cmd_check_reuse(root, job_id) -> dict:
         now = _git(job["worktree"], "rev-parse", "HEAD").decode().strip()
     except (ValueError, OSError, subprocess.SubprocessError):
         return {"reused": None}
-    if not head or head != now or not lines or lines[0].strip() != "CHECK: PASS":
+    if not head or not lines or lines[0].strip() != "CHECK: PASS":
         return {"reused": None}
+    if head != now:
+        try:
+            if not _tests_only_since(job["worktree"], head):
+                return {"reused": None}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return {"reused": None}
+        sections = _check_sections([l for l in lines[1:] if not l.startswith("Check: reused")])
+        if not sections:
+            return {"reused": None}
+        (d / f"round-{n}").mkdir(parents=True, exist_ok=True)
+        (d / f"round-{n}" / "check-reused.md").write_text(
+            "\n".join([f"Check: reused Build and E2E from round {n - 1}, tests-only change", *sections]) + "\n",
+            encoding="utf-8")
+        return {"reused": None, "partial": n - 1}
     body = [l for l in lines[1:] if not l.startswith("Check: reused")]
     (d / f"round-{n}").mkdir(parents=True, exist_ok=True)
     (d / f"round-{n}" / "check.md").write_text(
