@@ -1273,6 +1273,12 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("merge.md's **Dev migrate", self.lane("newjob"))
         board = (SKILL_DIR / "board.py").read_text()
         self.assertNotIn("lanes/merge.md Migrate", board)
+        repo = SKILL_DIR.parents[1]
+        self.assertIn("`lanes/migrate.md`", (repo / "CLAUDE.md").read_text())
+        self.assertNotIn("**Migrate** and **Resuming the builder** live in", (repo / "CLAUDE.md").read_text())
+        serve = (SKILL_DIR / "serve.py").read_text()
+        self.assertIn("(prodcheck.md Prod runs)", serve)
+        self.assertNotIn("merge.md Prod runs", serve)
         for path in [SKILL_DIR / "SKILL.md", SKILL_DIR / "board.py", *sorted((SKILL_DIR / "lanes").glob("*.md"))]:
             self.assertNotRegex(path.read_text(), r"merge\.md['\"`]?s? \*{0,2}(Migrate|Dev migrate|Prod check)", path.name)
 
