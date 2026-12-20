@@ -193,7 +193,7 @@ class NotesTest(unittest.TestCase):
         before = self.files()
         for bad in ({"name": "Bad Name"}, {"name": "a" * 81}, {"name": "memory"}, {"name": "../x"}, {"name": ""},
                     {"name": "x.md"}, {"type": "other"}, {"type": ""}, {"fact": ""}, {"fact": "   "},
-                    {"fact": "x" * 4001}, {"title": ""}, {"description": ""}):
+                    {"fact": "x" * 4001}, {"title": ""}, {"description": ""}, {"replace": 7}):
             with self.assertRaises(mcp_bridge.ToolError, msg=bad):
                 notes.save(**{**good, **bad})
             self.assertEqual(self.files(), before, bad)

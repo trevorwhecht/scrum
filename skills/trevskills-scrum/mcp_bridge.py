@@ -305,7 +305,7 @@ def t_notes_search(a):
 
 
 def t_notes_read(a):
-    return notes_mod().read(a.get("path"), a.get("part", 1))
+    return notes_mod().read(a.get("path"), 1 if a.get("part") is None else a["part"])
 
 
 def t_memory_save(a):

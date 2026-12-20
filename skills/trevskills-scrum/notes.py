@@ -44,13 +44,9 @@ def shown(path):
 
 
 def memory_dir():
-    """The home repo's memory folder: ~/.claude/projects/<enc(~/Developer/home)>/memory."""
-    hr = home() / "Developer" / "home"
-    folders = home() / ".claude" / "projects"
-    for name in dict.fromkeys((claude_map.enc(hr), claude_map.enc(claude_map.realpath(hr)))):
-        if (folders / name / "memory").is_dir():
-            return folders / name / "memory"
-    return folders / claude_map.enc(hr) / "memory"
+    """The home repo's memory folder: ~/.claude/projects/<enc(~/Developer/home)>/memory, the folder name taken from
+    the real path, as claude_map.py names the home repo's memory."""
+    return home() / ".claude" / "projects" / claude_map.enc(claude_map.realpath(home() / "Developer" / "home")) / "memory"
 
 
 def roots():
@@ -207,6 +203,8 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
     fact = fact.strip() if isinstance(fact, str) else ""
     if not 1 <= len(fact) <= FACT_MAX:
         raise ToolError(f"fact is 1 to {FACT_MAX} characters")
+    if not isinstance(replace, str):
+        raise ToolError("replace takes the text in the note that the fact replaces")
     if type and type not in TYPES:
         raise ToolError(f"type is one of {', '.join(TYPES)}")
     title, description = one_line(title), one_line(description)

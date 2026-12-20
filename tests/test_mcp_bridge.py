@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import json, os, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -292,6 +292,20 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(self.call("notes_search", {"query": "the a"})["isError"])
             self.assertTrue(self.call("notes_read", {"path": str(registry)})["isError"])
             self.assertTrue(self.call("memory_save", {"name": "Bad Name", "fact": "x"})["isError"])
+
+    def test_notes_error_is_a_tool_error_when_run_as_a_script(self):
+        """The LaunchAgent runs mcp_bridge.py as __main__; notes.py's ToolError must still be the one call_tool catches."""
+        skill = Path(mcp_bridge.__file__).resolve().parent
+        code = ("import http.server, json, runpy, sys\n"
+                "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                "sys.argv = ['mcp_bridge.py', '--port', '0']\n"
+                f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
+                "print(json.dumps(g['call_tool']('notes_search', {'query': 'the a'})))\n")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "HOME": self.tmp.name, "SCRUM_REGISTRY": str(Path(self.tmp.name) / "none.json")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"content": [{"type": "text", "text": "query needs at least one real word"}], "isError": True})
 
     def test_send_me_text_passes_message_as_argument(self):
         calls = []
