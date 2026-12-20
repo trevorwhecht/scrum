@@ -239,6 +239,78 @@ class NotesTest(unittest.TestCase):
         self.assertIn("](quote-rounding.md)", (self.mem / "MEMORY.md").read_text())
         self.assertTrue((self.mem / "quote-rounding.md").is_file())
 
+    def race(self, first, second, pause_on):
+        """Run save(**first) until it writes `pause_on`, then save(**second) in another thread, and let the first go
+        on once the second has finished or 2 s have passed (it cannot finish while the first holds the lock)."""
+        real, paused, second_done, errors = notes.claude_map.replace, threading.Event(), threading.Event(), []
+
+        def slow(path, text):
+            if path.name == pause_on and not paused.is_set():
+                paused.set()
+                second_done.wait(2)
+            real(path, text)
+
+        def run(kw, done=None):
+            try:
+                notes.save(**kw)
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+            if done:
+                done.set()
+        with mock.patch.object(notes.claude_map, "replace", slow):
+            a = threading.Thread(target=run, args=(first,))
+            a.start()
+            self.assertTrue(paused.wait(30))
+            b = threading.Thread(target=run, args=(second, second_done))
+            b.start()
+            a.join(60)
+            b.join(60)
+        self.assertEqual(errors, [])
+
+    def test_memory_save_concurrent_and_failed_read_or_write(self):
+        note, index = self.mem / "rounding-pref.md", self.mem / "MEMORY.md"
+        self.race({"name": "alpha-fact", "fact": "Alpha.", "title": "Alpha", "description": "first", "type": "user"},
+                  {"name": "beta-fact", "fact": "Beta.", "title": "Beta", "description": "second", "type": "user"},
+                  "alpha-fact.md")
+        self.assertEqual(index.read_text(), self.INDEX + "- [Alpha](alpha-fact.md) — first\n- [Beta](beta-fact.md) — second\n")
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            self.race({"name": "rounding-pref", "fact": "One."}, {"name": "rounding-pref", "fact": "Two."}, note.name)
+        self.assertTrue(note.read_text().endswith("up.\n\n2026-03-04: One.\n\n2026-03-04: Two.\n"), note.read_text())
+        before = self.files()
+        for path in (index, note):
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o644)
+            for kw in ({"name": "rounding-pref", "fact": "Three."},
+                       {"name": "gamma-fact", "fact": "G.", "title": "Gamma", "description": "third", "type": "user"}):
+                if path == note and kw["name"] != "rounding-pref":
+                    continue
+                with self.assertRaises(mcp_bridge.ToolError, msg=(path.name, kw["name"])):
+                    notes.save(**kw)
+            path.chmod(0o644)
+            self.assertEqual(self.files(), before)
+        note.write_bytes(note.read_bytes() + b"\xff\xfe broken\n")
+        before = self.files()
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.save("rounding-pref", "Four.")
+        self.assertEqual(self.files(), before)
+        real = notes.claude_map.replace
+
+        def no_index(path, text):
+            if path.name == "MEMORY.md":
+                raise OSError("disk full")
+            real(path, text)
+        with mock.patch.object(notes.claude_map, "replace", no_index):
+            with self.assertRaises(mcp_bridge.ToolError):
+                notes.save("gamma-fact", "Gamma.", title="Gamma", description="third", type="user")
+        self.assertTrue((self.mem / "gamma-fact.md").is_file())
+        self.assertNotIn("gamma-fact.md", index.read_text())
+        gamma = (self.mem / "gamma-fact.md").read_text()
+        self.assertNotIn("already saved", notes.save("gamma-fact", "Gamma."))  # a retry with only name and fact
+        self.assertEqual((self.mem / "gamma-fact.md").read_text(), gamma)
+        self.assertTrue(index.read_text().endswith("- [Beta](beta-fact.md) — second\n- [gamma-fact](gamma-fact.md) — third\n"))
+        self.assertIn("already saved", notes.save("gamma-fact", "Gamma."))
+        self.assertEqual(index.read_text().count("](gamma-fact.md)"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

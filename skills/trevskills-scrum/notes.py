@@ -242,7 +242,9 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
             return f"Nothing changed: this fact is already saved in {shown(note)}."
         if text != old:
             write(note, text)
-        if not listed:
+        if not listed:  # a new note, or one whose earlier save stopped before its index line
+            fm = claude_map.frontmatter(text)
+            title, description = title or one_line(fm.get("name")) or name, description or one_line(fm.get("description"))
             idx = (idx if not idx or idx.endswith("\n") else idx + "\n") + f"- [{title}]({name}.md) — {description}\n"
             write(index, idx)
     reply = f"Saved {shown(note)}" + ("." if listed else " and added its line to MEMORY.md.")
