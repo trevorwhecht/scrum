@@ -35,7 +35,7 @@ STEPS = {
                     "minor changes, not a new direction, a redo or a new piece)?", 0.5,
                     "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
-    "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
+    "runs-on": ("Does building, testing or checking this job need any of these, which only this Mac has: {terms}? A job that only edits a skill, doc or test that names them does not.", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
     "kind": ("Does this job only run an existing data script against production, with no code change", 0.7,
              "code"),  # prints ops-data, ops-content or code (board.jev_ops_kind); the content question is KIND_CONTENT_Q
