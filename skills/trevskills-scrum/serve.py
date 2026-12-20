@@ -13014,6 +13014,19 @@ def tty_runs_claude(tty):
     return out.returncode == 0 and "claude" in out.stdout
 
 
+PANE_TYPED_SECS = 600
+
+
+def tty_recently_typed(tty, now=None):
+    """True when /dev/<tty> was typed in within PANE_TYPED_SECS: its st_atime is the last key typed (output only moves
+    mtime), so a cleared pane holding Trevor's unsent draft is not free. A tty that cannot be stat'ed is False."""
+    try:
+        atime = os.stat(f"/dev/{tty}").st_atime
+    except OSError:
+        return False
+    return (time.time() if now is None else now) - atime < PANE_TYPED_SECS
+
+
 def transcript_untouched(path):
     """True when the transcript holds no prompt Trevor typed: every `user` line is a meta line (the
     <local-command-caveat>), a /clear command line, or a tool result. Missing or unreadable is False."""
@@ -13044,7 +13057,8 @@ def transcript_untouched(path):
 def free_panes(now=None):
     """tty names of the cleared chat panes auto-clear.py marked in ~/.claude/state/free-panes/*.json, oldest `at` first.
     A marker is valid while a `claude` still runs on its tty and its transcript holds no typed prompt; any other
-    marker (unreadable, no tty, missing transcript) is deleted."""
+    marker (unreadable, no tty, missing transcript) is deleted. A valid pane whose tty was typed in within the last
+    10 minutes (an unsent draft) is skipped for now and its marker kept."""
     found = []
     for f in sorted(free_panes_dir().glob("*.json")):
         try:
@@ -13056,7 +13070,8 @@ def free_panes(now=None):
         if isinstance(tty, str) and re.fullmatch(r"[A-Za-z0-9]+", tty) and tty_runs_claude(tty) \
                 and isinstance(data.get("transcript"), str) and transcript_untouched(data["transcript"]):
             at = data.get("at")
-            found.append((at if isinstance(at, (int, float)) else 0, tty))
+            if not tty_recently_typed(tty, now):
+                found.append((at if isinstance(at, (int, float)) else 0, tty))
         else:
             f.unlink(missing_ok=True)
     return [t for _, t in sorted(found)]

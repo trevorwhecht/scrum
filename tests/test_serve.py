@@ -2666,12 +2666,28 @@ class ServeTest(unittest.TestCase):
         self.pane_marker("typed", "ttys003", typed, 50)
         self.pane_marker("gone", "ttys004", self.CLEARED, 60)  # claude no longer runs there
         self.pane_marker("notr", "ttys005", None, 70)  # transcript missing
-        alive = {"ttys001", "ttys002", "ttys003", "ttys005"}
+        self.pane_marker("draft", "ttys006", self.CLEARED, 10)  # cleared, but typed in 1 minute ago
+        alive = {"ttys001", "ttys002", "ttys003", "ttys005", "ttys006"}
         run = lambda cmd, **kw: mock.Mock(returncode=0, stdout="claude --x\n" if cmd[2] in alive else "-zsh\n")
+        atimes = {"/dev/ttys006": 1000 - 60, "/dev/ttys002": 1000 - 601}  # ttys001: no such tty, never typed
+
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            if not str(path).startswith("/dev/"):
+                return real_stat(path, *a, **kw)
+            if path not in atimes:
+                raise FileNotFoundError(path)
+            return mock.Mock(st_atime=atimes[path])
         with mock.patch.object(self.serve, "free_panes_dir", return_value=self.panes), \
-                mock.patch.object(self.serve.subprocess, "run", side_effect=run):
+                mock.patch.object(self.serve.subprocess, "run", side_effect=run), \
+                mock.patch.object(self.serve.os, "stat", side_effect=stat), \
+                mock.patch.object(self.serve.time, "time", return_value=1000):
             self.assertEqual(self.serve.free_panes(), ["ttys001", "ttys002"])
-            self.assertEqual(sorted(f.stem for f in self.panes.glob("*.json")), ["early", "late"])
+            # the drafting pane keeps its marker; it is free again once its tty has been quiet for 10 minutes
+            self.assertEqual(sorted(f.stem for f in self.panes.glob("*.json")), ["draft", "early", "late"])
+            atimes["/dev/ttys006"] = 1000 - 601
+            self.assertEqual(self.serve.free_panes(), ["ttys006", "ttys001", "ttys002"])
 
     def test_take_free_pane_deletes(self):
         self.panes = Path(tempfile.mkdtemp())
