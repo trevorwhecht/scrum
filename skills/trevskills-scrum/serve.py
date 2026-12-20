@@ -1591,30 +1591,48 @@ def heavy_held(root, job, cap, parent_lane=None, items=None) -> bool:
 
 def step_timer(calls, project):
     """timed(name, fn, *args, **kw): fn(*args, **kw), appending (project, name, seconds) to calls even when it raises,
-    for log_slowest (job 2155)."""
+    for log_slowest (job 2155); a fourth item is the call's end time (time.monotonic(), for slowest_call's gap)."""
     def timed(name, fn, *args, **kw):
         t0 = time.monotonic()
         try:
             return fn(*args, **kw)
         finally:
-            calls.append((project, name, time.monotonic() - t0))
+            t1 = time.monotonic()
+            calls.append((project, name, t1 - t0, t1))
     return timed
 
 
-def slowest_call(calls, elapsed):
+def longest_gap(calls, started):
+    """(seconds, name of the call it follows or "start") for the longest stretch from `started` or a timed call's end to
+    the next timed call's start, over the calls that carry an end time; None when none do (job 2903)."""
+    best, prev, after = None, started, "start"
+    for c in sorted((c for c in calls if len(c) > 3), key=lambda c: c[3] - c[2]):
+        if (gap := c[3] - c[2] - prev) > 0 and (best is None or gap > best[0]):
+            best = (gap, after)
+        if c[3] > prev:
+            prev, after = c[3], c[1]
+    return best
+
+
+def slowest_call(calls, elapsed, started=None):
     """The fields log_slowest and note_slow_request log for non-empty calls ((project, call, seconds)): call (the name
     with the largest summed seconds; job 2316: a call made once per held job outweighs one slow single call), project
     and secs (its slowest single call), n (calls of that name), total (their summed seconds), all rounded, plus
-    `untimed` (elapsed minus every timed call's seconds) only when more than total."""
+    `untimed` (elapsed minus every timed call's seconds) only when more than total. With started (time.monotonic() at the
+    run's start) and 4-item calls it adds `gap` (rounded seconds, only from 1) and `gap_after` (the call it follows or
+    `start`) for the longest stretch between two timed calls or before the first (job 2903)."""
     sums: dict[str, float] = {}
-    for _, name, secs in calls:
+    for _, name, secs, *_ in calls:
         sums[name] = sums.get(name, 0.0) + secs
     name = max(sums, key=sums.get)
     same = [c for c in calls if c[1] == name]
-    project, _, secs = max(same, key=lambda c: c[2])
+    top = max(same, key=lambda c: c[2])
+    project, secs = top[0], top[2]
     out = {"call": name, "project": project, "secs": round(secs), "n": len(same), "total": round(sums[name])}
     if (untimed := elapsed - sum(sums.values())) > sums[name]:
         out["untimed"] = round(untimed)
+    if started is not None and (gap := longest_gap(calls, started)) and round(gap[0]) >= 1:
+        out["gap"], out["gap_after"] = round(gap[0]), gap[1]
     return out
 
 
@@ -1623,7 +1641,7 @@ def log_slowest(step, calls, started):
     `slow step` with step. Nothing when calls is empty."""
     elapsed = time.monotonic() - started
     if calls and elapsed > SLOW_STEP_S:
-        board.log_process("Watchdog", "slow step", step=step, **slowest_call(calls, elapsed))
+        board.log_process("Watchdog", "slow step", step=step, **slowest_call(calls, elapsed, started))
 
 
 def idle_claim(project, root, jobs) -> bool:

@@ -435,6 +435,39 @@ class LogSlowestTest(unittest.TestCase):
         self.logged([], 90.0).assert_not_called()
 
 
+class SlowestCallGapTest(unittest.TestCase):
+    """Job 2903: step_timer records each call's end time, and slowest_call names the longest stretch between timed calls."""
+
+    def test_step_timer_appends_the_end_time(self):
+        ticks = iter([10.0, 14.0])
+        calls = []
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)):
+            serve.step_timer(calls, "app")("pick", lambda: None)
+        self.assertEqual(calls, [("app", "pick", 4.0, 14.0)])
+
+    def test_gap_between_two_calls_names_the_earlier_call(self):
+        calls = [("app", "a", 5.0, 1005.0), ("app", "b", 5.0, 1070.0)]  # a 1000-1005, then 60 s of nothing, b 1065-1070
+        got = serve.slowest_call(calls, 70.0, 1000.0)
+        self.assertEqual((got["gap"], got["gap_after"]), (60, "a"))
+
+    def test_gap_before_the_first_call_is_after_start(self):
+        calls = [("app", "a", 5.0, 1050.0), ("app", "b", 5.0, 1056.0)]
+        got = serve.slowest_call(calls, 56.0, 1000.0)
+        self.assertEqual((got["gap"], got["gap_after"]), (45, "start"))
+
+    def test_no_gap_for_short_gaps_or_calls_without_end_times(self):
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0, 1005.4), ("app", "b", 5.0, 1010.0)], 10.0, 1000.0))
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0)], 90.0, 1000.0))
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0, 1005.0)], 90.0))
+
+    def test_log_slowest_logs_the_gap(self):
+        calls = [("app", "a", 5.0, 1005.0), ("app", "b", 5.0, 1070.0)]
+        with mock.patch.object(serve.time, "monotonic", return_value=1070.0), mock.patch.object(serve.board, "log_process") as log:
+            serve.log_slowest("idle_claim", calls, 1000.0)
+        self.assertEqual(log.call_args.kwargs["gap"], 60)
+        self.assertEqual(log.call_args.kwargs["gap_after"], "a")
+
+
 class PlayQueueTickMachineReadingsTest(unittest.TestCase):
     """Job 2309: held launches in one play_queue_tick pass read free RAM once; a start between two re-reads it."""
     def run_pass(self, results):
