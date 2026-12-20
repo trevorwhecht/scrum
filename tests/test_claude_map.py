@@ -453,7 +453,9 @@ class ClaudeMapTest(unittest.TestCase):
         for i in range(40):
             put(self.dev / "home" / "claude" / "skills" / f"s{i:02d}" / "SKILL.md",
                 f"---\nname: s{i:02d}\ndescription: {'Helps with a made-up chore. ' * 11}\n---\n")
-        for cap in (2000, 400):  # at 400 a skill's line is longer than a part, so the line itself is broken up
+        for i in range(60):  # `~/.claude/rules` links all 60 on one line, longer than a 2000-character part
+            put(self.dev / "home" / "claude" / "rules" / f"r{i:02d}.md", "x\n")
+        for cap in (2000, 400):
             with mock.patch.object(claude_map, "MAP_MAX", cap):
                 n = self.build()
             for name, text in n.items():
@@ -470,6 +472,9 @@ class ClaudeMapTest(unittest.TestCase):
                 self.assertIn(f"[[skill s{i:02d}]]", parts)
             if cap == 2000:  # lines fit, so each description (cut to DESCRIPTION_MAX) is kept whole
                 self.assertEqual(parts.count("Helps with a made-up chore."), 40 * 10)
+            home = "\n".join(t for k, t in n.items() if k == "claude home" or k.startswith("claude home part "))
+            for i in range(60):
+                self.assertIn(f"[[r{i:02d}.md (home repo claude rules)]]", home)
         n = self.build()
         self.assertNotIn("skills part 2", n)
 
