@@ -1076,6 +1076,10 @@ class ShopTickTest(unittest.TestCase):
     def test_clone_failure_holds_the_job_not_the_worker(self):
         """Job 2195: job A's clone fails on shopmac every pass; A waits there with a shop_step_failed gate, B goes to
         the worker the next tick, and A is tried again once SHOP_RETRY_EVERY has passed."""
+        # a loaded run can take over SHOP_SLOW_TICK for a pass, and the slow pass's extra `steps` stderr line breaks the exact stderr checks
+        slow = mock.patch.object(self.serve, "SHOP_SLOW_TICK", float("inf"))
+        slow.start()
+        self.addCleanup(slow.stop)
         root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
         self.sh.clone.side_effect = lambda project, url, alias: (False, "not a fast-forward")
         t0 = time.time()
