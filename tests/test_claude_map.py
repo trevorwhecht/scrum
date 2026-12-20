@@ -486,6 +486,23 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual((self.out / "a.md").read_text(), "# a, changed\n")
         self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".tmp-")], [])
 
+    def test_interrupted_write_is_not_refused_later(self):
+        notes = {"index": "# index\n", "a": "# a\n", "b": "# b\n"}
+        real_replace = claude_map.replace
+
+        def failing(path, text):
+            if path.name == "b.md":  # the disk fills up on the second note's turn
+                raise OSError(28, "No space left on device")
+            return real_replace(path, text)
+        with mock.patch.object(claude_map, "replace", failing), self.assertRaises(OSError):
+            claude_map.write(notes, self.out)
+        self.assertTrue((self.out / "a.md").is_file())  # written before the failure
+        self.assertEqual(claude_map.write(notes, self.out), [])
+        self.assertEqual({p.name: p.read_text() for p in self.out.glob("*.md")},
+                         {"index.md": "# index\n", "a.md": "# a\n", "b.md": "# b\n"})
+        self.assertEqual(claude_map.write({"index": "# index\n"}, self.out), [])
+        self.assertEqual([p.name for p in self.out.glob("*.md")], ["index.md"])  # a and b were ours, so removed
+
     def test_long_note_is_split(self):
         self.assertEqual(claude_map.MAP_MAX, claude_map.mcp_bridge.MAP_MAX)  # the connector's cap, so it never cuts
         for i in range(40):

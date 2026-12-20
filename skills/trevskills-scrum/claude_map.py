@@ -990,20 +990,24 @@ def write_locked(notes, out):
     ours = [n for n in ours if isinstance(n, str) and n == Path(n).name and n.endswith(".md")
             and not n.startswith(".")] if isinstance(ours, list) else []
     mine = {n.casefold() for n in ours}
-    written, refused = [], []
+    todo, refused = [], []
     for name, text in notes.items():
         f = out / f"{name}.md"
         if f.is_dir() or f.is_symlink() or (os.path.lexists(f) and f.name.casefold() not in mine):
             refused.append(name)
-            continue
-        written.append(f.name)
+        else:
+            todo.append((f, text))
+    written = [f.name for f, _text in todo]
+    keep = {n.casefold() for n in written}
+    # Listed before any note is written, so a run that stops part-way still owns what it wrote.
+    replace(out / MANIFEST, json.dumps(sorted(written + [n for n in ours if n.casefold() not in keep]), indent=1) + "\n")
+    for f, text in todo:
         try:
             same = f.read_text() == text
         except (OSError, UnicodeDecodeError):
             same = False
         if not same:
             replace(f, text)
-    keep = {n.casefold() for n in written}
     for n in ours:
         stale = out / n
         if n.casefold() not in keep and stale.is_file() and not stale.is_symlink():
