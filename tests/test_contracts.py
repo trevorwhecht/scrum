@@ -3784,7 +3784,8 @@ class ContractTest(unittest.TestCase):
         for phrase in ('`"gone"`', '`"down"`', "`$F/jobs/$ID/dev-rollback.md`", "npx prisma migrate resolve --rolled-back <folder>",
                        ":3001", "echo 'BEGIN;'", "echo 'COMMIT;'", "npx prisma db execute --stdin --schema prisma/schema.prisma",
                        "Step 0a target guard", "Step 0b prefix", "never read `.env.prod`", "re-run **Migrate** from step 1 once",
-                       "with no `B ask`", "already listed in `dev-rollback.md`", "`<folder> <gone>`"):
+                       "with no `B ask`", "already listed in `dev-rollback.md`", "`<folder> <gone>`",
+                       '`git -C "$WT" cat-file -e "<down>"` exits 0'):
             self.assertIn(phrase, rollback)
         # job 2775: a null gone or down, or a folder already rolled back once, falls through to the ask, so it never loops
         self.assertIn("whose `gone` or `down` is null, or one already listed in `dev-rollback.md`, is never rolled back: fall through", rollback)
