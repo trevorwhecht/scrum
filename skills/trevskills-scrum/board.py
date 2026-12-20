@@ -196,7 +196,8 @@
   board.py build-criteria <id>     print {"missing": [{"n","why"}]}: spec.md acceptance criteria with no build.md line, a
                                    `partial` line or a `NOT RUN` line with no backticked command (Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
-                                   round-(n-1)/head.txt, else null (Check gate step 1)
+                                   round-(n-1)/head.txt, else null (Check gate step 1); a tests-only change since then
+                                   prints "partial" and writes its Build and E2E sections to round-n/check-reused.md
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
                                    git marks as moved (SKILL.md Review MOVE_ONLY); else exit 1 and print {"ok": false, "error"}
   board.py lane-read <part>        print one line `read: <sed -n commands>` for one part of the lane files a fast or standard
@@ -6383,23 +6384,28 @@ def _tests_only_since(wt, head) -> bool:
     """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) and none
     sits under the E2E folder (_e2e_dir, only when the repo has Playwright config or an e2e/ folder)."""
     wt = Path(wt)
-    files = [f for f in _git(wt, "diff", "--name-only", head, "HEAD").decode().splitlines() if f]
+    files = [f for f in _git(wt, "diff", "--no-renames", "--name-only", head, "HEAD").decode().splitlines() if f]
     e2e = _e2e_dir(wt) if list(wt.glob("playwright.config.*")) or (wt / "e2e").is_dir() else None
+    if e2e in ("", "."):  # testDir at the repo root: any test file may be an E2E spec
+        return False
     return bool(files) and all(is_test_path(f) and not (e2e and (f == e2e or f.startswith(e2e + "/"))) for f in files)
 
 
-def _check_sections(lines, names=("Build", "E2E")):
-    """The lines of each check.md section whose first line starts with one of `names` (`Build: exit 0`, `E2E specs: ...`)
-    plus the fenced block that follows it."""
-    out, keep, fence = [], False, False
+def _check_sections(lines):
+    """The lines of check.md's Build and E2E sections: a first line `Build: exit 0` or `## E2E (exit 0)`, plus the fenced
+    block that follows it. [] unless both have a result line (`E2E specs:` alone is none)."""
+    out, found, keep, fence = [], set(), False, False
     for l in lines:
-        if not fence and not l.startswith("```"):
-            keep = any(re.match(rf"{n}\b", l) for n in names)
+        if not fence and l.strip() and not l.startswith("```"):
+            m = re.match(r"(?:#+ +)?(Build|E2E)\b(?! specs:)", l, re.I)
+            if m:
+                found.add(m[1].lower())
+            keep = bool(m) or l.startswith("E2E specs:")
         if l.startswith("```"):
             fence = not fence
         if keep:
             out.append(l)
-    return out
+    return out if found == {"build", "e2e"} else []
 
 
 def cmd_check_reuse(root, job_id) -> dict:

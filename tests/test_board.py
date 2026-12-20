@@ -13494,6 +13494,37 @@ class CheckReuseTest(unittest.TestCase):
         self.commit("specs/a.spec.ts")
         self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
 
+    def test_source_file_renamed_into_tests_runs_everything(self):
+        self.commit("lib.py", "def f():\n    return 1\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.wt / "tests").mkdir(exist_ok=True)
+        self.git(self.wt, "mv", "lib.py", "tests/lib.py")
+        self.git(self.wt, "commit", "-q", "-m", "move")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_playwright_test_dir_at_root_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { testDir: '.' }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_heading_sections_are_carried(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\n\n## test (exit 0)\n```\nOK\n```\n## Build (exit 0)\n\n```\n"
+                                          "built\n```\n## E2E (exit 0)\n```\n3 passed\n```\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\n## Build (exit 0)\n\n```\nbuilt\n"
+                         "```\n## E2E (exit 0)\n```\n3 passed\n```\n")
+
+    def test_one_section_missing_runs_everything(self):
+        self.commit("tests/test_a.py")
+        for text in ("CHECK: PASS\nBuild: exit 0\nE2E specs: all\n", "CHECK: PASS\nE2E: exit 0\n"):
+            (self.r1 / "check.md").write_text(text)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, text)
+
     def test_failed_round_is_not_partly_reused(self):
         (self.r1 / "check.md").write_text("CHECK: FAIL\n" + self.PARTIAL.split("\n", 1)[1])
         self.commit("tests/test_a.py")
