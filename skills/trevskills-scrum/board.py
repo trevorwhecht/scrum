@@ -5717,14 +5717,12 @@ def _route_re(route, prefix):
     return re.compile(rf"['\"`]{body or '/'}/?{end}")
 
 
-PW_TEST_DIR_RE = re.compile(r"""testDir\s*:\s*['"`]([^'"`]+)""")
-
-
 def _e2e_dir(wt):
-    """testDir from playwright.config.*, else e2e/, else tests/ (repo-relative, no trailing slash)."""
+    """testDir from playwright.config.* (a plain string literal outside comments, as _pw_test_dirs reads it), else e2e/,
+    else tests/ (repo-relative, no trailing slash)."""
     for cfg in sorted(wt.glob("playwright.config.*")):
-        if m := PW_TEST_DIR_RE.search(cfg.read_text(encoding="utf-8", errors="replace")):
-            return m[1].strip().removeprefix("./").rstrip("/")
+        if test_dirs := _pw_test_dirs(cfg.read_text(encoding="utf-8", errors="replace")):
+            return test_dirs[0].strip().removeprefix("./").rstrip("/")
     return "e2e" if (wt / "e2e").is_dir() else "tests"
 
 

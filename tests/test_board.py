@@ -12821,6 +12821,35 @@ class DevMigrateSafeTest(unittest.TestCase):
             self.assertEqual(board.cmd_dev_migrate_safe("root", "1"), {"ok": False, "needs_sql": True})
 
 
+class E2eDirTest(unittest.TestCase):
+    """board._e2e_dir reads testDir as _tests_only_since does: no comments, no concatenation (job 2918)."""
+
+    def e2e_dir(self, config, folders=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in folders:
+                (root / folder).mkdir()
+            if config is not None:
+                (root / "playwright.config.ts").write_text(config)
+            return board._e2e_dir(root)
+
+    def test_plain_literal_is_read(self):
+        self.assertEqual(self.e2e_dir("export default { testDir: './specs/' }\n"), "specs")
+
+    def test_commented_test_dir_is_ignored(self):
+        for cfg in ("export default {\n  // testDir: './unit',\n}\n", "export default { /* testDir: 'unit' */ }\n"):
+            self.assertEqual(self.e2e_dir(cfg, ["e2e"]), "e2e", cfg)
+        self.assertEqual(self.e2e_dir("// testDir: './unit'\nexport default { testDir: './real' }\n"), "real")
+
+    def test_concatenated_test_dir_falls_back(self):
+        for cfg in ("export default { testDir: './e2e' + '/x' }\n", "export default { testDir: `./e2e` + sub }\n"):
+            self.assertEqual(self.e2e_dir(cfg), "tests", cfg)
+
+    def test_no_config_falls_back(self):
+        self.assertEqual(self.e2e_dir(None, ["e2e"]), "e2e")
+        self.assertEqual(self.e2e_dir(None), "tests")
+
+
 class E2eSpecsTest(unittest.TestCase):
     """board.py e2e-specs: the diff's UI files mapped to the E2E specs that cover their routes (job 613)."""
 
