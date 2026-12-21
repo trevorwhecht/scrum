@@ -4623,7 +4623,7 @@ SHOP_WHY = {}
 # job 1794: held only around write_shop_room's file write, which the watchdog thread and shop_tick_bg's thread both make;
 # never around a shop_worker reading, whose ssh probes can wait (job 1801)
 SHOP_WORKER_LOCK = threading.Lock()
-SHOP_ENDED = "requeue: shop session ended without a PR"
+SHOP_ENDED = board.SHOP_ENDED
 API_ENDED = "requeue: API session ended without a result"  # cloud_tick: an API session ended with no artifacts or branch
 SHOP_UNREADY_S = 3600  # shop_unready_tick: a worker not ready this long texts once (job 1618)
 SHOP_UNREADY_REPEAT_S = 24 * 3600  # shop_unready_tick: still down this long after the last text: text once more (job 1694)
