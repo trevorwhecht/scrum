@@ -949,7 +949,7 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     if timed("start_ready.cpu_hot", cpu_hot, manual):
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
         return {"ready": []}
-    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual)
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
     if held := out.get("held"):
         timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
@@ -1620,7 +1620,12 @@ def slowest_call(calls, elapsed, started=None):
     and secs (its slowest single call), n (calls of that name), total (their summed seconds), all rounded, plus
     `untimed` (elapsed minus every timed call's seconds) only when more than total. With started (time.monotonic() at the
     run's start) and 4-item calls it adds `gap` (rounded seconds, only from 1) and `gap_after` (the call it follows or
-    `start`) for the longest stretch between two timed calls or before the first (job 2903)."""
+    `start`) for the longest stretch between two timed calls or before the first (job 2903). Job 2945: a 4-item call that
+    contains another name's call of over half a second (start_ready.cmd_ready around cmd_ready.heavy_job) is a wrapper: it is left out of
+    the name, totals and `untimed`, so the line names the slow part and nested seconds are not counted twice."""
+    def inner(c, d):  # d finished first (a wrapper is appended after its inner calls) and lies within c
+        return d[1] != c[1] and d[2] > 0.5 and calls.index(d) < calls.index(c) and d[3] - d[2] >= c[3] - c[2] - 1e-9 and d[3] <= c[3] + 1e-9
+    calls = [c for c in calls if len(c) < 4 or not any(len(d) > 3 and inner(c, d) for d in calls)] or calls
     sums: dict[str, float] = {}
     for _, name, secs, *_ in calls:
         sums[name] = sums.get(name, 0.0) + secs
@@ -1751,7 +1756,7 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
         if started:
             timed("claim_cause", claim_cause, pick["id"], project)  # job 1640
         return started
-    out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
+    out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"], timed=timed)  # re-checks the live child under the lock
     started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
                                                      idle=True) is not None]
     if started:

@@ -460,6 +460,27 @@ class SlowestCallGapTest(unittest.TestCase):
         self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0)], 90.0, 1000.0))
         self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0, 1005.0)], 90.0))
 
+    def test_wrapper_call_never_hides_its_slow_part_job_2945(self):
+        """start_ready.cmd_ready (0-40 s) contains cmd_ready.heavy_job (5-38 s): the line names the inner part."""
+        calls = [("app", "cmd_ready.heavy_job", 33.0, 1038.0), ("app", "cmd_ready.lock", 1.0, 1040.0),
+                 ("app", "start_ready.cmd_ready", 40.0, 1040.0)]
+        got = serve.slowest_call(calls, 41.0, 1000.0)
+        self.assertEqual((got["call"], got["total"]), ("cmd_ready.heavy_job", 33))
+        self.assertNotIn("untimed", got)
+
+    def test_start_ready_slow_heavy_job_is_named_job_2945(self):
+        now = [1000.0]
+        def slow_cmd_ready(root, parent, live, manual=False, timed=None):
+            timed("cmd_ready.heavy_job", lambda: now.__setitem__(0, now[0] + 30.0))
+            return {"ready": []}
+        calls = []
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(serve, "cpu_hot", return_value=False), \
+                mock.patch.object(serve, "live_ids", return_value=()), \
+                mock.patch.object(serve.board, "cmd_ready", slow_cmd_ready):
+            serve.start_ready("p", "/r", "001-par", timed=serve.step_timer(calls, "p"))
+        self.assertEqual(serve.slowest_call(calls, 30.0, 1000.0)["call"], "cmd_ready.heavy_job")
+
     def test_log_slowest_logs_the_gap(self):
         calls = [("app", "a", 5.0, 1005.0), ("app", "b", 5.0, 1070.0)]
         with mock.patch.object(serve.time, "monotonic", return_value=1070.0), mock.patch.object(serve.board, "log_process") as log:
