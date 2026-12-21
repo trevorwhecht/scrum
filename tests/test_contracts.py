@@ -2513,7 +2513,7 @@ class ContractTest(unittest.TestCase):
             text = (root / "digests" / "138" / "questions.md").read_text()
         notes = "DIGEST NOTES\nJobs read: 0\n" + text[text.index("## Repeated questions"):] + "## Pipeline fit\nNone\n"
         self.assertEqual(parse_stops(notes), [("stalled in build: no board or", 2, ["101-a", "102-b"], {"resume": 2}, True),
-                                              ("waiting: swap used", 1, ["103-c"], {"unanswered": 1}, False)])
+                                              ("waiting: swap used", 1, ["103-c"], {"auto": 1}, False)])
 
     def test_digest_agents_contract(self):
         for name in ("scrum-digest-reader", "scrum-digester"):

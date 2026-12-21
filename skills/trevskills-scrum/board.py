@@ -4045,7 +4045,7 @@ def cmd_digest_questions(root, digest_id) -> dict:
             continue  # every stop came before the previous digest, which already listed it
         cause, stopped = causes[idx[0]], [log[i][1] for i in idx]
         labels = [label(joined[i]) if i in joined else "resume" if resumed.get(jobs[i], log[i][0]) > log[i][0]
-                  else "unanswered" for i in idx]
+                  else "auto" if log[i][1].get("auto") is True else "unanswered" for i in idx]
         recent = list(dict.fromkeys(jobs[i] for i in reversed(idx)))[:3][::-1]
         automate = (len(idx) >= 2 and "unanswered" not in labels and len(set(labels)) == 1 and after_since(idx)
                     and not all(q.get("kind") == "refused" for q in stopped)
