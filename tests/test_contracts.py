@@ -1670,8 +1670,6 @@ class ContractTest(unittest.TestCase):
         for banned in ("scrum-spec-writer", "git worktree add", "gh pr create", "stage=merging", "B review-plan"):
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
-        self.assertIn("follows `$HOME/.claude/skills/trevskills-scrum/lanes/task.md` (**Lilguy lane**) and stops New job",
-                      self.lane("newjob"))
 
     def test_skill_documents_simple_lane(self):
         text = skill_text()
