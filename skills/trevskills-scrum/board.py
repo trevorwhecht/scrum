@@ -833,6 +833,27 @@ def held_same_work(items, text, board):
     return False
 
 
+MAIN_RED_RE = re.compile(r"\bfails? on (?:main|master|origin/main|the default branch)\b", re.I)
+FAILS_ON_RE = re.compile(r"\bfails? on\b", re.I)
+
+
+def held_main_red(items, text, board):
+    """True when text says `fails on main` (or `fail on` the default branch) and its first repo path (LILGUY_PATH_RE
+    stops before any `:<line>`) is named beside `fails on` by an open item or by a claimed item whose `-> <job>` is on
+    the board and not done or aborted (job 2965: a main-red test filed again while its first item's job was in flight)."""
+    t = clean(text or "", ITEM_MAX)
+    paths = LILGUY_PATH_RE.findall(t)
+    if not MAIN_RED_RE.search(t) or not paths:
+        return False
+    stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+    for i in items:
+        if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
+            continue
+        if FAILS_ON_RE.search(i["text"]) and paths[0] in LILGUY_PATH_RE.findall(i["text"]):
+            return True
+    return False
+
+
 def check_item_length(text):
     """Refuse item text over ITEM_MAX: clean() would cut the end, which is where the inline Lane: and Complex: clauses sit."""
     n = len(clean(text, None))
@@ -845,6 +866,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
+    add of a `fails on main` item writes nothing and returns None when an open or in-flight claimed item names its first repo path beside `fails on` (held_main_red).
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
     add with top inserts the item above the first item line with {p:5}, so next claims it first (newest top wins).
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
@@ -863,6 +885,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
             if held_from_prefix(items, text) or held_same_work(items, unmarked(text), board):  # never the twin's file names
+                return None
+            if held_main_red(items, text, board):
                 return None
             if points is not KEEP:
                 check_points(points)
