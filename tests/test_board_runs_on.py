@@ -393,6 +393,34 @@ class RunsOnTest(unittest.TestCase):
         self.assertEqual(out["held"], "free RAM 5%")
         self.assertEqual((cf.call_count, sf.call_count), (0, 0))
 
+    def test_ready_lists_git_files_once_for_feature_only_children(self):
+        """Jobs 2945, 2948: child_files ran `git ls-files` once per feature.md-only child (n=231 took 16 s on billmeez)."""
+        import subprocess
+        repo = self.root.parent
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x\n")
+        for cmd in (["init", "-q"], ["add", "src/a.py"]):
+            subprocess.run(["git", "-C", str(repo), *cmd], check=True, capture_output=True)
+        self.runall(*({"id": f"01{n}-k", "parallel": True, "feature": "Fix the widget\n"} for n in range(3)))
+        real = subprocess.run
+        calls = []
+
+        def spy(args, *a, **kw):
+            if "ls-files" in args:
+                calls.append(args)
+            return real(args, *a, **kw)
+        with mock.patch.object(board.subprocess, "run", side_effect=spy):
+            board.cmd_ready(self.root, PAR, only=PAR)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_ready_times_child_files_and_spec_funcs(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        names = []
+        board.cmd_ready(self.root, PAR, timed=lambda name, fn, *a, **kw: (names.append(name), fn(*a, **kw))[1])
+        for part in ("child_files", "spec_funcs"):
+            self.assertIn(f"cmd_ready.{part}", names)
+
     def test_ready_times_its_parts(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"))

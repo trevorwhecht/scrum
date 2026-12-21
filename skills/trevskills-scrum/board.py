@@ -9199,12 +9199,28 @@ def prose_paths(text):
            {t for t in bare if PATH_RE.match(t) and repo_path(t) and "/" in t}
 
 
+_GIT_TRACKED = {}  # repo -> (stat of its .git/index, the `git ls-files` list taken at that stat)
+_GIT_TRACKED_LOCK = threading.Lock()
+
+
 def git_tracked(repo):
-    """`git ls-files` of repo as a list, or [] with no repo or when git fails."""
+    """`git ls-files` of repo as a list, or [] with no repo or when git fails. The last list is reused while the stat of
+    the repo's .git/index (inode, mtime_ns, size) is unchanged (jobs 2945, 2948: one run per child took 16 s)."""
     try:
-        return subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return []
+        st = (Path(repo) / ".git" / "index").stat()
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None  # no index to trust (a worktree's .git is a file, a fresh repo): list every time
+    with _GIT_TRACKED_LOCK:
+        if key and (hit := _GIT_TRACKED.get(str(repo))) and hit[0] == key:
+            return list(hit[1])
+        try:
+            out = subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if key:
+            _GIT_TRACKED[str(repo)] = (key, out)
+        return list(out)
 
 
 def bare_name_paths(text, tracked):
@@ -10546,7 +10562,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 if not cap:  # no slot under the budget: held like a machine wait, never needs-human
                     machine = allow.reason
         # a machine hold claims nothing (the claim loop is the only reader of files and funcs), so it reads no spec
-        files = {} if machine else {k["id"]: child_files(jobs_dir, k["id"]) for k in kids}
+        files = {} if machine else timed("cmd_ready.child_files", lambda: {k["id"]: child_files(jobs_dir, k["id"]) for k in kids})
         busy = [k for k in kids if not idle(k) or k["id"] in live]
         # held kids run no session: when the taper leaves fewer slots than there are held kids, they yield their
         # overlap slot; busy itself is kept so the parent stays running and in_progress counts them
@@ -10572,7 +10588,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                       for j in outside})
         outside = [j for j in outside if j["id"] in specced or files[j["id"]]]  # a no-spec holder naming no file holds nothing
         outside = [j for j in outside if not outside_repo_files(files[j["id"]], Path(root).parent)]  # another repo's job cannot clash
-        funcs = {} if machine else {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside}  # (functions: ...) per Likely file
+        funcs = {} if machine else timed("cmd_ready.spec_funcs", lambda: {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside})  # (functions: ...) per Likely file
         big = big_shared(root)
         overlap = []  # outside holder ids that alone hold a waiting child
         room = (1 if only or shop else max(0, ram_room(floor=0))) if go and not machine else 0  # one claim = one new session
