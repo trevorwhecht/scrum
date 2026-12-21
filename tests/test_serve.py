@@ -26778,6 +26778,31 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
         self.assertNotIn(approved, gate.call_args.args[1])
 
+    def write_stop(self, jid, text):
+        (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / jid / "stop.md").write_text(text)
+
+    def test_denied_permission_stop_is_blocked(self):
+        """Job 2994: a resume pick cannot pass a refused permission or an absent tool, so the stop goes to the unblocker."""
+        for phrase in ("Read of Messages chat.db Denied By Permission again", "authorization denied for gmail", "Gmail TOOLS ABSENT"):
+            with self.subTest(phrase=phrase):
+                jid = self.ask()
+                self.write_stop(jid, f"# Stop\n\n{phrase}\n")
+                self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+                gate, ans = self.tick(yes={jid})
+                self.assertNotIn(jid, [c.args[2]["id"] for c in ans.call_args_list])
+
+    def test_plain_failure_stop_is_still_answered(self):
+        plain = self.ask()
+        self.write_stop(plain, "# Stop\n\n3 tests failed\n")
+        missing = self.ask()
+        rework = self.ask(command="rework {id} \"fix it\"")
+        self.write_stop(rework, "# Stop\n\nRead denied by permission\n")
+        for jid in (plain, missing, rework):
+            self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(jid)), jid)
+        gate, ans = self.tick(yes={plain, missing, rework})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {plain, missing, rework})
+
     def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):
             self.board.questions_log(self.root, {"job": jid, "question": question, "options": [{"key": "a"}], "stopTitle": title})
