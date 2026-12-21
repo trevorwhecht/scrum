@@ -5034,6 +5034,13 @@ def shop_tick(project, repo, root) -> bool:
     """
     t0 = time.monotonic()  # the whole pass, for the `steps` line
     if board.shop_project_excluded(root, shop=True):
+        if not board.shop_project_excluded(root, shop=True, tunnel=True):  # job 2924: only the tunnel marker refuses
+            jobs = board.read_board(root)["jobs"]
+            held = [j for j in held_work(project, jobs)
+                    if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
+                    and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
+            maxed = shop_full() if held else []
+            passed_over(root, held, [f"shop_full:{a}" for a in maxed] or [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
         return False
     jobs_dir = Path(root) / "jobs"
     is_child = lambda j: j["stage"] == "waiting" and bool(j.get("parent"))  # held_work's other kind is a launch
