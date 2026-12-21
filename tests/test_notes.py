@@ -636,7 +636,7 @@ class NotesTest(unittest.TestCase):
     def test_developer_values_redacted(self):
         gh, aws, jwt = "gh" + "p_" + "Ab1" * 12, "AK" + "IA" + "ABCDEFGH23456789", "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
         body = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=abc123\nexport GITHUB_TOKEN=\"tok-value-1\"\n"
-                "password: hunter22\ndb_passwd = pw-value-2\n\"client_secret\": \"s3cr3t-value\",\n"
+                "password: hunter22\ndb_passwd = pw-value-2\n\"client_secret\": \"s3cr3t-value\",\n\"session_token\": \"\",\n"
                 "aws_credential: cred-value-3\nNEXTAUTH_URL=http://auth.example\nsigning_key: 'quoted-value-4'\n"
                 "Use sk-proj-abcdefghijklmnopqrst for the wombat tool.\n"
                 f"gh {gh} here\nslack xoxb-1234567890-abcdefghij\naws {aws}\njwt {jwt}\n"
@@ -650,7 +650,7 @@ class NotesTest(unittest.TestCase):
                 "mailer_token=\"wrap\\\nwrapped-value-13\"\ncipher_key = '''esc\\'''still-value-14'''\n"
                 "api_key: \"unclosed-value-9\n")
         shown = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=[redacted]\nexport GITHUB_TOKEN=\"[redacted]\"\n"
-                 "password: [redacted]\ndb_passwd = [redacted]\n\"client_secret\": \"[redacted]\",\n"
+                 "password: [redacted]\ndb_passwd = [redacted]\n\"client_secret\": \"[redacted]\",\n\"session_token\": \"[redacted]\",\n"
                  "aws_credential: [redacted]\nNEXTAUTH_URL=[redacted]\nsigning_key: '[redacted]'\n"
                  "Use [redacted] for the wombat tool.\n"
                  "gh [redacted] here\nslack [redacted]\naws [redacted]\njwt [redacted]\n"
