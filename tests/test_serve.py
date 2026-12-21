@@ -4421,6 +4421,20 @@ class ServeTest(unittest.TestCase):
             self.edit_job(big, stage=stage)
             self.assertNotIn("fable", self.board_jobs()[big], stage)
 
+    def test_board_with_activity_no_fable_line_skips_orchestrator_model_job_2948(self):
+        b = self.serve.board
+        ids = [b.cmd_new(self.root, f"Plain {n}") for n in range(3)]
+        self.addCleanup(lambda: [self.edit_job(i, stage="aborted") for i in ids])
+        for i in ids:
+            self.edit_job(i, stage="build")
+        project = self.root / "project.md"
+        self.addCleanup(project.unlink, missing_ok=True)
+        project.write_text("- Orchestrator model: sonnet\n- Big ticket model: opus\n")
+        with mock.patch.object(b, "orchestrator_model", wraps=b.orchestrator_model) as om:
+            jobs = self.board_jobs()
+        self.assertEqual(om.call_count, 0)
+        self.assertTrue(all("fable" not in jobs[i] for i in ids))
+
     def test_board_data_waiting_on_titles(self):
         b = self.serve.board
         first, untitled, second, kid = (b.cmd_new(self.root, t) for t in ("Owns the migration", "No title", "Parked", "Kid"))

@@ -382,6 +382,18 @@ class RunsOnTest(unittest.TestCase):
             out = board.cmd_ready(self.root, PAR)
         self.assertEqual(out["ready"], ["010-a"])
 
+    def test_ready_machine_hold_reads_no_spec_job_2948(self):
+        """A machine_ok refusal claims nothing, so cmd_ready maps no child's files or functions (the watchdog's slow step)."""
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{n}-k", f"k{n}") for n in range(3)))
+        with mock.patch.object(board, "machine_ok", return_value="free RAM 5%"), \
+                mock.patch.object(board, "child_files", wraps=board.child_files) as cf, \
+                mock.patch.object(board, "spec_funcs", wraps=board.spec_funcs) as sf:
+            out = board.cmd_ready(self.root, PAR)
+        self.assertEqual(out["ready"], [])
+        self.assertEqual(out["held"], "free RAM 5%")
+        self.assertEqual((cf.call_count, sf.call_count), (0, 0))
+
     def test_ready_times_its_parts(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"))

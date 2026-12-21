@@ -10530,7 +10530,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 cap = max(0, allow - n_live)
                 if not cap:  # no slot under the budget: held like a machine wait, never needs-human
                     machine = allow.reason
-        files = {k["id"]: child_files(jobs_dir, k["id"]) for k in kids}
+        # a machine hold claims nothing (the claim loop is the only reader of files and funcs), so it reads no spec
+        files = {} if machine else {k["id"]: child_files(jobs_dir, k["id"]) for k in kids}
         busy = [k for k in kids if not idle(k) or k["id"] in live]
         # held kids run no session: when the taper leaves fewer slots than there are held kids, they yield their
         # overlap slot; busy itself is kept so the parent stays running and in_progress counts them
@@ -10556,7 +10557,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                       for j in outside})
         outside = [j for j in outside if j["id"] in specced or files[j["id"]]]  # a no-spec holder naming no file holds nothing
         outside = [j for j in outside if not outside_repo_files(files[j["id"]], Path(root).parent)]  # another repo's job cannot clash
-        funcs = {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside}  # (functions: ...) per Likely file
+        funcs = {} if machine else {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside}  # (functions: ...) per Likely file
         big = big_shared(root)
         overlap = []  # outside holder ids that alone hold a waiting child
         room = (1 if only or shop else max(0, ram_room(floor=0))) if go and not machine else 0  # one claim = one new session

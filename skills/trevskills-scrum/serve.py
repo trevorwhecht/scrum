@@ -12744,6 +12744,11 @@ def board_with_activity(root, project):
     gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
+    try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
+        model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
+    except (OSError, ValueError):
+        model_lines = ""
+    any_fable = "fable" in model_lines.lower()
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
@@ -12759,7 +12764,7 @@ def board_with_activity(root, project):
             # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
             if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
-            if "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
+            if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                 job["fable"] = True  # the card's Fable chip
             job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job)  # the card's Runs on chip
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
