@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))  # pulse.log, weekly/ never in the real home
 os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))  # never the real pulse.log (job 903)
 os.environ["SCRUM_MUTE"] = "1"
-os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B lilguy-fit (job 1400)
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 os.environ["SCRUM_IDLE_CLEANUP"] = "0"  # a watchdog tick never signals a real dev server or quits Docker
 os.environ["SCRUM_PS"] = os.devnull
 os.environ["SCRUM_FREE_RAM"] = "100"  # machine_ok passes unless a test says so; no test runs memory_pressure
@@ -114,7 +114,7 @@ class ShopTickTest(unittest.TestCase):
             if likely := j.pop("likely", None):
                 (d / "spec.md").write_text("# Spec\n## Likely files\n" + "".join(f"- `{p}`\n" for p in likely))
             if j.pop("fit", None):
-                (d / "lilguy-fit.json").write_text('{"fit": true, "why": "tiny"}')
+                (d / "simple-fit.json").write_text('{"fit": true, "why": "tiny"}')
             board.append({"updatedAt": self.board.now(), "reason": None, **j})
         (root / "board.json").write_text(json.dumps({"jobs": board}))
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -1074,10 +1074,10 @@ class ShopTickTest(unittest.TestCase):
         self.assertNotIn("board.shop_excluded(", src)
 
     def test_shop_held_pool_skips_paused_setup_excluded(self):
-        """Job 2936: shop_held_pool keeps a waiting child and drops a paused, a setup-pending and a lilguy job."""
+        """Job 2936: shop_held_pool keeps a waiting child and drops a paused, a setup-pending and a simple job."""
         root = self.project("mm", self.runall(
             {"id": "043-a"}, {"id": "044-b", "paused": True}, {"id": "045-c", "setup": "pending"},
-            {"id": "046-d", "feature": "Lane: lilguy\nFix the widget\n"}))
+            {"id": "046-d", "feature": "Lane: simple\nFix the widget\n"}))
         jobs = self.board.read_board(root)["jobs"]
         got = [j["id"] for j in self.serve.shop_held_pool("mm", root, jobs)]
         self.assertEqual(got, ["043-a"])
@@ -1378,9 +1378,9 @@ class ShopTickTest(unittest.TestCase):
         plain = "# Project\n- Test: x\n"
         cases = {
             "paused child": (plain, self.runall({"id": "043-a", "paused": True})),
-            "lilguy child": (plain, self.runall({"id": "043-a", "feature": "Lane: lilguy\n\nFix the widget\n"})),
+            "simple child": (plain, self.runall({"id": "043-a", "feature": "Lane: simple\n\nFix the widget\n"})),
             "inline lane, fit, run-all parent": (plain, self.runall({"id": "043-a", "fit": True,
-                                                 "feature": "Fix it. Lane: lilguy (tiny)\n"})),
+                                                 "feature": "Fix it. Lane: simple (tiny)\n"})),
             "fit true under run-all": (plain, self.runall({"id": "043-a", "fit": True})),
             "setup pending launch": (plain, [self.queued(setup="pending")]),
             "digest proposals": (plain, self.runall({"id": "043-a", "feature": "Apply scrum/digests/012/proposals.json\n"})),
@@ -1508,24 +1508,24 @@ class ShopTickTest(unittest.TestCase):
                 self.assertNotIn(gone, job)
 
     def test_new_work_claim_writes_points_header(self):
-        """job 1586: the shop's throwaway board has no backlog item for lilguy-fit, so feature.md carries Points:."""
+        """job 1586: the shop's throwaway board has no backlog item for simple-fit, so feature.md carries Points:."""
         root = self.project("mm", [], profile=AUTO)
         (root / "backlog.md").write_text("# Backlog\n- [ ] [2] Reword the widget label\n- [ ] Unsized other thing\n")
         got, out, err = self.tick()
         self.assertEqual((got, err), (True, ""))
         job_id = self.board.read_board(root)["jobs"][0]["id"]
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
-                         "Reword the widget label\nLane: lilguy\nPoints: 2\n")  # job 2200: 2 points, fits lilguy
+                         "Reword the widget label\nLane: simple\nPoints: 2\n")  # job 2200: 2 points, fits simple
 
-    def test_new_work_claim_pins_lilguy_on_home_fit(self):
-        """job 2200: a fit-true claim with no Lane: line gets `Lane: lilguy` after feature.md's first line."""
+    def test_new_work_claim_pins_simple_on_home_fit(self):
+        """job 2200: a fit-true claim with no Lane: line gets `Lane: simple` after feature.md's first line."""
         root = self.project("mm", [], profile=AUTO)
         (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
         got, out, err = self.tick()
         self.assertEqual((got, err), (True, ""))
         job_id = self.board.read_board(root)["jobs"][0]["id"]
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
-                         "Reword the widget label\nLane: lilguy\nPoints: 1\n")
+                         "Reword the widget label\nLane: simple\nPoints: 1\n")
         self.assertEqual(self.sh.start.call_args.args[1], job_id, "dispatch still runs")
 
     def test_new_work_claim_leaves_feature_on_home_not_fit(self):
@@ -1537,20 +1537,20 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
                          "Reword the billing widget label\nPoints: 1\n")
 
-    def test_runall_child_claim_pins_lilguy_only_when_fit(self):
-        """job 2366: a Run-all child dispatched with no Lane: line gets Lane: lilguy when its home verdict is fit."""
-        for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: lilguy\n"), ("nn", False, "Reword src/a.py label\n")):
+    def test_runall_child_claim_pins_simple_only_when_fit(self):
+        """job 2366: a Run-all child dispatched with no Lane: line gets Lane: simple when its home verdict is fit."""
+        for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: simple\n"), ("nn", False, "Reword src/a.py label\n")):
             with self.subTest(fit=fit):
                 root = self.project(name, self.runall({"id": "043-a", "feature": "Reword src/a.py label\n", "likely": ["src/a.py"]}))
-                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                with mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": fit, "why": "x"}):
                     got, out, err = self.tick(name)
                 self.assertEqual((got, err), (True, ""))
                 self.assertEqual((root / "jobs" / "043-a" / "feature.md").read_text(), want)
 
-    def test_queued_launch_pins_lilguy_only_when_fit_and_unlaned(self):
-        """job 2695: a held queued `start` launch (not a child) gets Lane: lilguy when fit and it has no Lane line;
+    def test_queued_launch_pins_simple_only_when_fit_and_unlaned(self):
+        """job 2695: a held queued `start` launch (not a child) gets Lane: simple when fit and it has no Lane line;
         a Lane line already there (heavy, so its own test: one heavy job per worker) stays."""
-        cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: lilguy\n"),
+        cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: simple\n"),
                  ("nn", False, "Reword src/a.py label\n", "Reword src/a.py label\n"))
         self.queued_launch_feature(cases)
 
@@ -1562,20 +1562,20 @@ class ShopTickTest(unittest.TestCase):
         for name, fit, feature, want in cases:
             with self.subTest(name=name, fit=fit):
                 root = self.project(name, [self.queued("050-q", feature=feature)])
-                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                with mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": fit, "why": "x"}):
                     got, out, err = self.tick(name)
                 self.assertEqual((got, err), (True, ""))
                 self.assertEqual((root / "jobs" / "050-q" / "feature.md").read_text(), want)
 
     def test_new_work_claim_fit_error_never_stops_dispatch(self):
         for exc in (RuntimeError("boom"), SystemExit("no such job")):
-            with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_lilguy_fit", side_effect=exc):
+            with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_simple_fit", side_effect=exc):
                 root = self.project("mm", [], profile=AUTO)
                 (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
                 self.sh.reset_mock()
                 got, out, err = self.tick()
                 self.assertIs(got, True)
-                self.assertIn("lilguy-fit failed", err)
+                self.assertIn("simple-fit failed", err)
                 job_id = self.sh.start.call_args.args[1]
                 self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
                                  "Reword the widget label\nPoints: 1\n")
@@ -2640,10 +2640,10 @@ class ShopTickTest(unittest.TestCase):
 
     def test_new_work_skips_items_the_shop_never_takes(self):
         root = self.project("mm", [], AUTO)
-        skipped = ["Lane: lilguy, fix the typo {p:5}", "Apply scrum/digests/012/proposals.json {p:5}",
+        skipped = ["Lane: simple, fix the typo {p:5}", "Apply scrum/digests/012/proposals.json {p:5}",
                    "Tiny spec fix {p:5}", "Fix the mac thing. Runs on: main. {p:5}"]
         self.backlog(root, *skipped, "Fix the gadget {p:3}",
-                     specs={"Tiny spec fix": "# Spec\nLane: lilguy\n\n## Likely files\n- `src/z.py`\n"})
+                     specs={"Tiny spec fix": "# Spec\nLane: simple\n\n## Likely files\n- `src/z.py`\n"})
         self.assertEqual(self.tick(), (True, "shop: mm: 001-fix-the-gadget: started on shopmac (pid 4242, account owa)\n", ""))
         self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + "".join(f"- [ ] {s}\n" for s in skipped)
                          + "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
@@ -2661,8 +2661,8 @@ class ShopTickTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_new_work_lilguy_item_waits_for_this_macs_hold(self):
-        """Job 2691: a `Lane: lilguy` item is the shop's only once this Mac's guard has held its claim over SHOP_LILGUY_HELD_SECS."""
+    def test_new_work_simple_item_waits_for_this_macs_hold(self):
+        """Job 2691: a `Lane: simple` item is the shop's only once this Mac's guard has held its claim over SHOP_SIMPLE_HELD_SECS."""
         for name, ago, n, guard, taken in (("under", 300, 6, "CPU busy", False), ("over", 1200, 21, "CPU busy", True),
                                           ("cleared", 1200, 21, None, False)):
             with self.subTest(name):
@@ -2671,14 +2671,14 @@ class ShopTickTest(unittest.TestCase):
                 self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
                 self.pulse(["CPU busy"] * (n - 1) + [guard], ago)
                 root = self.project("mm", [], AUTO)
-                self.backlog(root, "Lane: lilguy, fix the typo {p:5}", "Fix the gadget {p:3}")
+                self.backlog(root, "Lane: simple, fix the typo {p:5}", "Fix the gadget {p:3}")
                 got = self.tick()
                 self.assertEqual(got[0], True)
-                want = "- [x] Lane: lilguy, fix the typo {p:5} → 001-lane-lilguy-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
-                    else "- [ ] Lane: lilguy, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
+                want = "- [x] Lane: simple, fix the typo {p:5} → 001-lane-simple-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
+                    else "- [ ] Lane: simple, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
                 self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + want)
 
-    def test_new_work_non_lilguy_item_unchanged_by_long_hold(self):
+    def test_new_work_non_simple_item_unchanged_by_long_hold(self):
         self.pulse(["CPU busy"] * 21, 1200)
         root = self.project("mm", [], AUTO)
         self.backlog(root, "Fix the gadget {p:3}")
@@ -3033,10 +3033,10 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual((got, out, err), (True, f"shop: mm: {want}: started on shopmac (pid 4242, account owa)\n", ""))
                 self.assertEqual(self.job(root, want)["stage"], "cloud")
 
-    def test_held_lilguy_job_goes_before_older_fast_job(self):
-        """A lilguy job shop_excluded let through (board lane lilguy, as a stand-in) is sent before an older fast one."""
+    def test_held_simple_job_goes_before_older_fast_job(self):
+        """A simple job shop_excluded let through (board lane simple, as a stand-in) is sent before an older fast one."""
         root = self.project("mm", [self.queued("050-f", lane="fast", likely=["src/b.py"]),
-                                   self.queued("060-l", lane="lilguy", likely=["src/a.py"])])
+                                   self.queued("060-l", lane="simple", likely=["src/a.py"])])
         with mock.patch.object(self.board, "shop_excluded", return_value=False):
             got, out, err = self.tick()
         self.assertEqual((got, out, err), (True, "shop: mm: 060-l: started on shopmac (pid 4242, account owa)\n", ""))

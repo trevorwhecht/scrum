@@ -725,10 +725,10 @@ class ContractTest(unittest.TestCase):
         self.assertIn("**Schema guard", merge)
         self.assertIn(r"prisma/(schema\.prisma|migrations/)", merge)
         self.assertLess(merge.index("**Schema guard"), merge.index("**Main checkout guard"))
-        lilguy = self.lane("lilguy")
+        simple = self.lane("simple")
         for phrase in ("Hard stop: agent rules", "agent rules guard"):
-            self.assertNotIn(phrase, lilguy, phrase)
-        check = self.section(lilguy, "3. **Check.**", "4. **Route.**")
+            self.assertNotIn(phrase, simple, phrase)
+        check = self.section(simple, "3. **Check.**", "4. **Route.**")
         for phrase in ("**Merge**'s schema guard", "**Check gate** step 2 commands and its `.env` check"):
             self.assertIn(phrase, check, phrase)
         skill = ROOT / "skills" / "trevskills-scrum"
@@ -853,7 +853,7 @@ class ContractTest(unittest.TestCase):
     def test_skill_jev_model_step(self):
         text = skill_text()
         new_job = self.section(text, "## New job", "## Run all")
-        for phrase in ("jev-gate.py model", "jev-gate.py spec-model", "timeout 90000", "feature.md", "lilguy", "cloud", "scrum-builder"):
+        for phrase in ("jev-gate.py model", "jev-gate.py spec-model", "timeout 90000", "feature.md", "simple", "cloud", "scrum-builder"):
             self.assertIn(phrase, new_job, phrase)
         self.assertNotIn("## Done when", new_job)
 
@@ -1074,7 +1074,7 @@ class ContractTest(unittest.TestCase):
     def test_no_cooldown_park_checkpoints(self):
         """Job 1346: cool down never parks a started job, so New job has no Cool-down park checkpoint (job 622's)."""
         lanes = SKILL_DIR / "lanes"
-        for name in ("newjob.md", "merge.md", "lilguy.md"):
+        for name in ("newjob.md", "merge.md", "simple.md"):
             text = (lanes / name).read_text()
             for bad in ("Cool-down park", "cooldown-park"):
                 self.assertNotIn(bad, text, name)
@@ -1187,7 +1187,7 @@ class ContractTest(unittest.TestCase):
             self.assertIn("scrum-base-", bash, name)
         for path in [ROOT / "agents" / f"scrum-{n}.md" for n in agents]:
             self.assertLessEqual(len(path.read_text()), 25000, path.name)  # +Edge cases Codex keeps finding spec-writer, job 2716 (trim did not fit); +Numbered design rows spec-writer, job 2624 (trim did not fit); +Product question spec-writer, job 2623 (trim did not fit); +Same UI elsewhere callers and slots, job 1890; +Project line form spec-writer, job 1854; +Same UI elsewhere spec-writer, job 1775
-        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 33000, "newjob.md")  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +lilguy hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Lilguy route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
+        self.assertLessEqual(len((SKILL_DIR / "lanes" / "newjob.md").read_text()), 33000, "newjob.md")  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507 (no trim fit); +Ask Trevor stop, job 2494 (no trim fit); +recheck on promote, job 2408; +fast lane ux for Output globs, job 2404 (no trim fit); +build criteria Check gate step, job 2369; +skip markers Check gate step, job 2333 (trimmed 113); +one way doors Check gate step, job 2332; +fast scoped E2E, job 2334; +main-broken hold, job 2179; +SCRUM_JOB_WINDOW marker, job 2001; +terminal id store, job 1991; +runaway E2E stop rule, job 1497; +inline ops-data rewrite, job 1475; +wrong-project move, job 1319; +load wait ask, job 1316; +job E2E budget, job 1311; +simple hand-off, job 1261; +fast lane Out of scope, job 1257; +debug E2E in background, Build queue, job 1250; +Build hold, job 1227; +follow-up option on resume/abort-only asks, job 1203; +digest 094 p3, job 1061; +digest 025 p1, job 1055; +shop runs take Simple scrum route, job 1053; +shop E2E channel, job 962; trimmed Check gate repeats, job 948 (27290 -> 26000); +debug lane named E2E specs, job 942; +db-up in Check gate, job 761; +Test on-backlog shortcut, job 742; +docker start in Check gate, job 731; +Terminal open on created, job 712; +Terminal auto-open, job 710; +fast visual skip job 689; +fast lane related tests, job 678; +Lane: fast skip, job 684
 
     def test_numbered_design_rows(self):  # job 2624
         writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
@@ -1594,14 +1594,14 @@ class ContractTest(unittest.TestCase):
         self.assertIn("run `B set --unpause <id> stage=<the job's stage> reason=`", resume)
         self.assertIn("A stalled job is not a stop: it keeps its stage with board `stalled` true and serve.py resumes it.",
                       self.section(text, "**Every stop is a closed question.**", "\n\n"))
-        self.assertIn("flagged `stalled` re-runs", self.lane("lilguy"))
+        self.assertIn("flagged `stalled` re-runs", self.lane("simple"))
         approve = next(l for l in commands.splitlines() if "**`/trevskills-scrum approve <id>`**" in l)
         self.assertIn("`stalled`", approve)
         runall = self.lane("runall")
         self.assertIn("B watchdog", runall)
 
-    def test_lilguy_build_parks_on_blocking_job(self):
-        build = self.section(self.lane("lilguy"), "2. **Build.**", "3. **Check.**")
+    def test_simple_build_parks_on_blocking_job(self):
+        build = self.section(self.lane("simple"), "2. **Build.**", "3. **Check.**")
         self.assertIn('B wait-on $ID <that id> --then "approve $ID"', build)
         self.assertIn("the worktree and its commits stay", build)
         self.assertIn("exits non-zero", build)
@@ -1621,45 +1621,45 @@ class ContractTest(unittest.TestCase):
         self.assertIn("headless", resuming)
         self.assertIn("skip SendMessage", resuming)
 
-    def test_skill_documents_lilguy_lane(self):
+    def test_skill_documents_simple_lane(self):
         text = skill_text()
-        self.assertIn("lilguy", frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"])
+        self.assertIn("simple", frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"])
         commands = self.section(text, "## Commands", "## New job")
-        entry = next(l for l in commands.splitlines() if "/trevskills-scrum lilguy <feature text>" in l)
-        self.assertIn("**Lilguy lane**", entry)
-        self.assertLess(text.index("## BigBoy lane"), text.index("## Lilguy lane"))
-        lilguy = self.lane("lilguy")
-        for phrase in ("lane=lilguy", "3", "**Merge**", "schema guard", "**Check gate**", ".env", "check.md",
+        entry = next(l for l in commands.splitlines() if "/trevskills-scrum simple <feature text>" in l)
+        self.assertIn("**Simple scrum lane**", entry)
+        self.assertLess(text.index("## BigBoy lane"), text.index("## Simple scrum lane"))
+        simple = self.lane("simple")
+        for phrase in ("lane=simple", "3", "**Merge**", "schema guard", "**Check gate**", ".env", "check.md",
                        "stage=build", "stage=check", "1. **Worktree.**", "2. **Build.**", "3. **Check.**",
                        "4. **Route.**", "5. **Merge.**", "6. End with the **Final report**"):
-            self.assertIn(phrase, lilguy, phrase)
+            self.assertIn(phrase, simple, phrase)
         for phrase in ("commitpush", "Path A", "Path B", "git add -A", "detached HEAD", ":(exclude)scrum",
-                       "Steps 1-6 apply only", "## Worktree mode", "lilguy: ", "Hard stop: agent rules"):
-            self.assertNotIn(phrase, lilguy, phrase)
-        for line in lilguy.splitlines():
+                       "Steps 1-6 apply only", "## Worktree mode", "simple: ", "Hard stop: agent rules"):
+            self.assertNotIn(phrase, simple, phrase)
+        for line in simple.splitlines():
             for banned in ("git push", "gh pr create", "gh pr merge"):
                 self.assertNotIn(banned, line, line)
         skill_md = (ROOT / "skills" / "trevskills-scrum" / "SKILL.md").read_text()
-        for phrase in ("Lilguy lane step", "Worktree mode", "commitpush invoked"):
+        for phrase in ("Simple scrum lane step", "Worktree mode", "commitpush invoked"):
             self.assertNotIn(phrase, skill_md, phrase)
         self.assertIn("- never push `main`/`master`, except **Digest**", skill_md)
         self.assertIn("\n## Migrate (Merge's schema guard)\n", skill_md)
-        self.assertNotIn("In the Lilguy lane skip both", skill_md)
+        self.assertNotIn("In the Simple scrum lane skip both", skill_md)
         description = frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"]
         self.assertIn("in the job's own worktree", description)
         self.assertNotIn("main checkout", description)
         self.assertNotIn("commitpush", description)
-        readme_row = next(l for l in (ROOT / "README.md").read_text().splitlines() if "/trevskills-scrum lilguy" in l)
+        readme_row = next(l for l in (ROOT / "README.md").read_text().splitlines() if "/trevskills-scrum simple" in l)
         self.assertIn("own worktree", readme_row)
         self.assertNotIn("commitpush", readme_row)
         prereq = next(l for l in text.splitlines() if l.startswith("**Prerequisites"))
         record = next(l for l in text.splitlines() if l.startswith("**Record your terminal**"))
-        self.assertIn("lilguy", prereq)
-        self.assertIn("lilguy", record)
-        self.assertIn("lilguy", (ROOT / "README.md").read_text())
+        self.assertIn("simple", prereq)
+        self.assertIn("simple", record)
+        self.assertIn("simple", (ROOT / "README.md").read_text())
 
-    def test_lilguy_build_never_runs_tsc_or_lint_unlocked(self):
-        build = self.section(self.lane("lilguy"), "2. **Build.**", "3. **Check.**")
+    def test_simple_build_never_runs_tsc_or_lint_unlocked(self):
+        build = self.section(self.lane("simple"), "2. **Build.**", "3. **Check.**")
         self.assertIn("Never run a bare `tsc`, `Typecheck` or `Lint` while building", build)
         self.assertIn('SCRUM_BUILD_LOCK="$HOME/.claude/trevskills-scrum/check.lock" python3 '
                       '"$HOME/.claude/skills/trevskills-scrum/buildlock.py" \'<command>\'', build)
@@ -1681,8 +1681,8 @@ class ContractTest(unittest.TestCase):
                        "`Jest: lock wait timed out` in build.md, without writing PASS for that run",
                        "`Jest: unlocked, no buildlock.py here`"):
             self.assertIn(phrase, line, phrase)
-        build = self.section(self.lane("lilguy"), "2. **Build.**", "3. **Check.**")
-        self.assertEqual(self.lane("lilguy").count("job 2255"), 1)
+        build = self.section(self.lane("simple"), "2. **Build.**", "3. **Check.**")
+        self.assertEqual(self.lane("simple").count("job 2255"), 1)
         for phrase in (*shared, "is locked the same way, with `run_in_background` and that wait"):
             self.assertIn(phrase, build, phrase)
         debugger = (ROOT / "agents" / "scrum-debugger.md").read_text()
@@ -1694,28 +1694,28 @@ class ContractTest(unittest.TestCase):
                        "Other runners' tests on named files run unlocked"):
             self.assertIn(phrase, line, phrase)
 
-    def test_lilguy_worktree_mode_contract(self):
-        lilguy = self.lane("lilguy")
-        manual = next(l for l in lilguy.splitlines() if "/trevskills-scrum lilguy <feature text>" in l)
+    def test_simple_worktree_mode_contract(self):
+        simple = self.lane("simple")
+        manual = next(l for l in simple.splitlines() if "/trevskills-scrum simple <feature text>" in l)
         self.assertIn("New job** steps 1, 1b and 2", manual)
-        self.assertIn("never runs `B lilguy-fit $ID`", manual)
-        route = next(l for l in lilguy.splitlines() if "**Lilguy route**" in l)
-        self.assertIn("B lilguy-fit $ID", route)
+        self.assertIn("never runs `B simple-fit $ID`", manual)
+        route = next(l for l in simple.splitlines() if "**Simple scrum route**" in l)
+        self.assertIn("B simple-fit $ID", route)
         heads = ["1. **Worktree.**", "2. **Build.**", "3. **Check.**", "4. **Route.**", "5. **Merge.**", "**Promotion.**",
                  "**Resume.**", "6. End with the **Final report**"]
-        self.assertEqual([lilguy.index(h) for h in heads], sorted(lilguy.index(h) for h in heads))
-        for phrase in ("lilguy-fit", "scrum/<id>", "**Merge**", "B route-check $ID", "lane=fast", "Promoted to fast:",
-                       "promoted.md", "30", "spawns no subagents", "lane=lilguy", "stage=build", "stage=check",
+        self.assertEqual([simple.index(h) for h in heads], sorted(simple.index(h) for h in heads))
+        for phrase in ("simple-fit", "scrum/<id>", "**Merge**", "B route-check $ID", "lane=fast", "Promoted to fast:",
+                       "promoted.md", "30", "spawns no subagents", "lane=simple", "stage=build", "stage=check",
                        "check.md", "**Check gate**"):
-            self.assertIn(phrase, lilguy, phrase)
-        check = self.section(lilguy, "3. **Check.**", "4. **Route.**")
+            self.assertIn(phrase, simple, phrase)
+        check = self.section(simple, "3. **Check.**", "4. **Route.**")
         self.assertIn("**Check gate** step 3 format", check)
         self.assertNotIn("step 4 above", check)
 
     def test_new_job_parks_claude_dir_edits_when_headless(self):
         step3 = self.section(skill_text(), "3. **Spec:**", "4. **Worktree:**")
         for phrase in ("B claude-paths $ID", "B claude-batch $ID", "moved to Terminal batch",
-                       "--a \"Run it in a Terminal window=lilguy $ID\"", "--title BUILDER_BLOCKED",
+                       "--a \"Run it in a Terminal window=simple $ID\"", "--title BUILDER_BLOCKED",
                        "Claude Code refuses hooks and settings files in a session that runs on its own", "dependents' `depends_on`"):
             self.assertIn(phrase, step3, phrase)
         self.assertLess(step3.index("B claude-paths $ID"), step3.index("B set $ID lane=<fast|standard|debug|bigboy>"))
@@ -1723,7 +1723,7 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("tell application \"Terminal\"", step3)
         self.assertIn("on `created` true (a new batch", step3)
         self.assertIn("on `created` false no session opens", step3)
-        self.assertIn("lilguy <id>'", step3)
+        self.assertIn("simple <id>'", step3)
 
     def test_skill_step3c_remembers_terminal_id(self):
         step3 = self.section(skill_text(), "3. **Spec:**", "4. **Worktree:**")
@@ -1744,28 +1744,28 @@ class ContractTest(unittest.TestCase):
         rule = next(l for l in writer.splitlines() if l.startswith("- **Claude edits.**"))
         self.assertIn("the exact text to add or replace", rule)
 
-    def test_lilguy_runs_existing_job_in_terminal(self):
-        lilguy = self.lane("lilguy")
-        for phrase in ("/trevskills-scrum lilguy <id>", "B set --unpause <id> stage=build reason=", "spec.md"):
-            self.assertIn(phrase, lilguy, phrase)
-        self.assertNotIn("this lane ignores it", lilguy)
-        build = self.section(lilguy, "2. **Build.**", "3. **Check.**")
+    def test_simple_runs_existing_job_in_terminal(self):
+        simple = self.lane("simple")
+        for phrase in ("/trevskills-scrum simple <id>", "B set --unpause <id> stage=build reason=", "spec.md"):
+            self.assertIn(phrase, simple, phrase)
+        self.assertNotIn("this lane ignores it", simple)
+        build = self.section(simple, "2. **Build.**", "3. **Check.**")
         self.assertIn("acceptance criteria", build)
         commands = self.lane("commands")
-        self.assertIn("/trevskills-scrum lilguy <id>", commands)
+        self.assertIn("/trevskills-scrum simple <id>", commands)
 
-    def test_new_job_routes_tiny_jobs_to_lilguy(self):
+    def test_new_job_routes_tiny_jobs_to_simple(self):
         text = skill_text()
         step3 = self.section(text, "3. **Spec:**", "4. **Worktree:**")
-        for phrase in ("B lilguy-fit $ID", "**Lilguy lane**", "**Lilguy route:**"):
+        for phrase in ("B simple-fit $ID", "**Simple scrum lane**", "**Simple scrum route:**"):
             self.assertIn(phrase, step3, phrase)
         resume = next(l for l in text.splitlines() if l.startswith("- **`/trevskills-scrum resume <id>`**"))
-        self.assertIn("(a lilguy job with a worktree: **Lilguy lane**)", resume)
-        self.assertNotIn("A lilguy job re-runs its", resume)
+        self.assertIn("(a simple job with a worktree: **Simple scrum lane**)", resume)
+        self.assertNotIn("A simple job re-runs its", resume)
         self.assertIn("sit in a WATCHED stage held by `limitResetAt` (not paused): accept it and re-enter that stage like `stalled`, whose", resume)
-        self.assertIn("run the **Lilguy lane** instead", step3)
+        self.assertIn("run the **Simple scrum lane** instead", step3)
         self.assertNotIn("Worktree mode", step3)
-        self.assertIn("lilguy-fit", self.lane("runall"))
+        self.assertIn("simple-fit", self.lane("runall"))
         self.assertNotIn("Worktree mode", self.lane("runall"))
 
     def test_skill_bigboy_lane_handles_runall_parent(self):
@@ -2076,7 +2076,7 @@ class ContractTest(unittest.TestCase):
 
     def test_new_job_lane_feature_header_wins(self):
         step = next(l for l in skill_text().splitlines() if l.strip().startswith("3c. **Lane:**"))
-        for phrase in ("feature.md", "above its first", "## ", "`lilguy` counts as `fast`",
+        for phrase in ("feature.md", "above its first", "## ", "`simple` counts as `fast`",
                        "else from `spec.md`", "is ignored"):
             self.assertIn(phrase, step, phrase)
 
@@ -3790,10 +3790,10 @@ class ContractTest(unittest.TestCase):
         for key, meaning in board.STOP_TITLES.items():
             self.assertRegex(key, r"^[A-Z]+(_[A-Z]+)*$")
             self.assertIn(f"`{key}`: ", stops, key)
-        lilguy = self.lane("lilguy")
-        self.assertIn("--title MD_CONTRADICTION", lilguy)
-        self.assertIn("knowledge save", lilguy)
-        self.assertIn("'md contradiction: <the fact to save> vs <what the .md or code says, with its file name>'", lilguy)
+        simple = self.lane("simple")
+        self.assertIn("--title MD_CONTRADICTION", simple)
+        self.assertIn("knowledge save", simple)
+        self.assertIn("'md contradiction: <the fact to save> vs <what the .md or code says, with its file name>'", simple)
 
     def ask_question(self, span):
         import shlex
@@ -4025,7 +4025,7 @@ class ContractTest(unittest.TestCase):
                 self.assertNotIn(label, ("Abort", "Keep", "Discard", "Requeue", "Approve & merge", "Retry", "Resume",
                                          "Send back"), span)
                 # A merged job whose prod check failed has nothing to requeue or cascade: a plain abort stops tracking it.
-                if command.startswith("abort ") and name != "lilguy" and "--title PROD_CHECK_FAILED" not in span:
+                if command.startswith("abort ") and name != "simple" and "--title PROD_CHECK_FAILED" not in span:
                     self.assertTrue(command.endswith((" --cascade", " --requeue")), span)
                 if command.endswith(" --cascade"):
                     self.assertEqual(label, "Remove this job", span)
@@ -4460,7 +4460,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, text, phrase)
         self.assertIn("<option>bigboy</option>", text)
         self.assertIn("<option>runall</option>", text)
-        self.assertIn("<option>lilguy</option>", text)
+        self.assertIn("<option>simple</option>", text)
         self.assertIn("<option>roadmap</option>", text)
         self.assertNotIn("<option>epic</option>", text)
         shown = re.search(r"^const shown = .*$", text, re.M).group(0)
@@ -4771,7 +4771,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_lane_files_hold_moved_sections(self):
         steps = {
             "roadmap": ("Roadmap", ("1. **Draft**", "2. **Status**", "3. **Starting a step**", "4. **Stop rule.**", "5. **Resume.**")),
-            "lilguy": ("Lilguy", ("1. **Worktree.**", "2. **Build.**", "3. **Check.**", "4. **Route.**", "5. **Merge.**")),
+            "simple": ("Simple scrum", ("1. **Worktree.**", "2. **Build.**", "3. **Check.**", "4. **Route.**", "5. **Merge.**")),
             "cloud": ("Cloud", ("1. **Dispatch**", "2. **Cloud job**", "3. **Sync**")),
             "runall": ("Run all", ("2. Spawn", "3. Run")),
             "debug": ("Debug lane", ("1. **Diagnose.**", "5. **Build.**")),
@@ -4788,12 +4788,12 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             for phrase in phrases:
                 self.assertIn(phrase, path.read_text(), f"{name}: {phrase}")
 
-    def test_orchestrator_never_builds_outside_lilguy(self):
+    def test_orchestrator_never_builds_outside_simple(self):
         text = (ROOT / "skills" / "trevskills-scrum" / "SKILL.md").read_text()
         head = text[:text.index("## Setup")]
-        for phrase in ("Outside the **Lilguy lane** it never edits or commits a repo file in the main checkout",
+        for phrase in ("Outside the **Simple scrum lane** it never edits or commits a repo file in the main checkout",
                        "a `fast` job with a pre-written spec.md still runs **New job** steps 4 (Worktree) and 5 (spawn `scrum-builder`)",
-                       "`fit: false` from `B lilguy-fit` never means build it here"):
+                       "`fit: false` from `B simple-fit` never means build it here"):
             self.assertIn(phrase, head)
         self.assertNotIn("It never writes code", head)
 
@@ -5135,15 +5135,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
 
     def test_skill_lane_pointers(self):
         text = skill_text()
-        for title, name in (("Run all", "runall"), ("Debug", "debug"), ("BigBoy", "bigboy"), ("Roadmap", "roadmap"), ("Lilguy", "lilguy"), ("Cloud", "cloud"), ("Digest", "digest")):
+        for title, name in (("Run all", "runall"), ("Debug", "debug"), ("BigBoy", "bigboy"), ("Roadmap", "roadmap"), ("Simple scrum", "simple"), ("Cloud", "cloud"), ("Digest", "digest")):
             heading = "## Run all" if name == "runall" else "## Digest" if name == "digest" else f"## {title} lane"
             body = [l for l in self.h2(text, heading).splitlines()[2:] if l.strip()]
-            if name == "lilguy":  # +parked Terminal batch default, digest 062 p1, job 716
+            if name == "simple":  # +parked Terminal batch default, digest 062 p1, job 716
                 self.assertEqual(len(body), 3, title)
                 self.assertIn("takes the same default", body.pop())  # digest 088 p4
                 self.assertIn("default answer is `Run it in a Terminal window`", body.pop())
             self.assertEqual(body, [f"Read `$HOME/.claude/skills/trevskills-scrum/lanes/{name}.md` when this lane runs."], title)
-        heads = ["Run all", "Fast lane", "Debug lane", "BigBoy lane", "Roadmap lane", "Lilguy lane", "Cloud lane", "Check gate"]
+        heads = ["Run all", "Fast lane", "Debug lane", "BigBoy lane", "Roadmap lane", "Simple scrum lane", "Cloud lane", "Check gate"]
         order = [text.index(f"\n## {h}\n") for h in ["New job", *heads]]
         self.assertEqual(order, sorted(order))
         for a, b in zip(order, order[1:]):
@@ -5336,13 +5336,13 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         step3 = self.section(check, "3. Write `round-$N/check.md`", "4. ")
         self.assertIn("Whenever E2E ran, add the line `E2E specs: <spec files>|all`", step3)
 
-    def test_lilguy_check_skips_tests_fast_runs_related(self):
-        check = self.section(self.lane("lilguy"), "3. **Check.**", "4. **Route.**")
-        for phrase in ("`Test: skipped, lilguy lane`", "`Lane: lilguy — bug, cause pinned:` job runs only its repro test",
-                       "`Build: skipped, lilguy lane`", "`E2E: skipped, lilguy lane`",
+    def test_simple_check_skips_tests_fast_runs_related(self):
+        check = self.section(self.lane("simple"), "3. **Check.**", "4. **Route.**")
+        for phrase in ("`Test: skipped, simple lane`", "`Lane: simple — bug, cause pinned:` job runs only its repro test",
+                       "`Build: skipped, simple lane`", "`E2E: skipped, simple lane`",
                        "GitHub CI and the Vercel build still guard merge and deploy"):
             self.assertIn(phrase, check, phrase)
-        self.assertIn("never promotes a `Lane: lilguy — mechanical` job", self.lane("lilguy"))
+        self.assertIn("never promotes a `Lane: simple — mechanical` job", self.lane("simple"))
         step2 = self.lane("newjob")
         for phrase in ("**Fast lane Test** runs only the tests related to the diff", "npx jest --findRelatedTests --passWithNoTests <files>",
                        "`Test: related only`"):
@@ -5354,7 +5354,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("any other runner runs `Test:` plus the files `B related-tests $ID` prints (none: the full `Test:`)", rule)
         self.assertNotIn("runs the full `Test:` command", rule)
         self.assertIn("board.py related-tests <id>", (SKILL_DIR / "board.py").read_text())
-        promotion = next(l for l in self.lane("lilguy").splitlines() if l.startswith("**Promotion.**"))
+        promotion = next(l for l in self.lane("simple").splitlines() if l.startswith("**Promotion.**"))
         self.assertIn("so a `Test:` that is not jest runs whole test files per the **Fast lane Test** rule", promotion)
         self.assertLessEqual(len(self.lane("newjob")), 33000)  # +UI surface line on fast skip, job 2615; +UNRENDERED route, job 2589; +obsolete backlog-add with wait, job 2485; +B install, job 2549; +Ask Trevor beats fast-lane copy, job 2507; +build criteria, job 2369; +skip markers, job 2333; +one way doors, job 2332
 
@@ -5400,9 +5400,9 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_unblocker_offers_terminal_for_claude_dir_denial(self):
         text = (ROOT / "agents" / "scrum-unblocker.md").read_text()
         rule = next(l for l in text.splitlines() if "refused an edit under `.claude/`" in l)
-        for phrase in ("`ESCALATE`", "Run it in a Terminal window where you can approve the edit=lilguy <id>", "allow rule"):
+        for phrase in ("`ESCALATE`", "Run it in a Terminal window where you can approve the edit=simple <id>", "allow rule"):
             self.assertIn(phrase, rule, phrase)
-        self.assertIn("`resume <id>`, `lilguy <id>` or `shell: <cmd>`", text)
+        self.assertIn("`resume <id>`, `simple <id>` or `shell: <cmd>`", text)
 
     def test_skill_points_to_unblock_lane(self):
         text = skill_text()
@@ -5479,7 +5479,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("roadmap-show", setup)
         self.assertIn("roadmap-next", setup)
         self.assertLess(text.index("\n## BigBoy lane\n"), text.index("\n## Roadmap lane\n"))
-        self.assertLess(text.index("\n## Roadmap lane\n"), text.index("\n## Lilguy lane\n"))
+        self.assertLess(text.index("\n## Roadmap lane\n"), text.index("\n## Simple scrum lane\n"))
 
     def test_skill_bigboy_pass_chains_roadmap(self):
         text = self.rules()
@@ -5608,7 +5608,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
         self.assertNotIn("gh pr ", job)
         # Every cloud PR body carries the lane the job ran, and cloud-sync writes it to the board.
-        self.assertIn("`Scrum lane: <fast|standard|debug|lilguy>`", job)
+        self.assertIn("`Scrum lane: <fast|standard|debug|simple>`", job)
         self.assertIn("also writes `lane=<lane>` from the PR body's `Scrum lane:` line", sync)
         for phrase in ("head is this repo's own scrum/$ID branch", "posted by the PR's author", '"arrived": [ids]',
                        "`artifactsPending`", "or carries `artifactsPending`", "every job in `moved` and every id in `arrived`"):
@@ -5659,7 +5659,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         cloud = self.lane("cloud")
         job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
         for phrase in ("**Reviewers always run:**", "even on a one-line diff or a repo with no tests",
-                       "only the Lilguy lane (after `B lilguy-fit $ID` prints `fit: true`)",
+                       "only the Simple scrum lane (after `B simple-fit $ID` prints `fit: true`)",
                        "Merge runs its step 1 guards, then its step 2 `B set $ID stage=merging`",
                        "round-N/review-code.md`, decision.md or human-approval.md"):
             self.assertIn(phrase, job, phrase)
@@ -5669,8 +5669,8 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("Its first command is New job step 1's `B new`",
                        "never edits, commits, pushes or opens a PR from the clone's main checkout, only from `$WT`",
                        "never skips a step because the change looks small",
-                       # Job 2259: shop job 2229 read its `Lane: lilguy` as leave to edit the clone's main checkout.
-                       "A `Lane: lilguy` line in the feature text changes none of this: the session still runs `B new` "
+                       # Job 2259: shop job 2229 read its `Lane: simple` as leave to edit the clone's main checkout.
+                       "A `Lane: simple` line in the feature text changes none of this: the session still runs `B new` "
                        "first and edits only in `$WT`."):
             self.assertIn(phrase, reviewers, phrase)
         claude = (ROOT / "CLAUDE.md").read_text()
@@ -6027,11 +6027,11 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("dev-migrated.md", dev)
         self.assertIn("Only Migrate step 3, after Step 8 succeeded on prod, writes `migrated.md`", dev)
 
-    # --- job 1291: a lilguy session reads only the lane parts it runs ---
-    def test_lilguy_reads_only_its_lane_parts(self):
+    # --- job 1291: a simple session reads only the lane parts it runs ---
+    def test_simple_reads_only_its_lane_parts(self):
         lanes = SKILL_DIR / "lanes"
-        line = next(l for l in (lanes / "lilguy.md").read_text().splitlines() if l.startswith("Every Bash call"))
-        for phrase in ("run the `read` command `B lilguy-fit` printed", "with no `read`", "`sed -n '1,/^## Resuming the builder/p' lanes/merge.md` and `lanes/prodcheck.md`"):
+        line = next(l for l in (lanes / "simple.md").read_text().splitlines() if l.startswith("Every Bash call"))
+        for phrase in ("run the `read` command `B simple-fit` printed", "with no `read`", "`sed -n '1,/^## Resuming the builder/p' lanes/merge.md` and `lanes/prodcheck.md`"):
             self.assertIn(phrase, line)
         start = next(l for l in (lanes / "commands.md").read_text().splitlines() if l.startswith("- **`/trevskills-scrum start <id>`**"))
         self.assertIn("run its `read` command", start)
@@ -6123,9 +6123,9 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("--profile-directory=", applescript)
 
 
-    def test_lilguy_render_proof(self):
-        """Job 2335: a lilguy UI change is rendered at 430 and 1920 px and fails on a console error or an error page."""
-        text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
+    def test_simple_render_proof(self):
+        """Job 2335: a simple UI change is rendered at 430 and 1920 px and fails on a console error or an error page."""
+        text = (SKILL_DIR / "lanes" / "simple.md").read_text()
         step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
         self.assertEqual(step.count("**Render proof.**"), 1)
         for phrase in ("`B render-paths $ID`", "render.py <url>", '"$F/jobs/$ID/proof"', "`- Render auth:`",
@@ -6134,12 +6134,12 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
             self.assertIn(phrase, step)
 
-    def test_lilguy_jest_test_runs_related_and_lilguy_tests(self):
-        """Jobs 3283 and 3304: a lilguy jest Test also runs tests reaching a changed file through an importer."""
-        text = (SKILL_DIR / "lanes" / "lilguy.md").read_text()
+    def test_simple_jest_test_runs_related_and_simple_tests(self):
+        """Jobs 3283 and 3304: a simple jest Test also runs tests reaching a changed file through an importer."""
+        text = (SKILL_DIR / "lanes" / "simple.md").read_text()
         step = text[text.index("3. **Check.**"):text.index("4. **Route.**")]
         self.assertIn("A jest **Test** runs them as `npx jest --findRelatedTests --passWithNoTests <changed files> "
-                      "<the B lilguy-tests files>`", step)
+                      "<the B simple-tests files>`", step)
 
     def test_merge_pr_body_proof_line(self):
         """Job 2335: a UI job's PR body links its screenshots on any lane, and a job with none gets no Proof line."""

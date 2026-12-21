@@ -256,7 +256,7 @@ exit 1
 """
 HOOK = ("mkdir -p \"$d/.git/hooks\" && printf %s '" + HOOK_SH + "' > \"$d/.git/hooks/pre-commit\""
         " && chmod 755 \"$d/.git/hooks/pre-commit\"")
-# An existing clone is put back on origin's default branch first (a lilguy shop job leaves it on scrum/<id>).
+# An existing clone is put back on origin's default branch first (a simple shop job leaves it on scrum/<id>).
 # The raw origin URL (config, not `remote get-url`, which expands insteadOf) must equal the one asked for. Never resets.
 # lowSpeed: git gives up on a fetch or clone under 1 KB/s for 60 s. fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
 CLONE = ('d="$HOME/scrum-work/{p}"; b={b}; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'

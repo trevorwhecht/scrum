@@ -138,7 +138,7 @@ class LaunchCpuGate(ServeBase):
                               ("2-manual", "fast", "2026-11-16T00:00:00+00:00", "cpu", {"play_queued_manual": True}),
                               ("3-std", "standard", "2026-11-15T00:00:00+00:00", "cpu", {})),
                  }
-        repos["b"] = project("b", ("4-old", "lilguy", "2026-11-16T03:00:00+00:00", "cpu", {}),
+        repos["b"] = project("b", ("4-old", "simple", "2026-11-16T03:00:00+00:00", "cpu", {}),
                              ("5-ram", "fast", "2026-11-16T01:00:00+00:00", "ram", {}))
         repos = {"b": repos["b"], "a": repos["a"]}  # job 2662: b ranks first, so its light job leads
         with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1):

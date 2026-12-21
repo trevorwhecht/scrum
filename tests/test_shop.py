@@ -2727,7 +2727,7 @@ class DispatchTest(SetupCase):
         self.shop(("scrum-work", LOCAL, ""))
         self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
         self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
-        self.git("checkout", "-q", "main", cwd=dest)  # a lilguy job left it elsewhere: back on the base branch
+        self.git("checkout", "-q", "main", cwd=dest)  # a simple job left it elsewhere: back on the base branch
         self.commit_branch(work, bare, "dev two", "dev")
         self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
         self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
@@ -2760,7 +2760,7 @@ class DispatchTest(SetupCase):
         dest = Path(self.home) / "scrum-work" / "onewitharts"
         self.shop(("scrum-work", LOCAL, ""))
         self.assertTrue(shop.clone("onewitharts", URL)[0])
-        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a lilguy job's branch, squash-merged so not an ancestor
+        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a simple job's branch, squash-merged so not an ancestor
         self.git("commit", "-q", "--allow-empty", "-m", "branch work", cwd=dest)
         self.commit(work, bare, "two")
         self.assertTrue(shop.clone("onewitharts", URL)[0])

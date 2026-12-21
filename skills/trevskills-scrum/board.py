@@ -29,7 +29,7 @@
                                    "waits_on_me" is true when that job's depends_on chain reaches <id> (wait-on would refuse it);
                                    any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
-                                   attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top lilguy item to
+                                   attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top simple item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
                                    or FAIL <why> (exit 1, the tree restored)
   board.py wait-until <id> <UTC ISO time>
@@ -171,12 +171,12 @@
   board.py related-tests <id>      print the test files a fast-lane Check gate runs for a Test that is not jest, one per
                                    line: each test_*.py or *_test.py file the diff changes, plus tests/**/test_<stem>*.py
                                    for each other changed .py file; nothing printed: run the full Test (lanes/newjob.md)
-  board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the lilguy-tests
+  board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the simple-tests
                                    files for the job's base, one per line (the jest fast-lane Test adds them to its
                                    related files)
-  board.py lilguy-tests <id>       print the test files a lilguy Check runs, one per line: every tracked test file naming a
+  board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
-                                   nothing printed for an .md-only diff (lanes/lilguy.md step 3)
+                                   nothing printed for an .md-only diff (lanes/simple.md step 3)
   board.py e2e-budget <id> <log>   print {"over_budget","passed","failed","not_run","slowest","line","backlog"} for a
                                    job E2E run's output; over budget with no failed test files one deduped
                                    "Speed up the slowest job E2E spec files" backlog item (lanes/newjob.md Check gate)
@@ -203,11 +203,11 @@
   board.py lane-read <part>        print one line `read: <sed -n commands>` for one part of the lane files a fast or standard
                                    job runs (`start`: lanes/newjob.md from step 2 and review.md; `merge`: merge.md from
                                    step 3; `cloud-job`: lanes/cloud.md step 2 only), or `read: none`
-  board.py lilguy-fit <id>         print {"fit","why"} (+ "read": a sed command for the lane parts a lilguy job runs, when fit): whether the job is tiny (backlog points 1 or 2, or jev.log's last model
+  board.py simple-fit <id>         print {"fit","why"} (+ "read": a sed command for the lane parts a simple job runs, when fit): whether the job is tiny (backlog points 1 or 2, or jev.log's last model
                                    answer score < 1.5 at confidence >= 0.7, or feature.md names a file path, or names
                                    none and quotes a text or dollar amount it changes from that 1-10 repo files hold) with no
                                    hard-stop word in feature.md and an estimate (10 lines per named path) within 30
-                                   lines, 10 files (SKILL.md New job step 3's Lilguy route)
+                                   lines, 10 files (SKILL.md New job step 3's Simple scrum route)
   board.py claude-paths <id>       print {"paths","headless"}: the project .claude/ files spec.md's Likely files name, and
                                    whether this session is unattended (claude -p, or no claude ancestor found)
                                    (lanes/newjob.md step 3c)
@@ -218,7 +218,7 @@
   board.py claude-migrate [--dry-run]  move every job parked on the old 3c question into the Terminal batch (abort an
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
   board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
-                                   Fast or Lilguy Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
+                                   Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
   board.py triage-start            claim triage/<NNN>/ for the scrum-triager, print {"id","open"} (id null = backlog empty)
   board.py triage-apply <NNN>      apply triage/<NNN>/plan.json (merge/retire/manual/estimate/depends) to backlog.md (manual
@@ -302,7 +302,7 @@ FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "bas
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
-          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|lilguy|edit|ops)$"),  # no lane key = standard
+          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|simple|edit|ops)$"),  # no lane key = standard
           "kind": re.compile(r"^(?:edit-(?:reel|animation|vector|photo|embroidery)|ops-data|ops-content|knowledge)$"),  # an edit or ops job's kind (edit_kind, ops_kind, lanes/edit.md, lanes/ops.md)
           "setup": re.compile(r"^(?:pending|done)$"),  # a bigboy child's Human setup wait
           "account": re.compile(r"^[a-z0-9-]{1,20}$"),  # the accounts() name board.spawn ran the session on
@@ -360,7 +360,7 @@ STOP_TITLES = {
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
-ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
+ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|simple|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
                             r'|shell: \S.*)'
                             .format(id=ID_RE.pattern[1:-1]))
 LINE_RE = re.compile(r"^(?:VERDICT|STATUS|CHECK|DECISION)?\s*:?\s*([A-Z-]+)\b", re.I)
@@ -806,7 +806,7 @@ def file_size_keys(text):
 def source_names(text):
     """Base names of the non-test repo files a backlog text names (a test file is never the held work)."""
     out = set()
-    for p in LILGUY_PATH_RE.findall(text):
+    for p in SIMPLE_PATH_RE.findall(text):
         base = p.rsplit("/", 1)[-1]
         if not (p.startswith("tests/") or "/tests/" in p or base.startswith("test_") or re.search(r"[._](?:test|spec)\.", base)
                 or re.search(r"_test\.\w+$", base)):
@@ -838,18 +838,18 @@ FAILS_ON_RE = re.compile(r"\bfails? on\b", re.I)
 
 
 def held_main_red(items, text, board):
-    """True when text says `fails on main` (or `fail on` the default branch) and its first repo path (LILGUY_PATH_RE
+    """True when text says `fails on main` (or `fail on` the default branch) and its first repo path (SIMPLE_PATH_RE
     stops before any `:<line>`) is named beside `fails on` by an open item or by a claimed item whose `-> <job>` is on
     the board and not done or aborted (job 2965: a main-red test filed again while its first item's job was in flight)."""
     t = clean(text or "", ITEM_MAX)
-    paths = LILGUY_PATH_RE.findall(t)
+    paths = SIMPLE_PATH_RE.findall(t)
     if not MAIN_RED_RE.search(t) or not paths:
         return False
     stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
     for i in items:
         if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
             continue
-        if FAILS_ON_RE.search(i["text"]) and paths[0] in LILGUY_PATH_RE.findall(i["text"]):
+        if FAILS_ON_RE.search(i["text"]) and paths[0] in SIMPLE_PATH_RE.findall(i["text"]):
             return True
     return False
 
@@ -3573,20 +3573,20 @@ def _bumped_lane(folder) -> bool:
 def _fit_excluded(folder, lane: str, paths) -> bool:
     """True when a job could never have run on a cheaper lane: a diff name matches SENSITIVE_RE (Fast lane would
     promote it), spec.md's `Hard stops:` is not `none`, feature.md starts with `Critical:` or has a
-    LILGUY_HARD_STOP_RE word, or a debug job has assessment.md."""
+    SIMPLE_HARD_STOP_RE word, or a debug job has assessment.md."""
     if paths and any(SENSITIVE_RE.search(n) for n in paths[1]):
         return True
     read = lambda f: f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
     hard = re.search(r"^\s*Hard stops:(.*)$", read(folder / "spec.md"), re.M)
     feature = read(folder / "feature.md")
     return bool(hard and hard[1].strip().lower() != "none" or feature.startswith("Critical:")
-                or LILGUY_HARD_STOP_RE.search(_request_text(feature)) or lane == "debug" and (folder / "assessment.md").is_file())
+                or SIMPLE_HARD_STOP_RE.search(_request_text(feature)) or lane == "debug" and (folder / "assessment.md").is_file())
 
 
 def _promoted_on_purpose(folder) -> bool:
     """True when promoted.md has a `Promoted to fast: measured run` or `Promoted to fast: new E2E test` line: the
-    lilguy lane sends those to fast whatever their diff size, so the job is not cheaper-lane. An API-run job (its folder
-    holds api-result.json) stays fast too: the API runner has no lilguy route (job 2217)."""
+    simple lane sends those to fast whatever their diff size, so the job is not cheaper-lane. An API-run job (its folder
+    holds api-result.json) stays fast too: the API runner has no simple route (job 2217)."""
     if (folder / "api-result.json").is_file():
         return True
     try:
@@ -3600,7 +3600,7 @@ def _promoted_on_purpose(folder) -> bool:
 def _fit_job(root, job_id: str, job: dict, globs) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
-    (_fit_excluded) is never over_routed. A fast job fits lilguy on one clean round with a lilguy-sized, readable,
+    (_fit_excluded) is never over_routed. A fast job fits simple on one clean round with a simple-sized, readable,
     non-UI diff that _promote_trigger passes."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
@@ -3620,14 +3620,14 @@ def _fit_job(root, job_id: str, job: dict, globs) -> dict:
             and size is not None and size <= FAST_MAX_LINES and files <= FAST_MAX_FILES
             and paths is not None and _promote_trigger(*paths) is None
             and not (globs and any(glob_match(n, globs) for n in paths[1])))
-    fit = ("lilguy" if size <= LILGUY_MAX_LINES and files <= LILGUY_MAX_FILES else "fast") if over else lane
-    if (lane == "fast" and not sensitive and not excluded and len(rounds) <= 1  # one clean round, lilguy-sized
+    fit = ("simple" if size <= SIMPLE_MAX_LINES and files <= SIMPLE_MAX_FILES else "fast") if over else lane
+    if (lane == "fast" and not sensitive and not excluded and len(rounds) <= 1  # one clean round, simple-sized
             and not _promoted_on_purpose(folder)
             and "CHANGES" not in verdicts.get("1", {}).values()
-            and size is not None and size <= LILGUY_MAX_LINES and files <= LILGUY_MAX_FILES
+            and size is not None and size <= SIMPLE_MAX_LINES and files <= SIMPLE_MAX_FILES
             and paths is not None and _promote_trigger(*paths) is None
             and not (globs and any(glob_match(n, globs) for n in paths[1]))):
-        fit = "lilguy"  # over_routed stays False: it scores standard/debug only
+        fit = "simple"  # over_routed stays False: it scores standard/debug only
     return {"id": job_id, "lane": lane, "agents": agents, "added": added, "deleted": deleted, "files": files,
             "verdicts": verdicts, "fix_rounds": max(max(rounds, default=1) - 1, 0), "over_routed": over, "fit": fit,
             "sensitive": sensitive, "excluded": excluded}
@@ -4199,7 +4199,7 @@ def _flag_weekly(weekly, flagged):
     return hours
 
 
-FIT_RANK = {"lilguy": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
+FIT_RANK = {"simple": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
 
 
 def _spent_signed_out(root, job, runlog=None) -> bool:
@@ -4300,12 +4300,12 @@ def cmd_process_health(root, digest_id: str) -> dict:
                 and e.get("excluded") is not True:  # the pipeline-fit row's own fit; no second heuristic here
             if e.get("lane") == "fast":
                 folder = root / "jobs" / str(e["id"])
-                recorded = _health_file(folder / "lilguy-fit.json", dict).get("fit")
-                if recorded is False or (recorded is not True and _lilguy_refuses(folder)):
-                    continue  # lilguy-fit refused it (recorded, else re-checked), so fast was the cheapest lane it could get
+                recorded = _health_file(folder / "simple-fit.json", dict).get("fit")
+                if recorded is False or (recorded is not True and _simple_refuses(folder)):
+                    continue  # simple-fit refused it (recorded, else re-checked), so fast was the cheapest lane it could get
             parent = board.get(e["id"], {}).get("parent")
             if parent and every.get(parent, {}).get("lane") != "runall":
-                continue  # a fix child of a non-runall (or unknown) parent never reaches Lilguy
+                continue  # a fix child of a non-runall (or unknown) parent never reaches Simple scrum
             hits["cheaper_lane_jobs"].append(e["id"])
     globs, seconds = ui_globs(root), 0
     for job_id in listed:
@@ -4324,7 +4324,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         else:
             unknown = False
         no_ui = not unknown and (not globs or not any(glob_match(p, globs) for p in likely))
-        if reviewed and (lane == "lilguy" or no_ui):
+        if reviewed and (lane == "simple" or no_ui):
             spent = sum(r["duration_s"] for r in routed if is_num(r.get("duration_s"))
                         and any(t in str(r.get("role") or "") for t in HEALTH_TEST_ROLES))
             if round(spent / 60) > 0:  # under 30 s shows as 0 minutes: wasted nothing
@@ -4342,7 +4342,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")
+                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit", "ops") and not job.get("pr")
                                           and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
@@ -4584,7 +4584,7 @@ def _unnamed_clue(pieces, covered):
 def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
-    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
+    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a simple job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
     (round 1: the build start, see _build_start) to its own last file, less the queue/machine waits in `waits` (epoch secs) and the needs-human `human` (start, end) spans, shown in Human wait.
     Each dep-waits.txt line (cmd_wait_on: `<epoch> <blocker>`) runs to the job's next run log (_run_starts), else
     spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. Each terminal-opens.txt epoch (serve.py
@@ -4623,7 +4623,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         spec_at = cloud
     rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*") if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
     start = _build_start(root, job_id)
-    qfrom = spec_at or created  # no spec.md (a lilguy job): feature.md to the first run log is Queue
+    qfrom = spec_at or created  # no spec.md (a simple job): feature.md to the first run log is Queue
     pre_human = 0  # a shop job that stopped needs-human before its home build: the shop run and the wait are not Queue (job 1508)
     if cloud and start and start >= qfrom:
         stop = min((a for a, _ in human if qfrom <= a < start), default=None)
@@ -4776,7 +4776,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
     if cloud and done and done >= cloud and times:
         paused += "cloud "  # a shop job's whole cloud run is its round 1: the digest reader must not read it as a time sink
-    if not rounds and (human or term) and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
+    if not rounds and (human or term) and done and created:  # no round folder (an ops or simple job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
         spent = _union_secs([(max(a, created), min(b, done)) for a, b in human] + (term_spans if term else []))
         if spent:
             hwaits, pre_human, term = [spent], 0, 0
@@ -5033,7 +5033,7 @@ ESCAPE_VISUAL_RE = re.compile(r"\b(layouts?|spacing|overflow\w*|overlap\w*|cut o
                               r"|not showing|too tall|too wide)\b", re.I)
 # a job whose feature.md says this is a refactor: _escape_lines re-blames its lines past it with --ignore-rev
 ESCAPE_NEUTRAL_RE = re.compile(r"\b(no|zero) behaviou?r changes?\b", re.I)
-ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: lilguy — bug, cause pinned: ...`
+ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: simple — bug, cause pinned: ...`
 # a -a,0 hunk whose first non-blank added line starts a new def, function or class only adds code (bug 1891)
 ESCAPE_NEW_DEF_RE = re.compile(r"(def|function|class)\b")
 
@@ -5153,7 +5153,7 @@ def _escape_lines(repo, bug, board, root=None):
 
 def _bug_job(root, job_id, lane) -> bool:
     """True when job_id is a bug fix: board lane `debug`, or a `Lane:` line in its feature.md or spec.md naming the word
-    bug (ESCAPE_BUG_LANE_RE, a lilguy or fast bug fix, job 1528); an unreadable file counts as no line."""
+    bug (ESCAPE_BUG_LANE_RE, a simple or fast bug fix, job 1528); an unreadable file counts as no line."""
     if lane == "debug":
         return True
     d = Path(root) / "jobs" / job_id
@@ -5477,7 +5477,7 @@ def cmd_window_report(root, now=None) -> list[dict]:
     return written
 
 
-# Rules files: the scrum's own agents, SKILL.md and lane files, on which Lilguy promotes (_lilguy_trigger).
+# Rules files: the scrum's own agents, SKILL.md and lane files, on which Simple scrum promotes (_simple_trigger).
 RULES_RE = re.compile(r"(^|/)agents/scrum-[^/]*\.md$|(^|/)trevskills-scrum/SKILL\.md$|(^|/)trevskills-scrum/lanes/[^/]*\.md$")
 
 
@@ -5494,7 +5494,7 @@ ENV_RE = re.compile(r"(^|/)\.env")
 SENSITIVE_RE = re.compile(r"(^|/)(middleware|proxy)\.[cm]?[jt]sx?$|auth|session|login|signin|signup|password|permission"
                           r"|payment|billing|checkout|stripe|webhook|secret|credential", re.I)  # SKILL.md Fast lane
 FAST_MAX_LINES, FAST_MAX_FILES = 100, 10
-LILGUY_MAX_LINES, LILGUY_MAX_FILES = 30, 10
+SIMPLE_MAX_LINES, SIMPLE_MAX_FILES = 30, 10
 
 
 # --- review-plan: SKILL.md Review step 2 minus the Jev gate. Decides incremental vs full and writes the carried-forward
@@ -6048,14 +6048,14 @@ def guard_tests(wt) -> list:
 
 
 def cmd_guard_tests(root, job_id) -> list:
-    """guard_tests for the job's worktree plus lilguy_tests for its base, sorted and deduped, so the jest fast-lane
+    """guard_tests for the job's worktree plus simple_tests for its base, sorted and deduped, so the jest fast-lane
     Test also runs a test that reads a changed file by path (jobs 3283 and 3304 left one red on main)."""
     job = worktree_job(root, job_id)
-    return sorted(set(guard_tests(job["worktree"])) | set(lilguy_tests(job["worktree"], job["base"])))
+    return sorted(set(guard_tests(job["worktree"])) | set(simple_tests(job["worktree"], job["base"])))
 
 
-def lilguy_tests(wt, base: str) -> list:
-    """The test files a lilguy Check (lanes/lilguy.md step 3) runs, sorted: every tracked test file (`is_test_path`, any
+def simple_tests(wt, base: str) -> list:
+    """The test files a simple Check (lanes/simple.md step 3) runs, sorted: every tracked test file (`is_test_path`, any
     language, colocated ones included) that contains the basename of a file the diff base...HEAD changes (the step's
     `grep -l <basename>`, fixed string), each changed test file that still exists, and tests/test_dashboard_parses.py
     whenever the diff touches dashboard.html (job 2073: 3 of the 40 files naming it ran, and a page script syntax error
@@ -6101,10 +6101,10 @@ def lilguy_tests(wt, base: str) -> list:
 PARSES_TEST = "tests/test_dashboard_parses.py"
 
 
-def cmd_lilguy_tests(root, job_id) -> list:
-    """lilguy_tests for the job's worktree and base."""
+def cmd_simple_tests(root, job_id) -> list:
+    """simple_tests for the job's worktree and base."""
     job = worktree_job(root, job_id)
-    return lilguy_tests(job["worktree"], job["base"])
+    return simple_tests(job["worktree"], job["base"])
 
 
 PW_TIMEOUT_RE = re.compile(r"Timed out waiting \d+(?:\.\d+)?s for the")
@@ -6713,17 +6713,17 @@ def _promote_trigger(rows, names, moved=0):
     return None
 
 
-def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
-    """The first Lilguy Worktree mode promotion trigger the diff hits, else None. Deleted lines never count."""
+def _simple_trigger(rows, names, feature_text: str) -> str | None:
+    """The first Simple scrum Worktree mode promotion trigger the diff hits, else None. Deleted lines never count."""
     if binary := next((p for a, _, p in rows if a is None), None):
         return f"binary file {binary}"
-    mechanical = re.search(r"^Lane: lilguy — mechanical", feature_text, re.M)  # renames, config, docs: any size
-    if re.search(r"^Lane: lilguy — bug, cause pinned", feature_text, re.M):  # its required repro test is not counted
+    mechanical = re.search(r"^Lane: simple — mechanical", feature_text, re.M)  # renames, config, docs: any size
+    if re.search(r"^Lane: simple — bug, cause pinned", feature_text, re.M):  # its required repro test is not counted
         rows = [r for r in rows if not is_test_path(r[2])]
-    if not mechanical and (lines := sum(a for a, _, _ in rows)) > LILGUY_MAX_LINES:
-        return f"diff over {LILGUY_MAX_LINES} added lines ({lines})"
-    if not mechanical and (files := len({p for a, _, p in rows if a})) > LILGUY_MAX_FILES:
-        return f"more than {LILGUY_MAX_FILES} files with added lines ({files})"
+    if not mechanical and (lines := sum(a for a, _, _ in rows)) > SIMPLE_MAX_LINES:
+        return f"diff over {SIMPLE_MAX_LINES} added lines ({lines})"
+    if not mechanical and (files := len({p for a, _, p in rows if a})) > SIMPLE_MAX_FILES:
+        return f"more than {SIMPLE_MAX_FILES} files with added lines ({files})"
     for p in names:
         short = p.removeprefix("skills/trevskills-scrum/") if p.startswith("skills/trevskills-scrum/") else ""
         named = p in feature_text or f"{p.rpartition('/')[0]}/*.md" in feature_text or ("/" in short and short in feature_text)
@@ -6732,8 +6732,8 @@ def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
-def _lilguy_lint_narrowed(root, check_dir) -> str | None:
-    """`lint narrowed` when a passed lilguy check.md's `Lint:` line lacks project.md's Lint command and that command is
+def _simple_lint_narrowed(root, check_dir) -> str | None:
+    """`lint narrowed` when a passed simple check.md's `Lint:` line lacks project.md's Lint command and that command is
     not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128)."""
     try:
         lint = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Lint")
@@ -6748,11 +6748,11 @@ def _lilguy_lint_narrowed(root, check_dir) -> str | None:
     return "lint narrowed" if line is not None and lint not in line and "pre-existing" not in line else None
 
 
-LILGUY_TEST_FILE_RE = re.compile(r"(?<![\w/.-])([\w./-]+\.(?:py|[cm]?[jt]sx?))(::|\s+-k\b)?")
+SIMPLE_TEST_FILE_RE = re.compile(r"(?<![\w/.-])([\w./-]+\.(?:py|[cm]?[jt]sx?))(::|\s+-k\b)?")
 
 
-def _lilguy_test_narrowed(root, check_dir) -> str | None:
-    """`test narrowed` when a passed lilguy check.md with a `Test: related only` line names a test file only through a
+def _simple_test_narrowed(root, check_dir) -> str | None:
+    """`test narrowed` when a passed simple check.md with a `Test: related only` line names a test file only through a
     ` -k ` or `::` filter, never whole (job 2607 ran `tests/test_board.py -k route_check_`; its Check gate reruns whole
     files). A `pre-existing` line names a file that did not run, so it counts as neither."""
     try:
@@ -6764,13 +6764,13 @@ def _lilguy_test_narrowed(root, check_dir) -> str | None:
     whole, filtered = set(), set()
     for ln in text.splitlines():
         if "pre-existing" not in ln:
-            for m in LILGUY_TEST_FILE_RE.finditer(ln):
+            for m in SIMPLE_TEST_FILE_RE.finditer(ln):
                 (filtered if m.group(2) else whole).add(m.group(1))
     return "test narrowed" if filtered - whole else None
 
 
-def _lilguy_test_skipped(root, check_dir, names) -> str | None:
-    """`test skipped` when a passed lilguy check.md has a `Test: skipped` line and the diff changes a file that is not
+def _simple_test_skipped(root, check_dir, names) -> str | None:
+    """`test skipped` when a passed simple check.md has a `Test: skipped` line and the diff changes a file that is not
     `.md` (mygirlfriendsbox job 034 skipped `scripts/nav.test.mjs` for a footer change); the Check gate then runs whole files."""
     try:
         text = (Path(check_dir) / "check.md").read_text(encoding="utf-8", errors="replace")
@@ -6883,8 +6883,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     check = first_word(last / "check.md", ("PASS", "FAIL")) if rounds else None
     reviews_pass = bool(rounds) and all(first_word(last / f"review-{r}.md", ("PASS", "CHANGES")) == "PASS"
                                         for r in REVIEWERS)
-    if lane == "lilguy" and not job.get("worktree"):
-        # job 1960: a lilguy job built with no board worktree merged unchecked; find its folder or promote
+    if lane == "simple" and not job.get("worktree"):
+        # job 1960: a simple job built with no board worktree merged unchecked; find its folder or promote
         wt = Path(root).resolve().parent / ".claude" / "worktrees" / f"scrum-{check_id(job_id)}"
         if wt.is_dir():
             cmd_set(root, job_id, [f"worktree={wt}"])
@@ -6900,16 +6900,16 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         promote = _promote_trigger([r for r in diff[0] if r[2] not in specs or r[0] is None], diff[1],
                                    cmd_move_ratio(root, job_id).get("moved", 0)) \
             if diff else "diff unreadable"
-    elif lane == "lilguy" and not job.get("worktree"):
+    elif lane == "simple" and not job.get("worktree"):
         promote = "worktree unset"
-    elif lane == "lilguy":
+    elif lane == "simple":
         feature = d / "feature.md"
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
-            _lilguy_trigger(*diff, feature) if diff else "diff unreadable"
-        promote = promote or _lilguy_lint_narrowed(root, last if rounds else d) \
-            or _lilguy_test_narrowed(root, last if rounds else d) \
-            or _lilguy_test_skipped(root, last if rounds else d, names)
+            _simple_trigger(*diff, feature) if diff else "diff unreadable"
+        promote = promote or _simple_lint_narrowed(root, last if rounds else d) \
+            or _simple_test_narrowed(root, last if rounds else d) \
+            or _simple_test_skipped(root, last if rounds else d, names)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
     try:
         not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),
@@ -6940,8 +6940,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
 
 
 LANE_DIR = Path(__file__).resolve().parent / "lanes"
-# (file, start-line regex, end-line regex) for the lane lines a lilguy job runs; the end line is not read
-LILGUY_READ_PARTS = (
+# (file, start-line regex, end-line regex) for the lane lines a simple job runs; the end line is not read
+SIMPLE_READ_PARTS = (
     ("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"),
     ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
     ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "),
@@ -6969,9 +6969,9 @@ PIPELINE_READ_PARTS = {
 }
 
 
-def lilguy_read(lane_dir: Path | None = None) -> str | None:
-    """One `sed -n` shell command per lane file for the lines a lilguy job runs, or None when a file or anchor is missing."""
-    return _read_parts(LILGUY_READ_PARTS, lane_dir)
+def simple_read(lane_dir: Path | None = None) -> str | None:
+    """One `sed -n` shell command per lane file for the lines a simple job runs, or None when a file or anchor is missing."""
+    return _read_parts(SIMPLE_READ_PARTS, lane_dir)
 
 
 def pipeline_read(part: str, lane_dir: Path | None = None) -> str | None:
@@ -6999,21 +6999,21 @@ def _read_parts(parts, lane_dir: Path | None) -> str | None:
     return "; ".join(f"sed -n {shlex.quote(';'.join(r))} {shlex.quote(str(lane_dir / n))}" for n, r in ranges.items())
 
 
-# --- lilguy-fit: SKILL.md New job step 3's Lilguy route. Tiny (1 or 2 points, Jev confident it is trivial, a named file,
+# --- simple-fit: SKILL.md New job step 3's Simple scrum route. Tiny (1 or 2 points, Jev confident it is trivial, a named file,
 # or a copy or price literal it changes that few repo files hold) with no hard-stop word in feature.md and a small size
 # estimate. Anything unreadable counts as not tiny.
-LILGUY_HARD_STOP_RE = re.compile(
+SIMPLE_HARD_STOP_RE = re.compile(
     r"\b(?:schema|migrations?|migrate|prisma|sql|money|payments?|pricing|billing|checkout|stripe|auth[nz]?"
     r"|authenticat(?:ion|e)|authoriz(?:ation|e)|login|passwords?|permissions?|secrets?|credentials?"
     r"|api\s+keys?|env\s+vars?|environment\s+variables?)\b|\.env\b"
     r"|\b(?:login|auth|user|cookie|token)\w*\s+sessions?\b|\bsessions?\s+(?:login|auth|user|cookie|token)", re.I)
-LILGUY_JEV_MAX_SCORE, LILGUY_JEV_MIN_CONFIDENCE = 1.5, 0.7
-# lilguy_estimate: a feature.md's named file paths that exist in the repo (or name a new file in an existing folder), at
-# LILGUY_LINES_PER_FILE added lines each (a heuristic; Route still promotes from the real diff).
-LILGUY_LINES_PER_FILE = 10
-LILGUY_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya?ml)\b")
+SIMPLE_JEV_MAX_SCORE, SIMPLE_JEV_MIN_CONFIDENCE = 1.5, 0.7
+# simple_estimate: a feature.md's named file paths that exist in the repo (or name a new file in an existing folder), at
+# SIMPLE_LINES_PER_FILE added lines each (a heuristic; Route still promotes from the real diff).
+SIMPLE_LINES_PER_FILE = 10
+SIMPLE_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya?ml)\b")
 # A repo-relative .claude/ path (not ~/.claude, $HOME/.claude, an absolute path or a job worktree): Claude Code refuses
-# edits there in an unattended session, so such a job never takes the unattended Lilguy route.
+# edits there in an unattended session, so such a job never takes the unattended Simple scrum route.
 CLAUDE_DIR_RE = re.compile(r"(?<![\w~/.$}])\.claude/(?!worktrees/)")
 # A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
 ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", re.M)
@@ -7021,20 +7021,20 @@ ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", r
 
 def _request_text(feature_text: str) -> str:
     """feature_text without a trailing ` (from <parent job id>)` suffix: that slug is copied from another ticket's
-    title, so it is not part of the request and never trips LILGUY_HARD_STOP_RE."""
+    title, so it is not part of the request and never trips SIMPLE_HARD_STOP_RE."""
     return re.sub(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", "", feature_text)
 
 
-def lilguy_estimate(text: str, repo) -> tuple[int, int]:
+def simple_estimate(text: str, repo) -> tuple[int, int]:
     """(files, lines): the distinct file paths text names that exist under repo, or hold a `/` with their folder
-    existing there (a new file), and LILGUY_LINES_PER_FILE added lines per file (4 x that for a new non-.md file). A bare or short name matching no
+    existing there (a new file), and SIMPLE_LINES_PER_FILE added lines per file (4 x that for a new non-.md file). A bare or short name matching no
     repo path (an example in the prose) is not counted (job 1339)."""
     repo = Path(repo)
     files = lines = 0
-    for p in set(LILGUY_PATH_RE.findall(text)):
+    for p in set(SIMPLE_PATH_RE.findall(text)):
         if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()):
             new_code = not (repo / p).exists() and not p.endswith(".md")  # job 2962: a new code file built +123 vs 10
-            files, lines = files + 1, lines + LILGUY_LINES_PER_FILE * (4 if new_code else 1)
+            files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * (4 if new_code else 1)
     return files, lines
 
 
@@ -7078,9 +7078,9 @@ def copy_literal_files(literals: list[str], root) -> int | None:
     return len({p for p in r.stdout.split(b"\0") if p}) if r.returncode in (0, 1) else None
 
 
-def _lilguy_refuses(folder: Path) -> bool:
-    """True when cmd_lilguy_fit would refuse the job by text: feature.md or spec.md names a repo-relative `.claude/`
-    path, or feature.md holds a LILGUY_HARD_STOP_RE word. Missing files count as no match."""
+def _simple_refuses(folder: Path) -> bool:
+    """True when cmd_simple_fit would refuse the job by text: feature.md or spec.md names a repo-relative `.claude/`
+    path, or feature.md holds a SIMPLE_HARD_STOP_RE word. Missing files count as no match."""
     def read(name):
         try:
             return (folder / name).read_text(encoding="utf-8", errors="replace")
@@ -7088,12 +7088,12 @@ def _lilguy_refuses(folder: Path) -> bool:
             return ""
     feature = read("feature.md")
     return bool(CLAUDE_DIR_RE.search(feature) or CLAUDE_DIR_RE.search(read("spec.md"))
-                or LILGUY_HARD_STOP_RE.search(_request_text(feature)))
+                or SIMPLE_HARD_STOP_RE.search(_request_text(feature)))
 
 
 def _jev_model(folder: Path) -> dict | None:
     """The raw JSON answer of the last `model` line in folder/jev.log (fields: time, step, question, raw, decision,
-    seconds), else of the last `spec-model` line (the only one written before New job's lilguy-fit), or None when
+    seconds), else of the last `spec-model` line (the only one written before New job's simple-fit), or None when
     there is no such line or it isn't a JSON object."""
     try:
         lines = (folder / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
@@ -7108,7 +7108,7 @@ def _jev_model(folder: Path) -> dict | None:
     return raw if isinstance(raw, dict) else None
 
 
-LANES = ("fast", "standard", "debug", "bigboy", "lilguy")  # the words a feature.md `Lane:` header line may pin
+LANES = ("fast", "standard", "debug", "bigboy", "simple")  # the words a feature.md `Lane:` header line may pin
 
 
 def spec_lane(jobs_dir: Path, job_id: str) -> str | None:
@@ -7131,7 +7131,7 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
     """header_value over text already read."""
     w = "|".join(words)
     m = re.search(rf"^{key}:\s*({w})\b(?!\W*\s+or\s+(?:{w})\b)", re.split(r"^## ", text, maxsplit=1, flags=re.M)[0], re.M | re.I)
-    return m[1].lower() if m else None  # `Lane: lilguy or fast.` names two words: pins neither (job 1560)
+    return m[1].lower() if m else None  # `Lane: simple or fast.` names two words: pins neither (job 1560)
 
 
 def hoist_headers(text: str) -> str:
@@ -7205,10 +7205,10 @@ def in_quote(text: str, pos: int) -> bool:
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
-    keeps a ` — <qualifier>` to its sentence end (`lilguy — mechanical`), never the rest of the item (job 2051).
+    keeps a ` — <qualifier>` to its sentence end (`simple — mechanical`), never the rest of the item (job 2051).
     The last valid clause of each key wins. A key inside a backtick span or a single or double quoted span (in_quote) is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
-    board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
+    board has no backlog item for simple-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
@@ -7221,7 +7221,7 @@ def feature_text(text: str, points: int | None = None) -> str:
         if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
             continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `simple — mechanical` routes
             hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
@@ -7556,17 +7556,17 @@ def shop_room(root) -> bool:
 
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
-SHOP_LILGUY_HELD_SECS = 900  # seconds this Mac's gates hold a lilguy job before the shop may take it (job 1246; 2 h until job 2246)
-SHOP_LILGUY_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
-PULSE_FRESH_SECS = 600  # lilguy_item_held: a pulse.log newer than this still shows the guard now
-SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_LILGUY_MEM_HELD_SECS applies to
+SHOP_SIMPLE_HELD_SECS = 900  # seconds this Mac's gates hold a simple job before the shop may take it (job 1246; 2 h until job 2246)
+SHOP_SIMPLE_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
+PULSE_FRESH_SECS = 600  # simple_item_held: a pulse.log newer than this still shows the guard now
+SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_SIMPLE_MEM_HELD_SECS applies to
 
 
-def lilguy_item_held(now=None) -> bool:
-    """Job 2691: this Mac's own auto claim has been held by its guard long enough for the shop to take a lilguy backlog
-    ITEM, as shop_excluded does for a lilguy job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
+def simple_item_held(now=None) -> bool:
+    """Job 2691: this Mac's own auto claim has been held by its guard long enough for the shop to take a simple backlog
+    ITEM, as shop_excluded does for a simple job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
     a non-empty `guard` (what item-status prints); the hold began at the first line of the unbroken run of guarded lines
-    ending there, and counts once over SHOP_LILGUY_HELD_SECS, or SHOP_LILGUY_MEM_HELD_SECS when the newest guard names
+    ending there, and counts once over SHOP_SIMPLE_HELD_SECS, or SHOP_SIMPLE_MEM_HELD_SECS when the newest guard names
     a SHOP_MEM_GATES head (swap or vm_pressure). A missing, empty or stale log, or a clear newest line: False."""
     now = time.time() if now is None else now
     since = last = None
@@ -7583,16 +7583,16 @@ def lilguy_item_held(now=None) -> bool:
     if last is None or now - last["t"] > PULSE_FRESH_SECS:
         return False
     mem = any(g in last["guard"] for g in SHOP_MEM_GATES)
-    return now - since > (SHOP_LILGUY_MEM_HELD_SECS if mem else SHOP_LILGUY_HELD_SECS)
+    return now - since > (SHOP_SIMPLE_MEM_HELD_SECS if mem else SHOP_SIMPLE_HELD_SECS)
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
-    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, always; or lilguy as the local
-    lilguy route takes it (board lane, `Lane: lilguy` anywhere in feature.md, or lilguy-fit.json fit true with no parent
+    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, always; or simple as the local
+    simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
     head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
-    that queue-gates.txt names, are over SHOP_LILGUY_MEM_HELD_SECS, or summed over every head are over
-    SHOP_LILGUY_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; job 1926: the memory
+    that queue-gates.txt names, are over SHOP_SIMPLE_MEM_HELD_SECS, or summed over every head are over
+    SHOP_SIMPLE_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; job 1926: the memory
     sum is at least the wall-clock seconds since the earliest well-formed "spans" start of those heads, as
     note_current_gate leaves gaps over GATE_HELD_GAP_SECS out of "held"; play_queued
     and updatedAt never count, as later board writes push them forward; a missing or empty file, or a missing,
@@ -7605,8 +7605,8 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     if DIGEST_PROPOSALS_RE.search(feature):
         return True
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
-    if not (job_lane(root, job) == "lilguy" or re.search(r"\bLane:\s*lilguy\b", feature, re.I)
-            or runall and _health_file(folder / "lilguy-fit.json", dict).get("fit") is True):
+    if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*simple\b", feature, re.I)
+            or runall and _health_file(folder / "simple-fit.json", dict).get("fit") is True):
         return False
     try:
         gates = (folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()
@@ -7626,22 +7626,22 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
                        and all(type(v) in (int, float) for v in sp) and sp[0] > 0]
     if starts:
         mem_total = max(mem_total, time.time() - min(starts))
-    if gates and (total > SHOP_LILGUY_HELD_SECS or mem_total > SHOP_LILGUY_MEM_HELD_SECS):
+    if gates and (total > SHOP_SIMPLE_HELD_SECS or mem_total > SHOP_SIMPLE_MEM_HELD_SECS):
         return False
     return True
 
 
-def cmd_lilguy_fit(root, job_id: str) -> dict:
-    """The _lilguy_verdict, also written to jobs/<id>/lilguy-fit.json when that folder exists (process-health reads it)."""
-    verdict = _lilguy_verdict(root, job_id)
+def cmd_simple_fit(root, job_id: str) -> dict:
+    """The _simple_verdict, also written to jobs/<id>/simple-fit.json when that folder exists (process-health reads it)."""
+    verdict = _simple_verdict(root, job_id)
     folder = Path(root) / "jobs" / job_id
     hand_off = None
     if verdict["fit"] and not os.environ.get("SCRUM_SPAWN"):  # job 1261: a hand-started job builds headless on the Orchestrator model, not in Trevor's Opus session
         if find(read_board(root), check_id(job_id)).get("started_by") == "hand":
             hand_off = f"B spawn {job_id} start"
-            cmd_set(root, job_id, ["lane=lilguy"])  # spawn() keeps CLAUDE.md only for a lilguy-lane job
+            cmd_set(root, job_id, ["lane=simple"])  # spawn() keeps CLAUDE.md only for a simple-lane job
     if folder.is_dir():
-        out = folder / "lilguy-fit.json"
+        out = folder / "simple-fit.json"
         try:
             old = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -7653,8 +7653,8 @@ def cmd_lilguy_fit(root, job_id: str) -> dict:
         parent = re.search(r"[ \t]\(from (\d+-[\w-]+)\)\s*\Z", feature.read_text(encoding="utf-8", errors="replace")) if feature.is_file() else None
         pts = _job_points(root, job_id)
         raw = _jev_model(folder) or {}
-        files, lines = lilguy_estimate(text, Path(root).parent)
-        hard = LILGUY_HARD_STOP_RE.search(text)
+        files, lines = simple_estimate(text, Path(root).parent)
+        hard = SIMPLE_HARD_STOP_RE.search(text)
         _write_json(out, {**verdict, "parent": parent[1] if parent else None, "points": pts,
                           "hard_stop": hard[0] if hard else None, "estimate": {"files": files, "lines": lines},
                           "jev": {"score": raw.get("score"), "confidence": raw.get("confidence")} if raw else None})
@@ -7672,16 +7672,16 @@ def _job_points(root, job_id: str, items=None) -> int | None:
     return int(got) if got else None
 
 
-def _lilguy_verdict(root, job_id: str) -> dict:
+def _simple_verdict(root, job_id: str) -> dict:
     """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
     repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
-    with no `## Q&A`; then a feature.md header `Lane:` line decides (lilguy
-    fits, any other lane doesn't); then a request starting `Critical:` refuses; then a LILGUY_HARD_STOP_RE word in feature.md, or a lilguy_estimate over
-    LILGUY_MAX_LINES / LILGUY_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
-    backlog points, or, naming no file, by a copy_from_literals literal that 1 to LILGUY_MAX_FILES repo files hold."""
+    with no `## Q&A`; then a feature.md header `Lane:` line decides (simple
+    fits, any other lane doesn't); then a request starting `Critical:` refuses; then a SIMPLE_HARD_STOP_RE word in feature.md, or a simple_estimate over
+    SIMPLE_MAX_LINES / SIMPLE_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
+    backlog points, or, naming no file, by a copy_from_literals literal that 1 to SIMPLE_MAX_FILES repo files hold."""
     job = find(read_board(root), check_id(job_id))
     lane = job.get("lane")
-    if lane and lane != "lilguy":
+    if lane and lane != "simple":
         return {"fit": False, "why": f"already on {lane} lane"}
     folder = Path(root) / "jobs" / job_id
     feature = folder / "feature.md"
@@ -7690,33 +7690,33 @@ def _lilguy_verdict(root, job_id: str) -> dict:
             return {"fit": False, "why": "names a .claude/ path"}
     raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
     text = _request_text(raw_feature)
-    if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Lilguy has no spec step to stop at
+    if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Simple scrum has no spec step to stop at
         return {"fit": False, "why": "feature.md asks Trevor a question first"}
     if pinned := header_value(feature, "Lane", LANES):
-        return {"fit": pinned == "lilguy", "why": f"feature.md Lane: {pinned}"}
+        return {"fit": pinned == "simple", "why": f"feature.md Lane: {pinned}"}
     if text.lstrip().startswith("Critical:"):  # job 2962: a security fix ships its cross-shop test (5 of 5 were promoted)
         return {"fit": False, "why": "request starts Critical:"}
-    if m := LILGUY_HARD_STOP_RE.search(text):
+    if m := SIMPLE_HARD_STOP_RE.search(text):
         return {"fit": False, "why": f"hard-stop word {m[0]!r} in feature.md"}
-    files, lines = lilguy_estimate(text, Path(root).parent)
-    if lines > LILGUY_MAX_LINES or files > LILGUY_MAX_FILES:
-        return {"fit": False, "why": f"estimate over lilguy limits: about {lines} added lines in {files} files "
-                                     f"(limits {LILGUY_MAX_LINES} lines, {LILGUY_MAX_FILES} files)"}
+    files, lines = simple_estimate(text, Path(root).parent)
+    if lines > SIMPLE_MAX_LINES or files > SIMPLE_MAX_FILES:
+        return {"fit": False, "why": f"estimate over simple limits: about {lines} added lines in {files} files "
+                                     f"(limits {SIMPLE_MAX_LINES} lines, {SIMPLE_MAX_FILES} files)"}
     pts = _job_points(root, job_id)
     if pts == 1:
         return {"fit": True, "why": "backlog item is 1 point"}
     raw = _jev_model(folder) or {}
     score, conf = raw.get("score"), raw.get("confidence")
-    if is_num(score) and is_num(conf) and score < LILGUY_JEV_MAX_SCORE and conf >= LILGUY_JEV_MIN_CONFIDENCE:
+    if is_num(score) and is_num(conf) and score < SIMPLE_JEV_MAX_SCORE and conf >= SIMPLE_JEV_MIN_CONFIDENCE:
         return {"fit": True, "why": f"Jev score {score} at confidence {conf}"}
     if files and not (pts is not None and pts >= 5):  # job 2225: a 5-point item naming files built +66 (job 2211)
         return {"fit": True, "why": f"names {files} file(s), estimate about {lines} added lines"}
     if pts == 2:  # the estimate is within the limits here: an over-limit one was refused above
-        return {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"}
+        return {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"}
     lits = copy_from_literals(text)  # names no file here: a named one fit above
     held = copy_literal_files(lits, root)
     quoted = ", ".join(map(repr, lits))
-    if held and held <= LILGUY_MAX_FILES:
+    if held and held <= SIMPLE_MAX_FILES:
         return {"fit": True, "why": f"names no file; changes {quoted}, held by {held} repo file(s)"}
     pts = f"{pts} points" if pts else "no points"
     jev = f"Jev score {score} at confidence {conf}" if raw else "no Jev model answer"
@@ -8273,7 +8273,7 @@ OVERLAP_WAIT = MACHINE_WAIT + "files overlap "  # its waiting children share Lik
 
 def resume_first(jobs: list[dict]) -> int:
     """How many jobs on this board Trevor paused (not done or aborted), plus the unpaused stalled ones, either shape
-    (not lilguy-in-checkout). A stalled child whose parent is on the board but paused or not running is skipped:
+    (not simple-in-checkout). A stalled child whose parent is on the board but paused or not running is skipped:
     auto_resume leaves it alone. Since job 751 they no longer hold new claims (cmd_ready checks their Likely files)."""
     by_id = {j.get("id"): j for j in jobs}
 
@@ -8282,7 +8282,7 @@ def resume_first(jobs: list[dict]) -> int:
         return bool(p) and (bool(p.get("paused")) or p.get("stage") != "running")
 
     return sum(bool(j.get("paused")) and j.get("stage") not in ("done", "aborted")
-               or stalled(j) and not lilguy_in_checkout(j) and not no_pr_job(j) and not parent_idle(j) for j in jobs)
+               or stalled(j) and not simple_in_checkout(j) and not no_pr_job(j) and not parent_idle(j) for j in jobs)
 
 
 # The Claude accounts automated sessions may run on, in order: (name, config dir, reserve) where reserve is
@@ -9507,7 +9507,7 @@ WARN_SESSIONS = 3  # vm_pressure_reason: up to this many live sessions, kernel l
 #                    more and swap flat is no reason (Trevor 2026-11-23: held 81% of a day at 36-43% free, 1 session live).
 #                    pulse.log 11-10 to 11-23, 15 min after a warn: critical 0 of 749 readings at 0-4 sessions, 5.4% of 445 at 5+
 SESSION_RAM_PCT = 5  # ram_room: share of RAM one new headless session takes when session_rss_pct is unknown; tune here
-LIGHT_SESSION_RAM_PCT = 3  # ram_room(light=True): a fast or lilguy job's share (no E2E, related tests only), never above
+LIGHT_SESSION_RAM_PCT = 3  # ram_room(light=True): a fast or simple job's share (no E2E, related tests only), never above
 #                           the standard share; a guess, tune here
 MIN_SESSION_RAM_PCT = 2  # ram_room: the measured share (session_rss_pct) never counts below this (claude only, not its children)
 MAX_SESSIONS = 14  # machine_ok: headless sessions may hold 70% of RAM in all (SESSION_RAM_PCT each); the rest is macOS and
@@ -9705,7 +9705,7 @@ COOLDOWN_GATED = ("start", "resume", "rework")  # `B spawn` actions that start w
 def cooldown_spawn_refusal(root, action, bypass=False, caller=None):
     """None, or COOLDOWN_CHAT when `B spawn <id> <action>` must start nothing (job 2021): this Mac's cool-down flag is
     on, action starts work (COOLDOWN_GATED), --cooldown-bypass was not given, and caller (caller_claude_pid) is no board
-    job's recorded pid. A running job session's own hand-off (lilguy, a BigBoy child start) is let through; a chat's
+    job's recorded pid. A running job session's own hand-off (simple, a BigBoy child start) is let through; a chat's
     start is held like an automatic claim. serve.py cooldown_refusal returns the same string for the dashboard API."""
     if action not in COOLDOWN_GATED or bypass or not cooling_down():
         return None
@@ -9758,7 +9758,7 @@ def _stage_spans(root, job_id, job):
     claimed-at.txt (when between feature.md and spec.md) else feature.md to spec.md; build from the latest of the last
     mark, the build start log (_build_start) and the previous round's newest file to build.md (build.md is the last
     round's); check to the last round's check.md; review to that round's newest review-*.md; approve to decision.md;
-    merging to the board's updatedAt, only when approve was the stage just before it (job 2688: a lilguy job writes
+    merging to the board's updatedAt, only when approve was the stage just before it (job 2688: a simple job writes
     no decision.md, so its whole life from the first mark would read as a merge). A missing file skips its stage, so
     the next one runs from the last mark; a negative span is dropped and moves nothing."""
     folder = Path(root) / "jobs" / job_id
@@ -9992,7 +9992,7 @@ def hand_hold(root) -> str | None:
     return heavy_hold() or machine_ok(root, manual=True)
 
 
-LIGHT_LANES = ("fast", "lilguy")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
+LIGHT_LANES = ("fast", "simple")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
 
 
 def job_lane(root, job: dict):
@@ -10055,7 +10055,7 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     """True when `job` is heavy (job 1314: it runs jest, tsc and lint). A board job (it has a `stage`): job_lane
     standard or debug, no readable lane (crash prevention; with points read by _job_points, light under BIG_POINTS), or a child of a BigBoy parent (`parent_lane` bigboy, else
     the parent's lane on root's board). A backlog item (no `stage`): points of BIG_POINTS or more; with no points, a
-    `Lane:` of its pre-written spec or its text that is not fast or lilguy, and no `Lane:` at all; any other points
+    `Lane:` of its pre-written spec or its text that is not fast or simple, and no `Lane:` at all; any other points
     are light. `items` (read_backlog(root)[1], job 2323) goes to _job_points. Never in a no-git project (no_git): an edit job runs none of them, and has no lane until its Route."""
     if no_git(root):
         return False
@@ -10875,12 +10875,12 @@ def cmd_chain_unlock(root, parent_id, holder):
     return {"released": False}
 
 
-def lilguy_in_checkout(job: dict) -> bool:
-    """True for a manual lilguy job: it runs in the main checkout with no worktree, builder or PR to wait on. A lilguy
-    job with a worktree (Lilguy lane Worktree mode) is a normal PR job. A job with a runlog was launched by the
+def simple_in_checkout(job: dict) -> bool:
+    """True for a manual simple job: it runs in the main checkout with no worktree, builder or PR to wait on. A simple
+    job with a worktree (Simple scrum lane Worktree mode) is a normal PR job. A job with a runlog was launched by the
     pipeline (`spawn` writes it on every headless launch), so one that died before `B set worktree=` is stalled, not
     hand-run."""
-    return job.get("lane") == "lilguy" and not job.get("worktree") and not job.get("runlog")
+    return job.get("lane") == "simple" and not job.get("worktree") and not job.get("runlog")
 
 
 def no_pr_job(job: dict) -> bool:
@@ -10893,10 +10893,10 @@ NO_PR_REFUSAL = "not done: no PR recorded"
 
 def merge_refusal(job: dict) -> str | None:
     """Why `job` may not move to done, or None. Its PR must be MERGED; a PR-less job may finish only on a parent
-    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR) or a lilguy job in the main checkout."""
+    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR) or a simple job in the main checkout."""
     pr = job.get("pr")
     if not pr:
-        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or lilguy_in_checkout(job) else NO_PR_REFUSAL
+        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or simple_in_checkout(job) else NO_PR_REFUSAL
     m = PR_URL_RE.fullmatch(pr)
     if not m:
         return f"not done: could not confirm PR {pr} is merged: not a GitHub pull request URL"
@@ -11058,13 +11058,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
         if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
             raise SystemExit(why)
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "simple-fit.json").exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
-            raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "lilguy" \
-                and _health_file(d / "lilguy-fit.json", dict).get("fit") is True:
-            raise SystemExit(f"lilguy-fit says fit: true for {job_id}: run it in the Lilguy lane "
-                             f"(B set {job_id} lane=lilguy first; a Promotion then sets lane=fast)")  # job 2511 ran fast
+            raise SystemExit(f"run B simple-fit {job_id} first (New job step 3 Simple scrum route)")  # digest 113: shop jobs skipped the route
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "simple" \
+                and _health_file(d / "simple-fit.json", dict).get("fit") is True:
+            raise SystemExit(f"simple-fit says fit: true for {job_id}: run it in the Simple scrum lane "
+                             f"(B set {job_id} lane=simple first; a Promotion then sets lane=fast)")  # job 2511 ran fast
         if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
             print(FAST_SIZED_MSG)  # job 2502: a refusal left the lane unset, so the job ran as standard
             given["lane"] = "fast"
@@ -11221,7 +11221,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             raise SystemExit(f"bad option {raw!r}; expected label=command")
         if not ASK_COMMAND_RE.fullmatch(command):
             raise SystemExit(f"bad option command {command!r}; allowed: approve <id>, rework <id> \"<text>\", "
-                             "followup <id> \"<fix>\", abort <id> [--requeue|--cascade], resume <id>, lilguy <id>, apply <id>, datafix <id>, shell: <command>")
+                             "followup <id> \"<fix>\", abort <id> [--requeue|--cascade], resume <id>, simple <id>, apply <id>, datafix <id>, shell: <command>")
         parsed.append({"key": key, "label": label, "command": command})
     if recommend is not None:
         rkey, why = recommend[0].strip(), clean(recommend[1])
@@ -11547,7 +11547,7 @@ def cmd_main_heal(root, job_id) -> int:
     """Merge guard (job 2758): the main checkout (parent of root) holds uncommitted edits to tracked files. None listed:
     print CLEAN. Any listed file modified within STRAY_FRESH_S: print WAIT <file> and change nothing (a deleted file has no
     mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch (`-2`, `-3` … when that name is taken),
-    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top lilguy backlog
+    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top simple backlog
     item that applies the patch; print HEALED <patch> <item id>. A failing check restores the tree and deletes the patch:
     print FAIL <why>, return 1. The job's worktree is never touched."""
     check_id(job_id)
@@ -11621,7 +11621,7 @@ def cmd_main_heal(root, job_id) -> int:
     r = git("apply", "--check", str(patch))
     if r.returncode:
         return fail(f"patch does not apply to the clean tree: {err(r)}")
-    item = (f"Lane: lilguy — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
+    item = (f"Lane: simple — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
             f"edit to {', '.join(files)}, saved by job {job_id}'s merge guard; land it as is (a conflict: rework the patch "
             f"onto main).")
     try:
@@ -12040,7 +12040,7 @@ CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_CLOSED_GRACE_S = 300  # a closed, unmerged PR younger than this may be a merge in flight (messageManager job 384)
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
 CLOUD_MOVED = re.compile(r"moved to ([\w.-]+) backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
-CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
+CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|simple)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
 API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
@@ -12593,9 +12593,9 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
-                fit_file = Path(root) / "jobs" / job_id / "lilguy-fit.json"
+                fit_file = Path(root) / "jobs" / job_id / "simple-fit.json"
                 if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
-                    verdict = _lilguy_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
+                    verdict = _simple_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
                     _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
                     if verdict["fit"]:
                         log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
@@ -12741,7 +12741,7 @@ LEGACY_CLAUDE_PARK = "blocked: this job changes files in the project .claude fol
 # Never starts with a RESUMABLE prefix: a parked batch is run in a Terminal window, never resumed headless.
 TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses hooks and settings files in a session that runs on its own; "
                            "approve each in a Terminal window.")
-TERMINAL_BATCH_INTRO = ("Lane: lilguy\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
+TERMINAL_BATCH_INTRO = ("Lane: simple\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
                         "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses hooks and settings files in a "
                         "session that runs on its own. Make every edit below in this repo as one change.\n")
 
@@ -12806,7 +12806,7 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
         batch = find(board, bid)
         batch["base"] = job.get("base")
         park(root, batch, TERMINAL_BATCH_QUESTION,
-             [{"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {bid}"},
+             [{"key": "a", "label": "Run it in a Terminal window", "command": f"simple {bid}"},
               {"key": "b", "label": "Remove this job", "command": f"abort {bid} --cascade"}],
              "BUILDER_BLOCKED", {"key": "a", "why": "Only a Terminal window can approve project .claude edits."},
              auto=True)  # serve.py terminal_batch_tick opens it
@@ -13036,10 +13036,10 @@ FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix;
 
 def resume_waits(job: dict, by_id: dict) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
-    needs-human, never paused: job 751), not lilguy-in-checkout, not parked for cool down or GitHub billing, with no
+    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
-    if not stalled(job) or job.get("stage") == "needs-human" or lilguy_in_checkout(job) or no_pr_job(job) \
+    if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job) \
             or reason.startswith((STALL + COOLDOWN_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
@@ -13204,10 +13204,10 @@ def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
     headless session (caller_pid, from headless_caller_pid) and the job's own (its recorded `pid` is unset or that pid),
     and the job moves from one WATCHED stage to another. Skipped: Trevor's Play / Run now (`manual_run`), a job he started
     by hand after the flag went on (`started_by` hand, feature.md's mtime feature_at newer than the flag), and lane
-    lilguy (one short step). No I/O beyond the flag's stat."""
+    simple (one short step). No I/O beyond the flag's stat."""
     if caller_pid is None or new_stage not in WATCHED or job.get("stage") not in WATCHED or new_stage == job["stage"]:
         return False
-    if job.get("manual_run") or job.get("lane") == "lilguy" or job.get("pid") not in (None, caller_pid):
+    if job.get("manual_run") or job.get("lane") == "simple" or job.get("pid") not in (None, caller_pid):
         return False
     try:
         flag_at = cooldown_path().stat().st_mtime
@@ -13439,11 +13439,11 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
             cleared = [j for j in board["jobs"] if j.get("billingHold") and not is_num(j.get("limitResetAt"))]
             for j in cleared:
                 j.pop("billingHold")
-            # a lilguy job in the main checkout has no pipeline to resume: no worktree or builder.
+            # a simple job in the main checkout has no pipeline to resume: no worktree or builder.
             # limitResetAt: serve.py holds the job until its usage limit resets, then auto_resume restarts it.
             # play_queued: serve.py's own CPU/RAM launch gate holds the launch: waiting, not stalled.
             stale = [j for j in board["jobs"] if j.get("stage") in WATCHED and not j.get("waiting") and not queue_waiting(j)
-                     and not j.get("paused") and not lilguy_in_checkout(j) and not no_pr_job(j) and not j.get("limitResetAt") and not j.get("play_queued")
+                     and not j.get("paused") and not simple_in_checkout(j) and not no_pr_job(j) and not j.get("limitResetAt") and not j.get("play_queued")
                      and not j.get("stalled") and stalled_since(j, cutoff)]
             # job 1498: a net for a job that sat DEAD_HOURS with no update under any skip reason above
             dead_cutoff = datetime.now(timezone.utc) - timedelta(hours=DEAD_HOURS)
@@ -14155,11 +14155,11 @@ def require_scrum_dir(d: Path) -> Path:
     return d
 
 
-def lilguy_prompt(root, job) -> str:
-    """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _lilguy_verdict calls fit
-    (no parent or a Run-all parent, lilguy_read() found its anchors, not an ops job) gets a slim prompt that loads
-    lanes/lilguy.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B lilguy-fit`
-    itself (writes lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
+def simple_prompt(root, job) -> str:
+    """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _simple_verdict calls fit
+    (no parent or a Run-all parent, simple_read() found its anchors, not an ops job) gets a slim prompt that loads
+    lanes/simple.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B simple-fit`
+    itself (writes simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
     Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`."""
     job_id = job.get("id")
     plain = f"/trevskills-scrum start {job_id}"
@@ -14170,29 +14170,29 @@ def lilguy_prompt(root, job) -> str:
             return plain
         feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
         if ops_kind(feature) or job.get("kind") in ("ops-data", "ops-content"):
-            return plain  # New job step 1d (Ops route) runs in the full skill, never the lilguy build flow
-        read = lilguy_read()
-        if not read or not _lilguy_verdict(root, job_id)["fit"]:
+            return plain  # New job step 1d (Ops route) runs in the full skill, never the simple build flow
+        read = simple_read()
+        if not read or not _simple_verdict(root, job_id)["fit"]:
             return plain
     except (SystemExit, OSError, ValueError, KeyError):
         return plain
-    lane = LANE_DIR / "lilguy.md"
+    lane = LANE_DIR / "simple.md"
     skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
     merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
-    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph simple.md step 3 waits on a background check by
     boardpy = Path(__file__).resolve()
     root = os.path.abspath(root)  # job 1944: the session runs in root.parent, so a relative --dir must not reach $F (abspath keeps symlinks)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
-    return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
+    return (f"Slim simple session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
             f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "
             f"so no output passes the 30,000-character preview cut), each starting with `{defs}; `: "
-            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
+            f"(1) `B simple-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
             f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
             f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
             f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold; (5) prints SKILL.md's "
             f"Headless sessions block, which says how to wait on the background check without ending the turn. "
-            f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
+            f"When B simple-fit prints fit: true, follow the Simple scrum lane in {lane} for job {job_id} (the job is already "
             f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
             f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
             f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
@@ -14302,7 +14302,7 @@ def main(argv=None):
     sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("skip-markers").add_argument("id")
     sub.add_parser("build-criteria").add_argument("id")
-    sub.add_parser("lilguy-fit").add_argument("id")
+    sub.add_parser("simple-fit").add_argument("id")
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
     sub.add_parser("claude-batch").add_argument("id")
@@ -14361,7 +14361,7 @@ def main(argv=None):
     sub.add_parser("check-reuse").add_argument("id")
     sub.add_parser("related-tests").add_argument("id")
     sub.add_parser("guard-tests").add_argument("id")
-    sub.add_parser("lilguy-tests").add_argument("id")
+    sub.add_parser("simple-tests").add_argument("id")
     sub.add_parser("render-paths").add_argument("id")
     sub.add_parser("ui-sweep-record").add_argument("review")
     cu = sub.add_parser("chain-unlock")
@@ -14513,9 +14513,9 @@ def main(argv=None):
         out = cmd_move_ratio(a.dir, a.id)
         print(json.dumps(out))
         return 1 if out.get("ok") is False else 0
-    elif a.cmd == "lilguy-fit":
-        out = cmd_lilguy_fit(a.dir, a.id)
-        read = lilguy_read() if out.get("fit") else None
+    elif a.cmd == "simple-fit":
+        out = cmd_simple_fit(a.dir, a.id)
+        read = simple_read() if out.get("fit") else None
         if read:
             out = {**out, "read": read}
         print(json.dumps(out))
@@ -14582,8 +14582,8 @@ def main(argv=None):
     elif a.cmd == "guard-tests":
         if files := cmd_guard_tests(a.dir, a.id):
             print("\n".join(files))
-    elif a.cmd == "lilguy-tests":
-        if files := cmd_lilguy_tests(a.dir, a.id):
+    elif a.cmd == "simple-tests":
+        if files := cmd_simple_tests(a.dir, a.id):
             print("\n".join(files))
     elif a.cmd == "one-way-doors":
         print(json.dumps(cmd_one_way_doors(a.dir, a.id)))
@@ -14610,9 +14610,9 @@ def main(argv=None):
         if why := cooldown_spawn_refusal(a.dir, a.action, a.cooldown_bypass, caller):
             raise SystemExit(why)
         prompt = a.prompt
-        if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim lilguy prompt, as serve.slim_prompt gives a queued one
+        if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim simple prompt, as serve.slim_prompt gives a queued one
             try:
-                prompt = lilguy_prompt(a.dir, find(read_board(a.dir), a.id))
+                prompt = simple_prompt(a.dir, find(read_board(a.dir), a.id))
             except (SystemExit, OSError):
                 prompt = None  # not on the board, or a bare job number: spawn resolves it and runs the plain prompt
         proc, log = spawn(a.dir, a.id, a.action, prompt, model=a.model, caller=caller, hot_hold=False)
@@ -15073,13 +15073,13 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     """Start `claude -p <prompt> <flags>` in the repo, detached, logging to scrum/runs/, and set the job's runlog and account.
     A job on the board whose session reads alive (session_alive_fn, ps unreadable counting as alive) launches nothing:
     LiveSession (a SystemExit) names it. `caller` (`B spawn`'s caller_claude_pid) is left out of that scan, so the job's
-    own session may hand it off (a lilguy hand-off, a cloud-home auto-migrate). A job not on the board is never checked.
+    own session may hand it off (a simple hand-off, a cloud-home auto-migrate). A job not on the board is never checked.
     start/resume/run-all/cloud-home/rework/approve get `--model <Orchestrator model>` (or `<Big ticket model>`, see orchestrator_model) unless `model` is given.
     `account` None: pick_account, preferring the job's recorded account; with none free, the one whose limit ends soonest
     (the recorded account on a tie), else the first (Trevor's Play and Resume are never refused on usage). Any account but the first runs with
     CLAUDE_CONFIG_DIR=<its dir>; the first runs with CLAUDE_CONFIG_DIR removed. The session runs at `nice` (SESSION_NICE;
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
-    whose job_lane is not lilguy runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
+    whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason, or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
     note_queue_gate names it (heavy_cap or hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
@@ -15127,8 +15127,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
-    env["SCRUM_SPAWN"] = "1"  # job 1261: lilguy-fit tells a spawn session from Trevor's interactive one
-    if job_lane(root, job) == "lilguy":  # its orchestrator writes the code, so it keeps CLAUDE.md and the rules
+    env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
+    if job_lane(root, job) == "simple":  # its orchestrator writes the code, so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
     else:  # job 1253: every other orchestrator writes no code; CLAUDE.md, rules and AGENTS.md cost ~30k tokens a start

@@ -497,7 +497,7 @@ def mem_held(root, job):
 
 
 def held_order(root, job):
-    """The queued-launch order: light jobs (board.light_job: fast or lilguy) first, then queued launches ahead of a waiting
+    """The queued-launch order: light jobs (board.light_job: fast or simple) first, then queued launches ahead of a waiting
     child of the same weight (no queued_launch: idle_claim treats a queued launch as work in flight first), then the oldest play_queued."""
     return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
 
@@ -602,17 +602,17 @@ def cloud_home_prompt(root, job_id, prompt):
 
 
 def slim_prompt(root, job, action, prompt):
-    """Job 1869: the prompt board.spawn runs. A `start` of a board job that board._lilguy_verdict calls fit (no parent or
-    a Run-all parent, board.lilguy_read() found its anchors) gets a slim prompt that loads lanes/lilguy.md and only the
-    read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B lilguy-fit` itself (writes
-    lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. Any other prompt,
+    """Job 1869: the prompt board.spawn runs. A `start` of a board job that board._simple_verdict calls fit (no parent or
+    a Run-all parent, board.simple_read() found its anchors) gets a slim prompt that loads lanes/simple.md and only the
+    read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B simple-fit` itself (writes
+    simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. Any other prompt,
     and the queued launch (which keeps the plain prompt), stay as given."""
     job_id = job.get("id")
     if action == "cloud-home" and prompt == f"/trevskills-scrum cloud-home {job_id}":
         return cloud_home_prompt(root, job_id, prompt)
     if action != "start" or prompt != f"/trevskills-scrum start {job_id}":
         return prompt
-    return board.lilguy_prompt(root, job)
+    return board.simple_prompt(root, job)
 
 
 REINSTALL_LOCK = threading.Lock()  # job 2552: guards REINSTALLING; prune_worktrees holds it while it checks and deletes
@@ -728,7 +728,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     """board.spawn (detached `claude -p`, runs/ log, runlog=, outcome cleared), plus the RUNS entry the dashboard
     shows as running; it covers a job that isn't on the board. Returns the log path relative to root. A GATED action
     on a board job starts only while board.ram_room(floor=0, light=board.light_job(...)) >= 1 (every session ps sees,
-    young ones counted as spent RAM; a fast or lilguy job sizes at the light share) and, unless `manual` (Trevor's click) or
+    young ones counted as spent RAM; a fast or simple job sizes at the light share) and, unless `manual` (Trevor's click) or
     cpu_exempt (a small fast or debug job), board.cpu_load_pct() is not above MAX_LAUNCH_CPU_LOAD_PCT; else it is queued on the job (play_queued + queued_launch, which play_queue_tick drains) and this returns
     None. A start clears both fields, whichever path launched it, and sets manual_run when `manual`, else pops it.
     A RAM hold older than RAM_HOLD_SECS (from play_queued) writes ram_hold, the reading, and logs it to stderr the first time. An id not on the board (run-all,
@@ -1096,9 +1096,9 @@ def queue_ready_waiting(project, root):
 def resume_job(project, root, job, jobs, manual=False, note=None):
     """Restart a watchdog-flagged or paused job (the Resume and Play buttons, and the auto-resume sweep). Play on a
     paused parent resumes its paused children that resume_refusal lets through and starts whatever is ready instead. A
-    refused child is unpaused and flagged stalled, so the auto-resume sweep starts it once a slot frees. A refused lilguy
+    refused child is unpaused and flagged stalled, so the auto-resume sweep starts it once a slot frees. A refused simple
     child in the main checkout still at spec round 0 has done no work, so it goes back to waiting for start_ready to
-    claim again (nothing resumes a lilguy job, so a stalled flag would park it for good). Cool-down never holds the
+    claim again (nothing resumes a simple job, so a stalled flag would park it for good). Cool-down never holds the
     paused children (work in flight); the parent's new child claims after them (Run-all or BigBoy) wait while cooling
     down unless `manual` (Trevor's Play). A single job paused at spec before its spec session ever ran (no runlog, no
     shop field) is unpaused and launched as a `start` (job 1327), so a hot Mac queues it as Run now does."""
@@ -1117,7 +1117,7 @@ def resume_job(project, root, job, jobs, manual=False, note=None):
                 with board.locked_board(root) as b:  # not cmd_set: it plays a sound, and a stall is not a human stop
                     live = board.find(b, k)
                     live.pop("paused", None)
-                    if board.lilguy_in_checkout(kid) and kid["stage"] == "spec" and int(kid.get("round") or 0) == 0:
+                    if board.simple_in_checkout(kid) and kid["stage"] == "spec" and int(kid.get("round") or 0) == 0:
                         live.update(stage="waiting", reason=None, updatedAt=board.now())
                     else:
                         live.update(stalled=True, updatedAt=board.now(),
@@ -1435,7 +1435,7 @@ def parked_resume_tick() -> set[str]:
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
     project's stalled board.COOLDOWN_PARK job or shop-homed job with an open PR (PARKED_RESUME_REASONS), oldest updatedAt first across projects (ties: project, then id), so the
     first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
-    gates are auto_resume's park branch's: paused, ops, lilguy-in-checkout, running, limit-held, billing-held and
+    gates are auto_resume's park branch's: paused, ops, simple-in-checkout, running, limit-held, billing-held and
     spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
     (a free-disk refusal skips that job; any other sets RESUME_ROOM to 0 and MACHINE_WHY, notes the stall hold and ends
     the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
@@ -1453,7 +1453,7 @@ def parked_resume_tick() -> set[str]:
             continue
         found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
                   if str(j.get("reason") or "").startswith(PARKED_RESUME_REASONS) and board.stalled(j)
-                  and not j.get("paused") and not board.no_pr_job(j) and not board.lilguy_in_checkout(j)
+                  and not j.get("paused") and not board.no_pr_job(j) and not board.simple_in_checkout(j)
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
@@ -1815,12 +1815,12 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
 
 
 OPS_RESUME = "ops job: there is no worktree or build session to resume. Fix: answer its question on the card, or run the lane again by hand (lanes/ops.md)."
-LILGUY_RESUME = ("lilguy job: there is no pipeline to resume. Fix: finish the change by hand in the main checkout and run "
+SIMPLE_RESUME = ("simple job: there is no pipeline to resume. Fix: finish the change by hand in the main checkout and run "
                  "/trevskills-commitpush, or discard it, then click Abort.")
 
 
 def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
-    """Why the Resume button / auto-resume must not restart this stalled job, or None. A lilguy job in the main
+    """Why the Resume button / auto-resume must not restart this stalled job, or None. A simple job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
     automatic starts of new work, never a resume), nor, unless `manual`, while no
@@ -1829,8 +1829,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
     resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595)."""
     timed = timed or board.untimed
-    if board.lilguy_in_checkout(job):
-        return LILGUY_RESUME
+    if board.simple_in_checkout(job):
+        return SIMPLE_RESUME
     if board.no_pr_job(job):
         return OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
@@ -1851,7 +1851,7 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
 
 
 class Refusal(str):
-    """resume_refusal's text; .blocker is the board.Blocker it came from (None for a lilguy or machine refusal)."""
+    """resume_refusal's text; .blocker is the board.Blocker it came from (None for a simple or machine refusal)."""
     blocker = None
 
 
@@ -1897,7 +1897,7 @@ def abort_job(project, root, job_id, requeue, cascade=False):
 
 def option_command(command):
     """(verb, arg) for a closed-question option's command (board.py ask), or None when it is none of
-    approve/rework/followup/abort/resume/lilguy/apply/datafix/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None),
+    approve/rework/followup/abort/resume/simple/apply/datafix/shell:. arg is the rework or followup text, the abort flag ("requeue", "cascade" or None),
     "migrated" for `approve <id> --migrated` (no migration to run, as the dashboard's ticked box says) or the shell command."""
     if not isinstance(command, str):
         return None
@@ -1908,7 +1908,7 @@ def option_command(command):
         words = shlex.split(command)
     except ValueError:
         return None
-    if len(words) == 2 and words[0] in ("approve", "resume", "lilguy", "apply", "datafix"):
+    if len(words) == 2 and words[0] in ("approve", "resume", "simple", "apply", "datafix"):
         return words[0], None
     if words[:1] == ["approve"] and words[2:] == ["--migrated"]:
         return "approve", "migrated"
@@ -2129,7 +2129,7 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
 
 def note_terminal_open(root, job_id):
     """Append `<epoch>` to jobs/<id>/terminal-opens.txt for a Terminal window just opened for the job (answer_job's
-    lilguy pick: terminal_batch_tick and Trevor's click); board._timing_row counts each open to the job's next run log
+    simple pick: terminal_batch_tick and Trevor's click); board._timing_row counts each open to the job's next run log
     as Human wait, not Queue (job 1823)."""
     try:
         with (Path(root) / "jobs" / job_id / "terminal-opens.txt").open("a", encoding="utf-8") as f:
@@ -2182,8 +2182,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if not parsed:
         return 409, {"error": f"unknown option command: {picked.get('command')}"}
     verb, arg = parsed
-    if verb == "lilguy":  # Trevor approves each .claude/ edit in the window; a failed launch leaves the question open
-        out = open_job_window(root.parent, job_id, *terminal_env(), CLAUDE, f"/trevskills-scrum lilguy {job_id}", raise_window=raise_window)
+    if verb == "simple":  # Trevor approves each .claude/ edit in the window; a failed launch leaves the question open
+        out = open_job_window(root.parent, job_id, *terminal_env(), CLAUDE, f"/trevskills-scrum simple {job_id}", raise_window=raise_window)
         if out and out[0] == 200:
             note_terminal_open(root, job_id)
         return out
@@ -3774,7 +3774,7 @@ def auto_resume(project, root, jobs):
                     check_resumed = True
                 resume_job(project, root, job, jobs)
             continue
-        if not board.stalled(job) or board.lilguy_in_checkout(job) or board.no_pr_job(job) or running(project, job["id"]):
+        if not board.stalled(job) or board.simple_in_checkout(job) or board.no_pr_job(job) or running(project, job["id"]):
             continue
         key = f"{project}/{job['id']}"
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
@@ -4315,7 +4315,7 @@ def offload_held(project, root, jobs):
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES, `shop_full:<alias>` or `shop_heavy:<alias>`, a
     spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
-    (board.stored_runs_on), not kept home by board.shop_excluded (a lilguy job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
     jobs_dir = Path(root) / "jobs"
     terms, busy = board.main_only_terms(), None
@@ -4332,7 +4332,7 @@ def offload_held(project, root, jobs):
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
         if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms) \
-                or board.shop_excluded(root, job, jobs):  # a lilguy job goes only once the shop would take it
+                or board.shop_excluded(root, job, jobs):  # a simple job goes only once the shop would take it
             continue
         if busy is None:  # job 2131: a shop or cloudSpec job naming no file blocks only its own item, never every launch
             shops = {j["id"] for j in jobs if j.get("shop")}
@@ -4441,7 +4441,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
-    cloud_runner.behind_pace says owa's api credit is behind pace, one the local Lilguy route takes. With the api route and
+    cloud_runner.behind_pace says owa's api credit is behind pace, one the local Simple scrum route takes. With the api route and
     cloud-runner.env incomplete or unproven for that account, the claimed job becomes a CLOUD_SETUP stop naming its
     missing keys. Otherwise cloud_runner.start_api (on that account's key and ids, cloud_runner.account_env; a Managed
     Agents session mounting the scrum and project repos with GH_TOKEN, its
@@ -4518,12 +4518,12 @@ def offload_tick(project, repo, root, jobs, now=None):
 
     owa_behind = cloud_runner.behind_pace(credits["api"].get("owa"), datetime.now(timezone.utc))  # Trevor 2026-12-07: spend owa's credit before it expires
 
-    small = set()  # texts of the lilguy sized items skip saw: their session cap is the lilguy cap
+    small = set()  # texts of the simple sized items skip saw: their session cap is the simple cap
 
     def skip(item):  # what the cloud lane would not take from here
         spec = board.spec_path(root, item["text"])
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
-        home = lilguy_home(item, text)
+        home = simple_home(item, text)
         if home:
             small.add(item["text"])
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
@@ -4531,17 +4531,17 @@ def offload_tick(project, repo, root, jobs, now=None):
                     or board.names_main_only(item["text"] + "\n" + text, terms)
                     or (not owa_behind and home))
 
-    def lilguy_home(item, spec):  # work the local Lilguy route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
-        if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._lilguy_verdict's order (job 1971)
+    def simple_home(item, spec):  # work the local Simple scrum route takes stays on this Mac, as board.shop_excluded keeps it (job 1970)
+        if board.CLAUDE_DIR_RE.search(item["text"] + "\n" + spec):  # board._simple_verdict's order (job 1971)
             return False
         if pinned := board.header_in(board.feature_text(item["text"]), "Lane", board.LANES):
-            return pinned == "lilguy"
+            return pinned == "simple"
         request = board._request_text(item["text"])
-        files, lines = board.lilguy_estimate(request, root.parent)
-        if item["points"] is not None and item["points"] >= 5:  # job 2225: board._lilguy_verdict refuses it before its names-a-file branch
+        files, lines = board.simple_estimate(request, root.parent)
+        if item["points"] is not None and item["points"] >= 5:  # job 2225: board._simple_verdict refuses it before its names-a-file branch
             return False
-        return ((item["points"] in (1, 2) or files) and not board.LILGUY_HARD_STOP_RE.search(request)  # a named file fits unpointed too (job 1986)
-                and lines <= board.LILGUY_MAX_LINES and files <= board.LILGUY_MAX_FILES)
+        return ((item["points"] in (1, 2) or files) and not board.SIMPLE_HARD_STOP_RE.search(request)  # a named file fits unpointed too (job 1986)
+                and lines <= board.SIMPLE_MAX_LINES and files <= board.SIMPLE_MAX_FILES)
 
     dropped = None  # a held launch's queue fields while offload_take holds it (offload_untake puts them back)
     if held_job and not (route == "api" and missing) and (took := offload_take(project, root, held_job["id"])):  # held work first
@@ -5061,9 +5061,9 @@ def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
     (cmd_ready shop= for a child, the stage-cloud mark with expect= for a launch) stops both taking one job
-    (held_work: a queued `start` launch or a waiting child; never paused, board.shop_excluded (lilguy: board lane,
-    `Lane: lilguy` anywhere in feature.md, or lilguy-fit.json fit true with no parent or a Run-all parent, unless this
-    Mac's gates have held it over board.SHOP_LILGUY_HELD_SECS, or board.SHOP_LILGUY_MEM_HELD_SECS for swap or
+    (held_work: a queued `start` launch or a waiting child; never paused, board.shop_excluded (simple: board lane,
+    `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent or a Run-all parent, unless this
+    Mac's gates have held it over board.SHOP_SIMPLE_HELD_SECS, or board.SHOP_SIMPLE_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
     nor any job of a board.shop_project_excluded project (a `- Git: none` line, or docker in
     project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
@@ -5088,8 +5088,8 @@ def shop_tick(project, repo, root) -> bool:
     same tick stashed. With nothing in
     that pool but main jobs (job 1141), new work goes instead, by auto_continue_tick's rules: a project with an `- Auto continue:`
     line, its run-all not running, a claimable backlog line (finish_first never holds it: this Mac's queue waits are not the shop's, and shop work runs on its own CPU and e2e.lock); board.cmd_next(shop=) claims the
-    top item under the board lock (cool-down never refuses it) that is not lilguy (`Lane: lilguy` in its text or its
-    pre-written spec's header; job 2691: unless board.lilguy_item_held, this Mac's pulse guard held over SHOP_LILGUY_HELD_SECS), names no digest proposals.json and no board.main_only_terms() term (names_main_only of
+    top item under the board lock (cool-down never refuses it) that is not simple (`Lane: simple` in its text or its
+    pre-written spec's header; job 2691: unless board.simple_item_held, this Mac's pulse guard held over SHOP_SIMPLE_HELD_SECS), names no digest proposals.json and no board.main_only_terms() term (names_main_only of
     its text plus that spec; no Jev under the lock), and whose files (board.text_files of that spec, else
     its text) are clear_of_busy, and its feature.md is the item's text; a fresh claim that tag_runs_on still tags main
     becomes a queued `start` launch here (hold_start) with no line and no backoff, and a failed step after that leaves
@@ -5120,7 +5120,7 @@ def shop_tick(project, repo, root) -> bool:
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
-    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"lilguy": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a lilguy job the gates held past SHOP_LILGUY_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
+    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
     new_ok = lambda: auto_continue(root) is not None and not running(project, "run-all") and claimable(root)
@@ -5139,14 +5139,14 @@ def shop_tick(project, repo, root) -> bool:
         pool = kept
         if not pool:
             return False
-    def pin_lilguy(job_id):  # job 2200: the home lilguy verdict, pinned so the shop run's Lilguy route reads it
+    def pin_simple(job_id):  # job 2200: the home simple verdict, pinned so the shop run's Simple scrum route reads it
         feature = jobs_dir / job_id / "feature.md"
         try:
-            if board.cmd_lilguy_fit(root, job_id)["fit"] and board.header_value(feature, "Lane", board.LANES) is None:
+            if board.cmd_simple_fit(root, job_id)["fit"] and board.header_value(feature, "Lane", board.LANES) is None:
                 first, sep, rest = feature.read_text(encoding="utf-8").partition("\n")
-                feature.write_text(f"{first}\nLane: lilguy\n{rest}")
+                feature.write_text(f"{first}\nLane: simple\n{rest}")
         except (Exception, SystemExit) as e:
-            print(f"shop: {project}: {job_id}: lilguy-fit failed: {e}", file=sys.stderr, flush=True)
+            print(f"shop: {project}: {job_id}: simple-fit failed: {e}", file=sys.stderr, flush=True)
 
     port, w, account = board.shop_tunnel_port(root), None, None
     for w, account in shop_worker():  # the first with room, ready and an account
@@ -5183,14 +5183,14 @@ def shop_tick(project, repo, root) -> bool:
             return False
         new, busy = True, None
         terms = board.main_only_terms()  # read before cmd_next's lock; fits never asks Jev
-        lilguy_ok = board.lilguy_item_held()  # job 2691: this Mac's guard has held its own claim long enough: lilguy items go to the shop too
+        simple_ok = board.simple_item_held()  # job 2691: this Mac's guard has held its own claim long enough: simple items go to the shop too
 
         def fits(item):  # what the pool would take once claimed: feature.md is the item's text, spec.md its pre-written spec
             nonlocal busy
             spec = board.spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else None
-            if not lilguy_ok and (re.search(r"\bLane:\s*lilguy\b", item["text"], re.I)
-                                  or board.header_value(spec, "Lane", board.LANES) == "lilguy") \
+            if not simple_ok and (re.search(r"\bLane:\s*simple\b", item["text"], re.I)
+                                  or board.header_value(spec, "Lane", board.LANES) == "simple") \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms):
@@ -5207,13 +5207,13 @@ def shop_tick(project, repo, root) -> bool:
             return False
         feature = jobs_dir / out["id"] / "feature.md"
         feature.write_text(board.feature_text(out["feature"], out.get("points")))  # as Run now writes it
-        pin_lilguy(out["id"])
+        pin_simple(out["id"])
         job, child = {"id": out["id"], "stage": "spec"}, False
         if board.tag_runs_on(root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
     if not new and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
-        pin_lilguy(job["id"])
+        pin_simple(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
     took = {}  # dispatch step -> seconds, in run order; a step not reached is left out
@@ -5651,7 +5651,7 @@ def respawn_exited(project, root):
     alive, flagged = None, []
     for key, run in runs:
         job = next((j for j in jobs if j["id"] == key.split("/", 1)[1]), None)
-        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.lilguy_in_checkout(job) or board.no_pr_job(job) \
+        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.simple_in_checkout(job) or board.no_pr_job(job) \
                 or job.get("paused") or job.get("stalled") or board.queue_waiting(job):
             run["handled"] = True
             continue
@@ -5721,7 +5721,7 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
     for kid in kids:
         key, stage = f"{project}/{kid['id']}", kid.get("stage")
-        if stage not in board.WATCHED or kid.get("waiting") or kid.get("lane") == "lilguy" or kid.get("limitResetAt") \
+        if stage not in board.WATCHED or kid.get("waiting") or kid.get("lane") == "simple" or kid.get("limitResetAt") \
                 or kid.get("paused") or kid.get("stalled") or board.queue_waiting(kid) \
                 or not board.stalled_since(kid, cutoff) or ORPHAN_RESPAWN.get(key) == stage or shop_may_send(project, kid) \
                 or timed("respawn_orphans.family_live", family_live, project, root, kid, by_id, alive) \
@@ -6239,7 +6239,7 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
     REINSTALLING (a launch in flight) is skipped, as is a parked job with a queued launch (queued_launch), which
     play_queue_tick starts in that worktree, so reinstall_async's install for it is not pruned and redone each tick. Only under
-    repo/.claude/worktrees/ (never a lilguy job's main checkout). Errors are ignored, and a symlinked folder is left
+    repo/.claude/worktrees/ (never a simple job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
     base = (repo / ".claude" / "worktrees").resolve()
@@ -6299,7 +6299,7 @@ def prune_worktrees_bg(prunes) -> bool:
 def reclaim_disk(repo: Path, jobs: list[dict]) -> int:
     """Free disk on a machine_ok free-disk refusal: `git worktree remove --force` the worktree of every done or aborted
     job that resolves strictly inside repo/.claude/worktrees/ and exists as a folder, then `git worktree prune` once.
-    Never a symlinked folder, a path outside that base (a lilguy job's main checkout) or a path a job not done or
+    Never a symlinked folder, a path outside that base (a simple job's main checkout) or a path a job not done or
     aborted also names. A failed remove (a locked worktree) is skipped. Branches stay. Returns the folders removed.
     A no-git project (board.no_git, job 1362) has no worktrees: 0, with no git call."""
     if board.no_git(repo / "scrum"):
@@ -6488,7 +6488,7 @@ AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
 AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
                             "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"}
-AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, lilguy
+AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
 
@@ -6506,7 +6506,7 @@ def auto_answer_candidate(job, now, project=None):
     updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
     command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
     (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
-    is never a candidate; one titled `Weekly digest ...` still is. A Main checkout guard ask (`board.is_guard_ask`) is never a candidate. shell:, datafix and lilguy commands are refused. A job with `play_queued` or
+    is never a candidate; one titled `Weekly digest ...` still is. A Main checkout guard ask (`board.is_guard_ask`) is never a candidate. shell:, datafix and simple commands are refused. A job with `play_queued` or
     `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
         return False
@@ -8152,7 +8152,7 @@ def weekly_reset_play(project, root, jobs) -> list[str]:
 def auto_play(candidates: list[tuple[str, Path, dict, list[dict]]]) -> bool:
     """With no session running anywhere, Play the oldest paused job (updatedAt) that resume_refusal lets through: a
     pause Trevor left during an overload is no longer needed. A candidate refused for another reason (a sibling, a
-    lilguy job) is skipped; a machine refusal stops here (cool-down holds no Play). True when it Played one."""
+    simple job) is skipped; a machine refusal stops here (cool-down holds no Play). True when it Played one."""
     for project, root, job, jobs in sorted(candidates, key=lambda c: board._epoch(c[2].get("updatedAt")) or float("inf")):
         refusal = resume_refusal(project, root, job)
         if refusal and refusal.startswith(board.MACHINE_WAIT):
@@ -8184,13 +8184,13 @@ TERMINAL_RETRY_SECS = 600  # a failed Terminal batch open waits this long before
 
 
 def terminal_batch_tick(project, root, jobs):
-    """Open each parked Terminal batch's `/trevskills-scrum lilguy <id>` window once, as clicking its option a does;
+    """Open each parked Terminal batch's `/trevskills-scrum simple <id>` window once, as clicking its option a does;
     Trevor still approves every .claude/ edit in that window. Claim-then-open: terminal_opened is set under the board
     lock after a re-check of the live job, so two ticks never open two windows; a failed open clears it and stamps terminal_failed, so the retry waits TERMINAL_RETRY_SECS."""
     def openable(j):
         opt = next((o for o in j.get("options") or [] if isinstance(o, dict) and o.get("key") == "a"), None)
         return (j.get("title") == board.TERMINAL_BATCH_TITLE and j.get("stage") == "needs-human"
-                and not j.get("terminal_opened") and opt and opt.get("command") == f"lilguy {j['id']}"
+                and not j.get("terminal_opened") and opt and opt.get("command") == f"simple {j['id']}"
                 and not (held_over(j.get("terminal_failed"), -1) and not held_over(j["terminal_failed"], TERMINAL_RETRY_SECS))
                 and not running(project, j["id"]))
     for job in [j for j in jobs if openable(j)]:
@@ -8441,7 +8441,7 @@ def watchdog_tick():
        BigBoy parents waiting on the main checkout's fast-forward (main_ff_tick), then, in its own guard, file missing port
        items for a `- Port to:` project (port_sweep_tick). Then start a due full E2E run on the main checkout (e2e_full_tick),
        then, in its own guard, a due UI sweep there (ui_sweep_tick).
-       Each parked Terminal batch gets its lilguy window opened once (terminal_batch_tick). After every project's
+       Each parked Terminal batch gets its simple window opened once (terminal_batch_tick). After every project's
        resumes, in each project where none of the three started anything, idle_claim starts one long-held job,
        unless a higher-ranked project's sweep is due (sweep_due) and may run this tick (job 2661).
     2. Auto-play: when nothing was resumed and nothing waits on a slot or queue (a stall waiting only for its next try or
@@ -14329,7 +14329,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
                  mark_applied: bool = True, from_status: str = "pending", ask: bool = True,
                  from_reason: str | None = None, expect: dict[str, str] | None = None) -> tuple[list[dict], list[dict], str | None]:
     """Apply one repo's edit proposals in a temporary detached worktree at origin/<branch>, running the contract tests
-    there after each, commit the ones that passed under one lilguy board job in that repo's scrum/, push that commit to
+    there after each, commit the ones that passed under one simple board job in that repo's scrum/, push that commit to
     origin/<branch> and fast-forward the main checkout, which is never written to directly. Refuses (queues everything)
     when the fetch fails or local <branch> is ahead of origin. Returns (applied, to queue, job id): each to-queue entry
     carries the reason it wasn't applied, and nothing of it is landed. A blocked fast-forward after the push still counts
@@ -14340,7 +14340,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
     applied entry carries that file as `companion`. A proposal carrying a `companion` (a revert) swaps old to new in that
     tests/*.py file first, which must hold the old text once, whether or not the tests would fail without it.
     A failed push is retried once after DIGEST_PUSH_RETRY_WAIT seconds. A commit or push failure parks the job with a
-    DIGEST question offering only Abort and Remove (a lilguy bookkeeping job has no pipeline to resume); ask=False
+    DIGEST question offering only Abort and Remove (a simple bookkeeping job has no pipeline to resume); ask=False
     aborts the job instead, for a retry that has more tries left. expect (repo-relative target -> sha256 of that file's
     text at origin, the replay gate's baseline) is checked in the worktree before the first edit to each target in it:
     a mismatch queues that target's proposals with `replay stale: origin changed` and writes nothing of them."""
@@ -14458,7 +14458,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
         try:
             job_id = board.cmd_new(scrum, title, started_by="digest")  # write_pulse skips it: not a hand start or a claim
             (scrum / "jobs" / job_id / "feature.md").write_text(feature)
-            board.cmd_set(scrum, job_id, ["lane=lilguy"])
+            board.cmd_set(scrum, job_id, ["lane=simple"])
         except (OSError, SystemExit) as e:
             return (*undo(f"board job failed: {e}"), None)
         r = git_run(wt, "add", "--", *files)
@@ -14501,7 +14501,7 @@ def digest_apply(root: Path, digest_id: str, props: list[dict], title: str | Non
 
 
 def digest_revert(root: Path, digest_id: str, pid: str) -> tuple[int, dict]:
-    """Undo one applied edit proposal through the path that applied it: a repo file by digest_apply (its own lilguy job
+    """Undo one applied edit proposal through the path that applied it: a repo file by digest_apply (its own simple job
     and commit, which also swaps back the stored companion test file), a git-ignored scrum/*.md file (digest_scrum_target)
     by digest_write_in_place and any other file by digest_write_global (both after a backup). Any failure is a 409 and leaves it applied."""
     entry = None
@@ -15138,7 +15138,7 @@ def weekly_ask(digest_id: str, root: Path | None = None) -> dict:
                           [f"Build it=resume {job_id}", f'Add to backlog=followup {job_id} "{fix}"', f"Skip it=abort {job_id}"],
                           recommend=digest_recommend(p, {"build": "a", "backlog": "b", "skip": "c"}), title="DIGEST")
         else:
-            board.cmd_set(scrum, job_id, ["lane=lilguy"])  # PR-less, so weekly_apply's done passes merge_refusal
+            board.cmd_set(scrum, job_id, ["lane=simple"])  # PR-less, so weekly_apply's done passes merge_refusal
             meta = {"digest": digest_id, "pid": p["id"], "target": p["target"], **({"root": str(root)} if root else {})}
             (d / "weekly.json").write_text(json.dumps(meta) + "\n")
             board.cmd_ask(scrum, job_id, f"{word} {digest_id} {p['id']} proposes an edit to the global file {stem}. "

@@ -195,7 +195,7 @@ class ApiHomeTest(unittest.TestCase):
                 ("bad json", {"api-result.json": "{not json"}, None),
                 ("not an object", {"api-result.json": "[]"}, None),
                 ("unknown outcome", {"api-result.json": json.dumps({**good, "outcome": "done"})}, None),
-                ("unknown lane", {"api-result.json": json.dumps({**good, "lane": "lilguy"})}, None),
+                ("unknown lane", {"api-result.json": json.dumps({**good, "lane": "simple"})}, None),
                 ("no lane", {"api-result.json": json.dumps({k: v for k, v in good.items() if k != "lane"})}, None),
                 ("wrong subject", {"api-result.json": json.dumps(good)}, "[scrum 1917-fix-it] work")):
             with self.subTest(name):

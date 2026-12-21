@@ -924,7 +924,7 @@ class Builder:
                  f"(`~/.claude/projects/{enc(self.home_repo)}/memory`, see [[memory]]); from an app chat, the "
                  "connector's `memory_save` writes it.",
                  "- Shop, pricing, business and code knowledge goes to the matching repo or skill `.md` (see "
-                 "[[print and shop]] and [[skills]]): a chat queues it with `scrum_add` as `Lane: lilguy — knowledge "
+                 "[[print and shop]] and [[skills]]): a chat queues it with `scrum_add` as `Lane: simple — knowledge "
                  "save`, and it is never hand edited in a scrum repo.",
                  "- Rules go in CLAUDE.md, a rules file or a skill (see [[home repo]]).",
                  "- Secrets are never saved in any note or in chat memory: no password, key or token.",

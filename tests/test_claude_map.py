@@ -632,7 +632,7 @@ class ClaudeMapTest(unittest.TestCase):
         mine, botwork = note.split("## botwork", 1)
         for phrase in ("Short facts and preferences go to a memory note", "`memory_save`",
                        "Shop, pricing, business and code knowledge goes to the matching repo or skill `.md`",
-                       "`scrum_add` as `Lane: lilguy — knowledge save`", "never hand edited in a scrum repo",
+                       "`scrum_add` as `Lane: simple — knowledge save`", "never hand edited in a scrum repo",
                        "Rules go in CLAUDE.md, a rules file or a skill",
                        "Secrets are never saved in any note or in chat memory",
                        "claude.ai memory holds only what a chat needs to find things, as pointers to these places",
