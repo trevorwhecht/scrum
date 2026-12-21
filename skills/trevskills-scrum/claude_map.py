@@ -777,7 +777,11 @@ class Builder:
             self.add(name, None, f"- `{self.show(p)}`: {'present' if os.path.lexists(p) else 'missing'} (never opened)")
         self.add(name, None, f"- Tools: {', '.join(mcp_bridge.TOOLS)}",
                  "- `scrum_map` with no note returns the scrum map (see [[home repo]]); with `note` set to a note name "
-                 "it returns that note of this map, built fresh from the files. Start at [[index]].")
+                 "it returns that note of this map, built fresh from the files. Start at [[index]].",
+                 "- `notes_search`, `notes_read` and `notes_list` reach the local notes (see [[what lives where]]) and, "
+                 "read-only, any text file under `~/Developer`: secrets, keys, logins, dumps, exports, `.git`, build "
+                 "and package folders, binaries and files over 512 KB are never shown, and secret values come back "
+                 "as `[redacted]`.")
 
     def render_other_repos(self):
         self.note("other repos", "Folders the home CLAUDE.md repo map names that are not registered scrum projects. "
@@ -931,7 +935,8 @@ class Builder:
                  "- claude.ai memory holds only what a chat needs to find things, as pointers to these places (the "
                  "phone connector, `notes_search`, this note), never the facts themselves.",
                  "- On a conflict the local file wins: fix the pointer, never the file from chat memory.",
-                 "- An app chat finds and reads these files with `notes_search` and `notes_read`, see [[phone connector]].")
+                 "- An app chat finds and reads these files with `notes_search` and `notes_read`, and lists a "
+                 "`~/Developer` folder with `notes_list`, see [[phone connector]].")
         self.add(name, "botwork (Trevor's friends and family)",
                  "- The same split. A friend's memory is `~/ClaudeProjects/knowledge.md` and each project's "
                  "`knowledge.md`; rules are in their CLAUDE.md and skills; secrets are never saved in a note.",

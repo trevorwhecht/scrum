@@ -178,6 +178,8 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertIn("`pricing.md`", n["docs logic (acme)"])
         self.assertIn("Prefers short answers.", n["memory (acme)"])
         self.assertIn("scrum_map", n["phone connector"])
+        self.assertIn("read-only, any text file under `~/Developer`", n["phone connector"])
+        self.assertIn("lists a `~/Developer` folder with `notes_list`", n["what lives where"])
         self.assertIn("`~/Developer/lab`", n["other repos"])
         self.assertNotIn("ghost", n["other repos"])  # a repo-map line whose folder does not exist
         self.assertNotIn("`~/Developer/repos/acme`", n["other repos"])  # registered, so it has its own note
