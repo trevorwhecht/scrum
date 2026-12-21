@@ -264,6 +264,51 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
+    def test_scrum_add_schema_has_approval(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        schema = tools["scrum_add"]["inputSchema"]
+        field = schema["properties"]["approved_by_trevor"]
+        self.assertEqual(field["type"], "object")
+        self.assertEqual({k: v["type"] for k, v in field["properties"].items()}, {"recipient": "string", "message": "string"})
+        self.assertEqual(sorted(field["required"]), ["message", "recipient"])
+        self.assertNotIn("approved_by_trevor", schema["required"])
+        self.assertIn("only with the exact message and person Trevor OK'd in this chat", tools["scrum_add"]["description"])
+
+    def test_scrum_add_forwards_approval(self):
+        approval = {"recipient": "Nick Poma", "message": "Your order is ready for pickup."}
+        r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready", "lane": "lilguy",
+                                    "approved_by_trevor": approval})
+        self.assertFalse(r["isError"])
+        method, path, _, body = FakeDashboard.seen[-1]
+        self.assertEqual((method, path), ("POST", "/api/p/vanguard/backlog"))
+        self.assertEqual(body, {"op": "add", "text": "Lane: task. text Nick the order is ready", "urgency": "now",
+                                "approved_by_trevor": {"recipient": "Nick Poma", "message": "Your order is ready for pickup."}})
+        self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "now", "approved_by_trevor": None})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "now"})
+
+    def test_scrum_add_approval_needs_now(self):
+        posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        before = posts()
+        good = {"recipient": "Nick Poma", "message": "Your order is ready."}
+        for args in ({"urgency": "later"}, {"urgency": "next"}, {}, {"lane": "scrum"}, {"lane": "lilguy", "urgency": "later"}):
+            with self.subTest(args=args):
+                r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick", "approved_by_trevor": good, **args})
+                self.assertTrue(r["isError"])
+                self.assertIn("approved_by_trevor needs urgency now", r["content"][0]["text"])
+        for bad in ("Nick Poma", ["Nick Poma"], {}, {"recipient": "Nick Poma"}, {"recipient": " ", "message": "Hi"},
+                    {"recipient": "Nick Poma", "message": ""}, {"recipient": "Nick Poma", "message": 5}):
+            with self.subTest(bad=bad):
+                r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick", "urgency": "now", "approved_by_trevor": bad})
+                self.assertTrue(r["isError"])
+                self.assertIn("approved_by_trevor", r["content"][0]["text"])
+        self.assertEqual(posts(), before)
+
+    def test_readme_names_approval(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(l for l in readme.splitlines() if "Add custom connector" in l)
+        self.assertIn("`approved_by_trevor`", line)
+        self.assertIn("approval.json", line)
+
     def test_add_bad_lane(self):
         posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
         for lane in ("fast", "task", "", 3):

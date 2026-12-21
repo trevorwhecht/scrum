@@ -12097,22 +12097,29 @@ def last_commit(wt, branch):
     return result
 
 
-RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None); no lock, a race only reads twice
+RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
+ACTIVITY_REUSE_SECS = 30
 
 
 def cached_runs_on(root, job):
     """board.stored_runs_on, re-reading feature.md only when its file_key changed (job 2681: the slowest call of a 63-job
-    board.json build). The board `runs_on` fallback is applied after the cache, so a board edit shows at once."""
+    board.json build). A hit younger than ACTIVITY_REUSE_SECS is reused without the file_key stat too (job 2995: the
+    stats alone were 3 to 6 s of a 636-job build). The board `runs_on` fallback is applied after the cache, so a board
+    edit shows at once."""
     ck = (str(root), job.get("id"))
-    key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
     hit = RUNS_ON_CACHE.get(ck)
-    if hit is None or hit[0] != key:
-        RUNS_ON_CACHE[ck] = hit = (key, board.stored_runs_on(root, {"id": job.get("id")}))  # no `runs_on`: the header alone
+    now = time.time()
+    if hit is None or now - hit[2] >= ACTIVITY_REUSE_SECS:
+        key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
+        if hit is None or hit[0] != key:
+            hit = (key, board.stored_runs_on(root, {"id": job.get("id")}), now)  # no `runs_on`: the header alone
+        else:
+            hit = (key, hit[1], now)
+        RUNS_ON_CACHE[ck] = hit
     return hit[1] or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
 
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
-ACTIVITY_REUSE_SECS = 30
 ACTIVITY_BUDGET_SECS = 2  # one board.json build's time in activity; past it, later jobs reuse a cached result of any age (job 2553); 3 s under SLOW_REQUEST_S for the build's other 2 to 4 s of calls (job 2654)
 
 
@@ -15758,6 +15765,11 @@ class Handler(BaseHTTPRequestHandler):
                 urgency = "later" if body.get("urgency") is None else body["urgency"]
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")
+                approval = None
+                if "approved_by_trevor" in body:  # job 2983: only a job made now can carry it; a backlog line has nowhere to keep it
+                    approval = board.approval_record(body["approved_by_trevor"])
+                    if urgency != "now":
+                        raise SystemExit("approved_by_trevor needs urgency now")
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
                     if why := cooldown_refusal(body):
                         return 409, {"error": why}
@@ -15767,6 +15779,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise SystemExit("backlog item text is empty")
                     job_id = board.cmd_new(root, board.short_title(text))
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
+                    if approval:  # its own file, never feature.md, so job text alone grants no send approval
+                        (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
                     spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True)
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"

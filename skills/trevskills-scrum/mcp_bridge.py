@@ -237,12 +237,23 @@ def t_add(a):
         raise ToolError("urgency must be now, next or later")
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
+    approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
+    if approval is not None:
+        if not isinstance(approval, dict):
+            raise ToolError("approved_by_trevor must be an object with recipient and message")
+        for key in ("recipient", "message"):
+            if not isinstance(approval.get(key), str) or not approval[key].strip():
+                raise ToolError(f"approved_by_trevor.{key} must be a non-blank string")
+        if urgency != "now":
+            raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
     text = f"Lane: task. {a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                       {"op": "add", "text": text, "urgency": urgency}))
+                                       {"op": "add", "text": text, "urgency": urgency,
+                                        **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
+                                           if approval is not None else {})}))
 
 
 MAP_MAX = 100_000  # characters of the scrum map returned (the file was 71,000 and a cut at 60,000 lost its tail); claude_map.py splits a longer note into parts this size
@@ -482,11 +493,16 @@ TOOLS = {
                   "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
                   "one-off task that is not a code change (send a text or email, run a skill, check something) for "
                   "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Leave lane "
-                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline.",
+                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
+                  "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "
+                  "a draft he has not seen), with urgency now; the job's send step sends only that, else it asks him.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
-                   "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"}},
+                   "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
+                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now",
+                                          "properties": {"recipient": {"type": "string"}, "message": {"type": "string"}},
+                                          "required": ["recipient", "message"], "additionalProperties": False}},
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
