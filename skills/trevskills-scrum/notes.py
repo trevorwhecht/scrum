@@ -11,10 +11,18 @@ and ~/Developer/repos/nextjs/.claude; and, for each registered project (board.re
 applies), CLAUDE.md, AGENTS.md, README.md, .claude/, docs/, skills/ and agents/. A file reached by two paths is listed
 once; a file whose real name is not .md (a secrets file), a hidden file, a file under a project's scrum/
 and a link whose real file is outside every root never are.
-search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
-folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
+The ~/Developer tier adds, read-only, any other text file under ~/Developer, by its ~/... path: search() finds it
+(.md files first; the walk prunes skipped, blocked and scrum/ folders), read() returns it and list_dir() lists a
+folder. Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP
+folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
+(paßwords.txt is passwords.txt); a path with a .. part; a link whose real target is outside the real ~/Developer and
+not a note on the list; a media file, a file with a NUL in its first PEEK bytes and a file over SIZE_MAX bytes
+(checked before it is opened). Secret values in what comes back are redacted.
+A note on the list keeps its own rules and comes back as it is. save() writes only to the home memory folder, under
+one lock, replacing each file whole. Nothing here writes, moves or runs anything under ~/Developer. Stdlib only;
+errors are mcp_bridge.ToolError.
 """
-import contextlib, datetime, fcntl, json, os, re, sys  # noqa: E401
+import contextlib, datetime, fcntl, functools, json, os, re, stat, sys  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,6 +39,48 @@ PART = mcp_bridge.MAP_MAX - 300  # characters of a long note in one notes_read r
 NAME = re.compile(r"[a-z0-9_-]{1,80}")  # a memory note's file name, without .md
 TYPES = ("user", "feedback", "project", "reference")
 FACT_MAX = 4000  # characters in one saved fact
+LIST_PART = 500  # entries of a big folder in one notes_list reply
+SIZE_MAX = 512 * 1024  # bytes in the biggest ~/Developer file a chat may search or read
+PEEK = 8192  # bytes read to tell a binary file: a NUL in them makes it one
+# Extensions of images, media, fonts and PDFs: binary, so never listed, searched or read.
+MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".icns", ".bmp", ".tif", ".tiff", ".psd",
+         ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".aac", ".flac", ".ogg", ".webm", ".avi", ".mkv",
+         ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
+# A KEY=value or key: value pair whose key names a secret: the value (inside its quotes, if any) becomes [redacted].
+# A key is a whole word holding one of the words, looked for from the word's start only, so each word of a long text
+# is scanned once whatever its length. A quoted value runs to its own closing quote, skipping a backslash-escaped
+# character (a line break too): a triple-quoted one across lines to its closing three, or to the text's end when they
+# never come; any other to the line's end when it is never closed.
+SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?(?=[\w.-]*?(?:key|token|secret|passw(?:or)?d|credential|auth))[\w.-]+"""
+                         r"""["']?[ \t]*[:=][ \t]*)(?:(["'])(?:\2\2(?:\\[\s\S]|[\s\S])*?(?:\2\2\2|\Z)"""
+                         r"""|(?:\\[\s\S]|(?!\2)[^\\\n])*\2?)|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
+# Secrets known by their shape, each replaced whole by [redacted], one kind a line.
+SECRET_SHAPES = (
+    r"-----BEGIN [A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|\Z)",  # PEM blocks, to the end when unclosed
+    r"\bsk-[A-Za-z0-9_-]{16,}",  # OpenAI and Anthropic keys
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}",  # GitHub tokens
+    r"\bxox[a-z]-[A-Za-z0-9-]{10,}",  # Slack tokens
+    r"\bAKIA[0-9A-Z]{16}\b",  # AWS access keys
+    r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*",  # JWTs
+)
+SHAPES = re.compile("|".join(f"(?:{s})" for s in SECRET_SHAPES))
+# Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees
+# (claude_map.SKIP_DIRS brings node_modules, __pycache__, .git, .trash, synced and worktrees).
+DEV_SKIP = {".next", "dist", "build", "out", ".venv", "venv"} | claude_map.SKIP_DIRS
+# File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
+BLOCK = (
+    claude_map.NEVER_OPEN.pattern,  # .env*, .credentials.json, .claude.json, mcp-secret, mcp-public-url
+    r".*\.(?:pem|key|p12|pfx|crt|cer|der|p8|jks|keystore)",  # keys and certificates
+    r"id_(?:rsa|ed25519|ecdsa|dsa).*",  # ssh keys
+    r".*(?:token|secret|credential|login|password|auth\.json|\.netrc|\.npmrc|\.pypirc).*",  # names holding a secret
+    r"\.git",  # a repo's history and config
+    r".*\.(?:sql|dump|bak|backup|sqlite|sqlite3|db|gz|zip|tar|tgz)",  # dumps, databases and backups
+    r".*\.enc",  # encrypted logins (contract-code's logins/*.enc)
+    r"recoverCodes",  # account recovery codes
+    r".*\.(?:csv|xlsx|xls)|exports?|customers",  # customer exports
+    r"\.auth(?:-\d+)?",  # Playwright's saved browser logins
+)
+NEVER = re.compile("|".join(f"(?:{b})" for b in BLOCK), re.I)
 
 
 def home():
@@ -102,21 +152,190 @@ def note_files():
     return out
 
 
+def dev_root():
+    return home() / "Developer"
+
+
+def head(real, size):
+    """Up to `size` bytes from the start of a regular file, or None when it is not one or cannot be read."""
+    try:
+        if not stat.S_ISREG(os.stat(real).st_mode):  # a FIFO or device would block or never end
+            return None
+        with open(real, "rb") as f:
+            return f.read(size)
+    except OSError:
+        return None
+
+
+def binary(data):
+    return b"\x00" in data[:PEEK]
+
+
+def text_of(real):
+    """The text of a regular text file of at most SIZE_MAX bytes (undecodable bytes replaced), or None when it is not
+    one or cannot be read."""
+    data = head(real, SIZE_MAX + 1)  # one byte over shows a file that grew past the cap
+    if data is None or len(data) > SIZE_MAX or binary(data):
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+def redact(text):
+    """`text` with each secret-shaped token, PEM block and secret key's value replaced by [redacted]."""
+    text = SHAPES.sub("[redacted]", text)
+    return SECRET_PAIR.sub(lambda m: m[1] + (f"{m[2]}[redacted]{m[2]}" if m[2] else "[redacted]"), text)
+
+
+def blocked(name):
+    """True for a file or folder name under ~/Developer a chat never gets: a secret, key, login, dump or export. The
+    name is matched as typed and case-folded, since APFS opens a name by its case folding (paßwords.txt opens
+    passwords.txt)."""
+    return bool(NEVER.fullmatch(name) or NEVER.fullmatch(name.casefold()))
+
+
+def refusal(parts, folder):
+    """Why a path under ~/Developer (its parts below it, `folder` when the last one is a folder) is never listed,
+    searched or read; "" when it may be. Names are compared case-folded, as blocked() matches them."""
+    for i, part in enumerate(parts):
+        if blocked(part):
+            return f"{part} is a secret, key, login, dump or export, never shown"
+        if (folder or i < len(parts) - 1) and part.casefold() in DEV_SKIP:
+            return f"{part} holds packages, build output, caches or worktrees, never shown"
+    if parts and not folder and Path(parts[-1]).suffix.casefold() in MEDIA:
+        return "is an image, media, font or PDF file, never shown"
+    return ""
+
+
+def dev_check(p, folder, listed=frozenset):
+    """(real path, "") for `p`, a path under ~/Developer a chat may read (a file) or list (`folder`), else (None, why).
+    A path with a .. part is refused; links are followed, and the real target must be under the real ~/Developer, or
+    be a note on the list (`listed()` gives their real files), and pass the same rules by its own name."""
+    root = dev_root()
+    if ".." in p.parts:
+        return None, "has a .. part: use the plain ~/Developer/... path"
+    if not claude_map.under(p, root):
+        return None, "is not under ~/Developer or one of the notes: use a ~/... path notes_search or notes_list returned"
+    if why := refusal(p.relative_to(root).parts, folder):
+        return None, why
+    real, real_root = claude_map.realpath(p), claude_map.realpath(root)
+    if claude_map.under(real, real_root):
+        why = refusal(real.relative_to(real_root).parts, folder)
+    elif real in listed():
+        why = refusal((real.name,), folder)
+    else:
+        return None, "leads outside ~/Developer"
+    if why:
+        return None, "is a link to a file or folder never shown"
+    if folder:
+        return (real, "") if real.is_dir() else (None, "is not a folder under ~/Developer")
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None, "is not a file under ~/Developer"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a file under ~/Developer"
+    if st.st_size > SIZE_MAX:  # checked before the file is opened
+        return None, "is over 512 KB, never shown"
+    return real, ""
+
+
+def dev_path(path, folder=False, listed=frozenset):
+    """(~/... path, real path) of a ~/Developer path a chat may read (a file) or list (`folder`); a ToolError says why
+    another path is refused, before any file is opened. `listed` is as dev_check takes it."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ToolError("path takes a ~/Developer/... path")
+    s = path.strip()
+    p = home() / s[2:] if s.startswith("~/") else Path(s)
+    real, why = dev_check(p, folder, listed)
+    if real is None:
+        raise ToolError(f"{s}: {why}")
+    return shown(p), real
+
+
+def dev_files():
+    """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order, links to a file
+    last (so a file reached both ways is found by its own path); blocked and skipped folders, and the projects'
+    scrum/ folders (jobs and digests, well over half the files, which scrum_find reaches), are pruned before they are
+    entered, and links to folders are not followed."""
+    plain, linked = [], []
+    for dirpath, dirs, files in os.walk(dev_root()):
+        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.casefold() not in DEV_SKIP | {"scrum"})
+        for name in sorted(files):
+            f = Path(dirpath) / name
+            real, _why = dev_check(f, False)
+            if real is not None:
+                (linked if f.is_symlink() else plain).append((shown(f), real))
+    return plain + linked
+
+
+def list_dir(path, part=1):
+    """{"path", "entries": [{"name", "kind": file or folder}]} of one folder under ~/Developer, sorted by name, without
+    the entries dev_check refuses; a folder of more than LIST_PART entries comes in parts, `part` from 1, with "part"
+    and "parts" set."""
+    shown_path, real = dev_path(path, folder=True)
+    if isinstance(part, bool) or not isinstance(part, int):
+        raise ToolError("part is a whole number from 1")
+    try:
+        names = sorted(os.listdir(real))
+    except OSError as e:
+        raise ToolError(f"could not list {shown_path} ({e.__class__.__name__})")
+    folder, old = home() / shown_path[2:], functools.cache(lambda: set(note_files().values()))
+    out = []
+    for name in names:
+        is_dir = (real / name).is_dir()
+        r = dev_check(folder / name, is_dir, old)[0]
+        if r is not None and (is_dir or ((data := head(r, PEEK)) is not None and not binary(data))):
+            out.append({"name": name, "kind": "folder" if is_dir else "file"})
+    total = max(1, -(-len(out) // LIST_PART))
+    if not 1 <= part <= total:
+        raise ToolError(f"part is 1 to {total} for {shown_path}")
+    reply = {"path": shown_path, "entries": out[(part - 1) * LIST_PART:part * LIST_PART]}
+    if total > 1:
+        reply.update(part=part, parts=total)
+    return reply
+
+
+def search_hit(query, q, path, text, secret=False):
+    """(rank key, hit) when `text` at `path` matches `query`, else None; `secret` matches and shows the text redacted.
+    A cheap substring test on the lowered text comes first, so a file with too few of the words is never redacted or
+    split into words (redacting only removes words, and adds "redacted")."""
+    low = f"{path}\n{text}".lower()
+    if sum(w in low or (secret and w == "redacted") for w in q) < (len(q) if len(q) <= 2 else len(q) - 1):
+        return None
+    if secret:
+        text = redact(text)
+    if not mcp_bridge.matches(query, f"{path}\n{text}"):
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
+    return (-len(q & mcp_bridge.words(path)), -len(lines)), {"path": path, "lines": lines[:LINES_MAX]}
+
+
+def is_md(path):
+    return Path(path).suffix.lower() == ".md"
+
+
 def search(query):
-    """At most SEARCH_MAX notes matching `query` (mcp_bridge.matches on the path and text), each with up to LINES_MAX
-    lines holding a query word; notes whose path holds the words come first."""
+    """At most SEARCH_MAX notes and ~/Developer files matching `query` (mcp_bridge.matches on the path and text), each
+    with up to LINES_MAX lines holding a query word: .md files first, then by how many query words the path holds,
+    then by matching lines. A file reached by two paths is searched once, by its note_files() path when it has one;
+    a ~/Developer file is matched redacted, and the other files are not read when the .md files fill the reply."""
     q = mcp_bridge.words(query)
     if not q:
         raise ToolError("query needs at least one real word")
+    listed, seen = note_files(), set()
+    files = [(p, r) for p, r in list(listed.items()) + dev_files() if not (r in seen or seen.add(r))]
     hits = []
-    for path, real in note_files().items():
-        text = claude_map.read(real) or ""
-        if not mcp_bridge.matches(query, f"{path}\n{text}"):
-            continue
-        lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
-        hits.append((-len(q & mcp_bridge.words(path)), -len(lines), {"path": path, "lines": lines[:LINES_MAX]}))
-    hits.sort(key=lambda h: h[:2])
-    return [h[2] for h in hits[:SEARCH_MAX]]
+    for md in (True, False):
+        if not md and len(hits) >= SEARCH_MAX:
+            break  # every place already holds a .md file, which ranks first
+        for path, real in files:
+            if is_md(path) != md:
+                continue
+            text = (claude_map.read(real) if path in listed else text_of(real)) or ""
+            if hit := search_hit(query, q, path, text, secret=path not in listed):
+                hits.append(((not md, *hit[0]), hit[1]))
+    hits.sort(key=lambda h: h[0])
+    return [h[1] for h in hits[:SEARCH_MAX]]
 
 
 def read(path, part=1):
@@ -128,14 +347,18 @@ def read(path, part=1):
     path = path.strip()
     if path.startswith(str(home()) + os.sep):
         path = shown(path)
-    real = note_files().get(path)
-    if real is None:
-        raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned")
+    notes = note_files()
+    real = notes.get(path)
+    listed = real is not None
+    if not listed:
+        path, real = dev_path(path, listed=lambda: set(notes.values()))
     if isinstance(part, bool) or not isinstance(part, int):
         raise ToolError("part is a whole number from 1")
-    text = claude_map.read(real)
+    text = claude_map.read(real) if listed else text_of(real)
     if text is None:
-        raise ToolError(f"could not read {path}")
+        raise ToolError(f"could not read {path}" + ("" if listed else ": it is binary, over 512 KB or unreadable"))
+    if not listed:
+        text = redact(text)
     if len(text) <= mcp_bridge.MAP_MAX:
         if part != 1:
             raise ToolError(f"{path} has only one part")

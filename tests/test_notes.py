@@ -1,6 +1,6 @@
 """notes.py: what a Claude app chat may search, read and save through the connector, on a made-up home in a temp
 folder with a temp SCRUM_REGISTRY (never the real memory folder or notes)."""
-import builtins, json, os, re, sys, tempfile, threading, unittest  # noqa: E401
+import builtins, contextlib, json, os, re, sys, tempfile, threading, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +25,23 @@ def link(path, target):
 
 def enc(path):
     return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+@contextlib.contextmanager
+def spied(walked, opened):
+    """Record each folder os.walk enters in `walked` and each file opened in `opened`, both still done for real."""
+    real_walk, real_open = os.walk, builtins.open
+
+    def spy_walk(top, *a, **k):
+        for step in real_walk(top, *a, **k):
+            walked.append(step[0])
+            yield step
+
+    def spy_open(f, *a, **k):
+        opened.append(str(f))
+        return real_open(f, *a, **k)
+    with mock.patch("os.walk", spy_walk), mock.patch("builtins.open", spy_open):
+        yield
 
 
 class NotesTest(unittest.TestCase):
@@ -89,7 +106,11 @@ class NotesTest(unittest.TestCase):
             "~/Developer/repos/.claude/rules/naming.md", "~/Developer/repos/acme/CLAUDE.md",
             "~/Developer/repos/acme/AGENTS.md", "~/Developer/repos/acme/README.md",
             "~/Developer/repos/acme/.claude/rules/api.md", "~/Developer/repos/acme/docs/logic/pricing.md",
-            "~/Developer/repos/acme/agents/helper.md"})
+            "~/Developer/repos/acme/agents/helper.md",
+            # the ~/Developer tier: any other text file, hidden ones too, and a link to a file inside ~/Developer
+            "~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
+            "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/docs/.draft.md",
+            "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/repos/acme/docs/job-link.md"})
         self.assertEqual(found["~/Developer/repos/acme/docs/logic/pricing.md"],
                          ["zebra pricing one", "zebra pricing two", "zebra three"])
         self.assertEqual(found["~/Developer/repos/.claude/rules/naming.md"], ["zebra naming"])
@@ -104,6 +125,19 @@ class NotesTest(unittest.TestCase):
     def test_notes_read_refuses_anything_outside_the_list(self):
         self.assertEqual(notes.read("~/Developer/repos/acme/agents/helper.md"), "zebra agent\n")
         self.assertEqual(notes.read(f"{self.mem_shown}/rounding-pref.md").splitlines()[-1], "Round zebra quotes up.")
+        for path, text in (("~/Developer/home/other/loose.md", "zebra not a root\n"),  # the ~/Developer tier reads these
+                           ("~/Developer/repos/acme/src/inside.md", "zebra source folder\n"),
+                           ("~/Developer/repos/acme/docs/config.txt", "zebra text file\n"),
+                           ("~/Developer/repos/acme/scrum/jobs/001-a/spec.md", "zebra job spec\n"),
+                           ("~/Developer/repos/acme/scrum/backlog.md", "zebra backlog\n"),
+                           ("~/Developer/repos/acme/docs/job-link.md", "zebra job spec\n"),
+                           ("~/Developer/repos/acme/docs/.draft.md", "zebra hidden draft\n"),
+                           ("~/Developer/repos/acme/docs/.hidden/h.md", "zebra hidden folder\n"),
+                           ("~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md", "zebra inner job\n")):
+            self.assertEqual(notes.read(path), text)
+            self.assertNotIn(path, notes.note_files())  # still not on the note list
+        put(self.home / ".ssh" / "config", "Host zebra\n")
+        put(self.home / ".claude" / "trevskills-scrum" / "projects.json", "[]\n")  # the registry's own place
         opened = []
         real_open, real_os_open = builtins.open, os.open
 
@@ -114,17 +148,13 @@ class NotesTest(unittest.TestCase):
         def spy_os(f, *a, **k):
             opened.append(str(f))
             return real_os_open(f, *a, **k)
-        refused = ("~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
-                   "~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
+        refused = ("~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
                    "~/Developer/repos/acme/.env", "~/.claude/trevskills-scrum/mcp-secret",
-                   "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/scrum/jobs/001-a/spec.md",
-                   "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
                    "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
                    "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
-                   "~/Developer/repos/acme/docs/docs-env-link.md",
-                   "~/Developer/repos/acme/docs/dead.md", "~/Developer/repos/acme/docs/.draft.md",
-                   "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md",
-                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
+                   "~/Developer/repos/acme/docs/docs-env-link.md", "~/Developer/repos/acme/docs/dead.md",
+                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md",
+                   "~/.ssh/config", "~/.claude/trevskills-scrum/projects.json", os.environ["SCRUM_REGISTRY"])
         with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
             for path in refused:
                 with self.assertRaises(mcp_bridge.ToolError, msg=path):
@@ -134,9 +164,8 @@ class NotesTest(unittest.TestCase):
         for path in refused:
             self.assertNotIn(path, listed)
         every = json.dumps(notes.search("zebra"))
-        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "zebra=2", "not a root",
-                     "hidden", "inner job"):
-            self.assertNotIn(word, every)
+        for word in ("outside every root", "backlog", "worktree copy", "zebra=1", "zebra=2", "inner job"):
+            self.assertNotIn(word, every)  # scrum/ folders are not searched (a link into one is a plain file)
 
     def test_notes_read_returns_long_file_in_parts(self):
         body = "".join(f"line {i:06} of a long note\n" for i in range(9000))  # over 240,000 characters
@@ -364,6 +393,330 @@ class NotesTest(unittest.TestCase):
         for n in ("to-draft", "to-hidden", "to-wt", "to-module"):
             self.assertNotIn(f"{notes.shown(acme)}/docs/{n}.md", shown)
         self.assertIn(f"{notes.shown(acme)}/docs/to-pricing.md", shown)
+
+    # ---- the ~/Developer tier: any text file, read-only ----
+
+    def test_developer_note_found_and_read(self):
+        dev = self.home / "Developer"
+        put(dev / "mechanical" / "CLAUDE.md", "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        put(dev / "mechanical" / "tacoma" / "brakes.txt", "Wombat pads, front axle.\n")
+        self.assertEqual(notes.read("~/Developer/mechanical/CLAUDE.md"), "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        self.assertEqual(notes.read(str(dev / "mechanical" / "CLAUDE.md")),  # the full path is the same file
+                         "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        self.assertEqual(notes.read("~/Developer/mechanical/tacoma/brakes.txt"), "Wombat pads, front axle.\n")
+        found = {r["path"]: r["lines"] for r in notes.search("wombat")}
+        self.assertEqual(found, {"~/Developer/mechanical/CLAUDE.md": ["Torque the wombat bolts to 25 ft-lb."],
+                                 "~/Developer/mechanical/tacoma/brakes.txt": ["Wombat pads, front axle."]})
+        self.assertEqual([r["path"] for r in notes.search("mechanical torque")], ["~/Developer/mechanical/CLAUDE.md"])
+        for missing in ("~/Developer/mechanical/nope.md", "~/Developer/mechanical", "~/Developer"):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, "is not a file under ~/Developer", msg=missing):
+                notes.read(missing)  # no such file, or a folder: refused before it is opened
+        self.assertIsNone(notes.head(os.devnull, 10))  # a device is never read, nor a FIFO that would never end
+
+    def test_developer_folder_lists(self):
+        dev = self.home / "Developer"
+        put(dev / "mechanical" / "CLAUDE.md", "# Mechanical\n")
+        put(dev / "mechanical" / "tools.md", "wrenches\n")
+        put(dev / "mechanical" / "tacoma" / "brakes.txt", "pads\n")
+        put(dev / "mechanical" / ".env.local", "SHOP_PIN=1\n")  # blocked
+        put(dev / "mechanical" / "node_modules" / "pkg" / "index.js", "x\n")  # skipped
+        put(dev / "mechanical" / "worktrees" / "wt" / "CLAUDE.md", "x\n")  # skipped
+        mechanical = {"path": "~/Developer/mechanical", "entries": [
+            {"name": "CLAUDE.md", "kind": "file"}, {"name": "tacoma", "kind": "folder"}, {"name": "tools.md", "kind": "file"}]}
+        self.assertEqual(notes.list_dir("~/Developer/mechanical"), mechanical)
+        self.assertEqual(notes.list_dir(str(dev / "mechanical") + "/"), mechanical)  # the full path, a trailing slash
+        self.assertEqual(notes.list_dir("~/Developer/mechanical/tacoma"),
+                         {"path": "~/Developer/mechanical/tacoma", "entries": [{"name": "brakes.txt", "kind": "file"}]})
+        self.assertEqual(notes.list_dir("~/Developer")["entries"], [
+            {"name": "home", "kind": "folder"}, {"name": "mechanical", "kind": "folder"}, {"name": "repos", "kind": "folder"}])
+        for refused in ("~/Developer/mechanical/CLAUDE.md", "~/Developer/mechanical/nope", "~/.claude", "~/.claude/skills",
+                        "~/.claude/skills/alpha", str(self.root / "outside"), "~", "~/", "", "  ", None, 7,
+                        "~/Developer/mechanical/node_modules", "~/Developer/mechanical/worktrees/wt",
+                        "~/Developer/mech\x00anical", "Developer/mechanical"):
+            with self.assertRaises(mcp_bridge.ToolError, msg=refused):
+                notes.list_dir(refused)
+        for blank in ("", "  ", None, 7, "~/Developer/mech\x00anical"):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, r"^path takes a ~/Developer/\.\.\. path$", msg=blank):
+                notes.list_dir(blank)
+        for i in range(1201):  # a big folder comes in parts of 500 entries
+            put(dev / "many" / f"f{i:04}.txt", "x\n")
+        first = notes.list_dir("~/Developer/many")
+        self.assertEqual((first["part"], first["parts"], len(first["entries"])), (1, 3, 500))
+        self.assertEqual(first["entries"][0], {"name": "f0000.txt", "kind": "file"})
+        last = notes.list_dir("~/Developer/many", 3)
+        self.assertEqual((last["part"], last["parts"], len(last["entries"])), (3, 3, 201))
+        self.assertEqual(last["entries"][-1], {"name": "f1200.txt", "kind": "file"})
+        self.assertEqual(notes.list_dir("~/Developer/many", 2)["entries"][0], {"name": "f0500.txt", "kind": "file"})
+        for bad in (0, 4, "2", True):
+            with self.assertRaises(mcp_bridge.ToolError, msg=bad):
+                notes.list_dir("~/Developer/many", bad)
+        self.assertNotIn("part", notes.list_dir("~/Developer/mechanical"))  # one part needs no part fields
+        sealed = dev / "sealed"
+        sealed.mkdir()
+        sealed.chmod(0)
+        self.addCleanup(sealed.chmod, 0o755)
+        with self.assertRaisesRegex(mcp_bridge.ToolError, r"^could not list ~/Developer/sealed \(PermissionError\)$"):
+            notes.list_dir("~/Developer/sealed")
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "^~/Developer/mechanical/CLAUDE.md: is not a folder under"):
+            notes.list_dir("~/Developer/mechanical/CLAUDE.md")
+        locked = put(dev / "many" / "zz-locked.txt", "x\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o644)
+        self.assertEqual(notes.list_dir("~/Developer/many", 3)["entries"][-1], {"name": "f1200.txt", "kind": "file"})
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "^could not read ~/Developer/many/zz-locked.txt: it is binary, "
+                                                          "over 512 KB or unreadable$"):
+            notes.read("~/Developer/many/zz-locked.txt")
+
+    # Files under ~/Developer a chat never gets, each holding the search word: one or more for every kind blocked.
+    BLOCKED = (
+        "vault/.env.local", "vault/.ENV.production", "vault/.credentials.json", "vault/.claude.json",
+        "vault/mcp-public-url",  # claude_map.NEVER_OPEN
+        "vault/server.pem", "vault/Server.PEM", "vault/tls.key", "vault/cert.p12", "vault/cert.pfx", "vault/site.crt",
+        "vault/site.cer", "vault/site.der", "vault/AppKey.p8", "vault/release.jks", "vault/app.keystore",  # keys, certs
+        "vault/id_rsa", "vault/id_rsa.pub", "vault/id_ed25519", "vault/id_ecdsa", "vault/id_dsa",  # ssh keys
+        "vault/api-token.txt", "vault/client_secret.txt", "vault/credentials.txt", "vault/login.sh",
+        "vault/password.txt", "vault/codex-auth.json", "vault/.netrc", "vault/.npmrc", "vault/.pypirc",  # names
+        ".git/config", "vault/.git/HEAD", "repos/shop/.git",  # git, and a worktree's .git file
+        "vault/db.sql", "vault/pg.dump", "vault/notes.bak", "vault/site.backup", "vault/app.sqlite",
+        "vault/app.sqlite3", "vault/app.db", "vault/logs.gz", "vault/site.zip", "vault/site.tar", "vault/site.tgz",
+        "repos/contract-code/logins/acme.enc", "repos/contract-code/login", "vault/acme.enc",  # encrypted logins
+        "recoverCodes/github.txt", "vault/RecoverCodes/x.txt",
+        "customers/export.csv", "vault/customers/notes.txt", "vault/export/notes.txt", "vault/exports/notes.txt",
+        "vault/list.csv", "vault/book.xlsx", "vault/book.xls",  # customer exports
+        "repos/shop/playwright/.auth/user.json", "repos/shop/playwright/.auth-2/admin.json",  # browser logins
+        "fold/paßwords.txt", "fold/x.keyﬆore", "fold/cuﬆomers/list.json",  # names APFS opens as passwords, keystore
+        "fold/logİn.sh",  # and customers; and one only a case-blind match of the name as typed blocks
+    )
+
+    def shown_in_list(self, rel):
+        """True when notes_list on its folder shows `rel`, a path under ~/Developer."""
+        parent, _, name = ("/" + rel).rpartition("/")
+        try:
+            entries = notes.list_dir("~/Developer" + parent)["entries"]
+        except mcp_bridge.ToolError:
+            return False
+        return name in [e["name"] for e in entries]
+
+    def test_developer_blocked_kinds_refused_by_read_search_list(self):
+        dev = self.home / "Developer"
+        for rel in self.BLOCKED:
+            put(dev / rel, "kiwi secret value 31\n")
+        put(dev / "vault" / "ok.txt", "kiwi plain note\n")
+        put(dev / "vault" / "exported.md", "kiwi export steps\n")  # a name only near a blocked kind
+        put(dev / "vault" / ".github" / "ci.md", "kiwi ci\n")
+        self.assertEqual(notes.read("~/Developer/vault/ok.txt"), "kiwi plain note\n")
+        walked = []
+        with spied(walked, []):
+            found = {r["path"] for r in notes.search("kiwi")}
+        self.assertEqual(found, {"~/Developer/vault/ok.txt", "~/Developer/vault/exported.md", "~/Developer/vault/.github/ci.md"})
+        self.assertEqual([w for w in walked if Path(w).is_relative_to(dev)
+                          and any(map(notes.blocked, Path(w).relative_to(dev).parts))], [])  # pruned, never entered
+        self.assertEqual(notes.search("kiwi secret value"), [])
+        for rel in self.BLOCKED:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(f"~/Developer/{rel}")
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(str(dev / rel))
+            self.assertFalse(self.shown_in_list(rel), rel)
+        for alias in ("vault/paßword.txt", "vault/app.keyﬆore", "vault/cuﬆomers/notes.txt"):  # APFS opens each as
+            with self.assertRaises(mcp_bridge.ToolError, msg=alias):  # the blocked file above by its plain name
+                notes.read(f"~/Developer/{alias}")
+        for folder in (".git", "recoverCodes", "customers", "vault/export", "vault/exports", "vault/customers",
+                       "repos/contract-code/logins", "repos/shop/playwright/.auth", "fold/cuﬆomers", "vault/cuﬆomers"):
+            with self.assertRaises(mcp_bridge.ToolError, msg=folder):
+                notes.list_dir(f"~/Developer/{folder}")
+            self.assertFalse(self.shown_in_list(folder), folder)
+        self.assertEqual([e["name"] for e in notes.list_dir("~/Developer/vault")["entries"]],
+                         [".github", "exported.md", "ok.txt"])
+
+    def test_developer_symlink_and_dotdot_escapes_refused(self):
+        dev, h = self.home / "Developer", self.home
+        put(dev / "mechanical" / "brakes.txt", "lynx pads\n")
+        put(dev / "vault" / ".env.local", "LYNX_PIN=4\n")
+        put(dev / "vault" / "server.pem", "lynx key\n")
+        put(dev / "recoverCodes" / "codes.txt", "lynx codes\n")
+        put(h / ".ssh" / "x", "lynx ssh\n")
+        put(h / "x", "lynx home file\n")
+        put(self.root / "outside" / "dir" / "deep.md", "lynx outside folder\n")
+        links = dev / "links"
+        link(links / "out.md", self.outside)  # a file outside ~/Developer
+        link(links / "outdir", self.root / "outside" / "dir")  # a folder outside ~/Developer
+        link(links / "ssh", h / ".ssh")
+        link(links / "pin.md", dev / "vault" / ".env.local")  # a plain name on a blocked file
+        link(links / "key.md", dev / "vault" / "server.pem")
+        link(links / "codes", dev / "recoverCodes")  # a plain name on a blocked folder
+        link(links / "brakes.md", dev / "mechanical" / "brakes.txt")  # inside ~/Developer: still reads
+        link(links / "rounding.md", self.mem / "rounding-pref.md")  # a note on the old list: still reads
+        link(links / ".env.local", dev / "mechanical" / "brakes.txt")  # a blocked name on a plain file
+        link(links / "node_modules", dev / "mechanical")  # a skipped name on a plain folder
+        put(self.mem / "login-flow.md", "otter steps\n")  # a note on the old list, by a blocked name
+        link(links / "flow.md", self.mem / "login-flow.md")
+        put(self.outside, "lynx outside every root\n")
+        self.assertEqual(notes.read("~/Developer/links/brakes.md"), "lynx pads\n")
+        self.assertEqual(notes.read("~/Developer/links/rounding.md").splitlines()[-1], "Round zebra quotes up.")
+        self.assertEqual(notes.list_dir("~/Developer/links")["entries"],
+                         [{"name": "brakes.md", "kind": "file"}, {"name": "rounding.md", "kind": "file"}])
+        self.assertEqual({r["path"] for r in notes.search("lynx")}, {"~/Developer/mechanical/brakes.txt"})
+        refused = ("~/Developer/links/out.md", "~/Developer/links/outdir/deep.md", "~/Developer/links/ssh/x",
+                   "~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt",
+                   "~/Developer/../.ssh/x", "~/Developer/a/../../x", "~/Developer/mechanical/../../x",
+                   "~/Developer/mechanical/../mechanical/brakes.txt", str(dev / ".." / ".ssh" / "x"),
+                   "~/Developer/links/.env.local", "~/Developer/links/node_modules/brakes.txt", "~/Developer/links/flow.md")
+        for path in refused:
+            with self.assertRaises(mcp_bridge.ToolError, msg=path):
+                notes.read(path)
+        for path in ("~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt",
+                     "~/Developer/links/flow.md"):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, "^[^ ]*: is a link to a file or folder never shown$"):
+                notes.read(path)  # never names the blocked file it leads to
+        for folder in ("~/Developer/links/outdir", "~/Developer/links/ssh", "~/Developer/links/codes",
+                       "~/Developer/links/node_modules",
+                       "~/Developer/..", "~/Developer/../.ssh", "~/Developer/a/../..", "~/Developer/mechanical/../.."):
+            with self.assertRaises(mcp_bridge.ToolError, msg=folder):
+                notes.list_dir(folder)
+
+    SKIPPED = ("node_modules/pkg/readme.md", ".next/server/page.md", "build/out.md", "dist/a.md", "out/b.md",
+               ".venv/lib/c.md", "venv/lib/d.md", "__pycache__/e.md", "worktrees/wt/CLAUDE.md", ".trash/f.md",
+               "synced/g.md")
+
+    def test_developer_skips_build_binary_and_large(self):
+        dev = self.home / "Developer"
+        shop = dev / "shop"
+        for rel in self.SKIPPED:
+            put(shop / rel, "okapi folder copy\n")
+        (shop / "blob.dat").write_bytes(b"okapi" + b"\x00" * 3 + b"okapi data\n")  # a NUL in the first 8 KB
+        (shop / "late-nul.txt").write_bytes(b"okapi " + b"x" * 8180 + b"\x00\n")  # a NUL just inside 8 KB
+        for ext in ("png", "jpg", "JPEG", "gif", "webp", "heic", "ico", "pdf", "mp3", "mp4", "mov", "wav", "ttf",
+                    "otf", "woff", "woff2", "tiﬀ"):  # the last one APFS opens as .tiff
+            put(shop / "media" / f"pic.{ext}", "okapi media\n")  # text inside, skipped by its kind
+        big = put(shop / "big.txt", "okapi " + "y" * 512 * 1024)
+        edge = put(shop / "edge.txt", "okapi " + "z" * (512 * 1024 - 7) + "\n")
+        put(shop / "scripts" / "build", "okapi a file named build\n")
+        put(dev / "kit" / "Node_Modules" / "pkg" / "p.md", "okapi package in any case\n")
+        put(dev / "kit" / "diſt" / "app.md", "okapi build output by a name APFS opens as dist\n")
+        put(dev / "kit" / "reel.mov" / "cut.md", "okapi notes in a folder named like a video\n")  # a near miss
+        put(self.acme / "docs" / "long.md", "tapir " + "w" * 600 * 1024)  # a note on the list keeps its own rules
+        self.assertEqual(notes.read("~/Developer/repos/acme/docs/long.md").partition("\n")[2][:9], "tapir www")
+        self.assertEqual([r["path"] for r in notes.search("tapir")], ["~/Developer/repos/acme/docs/long.md"])
+        self.assertEqual(edge.stat().st_size, 512 * 1024)
+        self.assertEqual(big.stat().st_size, 512 * 1024 + 6)
+        self.assertEqual(notes.read("~/Developer/shop/edge.txt").partition("\n")[2][:9], "okapi zzz")  # in parts
+        self.assertEqual(notes.read("~/Developer/shop/scripts/build"), "okapi a file named build\n")
+        self.assertIsNone(notes.text_of(big))  # a file that grew past the cap after its size was checked
+        walked, opened = [], []
+        with spied(walked, opened):
+            found = {r["path"] for r in notes.search("okapi")}
+            for rel in [f"shop/{s}" for s in self.SKIPPED] + ["shop/big.txt", "kit/Node_Modules/pkg/p.md",
+                                                                     "kit/diſt/app.md"]:
+                with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                    notes.read(f"~/Developer/{rel}")
+        self.assertEqual(found, {"~/Developer/shop/edge.txt", "~/Developer/shop/scripts/build", "~/Developer/kit/reel.mov/cut.md"})
+        self.assertEqual(notes.list_dir("~/Developer/kit")["entries"], [{"name": "reel.mov", "kind": "folder"}])
+        self.assertEqual([w for w in walked if Path(w).is_relative_to(dev)
+                          and {p.casefold() for p in Path(w).relative_to(dev).parts} & notes.DEV_SKIP], [])  # pruned
+        self.assertNotIn(str(big), opened)  # the size is checked before the file is opened
+        for rel in ["blob.dat", "late-nul.txt"] + [f"media/pic.{e}" for e in ("png", "JPEG", "pdf", "woff2", "tiﬀ")]:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(f"~/Developer/shop/{rel}")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.read("~/Developer/shop/NODE_MODULES/pkg/readme.md")  # any case
+        self.assertEqual([e["name"] for e in notes.list_dir("~/Developer/shop")["entries"]],
+                         ["edge.txt", "media", "scripts"])
+        self.assertEqual(notes.list_dir("~/Developer/shop/media")["entries"], [])
+        for rel in self.SKIPPED:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.list_dir(f"~/Developer/shop/{rel.rsplit('/', 1)[0]}")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.list_dir("~/Developer/kit/diſt")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.read("~/Developer/shop/diſt/a.md")  # APFS opens it as dist/a.md above
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.list_dir("~/Developer/shop/diſt")
+
+    def test_developer_values_redacted(self):
+        gh, aws, jwt = "gh" + "p_" + "Ab1" * 12, "AK" + "IA" + "ABCDEFGH23456789", "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
+        body = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=abc123\nexport GITHUB_TOKEN=\"tok-value-1\"\n"
+                "password: hunter22\ndb_passwd = pw-value-2\n\"client_secret\": \"s3cr3t-value\",\n\"session_token\": \"\",\n"
+                "aws_credential: cred-value-3\nNEXTAUTH_URL=http://auth.example\nsigning_key: 'quoted-value-4'\n"
+                "Use sk-proj-abcdefghijklmnopqrst for the wombat tool.\n"
+                f"gh {gh} here\nslack xoxb-1234567890-abcdefghij\naws {aws}\njwt {jwt}\n"
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nhunter22pem\n-----END RSA PRIVATE KEY-----\n"
+                "The monkey wrench: 10 mm\nSocket sizes = 10 mm and 12 mm\nUse sk-learn (scikit) here.\nAfter: the end.\n"
+                "if token == expected: retry\n"
+                "task-abcdefghijklmnopqrst highs_abcdefghijklmnopqrstu boxoxb-1234567890-abc OAKIAABCDEFGHIJKLMNOP\n"
+                "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=long-value-5\n"
+                "\"db_password\": \"it's-pass-7\",\nAUTH_SECRET = \"\"\"triple-value-8\"\"\"\n"
+                "vendor_key = \"\"\"lines-value-10\nnext-value-11\n\"\"\"\nrelay_secret=\"esc\\\"aped-value-12\"\n"
+                "mailer_token=\"wrap\\\nwrapped-value-13\"\ncipher_key = '''esc\\'''still-value-14'''\n"
+                "api_key: \"unclosed-value-9\n")
+        shown = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=[redacted]\nexport GITHUB_TOKEN=\"[redacted]\"\n"
+                 "password: [redacted]\ndb_passwd = [redacted]\n\"client_secret\": \"[redacted]\",\n\"session_token\": \"[redacted]\",\n"
+                 "aws_credential: [redacted]\nNEXTAUTH_URL=[redacted]\nsigning_key: '[redacted]'\n"
+                 "Use [redacted] for the wombat tool.\n"
+                 "gh [redacted] here\nslack [redacted]\naws [redacted]\njwt [redacted]\n"
+                 "[redacted]\n"
+                 "The monkey wrench: 10 mm\nSocket sizes = 10 mm and 12 mm\nUse sk-learn (scikit) here.\nAfter: the end.\n"
+                 "if token == expected: retry\n"  # near misses: a comparison, and words holding a token's start
+                 "task-abcdefghijklmnopqrst highs_abcdefghijklmnopqrstu boxoxb-1234567890-abc OAKIAABCDEFGHIJKLMNOP\n"
+                 "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=[redacted]\n"  # a long key
+                 "\"db_password\": \"[redacted]\",\nAUTH_SECRET = \"[redacted]\"\n"
+                 "vendor_key = \"[redacted]\"\nrelay_secret=\"[redacted]\"\n"
+                 "mailer_token=\"[redacted]\"\ncipher_key = '[redacted]'\n"
+                 "api_key: \"[redacted]\"\n")  # the other quote inside a quoted value, a triple-quoted value, one over
+        # lines, an escaped quote, a backslash before a line break, an escaped quote in a triple and one never closed
+        put(self.home / "Developer" / "shop" / "setup.md", body)
+        self.assertEqual(notes.read("~/Developer/shop/setup.md"), shown)
+        put(self.home / "Developer" / "shop" / "half.md", "quokka\n-----BEGIN PRIVATE KEY-----\nMIIEvQ\nAbCd\n")
+        self.assertEqual(notes.read("~/Developer/shop/half.md"), "quokka\n[redacted]")  # an unclosed block, to the end
+        put(self.home / "Developer" / "shop" / "tail.py", "quokka\nAPI_TOKEN = '''open-value-15\nrest-value-16\n")
+        self.assertEqual(notes.read("~/Developer/shop/tail.py"), "quokka\nAPI_TOKEN = '[redacted]'")  # an unclosed
+        # triple-quoted value, to the end
+        self.assertEqual(notes.search("vendor"), [{"path": "~/Developer/shop/setup.md", "lines": ["vendor_key = \"[redacted]\""]}])
+        self.assertEqual(notes.search("relay"), [{"path": "~/Developer/shop/setup.md", "lines": ["relay_secret=\"[redacted]\""]}])
+        self.assertEqual([r["path"] for r in notes.search("aws redacted")], ["~/Developer/shop/setup.md"])  # as shown
+        found = {r["path"]: r["lines"] for r in notes.search("wombat")}
+        self.assertEqual(found, {"~/Developer/shop/setup.md": ["Torque the wombat bolts to 25 ft-lb.",
+                                                               "Use [redacted] for the wombat tool."]})
+        self.assertEqual(notes.search("password"), [{"path": "~/Developer/shop/setup.md",
+                                                     "lines": ["password: [redacted]", "\"db_password\": \"[redacted]\","]}])
+        self.assertEqual(notes.search("slack"), [{"path": "~/Developer/shop/setup.md", "lines": ["slack [redacted]"]}])
+        for value in ("abc123", "hunter22", "hunter22pem", "s3cr3t", "quoted-value-4", "proj abcdefghijklmnopqrst",
+                      "xoxb", "MIIEowIBAAKCAQEA", "triple-value-8", "unclosed-value-9", "lines-value-10",
+                      "next-value-11", "aped-value-12", "wrapped-value-13", "still-value-14", "open-value-15",
+                      "rest-value-16"):  # a secret never finds its file
+            self.assertEqual(notes.search(value), [], value)
+        put(self.acme / "docs" / "commits.md", "Co-Authored-By: Claude\nkey: the price sheet\n")  # a note on the list
+        self.assertEqual(notes.read("~/Developer/repos/acme/docs/commits.md"), "Co-Authored-By: Claude\nkey: the price sheet\n")
+        self.assertEqual(notes.search("price sheet")[0]["lines"], ["key: the price sheet"])  # notes come back as before
+
+    def test_developer_search_ranks_md_first_and_caps_at_20(self):
+        dev = self.home / "Developer"
+        for i in range(25):  # more matching lines and the word in the path: these would come first by those alone
+            put(dev / "garage" / f"ibis-log-{i:02}.{'txt' if i % 2 else 'py'}", "ibis\n" * 6)
+        for i in range(4):
+            put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
+        put(self.acme / "docs" / "birds.md", "an ibis note\n")  # a note on the list ranks with the .md files
+        put(dev / "garage" / "README.MD", "ibis readme\n")
+        found = [r["path"] for r in notes.search("ibis")]
+        self.assertEqual(len(found), 20)
+        self.assertEqual(set(found[:6]), {"~/Developer/repos/acme/docs/birds.md", "~/Developer/garage/README.MD",
+                                          *(f"~/Developer/garage/notes/n{i}.md" for i in range(4))})
+        self.assertTrue(all(p.startswith("~/Developer/garage/ibis-log-") for p in found[6:]), found)
+        self.assertEqual(found[6], "~/Developer/garage/ibis-log-00.py")
+        self.assertEqual({Path(p).suffix for p in found[6:]}, {".py", ".txt"})  # .py and .txt both after every .md
+        for i in range(4, 22):
+            put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
+        opened = []
+        with spied([], opened):
+            found = [r["path"] for r in notes.search("ibis")]
+        self.assertEqual(len(found), 20)
+        self.assertTrue(all(p.lower().endswith(".md") for p in found), found)  # 24 .md hits fill every place
+        self.assertEqual([f for f in opened if "ibis-log" in f], [])  # so the other files are never read
+        put(self.acme / "scrum" / "jobs" / "003-c" / "review.md", "heron in a job\n")  # a project's scrum folder
+        put(dev / "vid" / "scrum" / "plan.txt", "heron in a scrum folder\n")
+        self.assertEqual(notes.search("heron"), [])  # not searched: jobs are scrum_find's
+        self.assertEqual(notes.read("~/Developer/vid/scrum/plan.txt"), "heron in a scrum folder\n")  # still read
+        self.assertEqual(notes.list_dir("~/Developer/vid/scrum")["entries"], [{"name": "plan.txt", "kind": "file"}])
 
 
 if __name__ == "__main__":
