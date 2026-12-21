@@ -16780,6 +16780,16 @@ class DigestQuestionsTest(unittest.TestCase):
         self.assertEqual(self.run_q(), first)
         self.assertEqual(first[0], {"id": "138", "questions": 2, "stops": 6})
 
+    def test_auto_machine_wait_labelled_auto_not_unanswered(self):
+        # run-all's self-clearing machine waits have no pick and no resume run: they read `auto`, never `unanswered`
+        self.since("2026-11-15T00:00:00+00:00")
+        self.write(*[self.stop(job, "machine", "waiting: memory pressure warn", auto=True)
+                     for job in ("101-a", "102-b", "103-c")])
+        _, text = self.run_q()
+        stops = self.section(text, "## Stops")
+        self.assertEqual(stops[2:], ["| waiting: memory pressure warn | 3 | 101-a, 102-b, 103-c | auto 3 | no |"])
+        self.assertNotIn("unanswered", text)
+
     def test_unknown_digest_refused(self):
         self.write(self.ask("101-a", "Ship it?"))
         for name in ("139", "1", "1388", "../x"):
@@ -16961,7 +16971,7 @@ class DigestQuestionsTest(unittest.TestCase):
         got, text = self.run_q()
         self.assertEqual(self.section(text, "## Stops"), self.HEADER + [
             "| Stalled: waiting on the E2E queue | 5 | 404-d, 405-e, 402-b | unanswered 5 | no |",
-            "| waiting: swap used | 2 | 407-g, 408-h | unanswered 2 | no |",
+            "| waiting: swap used | 2 | 407-g, 408-h | auto 2 | no |",
             "| Deploy now? | 1 | 411-k | unanswered 1 | no |",
             "| Fallback question? | 1 | 412-l | unanswered 1 | no |",
             "| Old style question? | 1 | 401-a | unanswered 1 | no |",
