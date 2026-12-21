@@ -1814,6 +1814,8 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     return bool(started)
 
 
+TASK_RESUME = ("task job: a Lilguy lane task has no worktree or build session to resume. Fix: answer its question on the "
+               "card, or add the task again (lanes/task.md).")
 OPS_RESUME = "ops job: there is no worktree or build session to resume. Fix: answer its question on the card, or run the lane again by hand (lanes/ops.md)."
 SIMPLE_RESUME = ("simple job: there is no pipeline to resume. Fix: finish the change by hand in the main checkout and run "
                  "/trevskills-commitpush, or discard it, then click Abort.")
@@ -1832,7 +1834,7 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     if board.simple_in_checkout(job):
         return SIMPLE_RESUME
     if board.no_pr_job(job):
-        return OPS_RESUME
+        return TASK_RESUME if job.get("lane") == "task" else OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
     machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
@@ -5193,6 +5195,7 @@ def shop_tick(project, repo, root) -> bool:
             text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else None
             if not simple_ok and (re.search(r"\bLane:\s*(?:simple|lilguy)\b", item["text"], re.I)  # legacy lilguy = simple
                                   or board.header_value(spec, "Lane", board.LANES) == "simple") \
+                    or board.header_in(board.feature_text(item["text"]), "Lane", board.LANES) == "task" \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms):

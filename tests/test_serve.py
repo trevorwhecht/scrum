@@ -9890,6 +9890,26 @@ class AutoResumeTest(unittest.TestCase):
                     with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
                         self.assertEqual(self.sweep(), want)
 
+    def test_auto_resume_skips_task_job(self):
+        """Job 2976: a stalled or needs-human Lilguy lane (lane task) job is never resumed; the same job as standard is."""
+        s = self.serve
+        (self.root / "runs" / "t.log").write_text("Traceback: something else broke")
+        for lane, want in (("task", []), ("standard", ["t"])):
+            for stage, reason in (("needs-human", "stalled in plan: no live session"),
+                                  ("spec", "stalled: no board update for 30 min and no live session")):
+                with self.subTest(lane=lane, stage=stage):
+                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
+                    self.jobs = [{"id": "t", "stage": stage, "lane": lane, "stalled": stage == "spec",
+                                  "reason": reason, "runlog": "runs/t.log"}]
+                    with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
+                        self.assertEqual(self.sweep(), want)
+
+    def test_task_resume_refusal(self):
+        s = self.serve
+        for manual in (False, True):
+            self.assertTrue(s.resume_refusal("p", self.root, {"id": "t", "lane": "task", "stage": "spec"}, manual=manual)
+                            .startswith("task job: a Lilguy lane task has no worktree"))
+
     def test_ops_resume_refusal(self):
         s = self.serve
         self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build"}))

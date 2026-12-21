@@ -1201,7 +1201,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     setup, when skip(item) is true (serve.py offload_tick: a digest item, `Runs on: main`, a main-only term; no I/O
     beyond reading its spec, it runs under the lock), pins `Lane: bigboy` (job 2486: header_in over feature_text(item
     text), else over its pre-written spec, as job_lane reads feature.md then spec.md; left for the local planner, it
-    reserves no files and takes no cloudSpec slot), has no pre-written spec with readable Likely files,
+    reserves no files and takes no cloudSpec slot) or `Lane: task` (job 2976: the Lilguy lane runs only on the main
+    Mac, reserving nothing), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
@@ -1237,8 +1238,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 continue
             spec = spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
-            if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) == "bigboy":
-                continue  # job 2486: no planner in the cloud; a local run claims it and splits it
+            if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
+                continue  # job 2486: no planner in the cloud; a local run claims it and splits it; job 2976: a task runs on the main Mac
             files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
@@ -7597,7 +7598,8 @@ def simple_item_held(now=None) -> bool:
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
-    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, always; or simple as the local
+    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, or a task job (job_lane task:
+    the Lilguy lane), always; or simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
     head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
@@ -7612,7 +7614,7 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         feature = (folder / "feature.md").read_text(errors="replace")
     except OSError:
         feature = ""  # dispatched, then failed as a step: the claim is put back
-    if DIGEST_PROPOSALS_RE.search(feature):
+    if DIGEST_PROPOSALS_RE.search(feature) or job_lane(root, job) == "task":  # job 2976: a Lilguy lane task runs on this Mac only
         return True
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
     if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*(?:simple|lilguy)\b", feature, re.I)  # legacy lilguy = simple
@@ -10901,8 +10903,9 @@ def simple_in_checkout(job: dict) -> bool:
 
 
 def no_pr_job(job: dict) -> bool:
-    """True for an ops job (lanes/ops.md): no worktree, branch, PR or builder session, so nothing resumes it."""
-    return job.get("lane") == "ops"
+    """True for an ops job (lanes/ops.md) or a Lilguy lane job (lane task, lanes/task.md): no worktree, branch, PR or
+    builder session, so nothing resumes it."""
+    return job.get("lane") in ("ops", "task")
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
@@ -10910,10 +10913,11 @@ NO_PR_REFUSAL = "not done: no PR recorded"
 
 def merge_refusal(job: dict) -> str | None:
     """Why `job` may not move to done, or None. Its PR must be MERGED; a PR-less job may finish only on a parent
-    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR) or a simple job in the main checkout."""
+    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR), an ops or task job (no_pr_job) or a simple
+    job in the main checkout."""
     pr = job.get("pr")
     if not pr:
-        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or simple_in_checkout(job) else NO_PR_REFUSAL
+        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops", "task") or simple_in_checkout(job) else NO_PR_REFUSAL
     m = PR_URL_RE.fullmatch(pr)
     if not m:
         return f"not done: could not confirm PR {pr} is merged: not a GitHub pull request URL"
@@ -14178,9 +14182,12 @@ def simple_prompt(root, job) -> str:
     (no parent or a Run-all parent, simple_read() found its anchors, not an ops job) gets a slim prompt that loads
     lanes/simple.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B simple-fit`
     itself (writes simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
-    Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`."""
+    Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`. A task job
+    (job_lane task, the Lilguy lane, job 2976) gets task_prompt, which loads lanes/task.md only."""
     job_id = job.get("id")
     plain = f"/trevskills-scrum start {job_id}"
+    if job_lane(root, job) == "task":
+        return task_prompt(root, job_id)
     try:
         jobs = read_board(root)["jobs"]
         parent = next((j for j in jobs if j["id"] == job.get("parent")), None) if job.get("parent") else None
@@ -14214,6 +14221,18 @@ def simple_prompt(root, job) -> str:
             f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
             f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
             f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
+
+
+def task_prompt(root, job_id) -> str:
+    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md."""
+    lane = LANE_DIR / "task.md"
+    root = os.path.abspath(root)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
+            f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    return (f"Lilguy lane session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never "
+            f"read SKILL.md. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
+            f"then follow the Lilguy lane in it for job {job_id} (the job is already claimed and its feature.md written: "
+            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.")
 
 
 def main(argv=None):
@@ -15147,7 +15166,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
-    if job_lane(root, job) == "simple":  # its orchestrator writes the code, so it keeps CLAUDE.md and the rules
+    if job_lane(root, job) in ("simple", "task"):  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
     else:  # job 1253: every other orchestrator writes no code; CLAUDE.md, rules and AGENTS.md cost ~30k tokens a start

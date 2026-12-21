@@ -316,6 +316,14 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(job["title"], "Fix the gadget. Lane: simple.")
         self.assertEqual(job["apiCap"], 4)  # the simple cap, not $20
 
+    def test_task_lane_stays_home(self):
+        """Job 2976: a `Lane: task.` (Lilguy lane) item never goes to the cloud runner, even while owa is behind pace."""
+        self.api_credit(150, expires=self.expires_in(3))
+        self.simple_items("[1] Lane: task. text Nick that the order is ready", "[3] Fix the widget")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Lane: task. text Nick that the order is ready\n", self.backlog())
+
     def test_owa_on_pace_keeps_simple_items_home(self):
         self.api_credit(15, expires=self.expires_in(3))  # 90% of the window gone, 92.5% spent
         self.simple_items("[1] Fix the gadget. Lane: simple.")

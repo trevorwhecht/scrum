@@ -10639,9 +10639,12 @@ print("stub err", file=sys.stderr)
         (self.repo / ".claude" / "settings.local.json").write_text(json.dumps({"enabledPlugins": {"claude-seo@seo": True}}))
         (self.root / "board.json").write_text(json.dumps({"jobs": [
             {"id": "001-std", "stage": "build", "lane": "standard"}, {"id": "002-lil", "stage": "build", "lane": "simple"},
-            {"id": "003-pinned", "stage": "spec"}]}))
+            {"id": "003-pinned", "stage": "spec"}, {"id": "004-task", "stage": "spec", "lane": "task"},
+            {"id": "005-task-pin", "stage": "spec"}]}))
         (self.root / "jobs" / "003-pinned").mkdir(parents=True)
         (self.root / "jobs" / "003-pinned" / "feature.md").write_text("# Tiny\n\nLane: simple — one line\n")
+        (self.root / "jobs" / "005-task-pin").mkdir(parents=True)
+        (self.root / "jobs" / "005-task-pin" / "feature.md").write_text("# Text Nick\nLane: task\n\nText Nick the order is ready\n")
 
         def run(job_id):
             self.out.unlink(missing_ok=True)
@@ -10652,7 +10655,8 @@ print("stub err", file=sys.stderr)
             return rec, settings
 
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}):  # a Run-all parent's own settings (job 1481)
-            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None)):
+            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None),
+                                ("004-task", None), ("005-task-pin", None)):  # job 2976: a task job runs skills by the global rules
                 rec, settings = run(job_id)
                 self.assertEqual(rec["argv"][:7], ["-p", "/p", "--model", "sonnet", "--permission-mode", "acceptEdits", "--strict-mcp-config"], job_id)
                 self.assertEqual(rec["argv"][7], "--settings", job_id)
@@ -22338,3 +22342,64 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
             board.cmd_set(self.root, self.id, ["lane=fast"])
         self.assertTrue(str(e.exception).startswith(f"simple-fit says fit: true for {self.id}"), str(e.exception))
+
+
+class TaskLaneTest(unittest.TestCase):
+    """Job 2976: the Lilguy lane (board lane `task`): one session does a non-code task, with no PR and nothing to resume."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Text Nick")
+        self.jd = self.root / "jobs" / self.id
+
+    def test_lanes_pin_task_and_simple(self):
+        for lane in ("simple", "task"):
+            self.assertIn(lane, board.LANES)
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        self.assertEqual(board.job_lane(self.root, {"id": self.id}), "task")
+
+    def test_task_job_has_no_pr_and_nothing_resumes_it(self):
+        job = {"id": self.id, "lane": "task", "stage": "spec"}
+        self.assertTrue(board.no_pr_job(job))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.simple_in_checkout(job))
+        self.assertEqual(board.merge_refusal({"id": self.id, "lane": "fast"}), board.NO_PR_REFUSAL)
+
+    def test_set_lane_task_and_done_without_pr(self):
+        board.cmd_set(self.root, self.id, ["lane=task"])
+        board.cmd_set(self.root, self.id, ["stage=done"])
+        job = board.find(board.read_board(self.root), self.id)
+        self.assertEqual((job["lane"], job["stage"]), ("task", "done"))
+
+    def test_task_job_stays_home_even_when_held(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        (self.jd / "queue-gates.txt").write_text("cpu_load(95%)\n")
+        (self.jd / board.CURRENT_GATES).write_text(json.dumps({"cpu_load": {"at": 1.0, "held": 99999}}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id, "lane": "task"}, []))
+        (self.jd / "feature.md").write_text("Lane: simple\nFix a typo\n")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), "control: a long-held simple job may go")
+
+    def test_cloud_claim_skips_task_item(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, f in (("Lane: task. text Nick that the order is ready", "n.py"), ("Free", "f.py")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"## Likely files\n- `{f}`\n")
+        out = board.cmd_cloud_claim(self.root, 5)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Free"])
+        self.assertTrue((self.root / "backlog.md").read_text().startswith(
+            "# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n"))
+
+    def test_start_of_a_task_job_gets_the_task_prompt(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        prompt = board.simple_prompt(self.root, board.find(board.read_board(self.root), self.id))
+        self.assertIn(str(board.LANE_DIR / "task.md"), prompt)
+        self.assertIn(f"Lilguy lane session for /trevskills-scrum start {self.id}", prompt)
+        self.assertNotIn("simple.md", prompt)
+        self.assertNotIn("simple-fit", prompt)
