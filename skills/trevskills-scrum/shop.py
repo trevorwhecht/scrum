@@ -262,7 +262,7 @@ HOOK = ("mkdir -p \"$d/.git/hooks\" && printf %s '" + HOOK_SH + "' > \"$d/.git/h
 CLONE = ('d="$HOME/scrum-work/{p}"; b={b}; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
          ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "${{b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
          ' | sed "s,^origin/,,")}}" && git -C "$d" merge --ff-only "refs/remotes/origin/${{b:-HEAD}}";'
-         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone ${{b:+--branch "$b"}} -- {u} "$d"; fi && ' + HOOK + " && " + TRUST)
+         ' else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- {u} "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi; fi && ' + HOOK + " && " + TRUST)
 BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 WHY_MAX = 300  # clone()'s why: git's stderr on one line, cut here so a shop line stays one line
 # The clone's modified or staged tracked files go into one named stash (git diff HEAD); untracked files stay. Never

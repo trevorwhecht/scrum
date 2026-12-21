@@ -1,4 +1,4 @@
-import ast, contextlib, datetime, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
+import ast, contextlib, datetime, hashlib, io, json, os, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
 import unittest
 import zipfile
 from pathlib import Path
@@ -73,7 +73,7 @@ class RunTest(ShopCase):
         opts = " ".join(shop.SSH_OPTS)
         self.assertIn("ServerAliveInterval=15", opts)
         self.assertIn("ServerAliveCountMax=4", opts)
-        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 2)
+        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 3)
         self.assertIn('git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch', shop.CLONE)
         self.assertIn("git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone", shop.CLONE)
 
@@ -2362,8 +2362,9 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
 CLONE = ('d="$HOME/scrum-work/onewitharts"; b=\'\'; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
          '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
          '-q "${b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")}" && git -C "$d" merge '
-         '--ff-only "refs/remotes/origin/${b:-HEAD}"; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone ${b:+--branch "$b"} -- '
-         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
+         '--ff-only "refs/remotes/origin/${b:-HEAD}"; else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi; fi && ' + shop.HOOK + " && " + shop.TRUST)
 ENDED = shop.ENDED.format(pid=4242, p="onewitharts", d=shop.SHOP_LOGS, j="964-shop-x")
 
 
@@ -2731,6 +2732,24 @@ class DispatchTest(SetupCase):
         self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
         self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
         self.assertFalse(shop.clone("onewitharts", URL, branch="bad;id")[0])
+
+    def test_first_clone_of_a_base_branch_under_zsh(self):
+        """Job 2949: the shop's login shell is zsh, which never splits an unquoted ${b:+--branch "$b"} into two words."""
+        zsh = "/bin/zsh"
+        if not os.path.exists(zsh):
+            self.skipTest("no zsh here")
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+        cmd = shop.CLONE[:-len(" && " + shop.HOOK + " && " + shop.TRUST)]  # the clone itself; the hook and trust steps are not under test
+        for b, want in (("dev", "dev"), ("", "main")):
+            dest = Path(self.home) / "scrum-work" / "onewitharts"
+            shutil.rmtree(dest, ignore_errors=True)
+            c = cmd.format(p="onewitharts", u=shlex.quote(URL), b=shlex.quote(b))
+            r = REAL_RUN([zsh, "-c", c], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.git("symbolic-ref", "--short", "HEAD", cwd=dest), want)
 
     def commit_branch(self, work, bare, message, branch):
         self.git("commit", "-q", "--allow-empty", "-m", message, cwd=work)
