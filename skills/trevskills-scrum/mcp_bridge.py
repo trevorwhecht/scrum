@@ -37,6 +37,8 @@ shown, and secret values come back as [redacted]; memory_save adds a short fact 
 folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
 truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
 (scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
+contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
+~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -490,6 +492,37 @@ PROJECT = {"type": "string", "description": "Project name, as scrum_projects lis
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
 DEVICE = {"type": "string", "description": "Spotify Connect device name, as spotify_devices lists it (optional)"}
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
+CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
+CONTACTS_QUERY_MAX = 200
+UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
+
+
+def _find_uv():
+    uv = shutil.which("uv", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
+    if not uv:
+        raise ToolError("could not run contacts_search: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
+    return uv
+
+
+def t_contacts_search(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        raise ToolError("query is required")
+    if len(q) > CONTACTS_QUERY_MAX:
+        raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.contacts_search", "--", q]  # --: a query starting with - is not an option
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run contacts_search: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run contacts_search ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError("contacts search failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "[]"
+
+
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 def state_dir() -> Path:
@@ -658,6 +691,11 @@ TOOLS = {
                    "exports, .git and build or package folders are never listed. A big folder comes in parts of 500.",
                    {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
                    ["path"], RO),
+    "contacts_search": (t_contacts_search, "Fuzzy-search Trevor's Contacts by name, nickname or company, read-only (no "
+                        "edits). Returns a JSON list of name, company, nickname, phones, emails and last_text_date "
+                        "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
+                        {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"}},
+                        ["query"], RO),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
