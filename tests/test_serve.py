@@ -13553,6 +13553,54 @@ class WatchdogIdleParentTest(unittest.TestCase):
         states = {j["id"]: j for j in self.serve.job_states(self.root, None)}
         self.assertEqual(states["002-second"]["heldBy"], "cpu_load; heavy_cap(2/2): two jobs (7, 8)")
 
+    def test_held_by_reads_unchanged_current_gates_once(self):
+        """Job 2964: a second held_by over an unchanged current-gates.json parses it from the cache; a changed file re-reads."""
+        self.queue_board({"id": "002-second", "stage": "waiting"})
+        d = self.root / "jobs" / "002-second"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "current-gates.json"
+        f.write_text(json.dumps({"heavy_cap": {"at": time.time(), "text": "heavy_cap(2/2)"}}))
+        job = {"id": "002-second", "stage": "waiting"}
+        real = Path.read_text
+        reads = []
+        def counting(p, *a, **k):
+            if p.name == "current-gates.json":
+                reads.append(str(p))
+            return real(p, *a, **k)
+        with mock.patch.object(Path, "read_text", counting):
+            self.assertEqual(self.serve.held_by(self.root, job, {}), "heavy_cap(2/2)")
+            self.assertEqual(self.serve.held_by(self.root, job, {}), "heavy_cap(2/2)")
+            self.assertEqual(len(reads), 1)
+            f.write_text(json.dumps({"cpu_load": {"at": time.time(), "text": "cpu_load(9)"}}))
+            os.utime(f, ns=(1, f.stat().st_mtime_ns + 5_000_000_000))
+            self.assertEqual(self.serve.held_by(self.root, job, {}), "cpu_load(9)")
+            self.assertEqual(len(reads), 2)
+
+    def test_current_gates_cache_survives_mtime_change_between_calls(self):
+        """Job 2964 review: many threads reading while the file changes each get a value, never a KeyError or a stale one."""
+        d = self.root / "jobs" / "009-x"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "current-gates.json"
+        errors, seen = [], []
+        def work(n):
+            try:
+                for i in range(40):
+                    f.write_text(json.dumps({"g%d" % n: 1}))
+                    os.utime(f, ns=(1, 1_000_000_000 * (n * 100 + i + 1)))
+                    got = self.serve._read_current_gates(f)
+                    seen.append(got is None or isinstance(got, dict))
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+        ts = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+        [t.start() for t in ts]
+        [t.join(60) for t in ts]
+        self.assertEqual(errors, [])
+        self.assertTrue(all(seen) and len(seen) == 160)
+        f.write_text(json.dumps({"final": 2}))
+        os.utime(f, ns=(1, 999_000_000_000))
+        self.assertEqual(self.serve._read_current_gates(f), {"final": 2})
+        self.assertEqual(self.serve._GATES_CACHE[str(f)][1], {"final": 2})
+
     def test_held_by_plain_reason_without_gate(self):
         """Job 1437: a waiting job with done dependencies and no fresh gate says so; an open blocker or another stage gets None."""
         self.queue_board({"id": "001-first", "stage": "done"}, {"id": "009-open", "stage": "running"},

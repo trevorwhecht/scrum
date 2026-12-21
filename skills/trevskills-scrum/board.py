@@ -7246,10 +7246,30 @@ SHOP_ROOM_TTL = 180  # seconds serve.py's shop-room.json counts as fresh
 SHOP_FIRST_MAX_S = 300  # seconds an `any` waiting child is left to the shop before this Mac claims it anyway
 
 
+_RUNS_ON_CACHE = {}  # {path: (st_mtime_ns, feature.md's header Runs on)}; re-read only when the mtime changes
+_RUNS_ON_LOCK = threading.Lock()  # board requests run on threads
+
+
+def _header_runs_on(path: Path) -> str | None:
+    """header_value(path, "Runs on", RUNS_ON), kept per path and st_mtime_ns so an unchanged feature.md is not re-read."""
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = str(path)
+    with _RUNS_ON_LOCK:
+        hit = _RUNS_ON_CACHE.get(key)
+        if hit and hit[0] == mtime:
+            return hit[1]
+        value = header_value(path, "Runs on", RUNS_ON)
+        _RUNS_ON_CACHE[key] = (mtime, value)
+        return value
+
+
 def stored_runs_on(root, job: dict) -> str | None:
     """The job's tag as it stands: feature.md's header `Runs on:`, else its board `runs_on`; None when untagged.
     Never asks Jev and never writes, so it is safe under the board lock."""
-    return header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "Runs on", RUNS_ON) \
+    return _header_runs_on(Path(root) / "jobs" / str(job.get("id")) / "feature.md") \
         or (job.get("runs_on") if job.get("runs_on") in RUNS_ON else None)
 
 
