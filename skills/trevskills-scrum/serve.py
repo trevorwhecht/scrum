@@ -14563,9 +14563,9 @@ def newest_digest(d: Path, listed: bool = False) -> Path | None:
     """The highest-numbered digest folder in d that has a jobs.txt, or None. listed (the weekly kind) also needs a jobs.txt
     naming a job: board.cmd_weekly_start claims a window with no done job as `window` plus an empty jobs.txt and spawns no
     session, so that folder is passed over (a per-project empty jobs.txt is a questions-only digest that does run)."""
-    names = sorted((x for x in d.iterdir() if x.is_dir() and board.DIGEST_RE.fullmatch(x.name) and (x / "jobs.txt").is_file()),
-                   reverse=True) if d.is_dir() else []
-    return next((x for x in names if not listed or (x / "jobs.txt").read_text(errors="replace").strip()), None)
+    names = sorted((x for x in d.iterdir() if board.DIGEST_RE.fullmatch(x.name)), reverse=True) if d.is_dir() else []
+    return next((x for x in names if x.is_dir() and (x / "jobs.txt").is_file()
+                 and (not listed or (x / "jobs.txt").read_text(errors="replace").strip())), None)
 
 
 def digest_pid_alive(folder) -> bool:
