@@ -13990,6 +13990,18 @@ class GuardTestsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "src/app/aGuard.test.ts\nsrc/b.usage.test.ts\n")
 
+    def test_lists_a_test_naming_the_e2e_folder_as_a_path_piece(self):
+        """Jobs 1770 and 1775: a spec added to e2e/ after Check left a test reading that folder red on main."""
+        (self.wt / "scripts").mkdir()
+        (self.wt / "scripts/e2e-fixtures.test.ts").write_text("const dir = path.join(REPO, 'e2e')\n")
+        (self.wt / "scripts/plain.test.ts").write_text("const dir = path.join(REPO, 'docs')\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "scripts/e2e-fixtures.test.ts\nsrc/app/aGuard.test.ts\n")
+
     def test_prints_nothing_without_a_guard(self):
         self.git(self.wt, "rm", "-q", "src/app/aGuard.test.ts")
         r = run_board("--dir", str(self.root), "guard-tests", self.job)
