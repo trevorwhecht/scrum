@@ -460,6 +460,36 @@ def held_by(root, job, stage):
     return "; ".join(ents[g] for g in sorted(ents)) or NO_HOLD_TEXT
 
 
+HELD_BY_TTL = 15  # seconds a project root's held_by results stand (job 2973): a board request inside it makes no file stat
+HELD_BY_CACHE: dict[str, tuple[float, dict]] = {}  # str(root) -> (started at, {job id: (job state, held_by result)})
+HELD_BY_LOCK = threading.Lock()  # board requests run on threads
+
+
+def held_by_cached(root, job, stage):
+    """held_by(root, job, stage), kept per project root for HELD_BY_TTL seconds (job 2973: 73 board.json requests over 5 s,
+    held_by's stats of a waiting job's gate files and project.md read 2-4 s on billmeez). A result stands while the job's
+    own state it reads (stage, depends_on and their stages, pause, play queue, overlap hold, setup) is unchanged; a job that
+    is not waiting is not cached (held_by returns None for it with no file read)."""
+    if job.get("stage") != "waiting":
+        return held_by(root, job, stage)
+    deps = job.get("depends_on") or []
+    state = (tuple(deps), tuple(stage.get(d) for d in deps), bool(job.get("paused")), bool(job.get("play_queued")),
+             bool(job.get("overlap_hold")), job.get("setup"), job.get("runs_on"))
+    now, key = time.time(), str(root)
+    with HELD_BY_LOCK:
+        began, jobs = HELD_BY_CACHE.get(key) or (now, {})
+        if now - began >= HELD_BY_TTL or now < began:
+            began, jobs = now, {}
+        hit = jobs.get(job.get("id"))
+        HELD_BY_CACHE[key] = (began, jobs)
+        if hit and hit[0] == state:
+            return hit[1]
+    result = held_by(root, job, stage)
+    with HELD_BY_LOCK:
+        jobs[job.get("id")] = (state, result)
+    return result
+
+
 def mem_held(root, job):
     """True for a non-manual light job whose queue-gates.txt names vm_pressure or swap; cpu_first lets it lead while held_work."""
     return (not job.get("play_queued_manual") and board.light_job(root, job)
@@ -8375,6 +8405,31 @@ def slow_ticks_bg(slows) -> bool:
     return start_bg(SLOW_TICKS_LOCK, SLOW_TICKS_THREADS, "slow-ticks", run)
 
 
+CHECKOUT_ALERT_LOCK = threading.Lock()  # job 2973: held while checkout_alert_bg's thread runs; one at a time, every repo
+CHECKOUT_ALERT_THREADS: list[threading.Thread] = []  # checkout_alert_bg's threads still alive at the last start (tests join them)
+
+
+def checkout_alert_bg(repos) -> bool:
+    """Job 2973: run checkout_alert_refresh(repo) for each repo of `repos`, in turn, on one daemon thread called
+    `checkout-alert`, so its git calls (up to 60 s each on a slow disk) never hold the watchdog thread. One thread at a
+    time (CHECKOUT_ALERT_LOCK, non-blocking): while the last one runs this returns False and starts nothing. A repo's
+    failure prints `watchdog: checkout alert: <e>` and the next repo still runs. True when it started the thread."""
+    if not repos or not CHECKOUT_ALERT_LOCK.acquire(blocking=False):
+        return False
+    refresh = checkout_alert_refresh
+
+    def run():
+        try:
+            for repo in repos:
+                try:
+                    refresh(repo)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: checkout alert: {e}", file=sys.stderr, flush=True)
+        finally:
+            CHECKOUT_ALERT_LOCK.release()
+    return start_bg(CHECKOUT_ALERT_LOCK, CHECKOUT_ALERT_THREADS, "checkout-alert", run)
+
+
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
@@ -8401,6 +8456,7 @@ def watchdog_tick():
        thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
        the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
+       checkout_alert_bg's one thread stores each repo's ahead-of-origin alert in CHECKOUT_ALERT every tick (job 2973), so a board request runs no git and the watchdog thread none.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -8468,6 +8524,10 @@ def watchdog_tick():
         write_shop_room()  # before any cmd_ready reads it this tick
     except (Exception, SystemExit) as e:
         print(f"watchdog: shop room: {e}", file=sys.stderr, flush=True)
+    try:  # job 2973: the git checks checkout_alert's board request used to run itself, on their own thread
+        checkout_alert_bg(list(board.projects().values()))
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: checkout alert: {e}", file=sys.stderr, flush=True)
     try:  # job 2275: after shop-room.json, which says whether a worker has room for a tunnel project's first job
         shop_tunnel_tick()
     except (Exception, SystemExit) as e:
@@ -12449,34 +12509,34 @@ def auto_off(project, root):
     return {"since": lines[last_on + 1][0], "claimable": n} if n else None
 
 
-CHECKOUT_ALERT_EVERY = 60  # seconds between one repo's checkout_alert git checks
-CHECKOUT_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, ahead-alert or None)
+CHECKOUT_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, ahead-alert or None), written by checkout_alert_refresh on the watchdog tick
+
+
+def checkout_alert_refresh(repo: Path) -> None:
+    """Set CHECKOUT_ALERT[repo] to (now, the ahead-alert): repo's current branch has commits missing from the last fetched
+    origin/<branch> (no fetch here), else None. A detached HEAD, no origin/<branch> ref or a failed git call gives no
+    ahead-alert. The watchdog tick runs it for every project (job 2973: the two git calls took 4-11 s inside a board
+    request on a slow disk); a no-git project (board.no_git, job 1362) has no checkout, so it runs no git call."""
+    if board.no_git(repo / "scrum"):
+        return
+    alert = None
+    branch = git_run(repo, "symbolic-ref", "--short", "HEAD")
+    name = branch.stdout.strip()
+    if not branch.returncode and name:
+        ahead = git_run(repo, "rev-list", "--count", f"origin/{name}..HEAD")
+        n = int(ahead.stdout.strip()) if not ahead.returncode and ahead.stdout.strip().isdigit() else 0
+        if n:
+            alert = (f"{Path(repo).name} main checkout has {n} commit(s) not on origin/{name}, "
+                     f"so merges cannot go live. Push them, or run git reset --hard origin/{name} yourself "
+                     "in the chat to drop them; agents never run it.")
+    CHECKOUT_ALERT[str(repo)] = (time.time(), alert)
 
 
 def checkout_alert(repo: Path, jobs: list[dict]) -> str | None:
-    """The board-wide alert when repo's live checkout cannot go live, else None. First: its current branch has commits
-    missing from the last fetched origin/<branch> (no fetch here; that git check runs once per repo every
-    CHECKOUT_ALERT_EVERY seconds). A detached HEAD, no origin/<branch> ref or a failed git call gives no ahead-alert.
-    Else: the newest done job (highest updatedAt) has a reason starting `merged, not live: fast-forward failed`.
-    A no-git project (board.no_git, job 1362) has no checkout to go live: None, with no git call."""
-    if board.no_git(repo / "scrum"):
-        return None
-    hit = CHECKOUT_ALERT.get(str(repo))
-    now = time.time()
-    if hit and now - hit[0] < CHECKOUT_ALERT_EVERY:
-        alert = hit[1]
-    else:
-        alert = None
-        branch = git_run(repo, "symbolic-ref", "--short", "HEAD")
-        name = branch.stdout.strip()
-        if not branch.returncode and name:
-            ahead = git_run(repo, "rev-list", "--count", f"origin/{name}..HEAD")
-            n = int(ahead.stdout.strip()) if not ahead.returncode and ahead.stdout.strip().isdigit() else 0
-            if n:
-                alert = (f"{Path(repo).name} main checkout has {n} commit(s) not on origin/{name}, "
-                         f"so merges cannot go live. Push them, or run git reset --hard origin/{name} yourself "
-                         "in the chat to drop them; agents never run it.")
-        CHECKOUT_ALERT[str(repo)] = (now, alert)
+    """The board-wide alert when repo's live checkout cannot go live, else None. First: the ahead-alert the watchdog tick
+    last stored in CHECKOUT_ALERT (checkout_alert_refresh; no git call here, none stored yet gives none). Else: the newest
+    done job (highest updatedAt) has a reason starting `merged, not live: fast-forward failed`."""
+    alert = (CHECKOUT_ALERT.get(str(repo)) or (0, None))[1]
     if alert:
         return alert
     done = [j for j in jobs if j.get("stage") == "done"]
@@ -12843,7 +12903,7 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if (gates := timed("held_by", held_by, root, job, stage)) and not job.get("waitingOn"):
+        if (gates := timed("held_by", held_by_cached, root, job, stage)) and not job.get("waitingOn"):
             job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
@@ -13017,7 +13077,7 @@ def job_states(root, ids):
         jobs = [j for j in jobs if j.get("stage") not in ("done", "aborted")]
     stage = {j.get("id"): j.get("stage") for j in cached_board(root).get("jobs", [])}
     return [{"id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "reason": j.get("reason"),
-             "heldBy": held_by(root, j, stage),
+             "heldBy": held_by_cached(root, j, stage),
              "pr": j.get("pr"), "lane": j.get("lane"), "paused": bool(j.get("paused")), "stalled": board.stalled(j),
              "play_queued": bool(j.get("play_queued")), "question": j.get("question"), "options": j.get("options"),
              "stuck": bool(j.get("stuck"))}

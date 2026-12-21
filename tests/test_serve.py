@@ -13576,6 +13576,45 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(self.serve.held_by(self.root, job, {}), "cpu_load(9)")
             self.assertEqual(len(reads), 2)
 
+    def test_second_board_request_stats_no_gate_file(self):
+        """Job 2973: held_by results stand per project root for HELD_BY_TTL, so a job_states request inside it makes no file stat
+        or read under the root's jobs folders (or of project.md); a changed job state, or a request past the TTL, reads again."""
+        self.queue_board({"id": "002-second", "stage": "waiting"}, {"id": "003-third", "stage": "waiting"})
+        for jid, text in (("002-second", "heavy_cap(2/2)"), ("003-third", "cpu_load(9)")):
+            d = self.root / "jobs" / jid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "current-gates.json").write_text(json.dumps({text.split("(")[0]: {"at": time.time(), "text": text}}))
+        self.serve.HELD_BY_CACHE.clear()
+        self.addCleanup(self.serve.HELD_BY_CACHE.clear)
+        seen = []
+
+        def watch(name, real):
+            def counting(p, *a, **k):
+                if "jobs" in Path(p).parts or Path(p).name == "project.md":
+                    seen.append((name, str(p)))
+                return real(p, *a, **k)
+            return counting
+        with mock.patch.object(Path, "stat", watch("stat", Path.stat)), \
+                mock.patch.object(Path, "read_text", watch("read_text", Path.read_text)), \
+                mock.patch.object(Path, "exists", watch("exists", Path.exists)), \
+                mock.patch.object(Path, "is_file", watch("is_file", Path.is_file)):
+            first = [j["heldBy"] for j in self.serve.job_states(self.root, None)]
+            self.assertEqual(first, ["heavy_cap(2/2)", "cpu_load(9)"])
+            self.assertTrue(seen)  # the first request does read the gate files
+            seen.clear()
+            self.assertEqual([j["heldBy"] for j in self.serve.job_states(self.root, None)], first)
+            self.assertEqual(seen, [])  # second request: no stat, no read
+            self.queue_board({"id": "002-second", "stage": "waiting", "paused": True}, {"id": "003-third", "stage": "waiting"})
+            seen.clear()
+            self.assertEqual([j["heldBy"] for j in self.serve.job_states(self.root, None)], first)
+            self.assertTrue(seen)  # 002's own state changed: it reads again, while 003 stays cached
+            self.assertFalse([x for x in seen if "003-third" in x[1]])
+            seen.clear()
+            began = self.serve.HELD_BY_CACHE[str(self.root)][0]
+            with mock.patch.object(self.serve.time, "time", return_value=began + self.serve.HELD_BY_TTL + 1):
+                self.serve.job_states(self.root, None)
+            self.assertTrue([x for x in seen if "003-third" in x[1]])  # past the TTL both re-read
+
     def test_current_gates_cache_survives_mtime_change_between_calls(self):
         """Job 2964 review: many threads reading while the file changes each get a value, never a KeyError or a stale one."""
         d = self.root / "jobs" / "009-x"
@@ -17147,6 +17186,7 @@ class CheckoutAlertTest(unittest.TestCase):
 
     def board(self, root, jobs):
         (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.serve.checkout_alert_refresh(root.parent)  # the watchdog tick's half (job 2973)
         return self.serve.board_with_activity(root, "p")["checkoutAlert"]
 
     def test_ahead_of_origin_alerts(self):
@@ -17197,20 +17237,77 @@ class CheckoutAlertTest(unittest.TestCase):
         with mock.patch.object(self.serve, "git_run", return_value=failing):
             self.assertIsNone(self.board(self.repo(name="broken", ahead=1), []))
 
-    def test_git_check_cached(self):
+    def test_board_request_runs_no_git(self):
+        """Job 2973: board_with_activity reads CHECKOUT_ALERT only; checkout_alert_refresh (the watchdog tick) runs the two git
+        calls, so a second board request after the first makes none, and the tick's next refresh sees the cleared alert."""
         root = self.repo(ahead=1)
         (root / "board.json").write_text(json.dumps({"jobs": []}))
         ok = lambda out: subprocess.CompletedProcess([], 0, out, "")
-        with mock.patch.object(self.serve, "git_run", side_effect=[ok("main\n"), ok("1\n"), ok("main\n"), ok("0\n")]) as g, \
-                mock.patch.object(self.serve.time, "time", side_effect=[1000.0, 1059.0, 1061.0]):
-            want = ("myrepo main checkout has 1 commit(s) not on origin/main, so merges cannot go live. Push them, or run "
-                    "git reset --hard origin/main yourself in the chat to drop them; agents never run it.")
-            self.assertEqual(self.serve.board_with_activity(root, "p")["checkoutAlert"], want)
+        want = ("myrepo main checkout has 1 commit(s) not on origin/main, so merges cannot go live. Push them, or run "
+                "git reset --hard origin/main yourself in the chat to drop them; agents never run it.")
+        with mock.patch.object(self.serve, "git_run", side_effect=[ok("main\n"), ok("1\n"), ok("main\n"), ok("0\n")]) as g:
+            self.assertIsNone(self.serve.board_with_activity(root, "p")["checkoutAlert"])  # nothing stored before the first tick
+            self.serve.checkout_alert_refresh(root.parent)
             self.assertEqual(g.call_count, 2)
             self.assertEqual(self.serve.board_with_activity(root, "p")["checkoutAlert"], want)
-            self.assertEqual(g.call_count, 2)
+            self.assertEqual(self.serve.board_with_activity(root, "p")["checkoutAlert"], want)
+            self.assertEqual(g.call_count, 2)  # two board requests after the refresh: no git_run in either
+            self.serve.checkout_alert_refresh(root.parent)
             self.assertIsNone(self.serve.board_with_activity(root, "p")["checkoutAlert"])
             self.assertEqual(g.call_count, 4)
+
+    def test_refresh_skips_no_git_project(self):
+        root = self.repo()
+        with mock.patch.object(self.serve.board, "no_git", return_value=True), \
+                mock.patch.object(self.serve, "git_run") as g:
+            self.serve.checkout_alert_refresh(root.parent)
+        g.assert_not_called()
+        self.assertEqual(self.serve.CHECKOUT_ALERT, {})
+
+    def test_bg_thread_refreshes_every_repo(self):
+        """checkout_alert_bg runs checkout_alert_refresh for each repo on its own thread; a failing repo prints and the next runs."""
+        seen = []
+
+        def fake(repo):
+            seen.append(repo)
+            if repo == "a":
+                raise RuntimeError("boom")
+        err = io.StringIO()
+        with mock.patch.object(self.serve, "checkout_alert_refresh", fake), contextlib.redirect_stderr(err):
+            self.assertTrue(self.serve.checkout_alert_bg(["a", "b"]))
+            for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+        self.assertEqual(seen, ["a", "b"])
+        self.assertIn("watchdog: checkout alert: boom", err.getvalue())
+        self.assertFalse(self.serve.CHECKOUT_ALERT_LOCK.locked())
+
+    def test_bg_slow_git_does_not_block_starter(self):
+        """A blocked git_run keeps the thread busy, yet checkout_alert_bg returns at once and a second call starts nothing."""
+        root = self.repo(ahead=1)
+        entered, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(*a, **k):
+            calls.append(a)
+            entered.set()
+            release.wait(30)
+            return subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.object(self.serve, "git_run", slow):
+            started = time.time()
+            self.assertTrue(self.serve.checkout_alert_bg([root.parent]))
+            self.assertLess(time.time() - started, 5)
+            self.assertTrue(entered.wait(30))
+            self.assertFalse(self.serve.checkout_alert_bg([root.parent]))  # the last thread still runs
+            self.assertEqual(len(calls), 1)
+            release.set()
+            for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+        self.assertTrue(self.serve.checkout_alert_bg([root.parent]))  # free again
+        for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+
+    def test_watchdog_tick_starts_bg_for_every_project(self):
+        """watchdog_tick hands every registered repo to checkout_alert_bg and calls checkout_alert_refresh itself nowhere
+        (running the whole tick here would start real work; the thread's behaviour is the two tests above)."""
+        tick = inspect.getsource(self.serve.watchdog_tick)
+        self.assertIn("checkout_alert_bg(list(board.projects().values()))", tick)
+        self.assertNotIn("checkout_alert_refresh(", tick)
 
 
 class JobCostTest(unittest.TestCase):

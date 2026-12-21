@@ -2788,7 +2788,7 @@ PROCESSES = (
     ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
     ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
-    ("Actions alerts", ("actions_alert",), ()),
+    ("Actions alerts", ("actions_alert", "checkout_alert_refresh", "checkout_alert_bg"), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
     ("Idle cleanup", ("idle_cleanup", "idle_cleanup_bg", "stop_dev_servers", "stop_orphans", "stop_headless_chrome",
