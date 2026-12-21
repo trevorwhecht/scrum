@@ -193,6 +193,34 @@ class BridgeTest(unittest.TestCase):
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
 
+    def test_add_lilguy_lane(self):
+        """Job 2976: lane=lilguy queues a Lilguy lane task (`Lane: task. `), started now unless an urgency is passed."""
+        text = "text Nick that the order is ready"
+        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy"})["isError"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: task. {text}", "urgency": "now"})
+        self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", "urgency": "later"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: task. {text}", "urgency": "later"})
+        for args in ({"lane": "scrum"}, {}):
+            self.call("scrum_add", {"project": "vanguard", "text": text, **args})
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": text, "urgency": "later"})
+        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy"})
+                         ["content"][0]["text"])
+        self.assertEqual((out["added"], out["matches"][0]["id"]), (False, "x1"))
+        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+        self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy", "force": True})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. add a dark mode toggle", "urgency": "now"})
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
+        self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
+
+    def test_add_bad_lane(self):
+        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        for lane in ("fast", "task", "", 3):
+            with self.subTest(lane=lane):
+                self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x y", "lane": lane})["isError"])
+        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+
     def test_add_refuses_duplicates_unless_forced(self):
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
         self.assertFalse(out["added"])

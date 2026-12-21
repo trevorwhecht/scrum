@@ -27,7 +27,8 @@ knows which repo or folder Trevor means before it hands work off. With a note na
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
 scrum_find searches every project's jobs and backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
-force is true, so the same work is not done twice.
+force is true, so the same work is not done twice. scrum_add lane=lilguy queues a one-off task (`Lane: task. <text>`,
+urgency now unless one is passed) for the Lilguy lane (lanes/task.md); lane=scrum or no lane is the normal pipeline.
 notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
 files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
 .claude, docs, skills and agents), and nothing else; memory_save adds a short fact to a memory note in the home memory
@@ -220,7 +221,10 @@ def t_backlog(a):
 
 
 def t_add(a):
-    urgency = a.get("urgency") or "later"
+    lane = a.get("lane")
+    if lane is not None and lane not in ("lilguy", "scrum"):
+        raise ToolError("lane must be lilguy or scrum")
+    urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
     if not (a.get("text") or "").strip():
@@ -228,8 +232,9 @@ def t_add(a):
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
+    text = f"Lane: task. {a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                       {"op": "add", "text": a["text"], "urgency": urgency}))
+                                       {"op": "add", "text": text, "urgency": urgency}))
 
 
 MAP_MAX = 100_000  # characters of the scrum map returned (the file was 71,000 and a cut at 60,000 lost its tail); claude_map.py splits a longer note into parts this size
@@ -386,9 +391,14 @@ TOOLS = {
                    {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
     "scrum_add": (t_add, "Add a backlog item. urgency later (default) puts it at the bottom, next at the top, now "
                   "starts a job for it at once. It refuses work that looks already queued or running and returns the "
-                  "matches; force=true adds it anyway, only once Trevor says it is different.",
+                  "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
+                  "one-off task that is not a code change (send a text or email, run a skill, check something) for "
+                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Leave lane "
+                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline.",
                   {"project": PROJECT, "text": {"type": "string"},
-                   "urgency": {"type": "string", "enum": ["later", "next", "now"]}, "force": {"type": "boolean"}},
+                   "urgency": {"type": "string", "enum": ["later", "next", "now"],
+                               "description": "Default later; now with lane=lilguy"},
+                   "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"}},
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) for words. Returns at most 20 notes, each with its "
