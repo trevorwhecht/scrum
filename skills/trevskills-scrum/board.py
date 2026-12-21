@@ -5999,8 +5999,10 @@ def cmd_related_tests(root, job_id) -> list:
 
 
 def guard_tests(wt) -> list:
-    """Each tracked test file (`git ls-files`, `is_test_path`, still on disk) in wt whose text holds `.baseline.json`,
-    sorted: a guard over a baseline file, run by the jest fast-lane Test whatever the diff holds. [] when none."""
+    """Each tracked test file (`git ls-files`, `is_test_path`, still on disk) in wt whose text holds `.baseline.json`
+    or names the E2E folder as a quoted path piece (`'e2e'`), sorted: a guard over a baseline file or over the specs
+    a fast-lane E2E reviewer adds after Check (jobs 1770, 1775), run by the jest fast-lane Test whatever the diff
+    holds. [] when none."""
     wt = Path(wt)
     try:
         tracked = _git(wt, "-c", "core.quotePath=false", "ls-files", "--").decode().splitlines()
@@ -6011,7 +6013,8 @@ def guard_tests(wt) -> list:
         if not is_test_path(f) or not (wt / f).is_file():
             continue
         try:
-            if ".baseline.json" in (wt / f).read_text(errors="replace"):
+            text = (wt / f).read_text(errors="replace")
+            if ".baseline.json" in text or "'e2e'" in text:
                 out.append(f)
         except OSError:
             continue
