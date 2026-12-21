@@ -12328,22 +12328,41 @@ def cached_backlog_items(root):
     return items
 
 
-PULSE_CACHE = (None, [])  # (file_key of pulse.log, board._json_lines of it); replaced whole, never mutated
+PULSE_CACHE = (None, [], 0, [], b"")  # (file_key of pulse.log, its newline-ended dict lines, byte offset past them, dicts of an unterminated last line, the up-to-256 bytes before the offset); replaced whole, never mutated
+
+
+def _bytes_before(path, end):
+    """The up-to-256 bytes of path just before byte end (b"" when unreadable)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, end - 256))
+            return f.read(min(256, end))
+    except OSError:
+        return b""
 
 
 def auto_off(project, root):
     """board.autoOff: {"since", "claimable"} when scrum/project.md has no Auto continue line, pulse.log once had
     project's auto True and claimable_count's test finds lines in cached_backlog_items(root), else None. since is the t
     of the first pulse line after the last auto True one (None, not yet a line after it). pulse.log is re-read only
-    when its file_key changes."""
+    when its file_key changes, and then only past the byte offset already read: a full read when the file shrank, its
+    inode changed or the bytes before the offset changed."""
     global PULSE_CACHE
     if auto_continue(root) is not None:
         return None
     path = board.pulse_path()
     key = file_key(path)
     if PULSE_CACHE[0] != key:
-        PULSE_CACHE = (key, board._json_lines(path) if key else [])
-    lines = board.pulse_auto(PULSE_CACHE[1], project)
+        old = PULSE_CACHE
+        if key and old[0] and old[0][0] == key[0] and key[2] >= old[2] and _bytes_before(path, old[2]) == old[4]:
+            new, end, tail = board._json_lines_from(path, old[2])
+            PULSE_CACHE = (key, old[1] + new, end, tail, _bytes_before(path, end))
+        elif key:
+            new, end, tail = board._json_lines_from(path)
+            PULSE_CACHE = (key, new, end, tail, _bytes_before(path, end))
+        else:
+            PULSE_CACHE = (key, [], 0, [], b"")
+    lines = board.pulse_auto(PULSE_CACHE[1] + PULSE_CACHE[3], project)
     last_on = max((i for i, (_, on) in enumerate(lines) if on), default=None)
     if last_on is None or last_on + 1 >= len(lines):
         return None
