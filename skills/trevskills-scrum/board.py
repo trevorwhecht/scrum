@@ -5732,7 +5732,7 @@ def _e2e_dir(wt):
     """testDir from playwright.config.* (a plain string literal outside comments, as _pw_test_dirs reads it), else e2e/,
     else tests/ (repo-relative, no trailing slash)."""
     for cfg in sorted(wt.glob("playwright.config.*")):
-        if test_dirs := _pw_test_dirs(cfg.read_text(encoding="utf-8", errors="replace")):
+        if (test_dirs := _pw_test_dirs(cfg.read_text(encoding="utf-8", errors="replace"))) and "$" not in test_dirs[0]:
             return test_dirs[0].strip().removeprefix("./").rstrip("/")
     return "e2e" if (wt / "e2e").is_dir() else "tests"
 

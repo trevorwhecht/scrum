@@ -12923,6 +12923,55 @@ class E2eDirTest(unittest.TestCase):
         self.assertEqual(self.e2e_dir(None), "tests")
 
 
+class PlaywrightConfigFormsTest(unittest.TestCase):
+    """_tests_only_since and _e2e_dir on every playwright.config form seen in digest 221 plus untried ones (job 2930): a
+    changed spec under the real test folder is never tests-only, and _e2e_dir names the real folder or its fallback."""
+
+    FORMS = {
+        "plain": ("export default { testDir: './specs' }\n", "specs"),
+        "double quotes": ('export default { testDir: "./specs" }\n', "specs"),
+        "template literal": ("export default { testDir: `./specs` }\n", "specs"),
+        "line comment first": ("// testDir: './unit'\nexport default { testDir: './specs' }\n", "specs"),
+        "block comment first": ("/* testDir: './unit' */\nexport default { testDir: './specs' }\n", "specs"),
+        "url before it": ("export default { use: { baseURL: 'http://x' }, testDir: './specs' }\n", "specs"),
+        "slashes in a string": ("export default { use: { a: '/*' }, testDir: './specs' } // */\n", "specs"),
+        "slash-star in a string then comment": ("const a = '/*'\nexport default { testDir: './specs' }\n// end */\n", "specs"),
+        "regex with slashes": ("export default { testIgnore: /a\\/\\//, testDir: './specs' }\n", "specs"),
+        "shorthand": ("const testDir = './specs'\nexport default { testDir }\n", "specs"),
+        "spread": ("import base from './base'\nexport default { ...base, testDir: './specs' }\n", "specs"),
+        "spread only": ("import base from './base'\nexport default { ...base }\n", "specs"),
+        "path.join": ("export default { testDir: path.join(__dirname, 'specs') }\n", "specs"),
+        "concatenated": ("export default { testDir: './sp' + 'ecs' }\n", "specs"),
+        "dirname template": ("export default { testDir: `${__dirname}/specs` }\n", "specs"),
+        "inside projects": ("export default { projects: [{ name: 'a', testDir: './specs' }] }\n", "specs"),
+        "top level and projects": ("export default { testDir: './specs', projects: [{ name: 'a' }] }\n", "specs"),
+    }
+
+    def run_form(self, cfg, real):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*a):
+                return subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (root / "playwright.config.ts").write_text(cfg)
+            git("add", "-A")
+            git("commit", "-q", "-m", "cfg")
+            head = git("rev-parse", "HEAD")
+            (root / real).mkdir()
+            (root / real / "a.spec.ts").write_text("x\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "spec")
+            return board._tests_only_since(root, head), board._e2e_dir(root)
+
+    def test_forms(self):
+        for name, (cfg, real) in self.FORMS.items():
+            only, e2e = self.run_form(cfg, real)
+            self.assertFalse(only, name)
+            self.assertIn(e2e, (real, "e2e", "tests"), name)
+
+
 class StripJsCommentsRegexClassTest(unittest.TestCase):
     """board._strip_js_comments: a `/` inside a regex literal's `[...]` class does not close it (job 2920)."""
 
