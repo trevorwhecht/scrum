@@ -1620,7 +1620,12 @@ def slowest_call(calls, elapsed, started=None):
     and secs (its slowest single call), n (calls of that name), total (their summed seconds), all rounded, plus
     `untimed` (elapsed minus every timed call's seconds) only when more than total. With started (time.monotonic() at the
     run's start) and 4-item calls it adds `gap` (rounded seconds, only from 1) and `gap_after` (the call it follows or
-    `start`) for the longest stretch between two timed calls or before the first (job 2903)."""
+    `start`) for the longest stretch between two timed calls or before the first (job 2903). Job 2945: a 4-item call that
+    contains another name's call of over half a second (start_ready.cmd_ready around cmd_ready.heavy_job) is a wrapper: it is left out of
+    the name, totals and `untimed`, so the line names the slow part and nested seconds are not counted twice."""
+    def inner(c, d):  # d finished first (a wrapper is appended after its inner calls) and lies within c
+        return d[1] != c[1] and d[2] > 0.5 and calls.index(d) < calls.index(c) and d[3] - d[2] >= c[3] - c[2] - 1e-9 and d[3] <= c[3] + 1e-9
+    calls = [c for c in calls if len(c) < 4 or not any(len(d) > 3 and inner(c, d) for d in calls)] or calls
     sums: dict[str, float] = {}
     for _, name, secs, *_ in calls:
         sums[name] = sums.get(name, 0.0) + secs

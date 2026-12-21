@@ -10591,7 +10591,10 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 continue
             undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
             if backlog_items is None and not shop and not manual and "stage" in k:
-                backlog_items = read_backlog(root)[1]  # once per call, for every lane-less child's _job_points
+                try:
+                    backlog_items = read_backlog(root)[1]  # once per call, for every lane-less child's _job_points
+                except (SystemExit, OSError):
+                    backlog_items = None  # heavy_job reads for itself and keeps its own handler
             heavy = not shop and not manual and timed("cmd_ready.heavy_job", heavy_job, root, k, parent_lane=parent.get("lane"), items=backlog_items)
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:

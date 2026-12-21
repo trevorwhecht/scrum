@@ -375,6 +375,13 @@ class RunsOnTest(unittest.TestCase):
         self.assertEqual(jp.call_count, 3, "each lane-less child asks for its points")
         self.assertLessEqual(rb.call_count, 1, "backlog.md is read once per call")
 
+    def test_ready_claims_when_backlog_is_unreadable_job_2945(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        with mock.patch.object(board, "read_backlog", side_effect=OSError("unreadable")):
+            out = board.cmd_ready(self.root, PAR)
+        self.assertEqual(out["ready"], ["010-a"])
+
     def test_ready_times_its_parts(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"))
