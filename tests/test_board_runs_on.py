@@ -386,6 +386,28 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.ready(), [])
             self.assertEqual((self.job(PAR)["stage"], self.job(PAR)["reason"]), ("running", None))
 
+    def test_ready_tagging_never_rereads_the_board_per_child(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{i}-k", f"k{i}", runs_on="any") for i in range(4)))
+        self.room()
+        self.jev(AssertionError("already tagged: no Jev"))
+        inside, reads, real_tag, real_read = [], [], board.tag_runs_on, board.read_board
+
+        def tag(*a, **kw):
+            inside.append(1)
+            try:
+                return real_tag(*a, **kw)
+            finally:
+                inside.pop()
+
+        def read(*a, **kw):
+            if inside:
+                reads.append(1)
+            return real_read(*a, **kw)
+        with mock.patch.object(board, "tag_runs_on", tag), mock.patch.object(board, "read_board", read):
+            self.ready()
+        self.assertEqual(reads, [], "tag_runs_on takes the caller's job dict, never its own read_board")
+
     def test_ready_claims_any_child_when_no_room(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"), self.kid("011-b", "b"))
@@ -649,7 +671,7 @@ class RunsOnTest(unittest.TestCase):
             self.runall(self.kid("010-a", "a"))
             with mock.patch.object(board, "tag_runs_on") as tag:
                 self.assertEqual(self.ready(), [])
-            tag.assert_called_once_with(self.root, "010-a")
+            tag.assert_called_once_with(self.root, "010-a", mock.ANY)
             self.assertNotIn("runs_on", self.job("010-a"))
             self.assertIn("shop_first_since", self.job("010-a"))
 

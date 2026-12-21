@@ -7243,14 +7243,15 @@ def jev_main_only(text: str, terms: list[str], log_path: Path) -> bool | None:
     return {"main": True, "any": False}.get(decision)
 
 
-def tag_runs_on(root, job_id: str) -> str:
+def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
     """The job's Runs on tag. feature.md's header wins and is stored when it differs from the board's `runs_on`; else
     the stored tag; else it is decided once: `main` for an edit kind (feature.md `Kind: edit-*`), `any` for an empty main_only_terms() (no Jev call), else jev_main_only
     over feature.md plus spec.md (`main` / `any`), falling back to names_main_only when Jev is unsure or down. A
     decided tag is stored under the lock only when the job is still untagged. A tag the fallback decided before
     spec.md existed is stored with `runs_on_guess: true`; the first later call that finds spec.md asks Jev once more
-    over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock."""
-    job = find(read_board(root), check_id(job_id))
+    over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock.
+    `job` is the caller's board dict for job_id, read in place of re-parsing board.json (cmd_ready asks per waiting child)."""
+    job = job or find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job_id
     head = header_value(folder / "feature.md", "Runs on", RUNS_ON)
     stored = job.get("runs_on") if job.get("runs_on") in RUNS_ON else None
@@ -10473,7 +10474,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if k["stage"] == "waiting" and k.get("setup") != "pending" and not k.get("wake") \
                     and only in (None, k["id"]) and not shop_excluded(root, k, jobs):
                 try:
-                    tag_runs_on(root, k["id"])
+                    tag_runs_on(root, k["id"], k)
                 except SystemExit:
                     pass  # gone meanwhile: the lock below reads the live board
     with locked_board(root) as board:
