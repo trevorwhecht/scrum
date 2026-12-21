@@ -15973,6 +15973,41 @@ class SimpleFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Edit src/a.ts to read the jar\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
+    def test_simple_estimate_bare_name_without_test(self):
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (2, 50))
+
+    def test_simple_estimate_bare_name_with_test(self):
+        for test in ("LineItemRow-Mobile.test.tsx", "LineItemRow-Mobile.viewBlank.test.tsx"):
+            with self.subTest(test):
+                self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n", "src/ui/" + test: "t\n"})
+                self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (1, 10))
+                subprocess.run(["git", "-C", str(self.root.parent), "rm", "-qf", "src/ui/" + test], check=True)
+
+    def test_simple_estimate_bare_name_ambiguous(self):
+        self.tracked({"a/Row.tsx": "x\n", "b/Row.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (0, 0))
+
+    def test_simple_estimate_bare_name_unknown_and_md(self):
+        self.tracked({"docs/guide/NOTES.md": "x\n"})
+        repo = self.root.parent
+        self.assertEqual(board.simple_estimate("Fix Missing.tsx\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("Fix NOTES.md\n", repo), (1, 10))
+
+    def test_simple_estimate_bare_name_without_git(self):
+        repo = self.root.parent
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "Row.tsx").write_text("x\n")
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", repo), (0, 0))
+
+    def test_simple_fit_bare_name_over_limit(self):
+        self.points(1)
+        (self.jd / "feature.md").write_text("Fix the spacing in LineItemRow-Mobile.tsx\n")
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        out = self.fit()
+        self.assertIs(out["fit"], False)
+        self.assertIn("about 50 added lines", out["why"])
+
     def test_simple_fit_refuses_critical_item(self):
         """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point simple fit."""
         self.points(1)

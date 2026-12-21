@@ -7030,13 +7030,40 @@ def _request_text(feature_text: str) -> str:
     return re.sub(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", "", feature_text)
 
 
+def _simple_tracked(repo: Path) -> list[str]:
+    """The repo's `git ls-files` paths; empty when repo has no .git, git fails or times out (30 s)."""
+    if not (repo / ".git").exists():
+        return []
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    return [p.decode("utf-8", "replace") for p in r.stdout.split(b"\0") if p]
+
+
 def simple_estimate(text: str, repo) -> tuple[int, int]:
     """(files, lines): the distinct file paths text names that exist under repo, or hold a `/` with their folder
     existing there (a new file), and SIMPLE_LINES_PER_FILE added lines per file (4 x that for a new non-.md file). A bare or short name matching no
     repo path (an example in the prose) is not counted (job 1339)."""
     repo = Path(repo)
     files = lines = 0
+    tracked: list[str] | None = None  # git ls-files, read once and only for a bare name
     for p in set(SIMPLE_PATH_RE.findall(text)):
+        if "/" not in p and not (repo / p).exists():
+            if tracked is None:
+                tracked = _simple_tracked(repo)
+            hits = [t for t in tracked if t.rsplit("/", 1)[-1] == p]
+            if len(hits) == 1:  # job 2991: a bare name resolves to its one tracked file
+                files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE
+                stem, ext = p.rsplit(".", 1)
+                folder = hits[0].rpartition("/")[0]
+                if ext in ("ts", "tsx") and ".test." not in p and not any(
+                        t.rpartition("/")[0] == folder and t.rsplit("/", 1)[-1].startswith(stem)
+                        and t.endswith((".test.ts", ".test.tsx")) for t in tracked):
+                    files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * 4  # the test the change ships
+            continue
         if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()):
             new_code = not (repo / p).exists() and not p.endswith(".md")  # job 2962: a new code file built +123 vs 10
             files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * (4 if new_code else 1)
