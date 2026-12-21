@@ -325,6 +325,10 @@ def t_notes_read(a):
     return notes_mod().read(a.get("path"), 1 if a.get("part") is None else a["part"])
 
 
+def t_notes_list(a):
+    return notes_mod().list_dir(a.get("path"), 1 if a.get("part") is None else a["part"])
+
+
 def t_memory_save(a):
     return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
                             a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
@@ -488,6 +492,11 @@ TOOLS = {
                      {"query": {"type": "string"}}, ["query"], RO),
     "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned (no other file). A long note "
                    "comes in parts: the reply says how many, and part picks one.",
+                   {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
+                   ["path"], RO),
+    "notes_list": (t_notes_list, "List one folder under ~/Developer on Trevor's Mac (path like ~/Developer/mechanical): "
+                   "each entry's name and whether it is a file or folder, read-only. Secrets, keys, logins, dumps, "
+                   "exports, .git and build or package folders are never listed. A big folder comes in parts of 500.",
                    {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
                    ["path"], RO),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "

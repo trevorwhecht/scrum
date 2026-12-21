@@ -383,6 +383,41 @@ class NotesTest(unittest.TestCase):
             with self.assertRaises(mcp_bridge.ToolError, msg=missing):  # no such file, or a folder
                 notes.read(missing)
 
+    def test_developer_folder_lists(self):
+        dev = self.home / "Developer"
+        put(dev / "mechanical" / "CLAUDE.md", "# Mechanical\n")
+        put(dev / "mechanical" / "tools.md", "wrenches\n")
+        put(dev / "mechanical" / "tacoma" / "brakes.txt", "pads\n")
+        put(dev / "mechanical" / ".env.local", "SHOP_PIN=1\n")  # blocked
+        put(dev / "mechanical" / "node_modules" / "pkg" / "index.js", "x\n")  # skipped
+        put(dev / "mechanical" / "worktrees" / "wt" / "CLAUDE.md", "x\n")  # skipped
+        mechanical = {"path": "~/Developer/mechanical", "entries": [
+            {"name": "CLAUDE.md", "kind": "file"}, {"name": "tacoma", "kind": "folder"}, {"name": "tools.md", "kind": "file"}]}
+        self.assertEqual(notes.list_dir("~/Developer/mechanical"), mechanical)
+        self.assertEqual(notes.list_dir(str(dev / "mechanical") + "/"), mechanical)  # the full path, a trailing slash
+        self.assertEqual(notes.list_dir("~/Developer/mechanical/tacoma"),
+                         {"path": "~/Developer/mechanical/tacoma", "entries": [{"name": "brakes.txt", "kind": "file"}]})
+        self.assertEqual(notes.list_dir("~/Developer")["entries"], [
+            {"name": "home", "kind": "folder"}, {"name": "mechanical", "kind": "folder"}, {"name": "repos", "kind": "folder"}])
+        for refused in ("~/Developer/mechanical/CLAUDE.md", "~/Developer/mechanical/nope", "~/.claude", "~/.claude/skills",
+                        "~/.claude/skills/alpha", str(self.root / "outside"), "~", "~/", "", "  ", None, 7,
+                        "~/Developer/mechanical/node_modules", "~/Developer/mechanical/worktrees/wt"):
+            with self.assertRaises(mcp_bridge.ToolError, msg=refused):
+                notes.list_dir(refused)
+        for i in range(1201):  # a big folder comes in parts of 500 entries
+            put(dev / "many" / f"f{i:04}.txt", "x\n")
+        first = notes.list_dir("~/Developer/many")
+        self.assertEqual((first["part"], first["parts"], len(first["entries"])), (1, 3, 500))
+        self.assertEqual(first["entries"][0], {"name": "f0000.txt", "kind": "file"})
+        last = notes.list_dir("~/Developer/many", 3)
+        self.assertEqual((last["part"], last["parts"], len(last["entries"])), (3, 3, 201))
+        self.assertEqual(last["entries"][-1], {"name": "f1200.txt", "kind": "file"})
+        self.assertEqual(notes.list_dir("~/Developer/many", 2)["entries"][0], {"name": "f0500.txt", "kind": "file"})
+        for bad in (0, 4, "2", True):
+            with self.assertRaises(mcp_bridge.ToolError, msg=bad):
+                notes.list_dir("~/Developer/many", bad)
+        self.assertNotIn("part", notes.list_dir("~/Developer/mechanical"))  # one part needs no part fields
+
 
 if __name__ == "__main__":
     unittest.main()

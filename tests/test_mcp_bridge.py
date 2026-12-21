@@ -362,6 +362,8 @@ class BridgeTest(unittest.TestCase):
         tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         self.assertTrue(tools["notes_search"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["notes_read"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["notes_list"]["annotations"]["readOnlyHint"])
+        self.assertEqual(tools["notes_list"]["inputSchema"]["required"], ["path"])
         self.assertFalse(tools["memory_save"]["annotations"]["readOnlyHint"])
         self.assertEqual(tools["memory_save"]["inputSchema"]["required"], ["name", "fact"])
         self.assertIn("never a password or key", tools["memory_save"]["description"])
@@ -386,6 +388,14 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(self.call("notes_search", {"query": "the a"})["isError"])
             self.assertTrue(self.call("notes_read", {"path": str(registry)})["isError"])
             self.assertTrue(self.call("memory_save", {"name": "Bad Name", "fact": "x"})["isError"])
+            (home / "Developer" / "mechanical").mkdir(parents=True)
+            (home / "Developer" / "mechanical" / "CLAUDE.md").write_text("# Mechanical\n")
+            r = self.call("notes_list", {"path": "~/Developer/mechanical"})
+            self.assertFalse(r["isError"], r)
+            self.assertEqual(json.loads(r["content"][0]["text"]),
+                             {"path": "~/Developer/mechanical", "entries": [{"name": "CLAUDE.md", "kind": "file"}]})
+            self.assertTrue(self.call("notes_list", {"path": "~/.claude"})["isError"])
+            self.assertTrue(self.call("notes_list", {"path": "~/Developer/mechanical", "part": 2})["isError"])
 
     def test_notes_error_is_a_tool_error_when_run_as_a_script(self):
         """The LaunchAgent runs mcp_bridge.py as __main__; notes.py's ToolError must still be the one call_tool catches."""

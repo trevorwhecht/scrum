@@ -31,6 +31,14 @@ PART = mcp_bridge.MAP_MAX - 300  # characters of a long note in one notes_read r
 NAME = re.compile(r"[a-z0-9_-]{1,80}")  # a memory note's file name, without .md
 TYPES = ("user", "feedback", "project", "reference")
 FACT_MAX = 4000  # characters in one saved fact
+LIST_PART = 500  # entries of a big folder in one notes_list reply
+# Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees.
+DEV_SKIP = {"node_modules", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__"} | claude_map.SKIP_DIRS
+# File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
+BLOCK = (
+    claude_map.NEVER_OPEN.pattern,  # .env*, .credentials.json, .claude.json, mcp-secret, mcp-public-url
+)
+NEVER = re.compile("|".join(f"(?:{b})" for b in BLOCK), re.I)
 
 
 def home():
@@ -117,27 +125,87 @@ def text_of(real):
         return None
 
 
-def dev_file(path):
-    """The real file behind `path`, a ~/Developer/... path; a ToolError says why a path is not one."""
-    p = home() / path[2:] if path.startswith("~/") else Path(path)
-    if not claude_map.under(p, dev_root()):
-        raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned "
-                        "or a file under ~/Developer")
+def blocked(name):
+    """True for a file or folder name under ~/Developer a chat never gets: a secret, key, login, dump or export."""
+    return bool(NEVER.fullmatch(name))
+
+
+def refusal(parts, folder):
+    """Why a path under ~/Developer (its parts below it, `folder` when the last one is a folder) is never listed,
+    searched or read; "" when it may be."""
+    for i, part in enumerate(parts):
+        if blocked(part):
+            return f"{part} is a secret, key, login, dump or export, never shown"
+        if (folder or i < len(parts) - 1) and part.lower() in DEV_SKIP:
+            return f"{part} holds packages, build output, caches or worktrees, never shown"
+    return ""
+
+
+def dev_check(p, folder):
+    """(real path, "") for `p`, a path under ~/Developer a chat may read (a file) or list (`folder`), else (None, why)."""
+    root = dev_root()
+    if not claude_map.under(p, root):
+        return None, "is not under ~/Developer or one of the notes: use a ~/... path notes_search or notes_list returned"
+    if why := refusal(p.relative_to(root).parts, folder):
+        return None, why
     real = claude_map.realpath(p)
-    if not real.is_file():
-        raise ToolError(f"{path} is not a file under ~/Developer")
-    return real
+    if folder and not real.is_dir():
+        return None, "is not a folder under ~/Developer"
+    if not folder and not real.is_file():
+        return None, "is not a file under ~/Developer"
+    return real, ""
+
+
+def dev_path(path, folder=False):
+    """(~/... path, real path) of a ~/Developer path a chat may read (a file) or list (`folder`); a ToolError says why
+    another path is refused, before any file is opened."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ToolError("path takes a ~/Developer/... path")
+    s = path.strip()
+    p = home() / s[2:] if s.startswith("~/") else Path(s)
+    real, why = dev_check(p, folder) if p.is_absolute() else (None, "is not a ~/... path")
+    if real is None:
+        raise ToolError(f"{s}: {why}")
+    return shown(p), real
 
 
 def dev_files():
-    """[(~/... path, real file)] of every file under ~/Developer, in walk order."""
+    """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order: blocked and skipped
+    folders are pruned before they are entered."""
     out = []
     for dirpath, dirs, files in os.walk(dev_root()):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.lower() not in DEV_SKIP)
         for name in sorted(files):
-            f = Path(dirpath) / name
-            out.append((shown(f), claude_map.realpath(f)))
+            real, _why = dev_check(Path(dirpath) / name, False)
+            if real is not None:
+                out.append((shown(Path(dirpath) / name), real))
     return out
+
+
+def list_dir(path, part=1):
+    """{"path", "entries": [{"name", "kind": file or folder}]} of one folder under ~/Developer, sorted by name, without
+    the entries dev_check refuses; a folder of more than LIST_PART entries comes in parts, `part` from 1, with "part"
+    and "parts" set."""
+    shown_path, real = dev_path(path, folder=True)
+    if isinstance(part, bool) or not isinstance(part, int):
+        raise ToolError("part is a whole number from 1")
+    try:
+        names = sorted(os.listdir(real))
+    except OSError as e:
+        raise ToolError(f"could not list {shown_path} ({e.__class__.__name__})")
+    folder = home() / shown_path[2:]
+    out = []
+    for name in names:
+        is_dir = (real / name).is_dir()
+        if dev_check(folder / name, is_dir)[0] is not None:
+            out.append({"name": name, "kind": "folder" if is_dir else "file"})
+    total = max(1, -(-len(out) // LIST_PART))
+    if not 1 <= part <= total:
+        raise ToolError(f"part is 1 to {total} for {shown_path}")
+    reply = {"path": shown_path, "entries": out[(part - 1) * LIST_PART:part * LIST_PART]}
+    if total > 1:
+        reply.update(part=part, parts=total)
+    return reply
 
 
 def search_hit(query, q, path, text):
@@ -182,7 +250,7 @@ def read(path, part=1):
     real = note_files().get(path)
     listed = real is not None
     if not listed:
-        real = dev_file(path)
+        path, real = dev_path(path)
     if isinstance(part, bool) or not isinstance(part, int):
         raise ToolError("part is a whole number from 1")
     text = claude_map.read(real) if listed else text_of(real)
