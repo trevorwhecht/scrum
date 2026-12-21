@@ -9475,6 +9475,13 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
                 uclaim = 0
             if uclaim > 0:
                 usage_text = f"Nothing starts on this Mac though {uclaim} items could start: {usage}; {stuck_shop_running()} jobs run on the shop"
+                try:  # the offload route as offload_tick reads it: with none, say which credit is out
+                    route, reason, _ = cloud_runner.pick_route(credit_status(), datetime.now(timezone.utc),
+                                                               cloud_runner.held_by_account(offload_boards()))
+                except (Exception, SystemExit):
+                    route, reason = "api", ""
+                if route is None:
+                    usage_text += f"; offload has no route: {reason}"
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent), ("uheld", uheld or None), ("uclear", uclear or None),
                                         ("usent", usent)) if v is not None})
