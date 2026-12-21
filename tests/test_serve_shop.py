@@ -1046,6 +1046,29 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(gates("043-a"), "shop_no_tunnel:5434\n")
             self.assertEqual(self.calls(), [])
 
+    def test_shop_tick_docstring_names_tunnel_branch(self):
+        """Job 2936: shop_tick's docstring names the tunnel-marker branch and both gates it gives the held jobs."""
+        doc = self.serve.shop_tick.__doc__
+        self.assertIn("shop_no_tunnel", doc)
+        self.assertIn("shop_full", doc)
+        self.assertIn("stale or missing", doc)
+
+    def test_shop_pool_filter_shared(self):
+        """Job 2936: the tunnel-marker branch and the main pool both call shop_held_pool; neither repeats the filter."""
+        import inspect
+        src = inspect.getsource(self.serve.shop_tick)
+        self.assertEqual(src.count("shop_held_pool("), 2)
+        self.assertNotIn("board.shop_excluded(", src)
+
+    def test_shop_held_pool_skips_paused_setup_excluded(self):
+        """Job 2936: shop_held_pool keeps a waiting child and drops a paused, a setup-pending and a lilguy job."""
+        root = self.project("mm", self.runall(
+            {"id": "043-a"}, {"id": "044-b", "paused": True}, {"id": "045-c", "setup": "pending"},
+            {"id": "046-d", "feature": "Lane: lilguy\nFix the widget\n"}))
+        jobs = self.board.read_board(root)["jobs"]
+        got = [j["id"] for j in self.serve.shop_held_pool("mm", root, jobs)]
+        self.assertEqual(got, ["043-a"])
+
     def test_worker_account_list_limits_pick(self):
         (self.owa / "limit_until").write_text(f"{int(time.time()) + 3600}\n")  # pick_account names only main
         self.workers("solo 1 owa\nnewmac 2 main,owa\n")
