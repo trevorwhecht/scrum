@@ -402,7 +402,7 @@ class ContractTest(unittest.TestCase):
     def test_approver_groups_and_gates_follow_ups(self):
         text = (ROOT / "agents" / "scrum-approver.md").read_text()
         for phrase in ("same file or area", "one bullet", "one bullet per file", "every rule ID",
-                       "`cosmetic:`", "`Goal:` line", "roadmap.md", "`- Notes:` line",
+                       "- cosmetic: <file>", "`Goal:` line", "roadmap.md", "`- Notes:` line",
                        "advance the goal", "never under `## Follow-ups`", "no goal line"):
             self.assertIn(phrase, text, phrase)
         self.assertNotIn("becomes one Follow-up", text)
@@ -498,7 +498,7 @@ class ContractTest(unittest.TestCase):
         template = approver[approver.index("    APPROVE\n"):approver.index("**ESCALATE only")]
         self.assertIn("\n    ## Live checks\n", template)
         self.assertLess(template.index("## Manual checks"), template.index("## Live checks"))
-        manual = self.section(approver, "**Manual checks.**", "**Out-of-scope follow-ups.**")
+        manual = self.section(approver, "**Manual checks.**", "**Follow-up sources.**")
         for phrase in ("what a command can decide goes under `## Live checks`", "never ruled `defer` without one"):
             self.assertIn(phrase, manual, phrase)
 
@@ -1136,8 +1136,21 @@ class ContractTest(unittest.TestCase):
         self.assertIn("Use it only when a remaining `[blocking]` finding is real and must be fixed before shipping; a "
                       "`[minor]` finding, a Note or taste never justifies REWORK, on any lane and whether or not cool "
                       "down is on.", text)
-        self.assertIn("Each latest-round `[minor]` finding the diff does not fix gets a defer ruling and becomes a "
-                      "`## Follow-ups` bullet through the Follow-up gate below.", text)
+        self.assertIn("Each latest-round `[minor]` finding the diff does not fix gets a defer ruling and stays in the "
+                      "review file (see Follow-up sources).", text)
+
+    def test_approver_files_no_minor_follow_up(self):  # job 2725
+        text = (ROOT / "agents" / "scrum-approver.md").read_text()
+        rule = self.section(text, "**Follow-up sources.**", "**Follow-up gate.**")
+        for phrase in ("comes only from: an unfixed `[blocking]` finding; a `Critical:` finding; a waived failing "
+                       "test or lint", "a `Datafix:` line", "or Trevor's words", "`[minor]` findings, Notes, nits, "
+                       "style, lint and pre-existing or environmental review notes stay in the review file",
+                       "one `## Dropped` line giving their count", "even when pre-existing or out of scope"):
+            self.assertIn(phrase, rule, phrase)
+        for gone in ("A concern or review note you accept as environmental", "**Pre-existing debt.**",
+                     "accepted environmental concerns", "becomes a `## Follow-ups` bullet"):
+            self.assertNotIn(gone, text, gone)
+        self.assertNotIn("Add each real one to `## Follow-ups`", text)
 
     def test_no_unrequested_redesigns(self):
         agents = {n: (ROOT / "agents" / f"scrum-{n}.md").read_text()
@@ -1147,7 +1160,7 @@ class ContractTest(unittest.TestCase):
                            "text overlapping text, a crash, a broken control"):
                 self.assertIn(phrase, text, f"{name}: {phrase}")
         approver = agents["approver"]
-        gate = self.section(approver, "**Out-of-scope follow-ups.**", "\nDon't edit code.")
+        gate = self.section(approver, "**Follow-up sources.**", "\nDon't edit code.")
         for phrase in ("- Trevor decide: <item>", "redesign of a working screen", "Real defects stay under `## Follow-ups`"):
             self.assertIn(phrase, gate, phrase)
         for phrase in ("can't fit, so we hid it",
@@ -1549,7 +1562,7 @@ class ContractTest(unittest.TestCase):
                        "on `critical`, pass `--critical`", "caps an item with no `--trevor` at p:3"):
             self.assertIn(phrase, rank, phrase)
         approver = (ROOT / "agents" / "scrum-approver.md").read_text()
-        gate = self.section(approver, "**Out-of-scope follow-ups.**", "\nDon't edit code.")
+        gate = self.section(approver, "**Follow-up sources.**", "\nDon't edit code.")
         self.assertIn("A follow-up bullet may start with `Critical: `, only for data loss, wrong money or pricing, "
                       "broken production, or a security hole", gate)
         writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
