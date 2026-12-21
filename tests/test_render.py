@@ -60,6 +60,10 @@ LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
                   "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
                   "</div>')\">Go</button>",
 }.items()}
+SKIP_CSS = ("<style>a.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}"
+            "a.sr-only:focus{position:static;width:auto;height:%dpx;clip:auto;display:block}</style>")
+LAYOUT_PAGES.update({k: (LAYOUT_HEAD + SKIP_CSS % h + '<a class="sr-only focus:not-sr-only" href="#main">Skip to content</a>'
+                         '<main id=main>x</main>').encode() for k, h in (("/lay-skip-36", 36), ("/lay-skip-44", 44))})
 TITLE_CSS = "margin:0;font:32px/32px sans-serif"  # a 32 px line: 3 lines = 96 px (13% of 739), 2 lines = 64 px (9%)
 BAR_CSS = "position:fixed;left:0;right:0;bottom:0;background:#ccc"
 PAD_MAIN = '<main style="padding-bottom:100px">'  # keeps the last row clear of a 100 px bar at scroll end
@@ -743,6 +747,12 @@ class RenderChromeTest(unittest.TestCase):
                                          "dialog#late 300 px wide (min 398 at viewport 430)"])
         self.assertEqual(lines, ['/lay-click 430: button#tiny "X" 20x20 (min 44x44)',
                                  "/lay-click 430: dialog#late 300 px wide (min 398 at viewport 430)"])
+
+    def test_sr_only_skip_link_measured_when_focused(self):
+        self.assertEqual(self._layout("/lay-skip-36")[1]["fails"], ['a.sr-only "Skip to content" 414x36 (min 44x44)'])
+
+    def test_sr_only_skip_link_44_high_passes(self):
+        self.assertEqual(self._layout("/lay-skip-44")[1]["fails"], [])
 
     def _fails(self, path):
         code, page, lines, err = self._layout(path)
