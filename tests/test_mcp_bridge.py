@@ -486,6 +486,31 @@ class BridgeTest(unittest.TestCase):
             mcp_bridge.subprocess.run = orig
             os.environ.pop("SCRUM_NOTIFY_TO", None)
 
+    def test_contacts_search_runs_module_read_only(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, '[{"name": "Ann"}]', ""
+        orig = mcp_bridge.subprocess.run
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        try:
+            r = self.call("contacts_search", {"query": "-ann"})
+            self.assertFalse(r["isError"])
+            self.assertEqual(r["content"][0]["text"], '[{"name": "Ann"}]')
+            argv, kw = calls[-1]
+            self.assertEqual(argv[-2:], ["--", "-ann"])
+            self.assertIn("message_manager.core.contacts_search", argv)
+            self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
+            self.assertTrue(self.call("contacts_search", {"query": " "})["isError"])
+            self.assertTrue(self.call("contacts_search", {"query": "x" * 300})["isError"])
+            self.assertEqual(len(calls), 1)
+            R.returncode, R.stdout = 1, '{"error": "denied"}'
+            self.assertIn("denied", self.call("contacts_search", {"query": "ann"})["content"][0]["text"])
+        finally:
+            mcp_bridge.subprocess.run = orig
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]
         os.environ["SCRUM_DASHBOARD_URL"] = "http://127.0.0.1:1"
