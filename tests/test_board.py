@@ -15988,6 +15988,14 @@ class SimpleFitTest(unittest.TestCase):
         self.tracked({"src/Row.tsx": "x\n", "src/RowDetails.test.tsx": "t\n"})
         self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (2, 50))
 
+    def test_simple_estimate_bare_and_full_path_count_once(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/Row.test.tsx": "t\n", "src/Zed.tsx": "x\n", "src/Zed.test.tsx": "t\n"})
+        repo = self.root.parent
+        for text in ("Fix src/Row.tsx and Row.tsx\n", "Fix Row.tsx and src/Row.tsx\n", "Fix Row.tsx and ./src/Row.tsx\n"):
+            with self.subTest(text):
+                self.assertEqual(board.simple_estimate(text, repo), (1, 10))
+        self.assertEqual(board.simple_estimate("Fix Zed.tsx, src/Row.tsx and Row.tsx, src/Zed.tsx\n", repo), (2, 20))
+
     def test_simple_estimate_bare_name_ambiguous(self):
         self.tracked({"a/Row.tsx": "x\n", "b/Row.tsx": "x\n"})
         self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (0, 0))

@@ -7050,12 +7050,14 @@ def simple_estimate(text: str, repo) -> tuple[int, int]:
     repo = Path(repo)
     files = lines = 0
     tracked: list[str] | None = None  # git ls-files, read once and only for a bare name
-    for p in set(SIMPLE_PATH_RE.findall(text)):
+    counted: set[str] = set()  # repo-relative paths already counted: a bare name resolving to one is skipped
+    for p in sorted(set(SIMPLE_PATH_RE.findall(text)), key=lambda q: ("/" not in q, q)):  # full paths first
         if "/" not in p and not (repo / p).exists():
             if tracked is None:
                 tracked = _simple_tracked(repo)
             hits = [t for t in tracked if t.rsplit("/", 1)[-1] == p]
-            if len(hits) == 1:  # job 2991: a bare name resolves to its one tracked file
+            if len(hits) == 1 and hits[0] not in counted:  # job 2991: a bare name resolves to its one tracked file
+                counted.add(hits[0])
                 files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE
                 stem, ext = p.rsplit(".", 1)
                 folder = hits[0].rpartition("/")[0]
@@ -7065,6 +7067,9 @@ def simple_estimate(text: str, repo) -> tuple[int, int]:
                     files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * 4  # the test the change ships
             continue
         if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()):
+            if os.path.normpath(p) in counted:
+                continue
+            counted.add(os.path.normpath(p))
             new_code = not (repo / p).exists() and not p.endswith(".md")  # job 2962: a new code file built +123 vs 10
             files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * (4 if new_code else 1)
     return files, lines
