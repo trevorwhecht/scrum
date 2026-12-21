@@ -4037,8 +4037,26 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(sum(1 for c in hv.call_args_list if c.args[0] == feature), reads,
                              "an unchanged feature.md is not read again")
             feature.write_text("Runs on cache edited\nRuns on: main\n")
-            third = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+            later = time.time() + self.serve.ACTIVITY_REUSE_SECS + 1
+            with mock.patch.object(self.serve.time, "time", return_value=later):
+                third = {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
         self.assertEqual((first[job]["runsOn"], second[job]["runsOn"], third[job]["runsOn"]), ("shop", "shop", "main"))
+
+    def test_runs_on_hit_under_30s_skips_file_key_stat(self):
+        job = {"id": "runs-on-stat"}
+        self.serve.RUNS_ON_CACHE.clear()
+        self.addCleanup(self.serve.RUNS_ON_CACHE.clear)
+        with mock.patch.object(self.serve, "file_key", return_value=(1, 1)) as fk, \
+                mock.patch.object(self.serve.board, "stored_runs_on", return_value="shop"):
+            self.assertEqual(self.serve.cached_runs_on(self.root, job), "shop")
+            self.assertEqual(fk.call_count, 1)
+            now = time.time()
+            with mock.patch.object(self.serve.time, "time", return_value=now + 10):
+                self.assertEqual(self.serve.cached_runs_on(self.root, job), "shop")
+            self.assertEqual(fk.call_count, 1, "the second build 10 s later stats a cached job again")
+            with mock.patch.object(self.serve.time, "time", return_value=now + self.serve.ACTIVITY_REUSE_SECS + 1):
+                self.serve.cached_runs_on(self.root, job)
+            self.assertEqual(fk.call_count, 2, "after 30 s it stats again")
 
     def test_activity_reused_for_30s_while_updated_at_unchanged(self):
         job = {"id": "act-reuse", "stage": "build", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
