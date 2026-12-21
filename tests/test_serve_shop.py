@@ -1046,6 +1046,19 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(gates("043-a"), "shop_no_tunnel:5434\n")
             self.assertEqual(self.calls(), [])
 
+    def test_tunnel_aliases_cover_every_worker_while_the_project_has_held_work(self):
+        """Job 2941: a held job and a full shopmac keep shopmac (and every shop.workers() alias) in shop_tunnel_aliases, so
+        the marker stays fresh before room appears; with no held work the list is today's (held shop jobs, then room)."""
+        self.workers("shopmac 1 owa,main\nmini2 2 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+        self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "worker": "shopmac"}])
+        with mock.patch.object(self.serve.board, "shop_room_workers", return_value=["mini2"]):
+            self.assertEqual(self.serve.shop_tunnel_aliases(root, "mm"), ["mini2", "shopmac"])
+            self.assertEqual(self.serve.shop_tunnel_aliases(root), ["mini2"], "no project name: today's list")
+            root = self.project("mm", [], profile=profile)
+            self.assertEqual(self.serve.shop_tunnel_aliases(root, "mm"), ["mini2"], "no held work: today's list")
+
     def test_shop_tick_docstring_names_tunnel_branch(self):
         """Job 2936: shop_tick's docstring names the tunnel-marker branch and both gates it gives the held jobs."""
         doc = self.serve.shop_tick.__doc__

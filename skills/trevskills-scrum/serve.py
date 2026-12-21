@@ -4780,12 +4780,15 @@ def write_shop_room():
 SHOP_TUNNELS = {}  # jobs 2275, 2278: (port, worker alias) -> subprocess.Popen of shop_tunnel_tick's ssh -R tunnels; memory only
 
 
-def shop_tunnel_aliases(root) -> list:
+def shop_tunnel_aliases(root, project=None) -> list:
     """Every worker a project's database tunnel should reach (job 2278): the worker of each of its shop jobs (stage cloud
     with a `shop` field; no `worker` field: shopmac), then each worker board.shop_room_workers() lists, so any of them
-    can take the project's next job; de-duplicated in that order, [] when neither."""
-    held = [j.get("worker") or "shopmac" for j in board.read_board(root)["jobs"] if j.get("stage") == "cloud" and j.get("shop")]
-    return list(dict.fromkeys(held + board.shop_room_workers()))
+    can take the project's next job; de-duplicated in that order, [] when neither. While `project` has held work
+    (shop_held_pool, job 2941) every shop.workers() alias follows, full ones too, so the marker is fresh before room appears."""
+    jobs = board.read_board(root)["jobs"]
+    held = [j.get("worker") or "shopmac" for j in jobs if j.get("stage") == "cloud" and j.get("shop")]
+    every = [w.alias for w in shop.workers()] if project and shop_held_pool(project, root, jobs) else []
+    return list(dict.fromkeys(held + board.shop_room_workers() + every))
 
 
 def shop_tunnel_stop(port, alias, proc):
@@ -4845,7 +4848,7 @@ def shop_tunnel_tick():
         if port is None or port in ports or board.shop_project_excluded(root, shop=True, tunnel=True):
             continue
         try:
-            aliases = shop_tunnel_aliases(root)
+            aliases = shop_tunnel_aliases(root, project)
         except (Exception, SystemExit) as e:  # a bad board.json: leave its tunnels alone this tick
             print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
             keep.add(port)
