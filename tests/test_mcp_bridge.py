@@ -367,10 +367,13 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(tools["memory_save"]["annotations"]["readOnlyHint"])
         self.assertEqual(tools["memory_save"]["inputSchema"]["required"], ["name", "fact"])
         self.assertIn("never a password or key", tools["memory_save"]["description"])
+        self.assertIn("or any text file under ~/Developer", tools["notes_read"]["description"])
+        self.assertIn(".md files first", tools["notes_search"]["description"])
         text = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         for phrase in ("Search the local notes with notes_search before answering about Trevor's work",
                        "save it with memory_save, or as a knowledge save job through scrum_add, never in claude.ai memory",
-                       "Never save a password or key", 'scrum_map note "what lives where"'):
+                       "Never save a password or key", 'scrum_map note "what lives where"',
+                       "notes_list lists a folder under ~/Developer"):
             self.assertIn(phrase, text)
         home = Path(tempfile.mkdtemp(dir=self.tmp.name)).resolve()
         mem = home / ".claude" / "projects" / "".join(c if c.isalnum() else "-" for c in str(home / "Developer" / "home")) / "memory"

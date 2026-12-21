@@ -31,7 +31,9 @@ force is true, so the same work is not done twice. scrum_add lane=lilguy queues 
 urgency now unless one is passed) for the Lilguy lane (lanes/task.md); lane=scrum or no lane is the normal pipeline.
 notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
 files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
-.claude, docs, skills and agents), and nothing else; memory_save adds a short fact to a memory note in the home memory
+.claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
+secrets, keys, logins, dumps, exports, .git, build and package folders, binaries and files over 512 KB are never
+shown, and secret values come back as [redacted]; memory_save adds a short fact to a memory note in the home memory
 folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
 truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
 (scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
@@ -487,11 +489,14 @@ TOOLS = {
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"}},
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
-                     "skills, the scrum map, each project's docs) for words. Returns at most 20 notes, each with its "
+                     "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
+                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, .md files first, each with its "
                      "~/... path and up to 3 matching lines. Search before answering about his work, shop or setup.",
                      {"query": {"type": "string"}}, ["query"], RO),
-    "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned (no other file). A long note "
-                   "comes in parts: the reply says how many, and part picks one.",
+    "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned, or any text file under "
+                   "~/Developer (a path notes_list shows). Secrets, keys, logins, dumps, exports, .git, build folders, "
+                   "binaries and files over 512 KB are refused, and secret values come back as [redacted]. A long "
+                   "note comes in parts: the reply says how many, and part picks one.",
                    {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
                    ["path"], RO),
     "notes_list": (t_notes_list, "List one folder under ~/Developer on Trevor's Mac (path like ~/Developer/mechanical): "
@@ -585,10 +590,11 @@ def rpc(msg):
                                   "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
                                   "Play a song, album or artist with spotify_play, optionally on a Connect device. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
-                                  "and read one with notes_read. When he teaches a fact, save it with memory_save, "
-                                  "or as a knowledge save job through scrum_add, never in claude.ai memory. Never "
-                                  "save a password or key. The local files win over chat memory; the full rule is "
-                                  'scrum_map note "what lives where".'}
+                                  "and read one with notes_read; notes_list lists a folder under ~/Developer, and "
+                                  "notes_read reads any text file there. When he teaches a fact, save it with "
+                                  "memory_save, or as a knowledge save job through scrum_add, never in claude.ai "
+                                  "memory. Never save a password or key. The local files win over chat memory; the "
+                                  'full rule is scrum_map note "what lives where".'}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

@@ -89,7 +89,11 @@ class NotesTest(unittest.TestCase):
             "~/Developer/repos/.claude/rules/naming.md", "~/Developer/repos/acme/CLAUDE.md",
             "~/Developer/repos/acme/AGENTS.md", "~/Developer/repos/acme/README.md",
             "~/Developer/repos/acme/.claude/rules/api.md", "~/Developer/repos/acme/docs/logic/pricing.md",
-            "~/Developer/repos/acme/agents/helper.md"})
+            "~/Developer/repos/acme/agents/helper.md",
+            # the ~/Developer tier: any other text file, hidden ones too, and a link to a file inside ~/Developer
+            "~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
+            "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/docs/.draft.md",
+            "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/repos/acme/docs/job-link.md"})
         self.assertEqual(found["~/Developer/repos/acme/docs/logic/pricing.md"],
                          ["zebra pricing one", "zebra pricing two", "zebra three"])
         self.assertEqual(found["~/Developer/repos/.claude/rules/naming.md"], ["zebra naming"])
@@ -104,6 +108,17 @@ class NotesTest(unittest.TestCase):
     def test_notes_read_refuses_anything_outside_the_list(self):
         self.assertEqual(notes.read("~/Developer/repos/acme/agents/helper.md"), "zebra agent\n")
         self.assertEqual(notes.read(f"{self.mem_shown}/rounding-pref.md").splitlines()[-1], "Round zebra quotes up.")
+        for path, text in (("~/Developer/home/other/loose.md", "zebra not a root\n"),  # the ~/Developer tier reads these
+                           ("~/Developer/repos/acme/src/inside.md", "zebra source folder\n"),
+                           ("~/Developer/repos/acme/docs/config.txt", "zebra text file\n"),
+                           ("~/Developer/repos/acme/scrum/jobs/001-a/spec.md", "zebra job spec\n"),
+                           ("~/Developer/repos/acme/scrum/backlog.md", "zebra backlog\n"),
+                           ("~/Developer/repos/acme/docs/job-link.md", "zebra job spec\n"),
+                           ("~/Developer/repos/acme/docs/.draft.md", "zebra hidden draft\n"),
+                           ("~/Developer/repos/acme/docs/.hidden/h.md", "zebra hidden folder\n"),
+                           ("~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md", "zebra inner job\n")):
+            self.assertEqual(notes.read(path), text)
+            self.assertNotIn(path, notes.note_files())  # still not on the note list
         opened = []
         real_open, real_os_open = builtins.open, os.open
 
@@ -114,16 +129,11 @@ class NotesTest(unittest.TestCase):
         def spy_os(f, *a, **k):
             opened.append(str(f))
             return real_os_open(f, *a, **k)
-        refused = ("~/Developer/home/other/loose.md", "~/Developer/repos/acme/src/inside.md",
-                   "~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
+        refused = ("~/Developer/repos/acme/docs/../CLAUDE.md", "~/Developer/repos/acme/scrum/../CLAUDE.md",
                    "~/Developer/repos/acme/.env", "~/.claude/trevskills-scrum/mcp-secret",
-                   "~/Developer/repos/acme/docs/config.txt", "~/Developer/repos/acme/scrum/jobs/001-a/spec.md",
-                   "~/Developer/repos/acme/scrum/backlog.md", "~/Developer/repos/acme/docs/job-link.md",
                    "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
                    "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
-                   "~/Developer/repos/acme/docs/docs-env-link.md",
-                   "~/Developer/repos/acme/docs/dead.md", "~/Developer/repos/acme/docs/.draft.md",
-                   "~/Developer/repos/acme/docs/.hidden/h.md", "~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md",
+                   "~/Developer/repos/acme/docs/docs-env-link.md", "~/Developer/repos/acme/docs/dead.md",
                    str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
         with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
             for path in refused:
@@ -134,9 +144,8 @@ class NotesTest(unittest.TestCase):
         for path in refused:
             self.assertNotIn(path, listed)
         every = json.dumps(notes.search("zebra"))
-        for word in ("outside every root", "job spec", "backlog", "worktree copy", "text file", "zebra=1", "zebra=2", "not a root",
-                     "hidden", "inner job"):
-            self.assertNotIn(word, every)
+        for word in ("outside every root", "backlog", "worktree copy", "zebra=1", "zebra=2", "inner job"):
+            self.assertNotIn(word, every)  # scrum/ folders are not searched (a link into one is a plain file)
 
     def test_notes_read_returns_long_file_in_parts(self):
         body = "".join(f"line {i:06} of a long note\n" for i in range(9000))  # over 240,000 characters

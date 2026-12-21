@@ -11,8 +11,15 @@ and ~/Developer/repos/nextjs/.claude; and, for each registered project (board.re
 applies), CLAUDE.md, AGENTS.md, README.md, .claude/, docs/, skills/ and agents/. A file reached by two paths is listed
 once; a file whose real name is not .md (a secrets file), a hidden file, a file under a project's scrum/
 and a link whose real file is outside every root never are.
-search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
-folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
+The ~/Developer tier adds, read-only, any other text file under ~/Developer, by its ~/... path: search() finds it
+(.md files first; the walk prunes skipped, blocked and scrum/ folders), read() returns it and list_dir() lists a
+folder. Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP
+folder anywhere in the path, by the name used or the real target; a path with a .. part; a link whose real target
+is outside the real ~/Developer and not a note on the list; a media file, a file with a NUL in its first PEEK bytes
+and a file over SIZE_MAX bytes (checked before it is opened). Secret values in what comes back are redacted.
+A note on the list keeps its own rules and comes back as it is. save() writes only to the home memory folder, under
+one lock, replacing each file whole. Nothing here writes, moves or runs anything under ~/Developer. Stdlib only;
+errors are mcp_bridge.ToolError.
 """
 import contextlib, datetime, fcntl, functools, json, os, re, stat, sys  # noqa: E401
 from pathlib import Path
