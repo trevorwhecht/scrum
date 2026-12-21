@@ -14,7 +14,7 @@ and a link whose real file is outside every root never are.
 search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
 folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
 """
-import contextlib, datetime, fcntl, json, os, re, stat, sys  # noqa: E401
+import contextlib, datetime, fcntl, functools, json, os, re, stat, sys  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -150,14 +150,26 @@ def refusal(parts, folder):
     return ""
 
 
-def dev_check(p, folder):
-    """(real path, "") for `p`, a path under ~/Developer a chat may read (a file) or list (`folder`), else (None, why)."""
+def dev_check(p, folder, listed=frozenset):
+    """(real path, "") for `p`, a path under ~/Developer a chat may read (a file) or list (`folder`), else (None, why).
+    A path with a .. part is refused; links are followed, and the real target must be under the real ~/Developer, or
+    be a note on the list (`listed()` gives their real files), and pass the same rules by its own name."""
     root = dev_root()
+    if ".." in p.parts:
+        return None, "has a .. part: use the plain ~/Developer/... path"
     if not claude_map.under(p, root):
         return None, "is not under ~/Developer or one of the notes: use a ~/... path notes_search or notes_list returned"
     if why := refusal(p.relative_to(root).parts, folder):
         return None, why
-    real = claude_map.realpath(p)
+    real, real_root = claude_map.realpath(p), claude_map.realpath(root)
+    if claude_map.under(real, real_root):
+        why = refusal(real.relative_to(real_root).parts, folder)
+    elif not folder and real in listed():
+        why = refusal((real.name,), folder)
+    else:
+        return None, "leads outside ~/Developer"
+    if why:
+        return None, "is a link to a file or folder never shown"
     if folder and not real.is_dir():
         return None, "is not a folder under ~/Developer"
     if not folder and not real.is_file():
@@ -165,30 +177,32 @@ def dev_check(p, folder):
     return real, ""
 
 
-def dev_path(path, folder=False):
+def dev_path(path, folder=False, listed=frozenset):
     """(~/... path, real path) of a ~/Developer path a chat may read (a file) or list (`folder`); a ToolError says why
-    another path is refused, before any file is opened."""
+    another path is refused, before any file is opened. `listed` is as dev_check takes it."""
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
         raise ToolError("path takes a ~/Developer/... path")
     s = path.strip()
     p = home() / s[2:] if s.startswith("~/") else Path(s)
-    real, why = dev_check(p, folder) if p.is_absolute() else (None, "is not a ~/... path")
+    real, why = dev_check(p, folder, listed) if p.is_absolute() else (None, "is not a ~/... path")
     if real is None:
         raise ToolError(f"{s}: {why}")
     return shown(p), real
 
 
 def dev_files():
-    """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order: blocked and skipped
-    folders are pruned before they are entered."""
-    out = []
+    """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order, links to a file
+    last (so a file reached both ways is found by its own path); blocked and skipped folders are pruned before they
+    are entered, and links to folders are not followed."""
+    plain, linked = [], []
     for dirpath, dirs, files in os.walk(dev_root()):
         dirs[:] = sorted(d for d in dirs if not blocked(d) and d.lower() not in DEV_SKIP)
         for name in sorted(files):
-            real, _why = dev_check(Path(dirpath) / name, False)
+            f = Path(dirpath) / name
+            real, _why = dev_check(f, False)
             if real is not None:
-                out.append((shown(Path(dirpath) / name), real))
-    return out
+                (linked if f.is_symlink() else plain).append((shown(f), real))
+    return plain + linked
 
 
 def list_dir(path, part=1):
@@ -202,11 +216,11 @@ def list_dir(path, part=1):
         names = sorted(os.listdir(real))
     except OSError as e:
         raise ToolError(f"could not list {shown_path} ({e.__class__.__name__})")
-    folder = home() / shown_path[2:]
+    folder, old = home() / shown_path[2:], functools.cache(lambda: set(note_files().values()))
     out = []
     for name in names:
         is_dir = (real / name).is_dir()
-        if dev_check(folder / name, is_dir)[0] is not None:
+        if dev_check(folder / name, is_dir, old)[0] is not None:
             out.append({"name": name, "kind": "folder" if is_dir else "file"})
     total = max(1, -(-len(out) // LIST_PART))
     if not 1 <= part <= total:
@@ -256,10 +270,11 @@ def read(path, part=1):
     path = path.strip()
     if path.startswith(str(home()) + os.sep):
         path = shown(path)
-    real = note_files().get(path)
+    notes = note_files()
+    real = notes.get(path)
     listed = real is not None
     if not listed:
-        path, real = dev_path(path)
+        path, real = dev_path(path, listed=lambda: set(notes.values()))
     if isinstance(part, bool) or not isinstance(part, int):
         raise ToolError("part is a whole number from 1")
     text = claude_map.read(real) if listed else text_of(real)

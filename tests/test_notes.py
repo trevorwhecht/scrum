@@ -471,6 +471,42 @@ class NotesTest(unittest.TestCase):
         self.assertEqual([e["name"] for e in notes.list_dir("~/Developer/vault")["entries"]],
                          [".github", "exported.md", "ok.txt"])
 
+    def test_developer_symlink_and_dotdot_escapes_refused(self):
+        dev, h = self.home / "Developer", self.home
+        put(dev / "mechanical" / "brakes.txt", "lynx pads\n")
+        put(dev / "vault" / ".env.local", "LYNX_PIN=4\n")
+        put(dev / "vault" / "server.pem", "lynx key\n")
+        put(dev / "recoverCodes" / "codes.txt", "lynx codes\n")
+        put(h / ".ssh" / "x", "lynx ssh\n")
+        put(h / "x", "lynx home file\n")
+        put(self.root / "outside" / "dir" / "deep.md", "lynx outside folder\n")
+        links = dev / "links"
+        link(links / "out.md", self.outside)  # a file outside ~/Developer
+        link(links / "outdir", self.root / "outside" / "dir")  # a folder outside ~/Developer
+        link(links / "ssh", h / ".ssh")
+        link(links / "pin.md", dev / "vault" / ".env.local")  # a plain name on a blocked file
+        link(links / "key.md", dev / "vault" / "server.pem")
+        link(links / "codes", dev / "recoverCodes")  # a plain name on a blocked folder
+        link(links / "brakes.md", dev / "mechanical" / "brakes.txt")  # inside ~/Developer: still reads
+        link(links / "rounding.md", self.mem / "rounding-pref.md")  # a note on the old list: still reads
+        put(self.outside, "lynx outside every root\n")
+        self.assertEqual(notes.read("~/Developer/links/brakes.md"), "lynx pads\n")
+        self.assertEqual(notes.read("~/Developer/links/rounding.md").splitlines()[-1], "Round zebra quotes up.")
+        self.assertEqual(notes.list_dir("~/Developer/links")["entries"],
+                         [{"name": "brakes.md", "kind": "file"}, {"name": "rounding.md", "kind": "file"}])
+        self.assertEqual({r["path"] for r in notes.search("lynx")}, {"~/Developer/mechanical/brakes.txt"})
+        refused = ("~/Developer/links/out.md", "~/Developer/links/outdir/deep.md", "~/Developer/links/ssh/x",
+                   "~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt",
+                   "~/Developer/../.ssh/x", "~/Developer/a/../../x", "~/Developer/mechanical/../../x",
+                   "~/Developer/mechanical/../mechanical/brakes.txt", str(dev / ".." / ".ssh" / "x"))
+        for path in refused:
+            with self.assertRaises(mcp_bridge.ToolError, msg=path):
+                notes.read(path)
+        for folder in ("~/Developer/links/outdir", "~/Developer/links/ssh", "~/Developer/links/codes",
+                       "~/Developer/..", "~/Developer/../.ssh", "~/Developer/a/../..", "~/Developer/mechanical/../.."):
+            with self.assertRaises(mcp_bridge.ToolError, msg=folder):
+                notes.list_dir(folder)
+
 
 if __name__ == "__main__":
     unittest.main()
