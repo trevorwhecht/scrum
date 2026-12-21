@@ -7079,6 +7079,12 @@ def _jev_model(folder: Path) -> dict | None:
 LANES = ("fast", "standard", "debug", "bigboy", "lilguy")  # the words a feature.md `Lane:` header line may pin
 
 
+def spec_lane(jobs_dir: Path, job_id: str) -> str | None:
+    """The `Lane:` word a job's spec.md names, else its feature.md's."""
+    return (header_value(jobs_dir / job_id / "spec.md", "Lane", LANES)
+            or header_value(jobs_dir / job_id / "feature.md", "Lane", LANES))
+
+
 def header_value(path: Path, key: str, words: tuple[str, ...]) -> str | None:
     """The lowercased first word after `<key>:` on a line above path's first `## ` heading, when it is one of words;
     None for a missing or unreadable file or no such line."""
@@ -10330,8 +10336,7 @@ def resume_blocker(root, job_id, live=()):
         return None
     held = [job, *busy]  # slot_conflict reads only these ids' files and functions, so an idle sibling's are never read
     files = {k["id"]: child_files(jobs_dir, k["id"]) for k in held}
-    fast = (header_value(jobs_dir / job_id / "spec.md", "Lane", LANES)
-            or header_value(jobs_dir / job_id / "feature.md", "Lane", LANES)) == "fast"  # as cmd_ready
+    fast = spec_lane(jobs_dir, job_id) == "fast"  # as cmd_ready
     hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: spec_funcs(jobs_dir, k["id"]) for k in held})
     return Blocker(*hit) if hit else None
 
@@ -10576,8 +10581,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 if heavy_n >= HEAVY_PER_MAC and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
                     heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
                     continue
-            light = (k.get("lane") or header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
-                     or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) in LIGHT_LANES
+            file_lane = spec_lane(jobs_dir, k["id"])  # read once: the light and fast checks below both use it
+            light = (k.get("lane") or file_lane) in LIGHT_LANES
             if len(ready) >= room:  # machine_ok passed for the first claim only: never burst past the free RAM
                 # standard room spent; a light kid may still fit the light share, as spawn sizes it, but only as the
                 # call's first claim: spawn counts each earlier claim as a young standard session
@@ -10609,8 +10614,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 skipped = [o["id"] for o in k_slots + k_outside
                            if o.get("stage") == "spec" and not shared_files(files[k["id"]], files[o["id"]])]
                 k_slots, k_outside = ([o for o in pool if o["id"] not in skipped] for pool in (k_slots, k_outside))
-            fast = (header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
-                    or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) == "fast"
+            fast = file_lane == "fast"
             hit = slot_conflict(dict(k, parallel=True) if only else k, k_slots, files, k_outside, fast, funcs, big=big)  # only: never runs alone
             out_hit = None if hit else slot_conflict(dict(k, parallel=True), k_outside, files, k_slots, fast, funcs, big)
             since = (k.get("overlap_hold") or {}).get("since")
