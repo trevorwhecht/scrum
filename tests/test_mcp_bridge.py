@@ -491,13 +491,15 @@ class BridgeTest(unittest.TestCase):
 
         class R:
             returncode, stdout, stderr = 0, '[{"name": "Ann"}]', ""
-        orig = mcp_bridge.subprocess.run
+        orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
         mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        mcp_bridge._find_uv = lambda: "/x/uv"
         try:
             r = self.call("contacts_search", {"query": "-ann"})
             self.assertFalse(r["isError"])
             self.assertEqual(r["content"][0]["text"], '[{"name": "Ann"}]')
             argv, kw = calls[-1]
+            self.assertEqual(argv[0], "/x/uv")
             self.assertEqual(argv[-2:], ["--", "-ann"])
             self.assertIn("message_manager.core.contacts_search", argv)
             self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
@@ -508,6 +510,7 @@ class BridgeTest(unittest.TestCase):
             self.assertIn("denied", self.call("contacts_search", {"query": "ann"})["content"][0]["text"])
         finally:
             mcp_bridge.subprocess.run = orig
+            mcp_bridge._find_uv = orig_uv
         tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
