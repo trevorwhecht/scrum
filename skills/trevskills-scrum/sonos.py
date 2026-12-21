@@ -6,7 +6,8 @@ favorite, Sonos playlist or radio station on the room's group coordinator; trans
 skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
-import sys  # noqa: E401
+import functools
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,6 +16,19 @@ from mcp_bridge import ToolError  # noqa: E402
 INSTALL = "python3 -m pip install --user soco"
 KINDS = {"favorite": "get_sonos_favorites", "playlist": "get_sonos_playlists", "station": "get_favorite_radio_stations"}
 ACTIONS = {"pause": "pause", "resume": "play", "next": "next"}
+
+
+def _tool_errors(fn):
+    """Turn any SoCo/network exception into a ToolError, so the phone gets an isError result, not a dropped request."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        try:
+            return fn(*a, **k)
+        except ToolError:
+            raise
+        except Exception as e:
+            raise ToolError(f"Sonos {fn.__name__} failed: {e.__class__.__name__}: {e}")
+    return wrapper
 
 
 def _soco():
@@ -57,6 +71,7 @@ def _room(name):
     return spk[_pick(name, sorted(spk), "room")]
 
 
+@_tool_errors
 def rooms():
     out = []
     for name, s in sorted(_speakers().items()):
@@ -68,6 +83,7 @@ def rooms():
     return out
 
 
+@_tool_errors
 def play(room, kind, name):
     if kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
@@ -96,6 +112,7 @@ def play(room, kind, name):
     return f"Playing {title} on {coord.player_name}."
 
 
+@_tool_errors
 def transport(room, action):
     if action not in ACTIONS:
         raise ToolError(f"action must be one of {', '.join(ACTIONS)}")
@@ -107,6 +124,7 @@ def transport(room, action):
     return f"{action} sent to {coord.player_name}."
 
 
+@_tool_errors
 def set_volume(room, level):
     if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 100:
         raise ToolError("level must be a whole number from 0 to 100")

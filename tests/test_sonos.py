@@ -101,6 +101,26 @@ class SonosTest(unittest.TestCase):
         with self.assertRaisesRegex(mcp_bridge.ToolError, "Den One, Den Two"):
             sonos.set_volume("den", 5)
 
+    def test_sonos_unexpected_errors_become_tool_errors(self):
+        def boom():
+            raise OSError("speaker offline")
+        self.kitchen.music_library.get_sonos_favorites = boom
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "speaker offline"):
+            sonos.play("Kitchen", "favorite", "Dinner")
+        class Bad:
+            @property
+            def coordinator(self):
+                raise OSError("group gone")
+        self.den.group = Bad()
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
+            sonos.transport("Den", "pause")
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
+            sonos.play("Den", "station", "kbs")
+        fake = types.SimpleNamespace(discover=lambda timeout=5: (_ for _ in ()).throw(OSError("net down")))
+        with unittest.mock.patch.dict(sys.modules, {"soco": fake}):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, "net down"):
+                sonos.rooms()
+
 
 if __name__ == "__main__":
     unittest.main()
