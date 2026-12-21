@@ -454,6 +454,15 @@ class NotesTest(unittest.TestCase):
         self.addCleanup(sealed.chmod, 0o755)
         with self.assertRaisesRegex(mcp_bridge.ToolError, r"^could not list ~/Developer/sealed \(PermissionError\)$"):
             notes.list_dir("~/Developer/sealed")
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "^~/Developer/mechanical/CLAUDE.md: is not a folder under"):
+            notes.list_dir("~/Developer/mechanical/CLAUDE.md")
+        locked = put(dev / "many" / "zz-locked.txt", "x\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o644)
+        self.assertEqual(notes.list_dir("~/Developer/many", 3)["entries"][-1], {"name": "f1200.txt", "kind": "file"})
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "^could not read ~/Developer/many/zz-locked.txt: it is binary, "
+                                                          "over 512 KB or unreadable$"):
+            notes.read("~/Developer/many/zz-locked.txt")
 
     # Files under ~/Developer a chat never gets, each holding the search word: one or more for every kind blocked.
     BLOCKED = (
@@ -530,6 +539,10 @@ class NotesTest(unittest.TestCase):
         link(links / "codes", dev / "recoverCodes")  # a plain name on a blocked folder
         link(links / "brakes.md", dev / "mechanical" / "brakes.txt")  # inside ~/Developer: still reads
         link(links / "rounding.md", self.mem / "rounding-pref.md")  # a note on the old list: still reads
+        link(links / ".env.local", dev / "mechanical" / "brakes.txt")  # a blocked name on a plain file
+        link(links / "node_modules", dev / "mechanical")  # a skipped name on a plain folder
+        put(self.mem / "login-flow.md", "otter steps\n")  # a note on the old list, by a blocked name
+        link(links / "flow.md", self.mem / "login-flow.md")
         put(self.outside, "lynx outside every root\n")
         self.assertEqual(notes.read("~/Developer/links/brakes.md"), "lynx pads\n")
         self.assertEqual(notes.read("~/Developer/links/rounding.md").splitlines()[-1], "Round zebra quotes up.")
@@ -539,14 +552,17 @@ class NotesTest(unittest.TestCase):
         refused = ("~/Developer/links/out.md", "~/Developer/links/outdir/deep.md", "~/Developer/links/ssh/x",
                    "~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt",
                    "~/Developer/../.ssh/x", "~/Developer/a/../../x", "~/Developer/mechanical/../../x",
-                   "~/Developer/mechanical/../mechanical/brakes.txt", str(dev / ".." / ".ssh" / "x"))
+                   "~/Developer/mechanical/../mechanical/brakes.txt", str(dev / ".." / ".ssh" / "x"),
+                   "~/Developer/links/.env.local", "~/Developer/links/node_modules/brakes.txt", "~/Developer/links/flow.md")
         for path in refused:
             with self.assertRaises(mcp_bridge.ToolError, msg=path):
                 notes.read(path)
-        for path in ("~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt"):
+        for path in ("~/Developer/links/pin.md", "~/Developer/links/key.md", "~/Developer/links/codes/codes.txt",
+                     "~/Developer/links/flow.md"):
             with self.assertRaisesRegex(mcp_bridge.ToolError, "^[^ ]*: is a link to a file or folder never shown$"):
                 notes.read(path)  # never names the blocked file it leads to
         for folder in ("~/Developer/links/outdir", "~/Developer/links/ssh", "~/Developer/links/codes",
+                       "~/Developer/links/node_modules",
                        "~/Developer/..", "~/Developer/../.ssh", "~/Developer/a/../..", "~/Developer/mechanical/../.."):
             with self.assertRaises(mcp_bridge.ToolError, msg=folder):
                 notes.list_dir(folder)
