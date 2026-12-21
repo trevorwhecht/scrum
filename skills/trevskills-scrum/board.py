@@ -11529,8 +11529,8 @@ def move_after(root, job_id, dep, folder) -> bool:
         text = " ".join((Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace").split())
         if not text:
             return False
-        tag = next((i["id"] for i in read_backlog(dest)[1] if i["id"] and not i["done"]
-                    and i["text"].endswith(f"(moved from {dep})")), None)
+        items = [i for i in read_backlog(dest)[1] if i["id"] and i["text"].endswith(f"(moved from {dep})")]
+        tag = next((i["id"] for i in items if not i["done"]), items[-1]["id"] if items else None)  # claimed still blocks
         cmd_backlog_add(dest, [f"{text} (moved from {job_id})" + (f" {{needs #{tag}}}" if tag else "")], top=True,
                         unless_open=f"(moved from {job_id})")
         cmd_abort(root, job_id, False, f"moved to {folder} backlog")

@@ -9742,11 +9742,17 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
 
     def test_wake_waiting_moved_job_has_no_needs_without_the_blockers_item(self):
-        path = self.moved_board("- [ ] Other thing\n- [x] First thing (moved from 001-first) {#ab12}\n")
+        path = self.moved_board("- [ ] Other thing\n")
         board.wake_waiting(self.root)
         first = path.read_text().splitlines()[0]
         self.assertIn("(moved from 002-second)", first)
         self.assertNotIn("needs", first)
+
+    def test_wake_waiting_moved_job_needs_the_blockers_claimed_item(self):
+        path = self.moved_board("- [x] First thing (moved from 001-first) {#ab12} \u2192 005-x\n")
+        board.wake_waiting(self.root)
+        first = path.read_text().splitlines()[0]
+        self.assertIn("(moved from 002-second) {needs #ab12}", first)
 
     def test_wake_waiting_moved_job_chains_to_its_own_waiters(self):
         path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
