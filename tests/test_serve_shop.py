@@ -1026,6 +1026,26 @@ class ShopTickTest(unittest.TestCase):
                 self.assertIs(self.tick()[0], True)
                 self.assertEqual(self.job(root, "043-a")["worker"], "shopmac", "the first shop_worker() worker, as before")
 
+    def test_tunnel_marker_missing_notes_shop_full_gate(self):
+        """Job 2924: a tunnel project with no fresh marker is refused by shop_project_excluded, yet its held job still
+        gets `shop_full:<alias>` for each full worker (else `shop_no_tunnel:<port>`) and nothing is sent."""
+        self.workers("shopmac 1 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b", "runs_on": "main"}), profile=profile)
+        self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "worker": "shopmac"}])
+        gates = lambda j: (root / "jobs" / j / "queue-gates.txt").read_text() if (root / "jobs" / j / "queue-gates.txt").exists() else None
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(gates("043-a"), "shop_full:shopmac\n")
+        self.assertIsNone(gates("044-b"), "Runs on main: no shop wait")
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+        with self.subTest("no full worker: shop_no_tunnel:<port>"):
+            self.project("aa", [])
+            root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(gates("043-a"), "shop_no_tunnel:5434\n")
+            self.assertEqual(self.calls(), [])
+
     def test_worker_account_list_limits_pick(self):
         (self.owa / "limit_until").write_text(f"{int(time.time()) + 3600}\n")  # pick_account names only main
         self.workers("solo 1 owa\nnewmac 2 main,owa\n")
