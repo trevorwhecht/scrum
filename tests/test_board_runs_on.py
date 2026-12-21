@@ -166,6 +166,34 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(board.tag_runs_on(self.root, "012-c"), "any")
             self.assertEqual(self.job("012-c")["runs_on"], "any")
 
+    def test_guess_is_re_asked_once_when_spec_appears(self):
+        self.jobs({"id": "010-a", "stage": "spec", "feature": "Fix the widget\n"})
+        ask = self.jev(None)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "any")
+        self.assertIs(self.job("010-a")["runs_on_guess"], True)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "any")
+        self.assertEqual(ask.call_count, 1, "no spec.md yet: nothing new to ask over")
+        (self.root / "jobs" / "010-a" / "spec.md").write_text("# Spec\nOpen it in PhotoCraft\n")
+        ask = self.jev(True)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn("# Spec\nOpen it in PhotoCraft", ask.call_args.args[0])
+        self.assertEqual(self.job("010-a")["runs_on"], "main")
+        self.assertNotIn("runs_on_guess", self.job("010-a"))
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertEqual(ask.call_count, 1, "the third call asks nothing")
+
+    def test_guess_re_ask_unsure_uses_terms_and_drops_flag(self):
+        self.jobs({"id": "010-a", "stage": "spec", "feature": "Fix the widget\n"})
+        self.jev(None)
+        board.tag_runs_on(self.root, "010-a")
+        (self.root / "jobs" / "010-a" / "spec.md").write_text("Use PhotoCraft\n")
+        ask = self.jev(None)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertNotIn("runs_on_guess", self.job("010-a"))
+        board.tag_runs_on(self.root, "010-a")
+        self.assertEqual(ask.call_count, 1)
+
     def test_empty_list_asks_nothing(self):
         self.jobs({"id": "010-a", "stage": "spec", "feature": "Redraw the logo in VectorCraft\n"})
         ask = self.jev(AssertionError("no Jev call with no list"))
