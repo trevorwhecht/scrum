@@ -4882,6 +4882,33 @@ def shop_tunnel_leftover(port, alias):
             path.unlink(missing_ok=True)
 
 
+def shop_tunnel_holder(port, alias):
+    """[(pid, command)] of the processes listening on TCP `port` on worker `alias` (`ssh <alias> lsof -nP
+    -iTCP:<port> -sTCP:LISTEN`: a header row, then `COMMAND PID USER ...` rows). Only integer pids are returned."""
+    out = subprocess.run(["ssh", alias, *shop.SSH_OPTS, "lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+                         capture_output=True, text=True, timeout=30).stdout
+    holders = []
+    for line in out.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 2 and cols[1].isdigit():
+            holders.append((int(cols[1]), cols[0]))
+    return holders
+
+
+def shop_tunnel_blame(port, alias, last):
+    """When tunnel stderr's `last` line says the forward failed, print the holder of `port` on `alias` and kill it
+    only when it is an sshd (a stale forward); anything else is left alone. Any failure is printed and ignored."""
+    if "remote port forwarding failed" not in last:
+        return
+    try:
+        for pid, cmd in shop_tunnel_holder(port, alias):
+            print(f"watchdog: shop tunnel {port} to {alias}: port held by pid {pid} ({cmd})", file=sys.stderr, flush=True)
+            if cmd == "sshd":
+                subprocess.run(["ssh", alias, *shop.SSH_OPTS, "kill", str(pid)], capture_output=True, text=True, timeout=30)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: shop tunnel {port} to {alias}: holder lookup failed: {e}", file=sys.stderr, flush=True)
+
+
 def shop_tunnel_tick():
     """Job 2275: keep one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>` (with shop.SSH_OPTS)
     open per project whose project.md has `- Shop database: tunnel <port>` (board.shop_tunnel_port) and is otherwise a
@@ -4918,14 +4945,23 @@ def shop_tunnel_tick():
             board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
                                                                     "port": port}, indent=None)
             continue
+        errpath = board.shop_tunnel_path(port, alias).with_suffix(".err")
         if proc:
-            print(f"watchdog: shop tunnel {port} to {alias} exited {proc.poll()}; restarting", file=sys.stderr, flush=True)
+            try:
+                lines = [l.strip() for l in errpath.read_text(errors="replace").splitlines() if l.strip()]
+            except OSError:
+                lines = []
+            last = lines[-1] if lines else ""
+            print(f"watchdog: shop tunnel {port} to {alias} exited {proc.poll()}{": " + last if last else ""}; restarting", file=sys.stderr,
+                  flush=True)
             shop_tunnel_stop(port, alias, proc)
+            shop_tunnel_blame(port, alias, last)
         else:
             shop_tunnel_leftover(port, alias)
         argv = ["ssh", alias, *shop.SSH_OPTS, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{port}:127.0.0.1:{port}"]
-        SHOP_TUNNELS[(port, alias)] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                       stderr=subprocess.DEVNULL)
+        with open(errpath, "w") as err:  # truncated at each start; the parent's copy closes after Popen
+            SHOP_TUNNELS[(port, alias)] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                           stderr=err)
 
 
 def hold_start(root, job_id):
