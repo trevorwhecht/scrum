@@ -6583,12 +6583,24 @@ def auto_answer_candidate(job, now, project=None):
     return not (project is not None and running(project, job.get("id")))
 
 
+AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent")
+
+
 def auto_answer_blocked(root, job):
     """True when the auto answer must leave `job` to Trevor (job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
     the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
     `by: auto-answer` picks in questions.log followed the job's current `stopTitle` (billmeez job 806: 5 picks on a
-    reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`."""
+    reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`. Also True (job 2994, messageManager job 421) when the
+    recommended option is `resume` and the job's stop.md names a refused permission or a missing tool
+    (AUTO_ANSWER_DENIED_PHRASES, any letter case): no retry passes it, so the unblocker gets it."""
     parsed = option_command((auto_answer_option(job) or {}).get("command"))
+    if parsed and parsed[0] == "resume":
+        try:
+            stop = (Path(root) / "jobs" / str(job.get("id")) / "stop.md").read_text(errors="replace").lower()
+        except OSError:
+            stop = ""
+        if any(p in stop for p in AUTO_ANSWER_DENIED_PHRASES):
+            return True
     decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
     if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":
         return True
