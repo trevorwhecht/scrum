@@ -46,8 +46,9 @@ MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".i
          ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".aac", ".flac", ".ogg", ".webm", ".avi", ".mkv",
          ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
 # A KEY=value or key: value pair whose key names a secret: the value (inside its quotes, if any) becomes [redacted].
-# A key starts where a word does and runs at most 80 characters, so a long run of letters is scanned once.
-SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?[\w.-]{0,80}?(?:key|token|secret|passw(?:or)?d|credential|auth)[\w.-]{0,80}"""
+# A key is a whole word holding one of the words, looked for from the word's start only, so each word of a long text
+# is scanned once whatever its length.
+SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?(?=[\w.-]*?(?:key|token|secret|passw(?:or)?d|credential|auth))[\w.-]+"""
                          r"""["']?[ \t]*[:=][ \t]*)(?:(["'])[^"'\n]*\2|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
 # Secrets known by their shape, each replaced whole by [redacted], one kind a line.
 SECRET_SHAPES = (
@@ -212,7 +213,7 @@ def dev_check(p, folder, listed=frozenset):
     real, real_root = claude_map.realpath(p), claude_map.realpath(root)
     if claude_map.under(real, real_root):
         why = refusal(real.relative_to(real_root).parts, folder)
-    elif not folder and real in listed():
+    elif real in listed():
         why = refusal((real.name,), folder)
     else:
         return None, "leads outside ~/Developer"
@@ -238,7 +239,7 @@ def dev_path(path, folder=False, listed=frozenset):
         raise ToolError("path takes a ~/Developer/... path")
     s = path.strip()
     p = home() / s[2:] if s.startswith("~/") else Path(s)
-    real, why = dev_check(p, folder, listed) if p.is_absolute() else (None, "is not a ~/... path")
+    real, why = dev_check(p, folder, listed)
     if real is None:
         raise ToolError(f"{s}: {why}")
     return shown(p), real
