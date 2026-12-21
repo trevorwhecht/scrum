@@ -45,6 +45,11 @@
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
                                    {"stuck","added"}
+  board.py approval-check <id> --to <recipient> --message <text>
+                                   print {"approved", "reason"}: approved only when jobs/<id>/approval.json (written by
+                                   serve.py from scrum_add's approved_by_trevor) holds this recipient and message, each
+                                   compared after trimming and collapsing whitespace, case-sensitive; a missing or
+                                   malformed file, or any difference, is false (a send step stops for Trevor)
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
@@ -11801,6 +11806,42 @@ def wake_waiting(root, room=None, hold=None) -> dict:
     return {"ready": ready, "lost": list(lost), **({"retry": retry} if retry else {})}
 
 
+APPROVAL_FILE = "approval.json"  # jobs/<id>/approval.json, never feature.md: job text alone grants no send approval
+
+
+def approval_record(raw):
+    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983)."""
+    if not isinstance(raw, dict):
+        raise SystemExit("approved_by_trevor must be an object with recipient and message")
+    for key in ("recipient", "message"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string")
+    return {"recipient": raw["recipient"].strip(), "message": raw["message"].strip(), "approved_by": "trevor", "at": now()}
+
+
+def _same_words(text):
+    return " ".join(text.split())
+
+
+def cmd_approval_check(root, job_id, recipient, message):
+    """Whether jobs/<id>/approval.json approves sending this message to this recipient; never raises (job 2983)."""
+    if not isinstance(job_id, str) or not ID_RE.match(job_id):
+        return {"approved": False, "reason": f"bad job id {job_id!r}"}
+    try:
+        stored = json.loads((Path(root) / "jobs" / job_id / APPROVAL_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"approved": False, "reason": "no approval recorded for this job; ask Trevor"}
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {"approved": False, "reason": "approval.json is unreadable or not JSON; ask Trevor"}
+    if not isinstance(stored, dict) or not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("recipient", "message")):
+        return {"approved": False, "reason": "approval.json has no recipient and message; ask Trevor"}
+    if _same_words(recipient or "") != _same_words(stored["recipient"]):
+        return {"approved": False, "reason": "recipient differs from the approved one; ask Trevor"}
+    if _same_words(message or "") != _same_words(stored["message"]):
+        return {"approved": False, "reason": "message differs from the approved one; ask Trevor"}
+    return {"approved": True, "reason": "matches the approval"}
+
+
 def cmd_unblock_log(root, job_id):
     """Log the verdict of the job's latest scrum-unblocker file (jobs/<id>/unblock-<unblocks>.md) to questions.log."""
     with locked_board(root) as board:
@@ -14301,6 +14342,10 @@ def main(argv=None):
     wo.add_argument("--then")
     sub.add_parser("dev-orphans").add_argument("id")
     sub.add_parser("unblock-log").add_argument("id")
+    ac = sub.add_parser("approval-check")
+    ac.add_argument("id")
+    ac.add_argument("--to", required=True)
+    ac.add_argument("--message", required=True)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
@@ -14522,6 +14567,8 @@ def main(argv=None):
             raise SystemExit(1)
     elif a.cmd == "unblock-log":
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
+    elif a.cmd == "approval-check":
+        print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
     elif a.cmd == "stuck-start":
         print(json.dumps(cmd_stuck_start(a.dir, a.id)))
     elif a.cmd == "stuck-escalate":

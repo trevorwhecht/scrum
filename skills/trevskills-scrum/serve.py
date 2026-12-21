@@ -15765,6 +15765,11 @@ class Handler(BaseHTTPRequestHandler):
                 urgency = "later" if body.get("urgency") is None else body["urgency"]
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")
+                approval = None
+                if "approved_by_trevor" in body:  # job 2983: only a job made now can carry it; a backlog line has nowhere to keep it
+                    approval = board.approval_record(body["approved_by_trevor"])
+                    if urgency != "now":
+                        raise SystemExit("approved_by_trevor needs urgency now")
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
                     if why := cooldown_refusal(body):
                         return 409, {"error": why}
@@ -15774,6 +15779,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise SystemExit("backlog item text is empty")
                     job_id = board.cmd_new(root, board.short_title(text))
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
+                    if approval:  # its own file, never feature.md, so job text alone grants no send approval
+                        (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
                     spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True)
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"
