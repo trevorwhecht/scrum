@@ -5,14 +5,20 @@ a stopped job's question, approve or rework it, and add or start backlog items.
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py               → serve on 127.0.0.1:8766
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url   → print the connector URL and exit
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --launchagent → install a LaunchAgent that keeps it running
-  tailscale funnel --bg --https=8443 http://127.0.0.1:8766              → expose it (only this port, not :8765)
+  tailscale funnel --bg --https=8443 --set-path=/mcp http://127.0.0.1:8766/mcp → expose only /mcp (not :8765)
+  tailscale funnel --https=8443 --set-path=/mcp off                     → turn it off (never `funnel --https=8443 off`:
+                                                                           8443 "/" is OWA Vectorize, vc-trace, 127.0.0.1:8787)
 
 It speaks MCP Streamable HTTP (JSON responses, no SSE) and forwards every tool call to serve.py on localhost:8765
 through the same JSON API the dashboard buttons use, with a localhost Host header and no Origin, so serve.py's own
 checks and refusals still apply. It holds no board logic of its own.
 
-Claude's connectors call in from Anthropic's servers, which cannot reach the tailnet, so this one port is the only
-part of the scrum on the public internet. Every request must carry the secret, either as the last path segment
+Claude's connectors call in from Anthropic's servers, which cannot reach the tailnet, and claude.ai only connects on
+port 443, which on this Mac is the dashboard (tailnet only). So a Vercel project, scrum-phone
+(https://scrum-phone.vercel.app, source ~/Developer/home/claude/scripts/scrum-phone), forwards /mcp/<secret> to this
+Mac's :8443/mcp, and ~/.claude/trevskills-scrum/mcp-public-url (one line, that address) makes --print-url use it;
+without the file --print-url prints the tailnet address. This one path is the only part of the scrum on the public
+internet. Every request must carry the secret, either as the last path segment
 (/mcp/<secret>, the form a claude.ai custom connector URL can hold) or as `Authorization: Bearer <secret>`. The
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
@@ -540,7 +546,15 @@ def tailnet_name():
         return None
 
 
+def public_url_path() -> Path:
+    return Path(os.environ.get("SCRUM_MCP_PUBLIC_URL_FILE") or Path.home() / ".claude" / "trevskills-scrum" / "mcp-public-url")
+
+
 def connector_url():
+    p = public_url_path()
+    base = p.read_text().strip().rstrip("/") if p.exists() else ""
+    if base:
+        return f"{base}/mcp/{load_secret()}"
     host = tailnet_name() or "<your-mac>.<tailnet>.ts.net"
     return f"https://{host}:{FUNNEL_PORT}/mcp/{load_secret()}"
 
