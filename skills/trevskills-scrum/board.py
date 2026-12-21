@@ -7247,14 +7247,18 @@ def tag_runs_on(root, job_id: str) -> str:
     """The job's Runs on tag. feature.md's header wins and is stored when it differs from the board's `runs_on`; else
     the stored tag; else it is decided once: `main` for an edit kind (feature.md `Kind: edit-*`), `any` for an empty main_only_terms() (no Jev call), else jev_main_only
     over feature.md plus spec.md (`main` / `any`), falling back to names_main_only when Jev is unsure or down. A
-    decided tag is stored under the lock only when the job is still untagged. Call it outside the board lock."""
+    decided tag is stored under the lock only when the job is still untagged. A tag the fallback decided before
+    spec.md existed is stored with `runs_on_guess: true`; the first later call that finds spec.md asks Jev once more
+    over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock."""
     job = find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job_id
     head = header_value(folder / "feature.md", "Runs on", RUNS_ON)
     stored = job.get("runs_on") if job.get("runs_on") in RUNS_ON else None
-    if stored and head in (None, stored):
+    reask = bool(stored and job.get("runs_on_guess") and head is None and (folder / "spec.md").is_file())
+    if stored and head in (None, stored) and not reask:
         return stored
     tag = head
+    guess = False
     if not tag and runs_on_main(root):
         tag = "main"  # project.md `- Runs on: main`: the shop Mac lacks this project's tools (pnpm, Node 26)
     if not tag and edit_kind((folder / "feature.md").read_text(errors="replace") if (folder / "feature.md").is_file() else ""):
@@ -7264,11 +7268,18 @@ def tag_runs_on(root, job_id: str) -> str:
                            for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
         terms = main_only_terms()
         main = jev_main_only(text, terms, folder / "jev.log") if terms else False
+        guess = main is None and bool(terms) and not (folder / "spec.md").is_file()
         tag = "main" if (names_main_only(text, terms) if main is None else main) else "any"
     with locked_board(root) as board:
         live = find(board, job_id)
-        if head or live.get("runs_on") not in RUNS_ON:
+        if reask and live.get("runs_on_guess"):
             live["runs_on"] = tag
+            live.pop("runs_on_guess", None)
+        elif head or live.get("runs_on") not in RUNS_ON:
+            live["runs_on"] = tag
+            live.pop("runs_on_guess", None)
+            if guess:
+                live["runs_on_guess"] = True
         return live["runs_on"]
 
 
