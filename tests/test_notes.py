@@ -628,7 +628,8 @@ class NotesTest(unittest.TestCase):
                 "The monkey wrench: 10 mm\nSocket sizes = 10 mm and 12 mm\nUse sk-learn (scikit) here.\nAfter: the end.\n"
                 "if token == expected: retry\n"
                 "task-abcdefghijklmnopqrst highs_abcdefghijklmnopqrstu boxoxb-1234567890-abc OAKIAABCDEFGHIJKLMNOP\n"
-                "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=long-value-5\n")
+                "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=long-value-5\n"
+                "\"db_password\": \"it's-pass-7\",\nAUTH_SECRET = \"\"\"triple-value-8\"\"\"\napi_key: \"unclosed-value-9\n")
         shown = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=[redacted]\nexport GITHUB_TOKEN=\"[redacted]\"\n"
                  "password: [redacted]\ndb_passwd = [redacted]\n\"client_secret\": \"[redacted]\",\n"
                  "aws_credential: [redacted]\nNEXTAUTH_URL=[redacted]\nsigning_key: '[redacted]'\n"
@@ -638,7 +639,9 @@ class NotesTest(unittest.TestCase):
                  "The monkey wrench: 10 mm\nSocket sizes = 10 mm and 12 mm\nUse sk-learn (scikit) here.\nAfter: the end.\n"
                  "if token == expected: retry\n"  # near misses: a comparison, and words holding a token's start
                  "task-abcdefghijklmnopqrst highs_abcdefghijklmnopqrstu boxoxb-1234567890-abc OAKIAABCDEFGHIJKLMNOP\n"
-                 "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=[redacted]\n")  # a long key
+                 "AKIAABCDEFGHIJKLMNOPQ heyJudeHeyJudeHeyJude\n" + "A" * 90 + "_TOKEN=[redacted]\n"  # a long key
+                 "\"db_password\": \"[redacted]\",\nAUTH_SECRET = \"[redacted]\"\napi_key: \"[redacted]\"\n")  # the other
+        # quote inside a quoted value, a triple-quoted value and one never closed
         put(self.home / "Developer" / "shop" / "setup.md", body)
         self.assertEqual(notes.read("~/Developer/shop/setup.md"), shown)
         put(self.home / "Developer" / "shop" / "half.md", "quokka\n-----BEGIN PRIVATE KEY-----\nMIIEvQ\nAbCd\n")
@@ -647,10 +650,11 @@ class NotesTest(unittest.TestCase):
         found = {r["path"]: r["lines"] for r in notes.search("wombat")}
         self.assertEqual(found, {"~/Developer/shop/setup.md": ["Torque the wombat bolts to 25 ft-lb.",
                                                                "Use [redacted] for the wombat tool."]})
-        self.assertEqual(notes.search("password"), [{"path": "~/Developer/shop/setup.md", "lines": ["password: [redacted]"]}])
+        self.assertEqual(notes.search("password"), [{"path": "~/Developer/shop/setup.md",
+                                                     "lines": ["password: [redacted]", "\"db_password\": \"[redacted]\","]}])
         self.assertEqual(notes.search("slack"), [{"path": "~/Developer/shop/setup.md", "lines": ["slack [redacted]"]}])
         for value in ("abc123", "hunter22", "hunter22pem", "s3cr3t", "quoted-value-4", "proj abcdefghijklmnopqrst",
-                      "xoxb", "MIIEowIBAAKCAQEA"):  # a secret never finds its file
+                      "xoxb", "MIIEowIBAAKCAQEA", "triple-value-8", "unclosed-value-9"):  # a secret never finds its file
             self.assertEqual(notes.search(value), [], value)
         put(self.acme / "docs" / "commits.md", "Co-Authored-By: Claude\nkey: the price sheet\n")  # a note on the list
         self.assertEqual(notes.read("~/Developer/repos/acme/docs/commits.md"), "Co-Authored-By: Claude\nkey: the price sheet\n")

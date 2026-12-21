@@ -47,9 +47,10 @@ MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".i
          ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
 # A KEY=value or key: value pair whose key names a secret: the value (inside its quotes, if any) becomes [redacted].
 # A key is a whole word holding one of the words, looked for from the word's start only, so each word of a long text
-# is scanned once whatever its length.
+# is scanned once whatever its length. A quoted value runs to its own closing quote (three for a triple-quoted one),
+# or to the line's end when it is never closed.
 SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?(?=[\w.-]*?(?:key|token|secret|passw(?:or)?d|credential|auth))[\w.-]+"""
-                         r"""["']?[ \t]*[:=][ \t]*)(?:(["'])[^"'\n]*\2|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
+                         r"""["']?[ \t]*[:=][ \t]*)(?:(["'])(?:\2\2)?(?:(?!\2).)*\2*|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
 # Secrets known by their shape, each replaced whole by [redacted], one kind a line.
 SECRET_SHAPES = (
     r"-----BEGIN [A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|\Z)",  # PEM blocks, to the end when unclosed
