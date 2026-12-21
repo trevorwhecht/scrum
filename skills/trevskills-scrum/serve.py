@@ -699,7 +699,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
     niced = {} if nice is None else {"nice": nice}
     if action in GATED:
@@ -945,7 +945,7 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     timed is the caller's step_timer (sweep_parents; default: untimed): cpu_hot, board.cmd_ready, each note_held and
     each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
     so a slow one names itself in the caller's slow step (job 2248)."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
         return {"ready": []}
@@ -1252,7 +1252,7 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
     timed is the caller's step_timer (play_queue_tick; default: untimed, as start_ready's): stored_runs_on, shop_may_send
     and reserve_launch here, and each call in launch_reserved, are timed as launch_queued.<call> so a slow one names
     itself in the caller's slow step (job 2318)."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     launch, manual = job["queued_launch"], bool(job.get("play_queued_manual"))
     if running(project, job["id"]) or job["stage"] != launch["stage"]:
         unqueue(root, job)
@@ -1276,7 +1276,7 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
 
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     if not timed("launch_queued.take_room", take_room, root, job["id"]):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
@@ -1738,7 +1738,7 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     idle_claim's step_timer (default: untimed), so a slow call here names itself in its slow step (job 2155). ok is
     idle_claim's ready list: a cpu_hot or take_room refusal stamps the same gate on each ready job not picked too, so
     no held job's queue time is unnamed (job 2454)."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     if timed("cpu_hot", cpu_hot, bool(pick.get("queued_launch") and pick.get("play_queued_manual"))):
         for j in {pick["id"]: 0, **{o["id"]: 0 for o in ok}}:  # job 2454: every ready job, not just the pick
             timed("cpu_hot_note", board.note_queue_gate, root, j, cpu_token(), reason=cpu_text())  # job 2220: the CPU hold names itself; job 2828: timed
@@ -1778,7 +1778,7 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     also waits for the overlap rules `ready` applies to new claims.
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
     resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595)."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     if board.lilguy_in_checkout(job):
         return LILGUY_RESUME
     if board.no_pr_job(job):
@@ -5666,7 +5666,7 @@ def respawn_orphans(project, root, p, kids, alive, by_id=None, timed=None, held=
     tick retries it (job 2409, as play_queue_tick's skip_starts does). A resume_refusal starting board.MACHINE_WAIT
     (a resume_gate or pick_account hold) does the same (job 2424); a Refusal from board.resume_blocker stays per child."""
     held = [] if held is None else held
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or board.untimed
     spawned, by_id = False, by_id or {k["id"]: k for k in kids}
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
     for kid in kids:
