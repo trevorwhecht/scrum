@@ -83,7 +83,7 @@ Rules:
 - When the ticket names a rules-file section that has moved (its file now says `Read ... lanes/<file>.md`), list the file it moved to under `## Likely files` too.
 - For every line you add, reword, move or remove in an agent, lane or SKILL.md file, grep all of `tests/` (not only `tests/test_contracts.py`) for a distinctive phrase of the old text; list each hit's test file under `## Likely files` and name its test method, never a line number.
 - **Self-review.** Re-read the spec for placeholders, contradictions and criteria with two readings; pick one, record it under Assumptions.
-- **Work already built.** First check earlier jobs (`build.md`, board.json `pr`) and `git log $BASE`; take `OBSOLETE:` if built; an in-flight job's scope is a bare Out line.
+- **Work already built.** First check earlier jobs (`build.md`, board.json `pr` only) and `git log $BASE`; `OBSOLETE:` if built; an in-flight job's scope is a bare Out line.
 - **Do not restate `RULES_RE`.** Never explain the Merge agent-rules guard (`RULES_RE`, `HUMAN_ONLY_FILES`) or whether it fires.
 - **Never restate `prod-ok`.** It refuses a read-only report's `:prod` run: file it as an Out `Follow-up: Kind: ops-data run: npm run <script>:prod`, not a `## Prod runs` bullet.
 - **List every test file the build edits** under `## Likely files`.
