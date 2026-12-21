@@ -24125,7 +24125,7 @@ class AutoOffTest(unittest.TestCase):
     def test_board_auto_off_reuses_pulse_read(self):
         self.pulse((1000, True), (1060, False))
         self.got()  # warm the cache for this file
-        with mock.patch.object(self.serve.board, "_json_lines", wraps=self.serve.board._json_lines) as read:
+        with mock.patch.object(self.serve.board, "_json_lines_from", wraps=self.serve.board._json_lines_from) as read:
             self.assertEqual(self.got(), {"since": 1060, "claimable": 3})
             self.assertEqual(self.got(), {"since": 1060, "claimable": 3})
             self.assertEqual(read.call_count, 0, "pulse.log unchanged: no re-read")
@@ -24134,6 +24134,24 @@ class AutoOffTest(unittest.TestCase):
             self.assertIsNone(self.got())
             self.assertIsNone(self.got())
             self.assertEqual(read.call_count, 1, "pulse.log changed: read once")
+
+    def test_board_auto_off_parses_only_appended_lines(self):
+        self.pulse((1000, True), (1060, False))
+        self.got()  # warm the cache
+        size = self.log.stat().st_size
+        with open(self.log, "a") as f:
+            f.write(json.dumps({"t": 1120, "projects": {"repo": {"auto": False}}}) + "\n")
+        with mock.patch.object(self.serve.board, "_json_lines_from", wraps=self.serve.board._json_lines_from) as read:
+            incremental = self.got()
+        self.assertEqual(read.call_args.args[1], size, "reads from the offset already read")
+        self.assertEqual(len(read.call_args_list), 1)
+        self.assertEqual(incremental, {"since": 1060, "claimable": 3})
+        self.serve.PULSE_CACHE = (None, [], 0, [], b"")
+        self.assertEqual(self.got(), incremental, "same as a fresh full read")
+        self.assertEqual(len(self.serve.PULSE_CACHE[1]), 3)
+        self.log.write_text(json.dumps({"t": 1, "projects": {"repo": {"auto": True}}}) + "\n")
+        self.assertIsNone(self.got(), "file shrank: full read")
+        self.assertEqual(len(self.serve.PULSE_CACHE[1]), 1)
 
 
 class _OwnServer:

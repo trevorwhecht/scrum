@@ -5165,21 +5165,32 @@ def _epoch(s):
         return None
 
 
-def _json_lines(path):
-    """The dict lines of a JSON-lines file; bad lines and an unreadable file are skipped."""
-    out = []
+def _json_lines_from(path, offset=0):
+    """(newline-ended dict lines of a JSON-lines file from byte offset on, offset just past them, dict lines of a last
+    line with no newline yet). Bad lines and an unreadable file are skipped."""
+    out, tail = [], []
+    end = offset
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                done = raw.endswith(b"\n")
+                end += len(raw) if done else 0
                 try:
-                    d = json.loads(line)
+                    d = json.loads(raw.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
                 if isinstance(d, dict):
-                    out.append(d)
+                    (out if done else tail).append(d)
     except OSError:
         pass
-    return out
+    return out, end, tail
+
+
+def _json_lines(path):
+    """The dict lines of a JSON-lines file; bad lines and an unreadable file are skipped."""
+    lines, _, tail = _json_lines_from(path)
+    return lines + tail
 
 
 def claimable_lines(root, state=None):
