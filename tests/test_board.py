@@ -15984,6 +15984,10 @@ class SimpleFitTest(unittest.TestCase):
                 self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (1, 10))
                 subprocess.run(["git", "-C", str(self.root.parent), "rm", "-qf", "src/ui/" + test], check=True)
 
+    def test_simple_estimate_bare_name_sibling_test_is_not_its_own(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/RowDetails.test.tsx": "t\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (2, 50))
+
     def test_simple_estimate_bare_name_ambiguous(self):
         self.tracked({"a/Row.tsx": "x\n", "b/Row.tsx": "x\n"})
         self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (0, 0))

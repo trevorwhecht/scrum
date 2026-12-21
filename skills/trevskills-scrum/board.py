@@ -7060,7 +7060,7 @@ def simple_estimate(text: str, repo) -> tuple[int, int]:
                 stem, ext = p.rsplit(".", 1)
                 folder = hits[0].rpartition("/")[0]
                 if ext in ("ts", "tsx") and ".test." not in p and not any(
-                        t.rpartition("/")[0] == folder and t.rsplit("/", 1)[-1].startswith(stem)
+                        t.rpartition("/")[0] == folder and t.rsplit("/", 1)[-1].startswith(stem + ".")
                         and t.endswith((".test.ts", ".test.tsx")) for t in tracked):
                     files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * 4  # the test the change ships
             continue
