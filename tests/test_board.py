@@ -18069,6 +18069,15 @@ class ProcessHealthTest(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assertEqual(flagged(), ["102-beta"])  # #948 on main; the job with no pr stays flagged
 
+    def test_not_shipped_skips_task_and_ops_jobs(self):
+        """Job 2976 round 3: a done Lilguy lane (task) or ops job has no PR by design, so it is never not_shipped."""
+        self.board(("101-alpha", "done", "task", None, "done"), ("102-beta", "done", "ops", None, "done"),
+                   ("103-gamma", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta", "103-gamma")
+        (self.root / "jobs" / "101-alpha").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "101-alpha" / "report.md").write_text("- Sent: Nick, iMessage, \"Your order is ready\"\nDone: sent\n")
+        self.assertEqual(self.run_health("001")["metrics"]["not_shipped"]["jobs"], ["103-gamma"])
+
     def test_auto_lines_not_stops(self):
         # Job 825: self-resumed stalls and CPU-load waits carry "auto": true and count for no metric.
         self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))

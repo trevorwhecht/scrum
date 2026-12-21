@@ -4347,7 +4347,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit", "ops") and not job.get("pr")
+                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit") and not no_pr_job(job) and not job.get("pr")
                                           and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
