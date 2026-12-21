@@ -3125,5 +3125,165 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(spawn.call_count, 1 if started else 0)
 
 
+class ShopTunnelStderrTest(unittest.TestCase):
+    """Job 2990: a tunnel that exits 255 has its last stderr line printed; a stale sshd holder of the port is killed."""
+    FAIL = "Error: remote port forwarding failed for listen port 5434"
+
+    class Proc:
+        def __init__(self, pid, text, code):
+            self.pid, self.text, self.code = pid, text, code
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            self.code = -15 if self.code is None else self.code
+
+        kill = terminate
+
+        def wait(self, timeout=None):
+            return self.code
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "billmeez" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "project.md").write_text("# Project\n- Test: x\n- Shop database: tunnel 5434\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        (self.base / "shop-room.json").write_text(json.dumps({"at": time.time(), "workers": ["shopmac"]}))
+        self.stderr_text, self.codes, self.kwargs, self.runs, self.lsof = [self.FAIL + "\n"], [255], [], [], ""
+        self.lsof_error = None
+
+        def popen(argv, **kw):
+            n = len(self.kwargs)
+            self.kwargs.append(kw)
+            text = self.stderr_text[min(n, len(self.stderr_text) - 1)]
+            if text is not None:
+                kw["stderr"].write(text)
+                kw["stderr"].flush()
+            return self.Proc(1000 + n, text, self.codes[min(n, len(self.codes) - 1)])
+
+        def run(argv, **kw):
+            self.runs.append(argv)
+            if "lsof" in argv:
+                if self.lsof_error:
+                    raise self.lsof_error
+                return subprocess.CompletedProcess(argv, 0, stdout=self.lsof, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json")),
+                  mock.patch.object(serve.board, "projects", return_value={"billmeez": self.root.parent}),
+                  mock.patch.dict(serve.SHOP_TUNNELS, clear=True),
+                  mock.patch.dict(serve.SHOP_TUNNEL_BLAME, clear=True),
+                  mock.patch.object(serve.subprocess, "Popen", side_effect=popen),
+                  mock.patch.object(serve.subprocess, "run", side_effect=run)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tick(self, join=True):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.shop_tunnel_tick()
+            for t in list(self.serve.SHOP_TUNNEL_BLAME.values()) if join else []:
+                t.join(30)
+                self.assertFalse(t.is_alive())
+        return err.getvalue()
+
+    def lsof_runs(self):
+        return [a for a in self.runs if "lsof" in a]
+
+    def kills(self):
+        return [a for a in self.runs if "kill" in a]
+
+    def test_exit_print_has_last_stderr_line(self):
+        self.tick()
+        out = self.tick()
+        self.assertIn(f"exited 255: {self.FAIL}; restarting", out)
+
+    def test_stale_sshd_holder_is_killed_and_next_tunnel_stays_up(self):
+        self.lsof = "COMMAND   PID USER FD TYPE\nsshd    4321 me 9u IPv4 0t0 TCP 127.0.0.1:5434 (LISTEN)\n"
+        self.codes, self.stderr_text = [255, None], [self.FAIL + "\n", None]
+        self.tick()
+        out = self.tick()
+        self.assertIn("pid 4321 (sshd)", out)
+        self.assertEqual(self.kills(), [["ssh", "shopmac", *self.serve.shop.SSH_OPTS, "kill", "4321"]])
+        self.assertEqual(len(self.kwargs), 1, "the next tunnel starts only after the kill")
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2)
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2, "the second tunnel stays up")
+        marker = json.loads((self.base / "shop-tunnel-5434-shopmac.json").read_text())
+        self.assertEqual(marker["pid"], 1001)
+        self.assertLess(abs(time.time() - marker["at"]), 60)
+
+    def test_postgres_holder_is_printed_and_left_alone(self):
+        self.lsof = "COMMAND PID USER\npostgres 777 me 5u IPv4 TCP *:5434 (LISTEN)\n"
+        self.tick()
+        out = self.tick()
+        self.assertIn("pid 777 (postgres)", out)
+        self.assertEqual(self.kills(), [])
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2, "still restarts")
+
+    def test_other_stderr_runs_no_lsof(self):
+        for text in ("Permission denied (publickey).\n", "", None):
+            with self.subTest(text=text):
+                self.runs.clear()
+                self.kwargs.clear()
+                self.serve.SHOP_TUNNELS.clear()
+                self.stderr_text = [text]
+                self.tick()
+                self.tick()
+                self.assertEqual(self.lsof_runs() + self.kills(), [])
+                self.assertEqual(len(self.kwargs), 2)
+
+    def test_lsof_failure_still_restarts(self):
+        for err in (subprocess.TimeoutExpired("ssh", 30), OSError("no ssh")):
+            with self.subTest(err=err):
+                self.kwargs.clear()
+                self.serve.SHOP_TUNNELS.clear()
+                self.lsof_error = err
+                self.tick()
+                out = self.tick()
+                self.assertIn("holder lookup failed", out)
+                self.tick()
+                self.assertEqual(len(self.kwargs), 2)
+
+    def test_hung_lookup_never_holds_the_tick(self):
+        release, started, lookups = threading.Event(), threading.Event(), []
+        plain = self.serve.subprocess.run.side_effect
+
+        def hung(argv, **kw):
+            if "lsof" in argv:
+                lookups.append(argv)
+                started.set()
+                release.wait(60)
+            return plain(argv, **kw)
+        self.addCleanup(release.set)
+        self.serve.subprocess.run.side_effect = hung
+        self.tick()
+        t0 = time.monotonic()
+        self.tick(join=False)
+        self.assertTrue(started.wait(30))
+        self.tick(join=False)
+        self.assertLess(time.monotonic() - t0, 10, "the ticks return while the lookup hangs")
+        self.assertEqual(len(lookups), 1, "a second tick starts no second lookup")
+        self.assertEqual(len(self.kwargs), 1, "the restart waits for the lookup")
+        release.set()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2)
+
+    def test_tunnel_stderr_goes_to_file(self):
+        self.codes = [None]
+        self.tick()
+        err = self.kwargs[0]["stderr"]
+        self.assertNotEqual(err, subprocess.DEVNULL)
+        self.assertEqual(Path(err.name), self.base / "shop-tunnel-5434-shopmac.err")
+        self.assertTrue(err.closed, "the parent closes its copy after Popen")
+
+
 if __name__ == "__main__":
     unittest.main()
