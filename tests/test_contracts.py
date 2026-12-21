@@ -5639,9 +5639,10 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, cloud, phrase)
         tail = cloud[cloud.index("When the job is `done`"):]
         tail = tail[:tail.index("\n")]
-        ff, sm, bc, dd = (tail.index(x) for x in ("**Fast-forward main**", "**Scrum map**", "**BigBoy chaining** (**BigBoy lane** step 5", "`B digest-due`"))
+        ff, sm, sf, bc, dd = (tail.index(x) for x in ("**Fast-forward main**", "**Scrum map**", "**Spec follow-ups**", "**BigBoy chaining** (**BigBoy lane** step 5", "`B digest-due`"))
         self.assertLess(ff, sm)
-        self.assertLess(sm, bc)
+        self.assertLess(sm, sf)  # job 2993: shop jobs' spec.md Follow-up lines never reached the backlog
+        self.assertLess(sf, bc)
         self.assertLess(bc, dd)
         self.assertIn("when the job has a `parent`", tail)
         self.assertNotIn("B next", cloud)  # dispatch claims through cloud-claim's overlap check, never blind next calls
