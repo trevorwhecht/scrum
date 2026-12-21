@@ -37,6 +37,15 @@ DEV_SKIP = {"node_modules", ".next", "dist", "build", "out", ".venv", "venv", "_
 # File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
 BLOCK = (
     claude_map.NEVER_OPEN.pattern,  # .env*, .credentials.json, .claude.json, mcp-secret, mcp-public-url
+    r".*\.(?:pem|key|p12|pfx|crt|cer|der|p8|jks|keystore)",  # keys and certificates
+    r"id_(?:rsa|ed25519|ecdsa|dsa).*",  # ssh keys
+    r".*(?:token|secret|credential|login|password|auth\.json|\.netrc|\.npmrc|\.pypirc).*",  # names holding a secret
+    r"\.git",  # a repo's history and config
+    r".*\.(?:sql|dump|bak|backup|sqlite|sqlite3|db|gz|zip|tar|tgz)",  # dumps, databases and backups
+    r".*\.enc",  # encrypted logins (contract-code's logins/*.enc)
+    r"recoverCodes",  # account recovery codes
+    r".*\.(?:csv|xlsx|xls)|exports?|customers",  # customer exports
+    r"\.auth(?:-\d+)?",  # Playwright's saved browser logins
 )
 NEVER = re.compile("|".join(f"(?:{b})" for b in BLOCK), re.I)
 

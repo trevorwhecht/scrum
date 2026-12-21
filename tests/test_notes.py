@@ -418,6 +418,59 @@ class NotesTest(unittest.TestCase):
                 notes.list_dir("~/Developer/many", bad)
         self.assertNotIn("part", notes.list_dir("~/Developer/mechanical"))  # one part needs no part fields
 
+    # Files under ~/Developer a chat never gets, each holding the search word: one or more for every kind blocked.
+    BLOCKED = (
+        "vault/.env.local", "vault/.ENV.production", "vault/.credentials.json", "vault/.claude.json",
+        "vault/mcp-public-url",  # claude_map.NEVER_OPEN
+        "vault/server.pem", "vault/Server.PEM", "vault/tls.key", "vault/cert.p12", "vault/cert.pfx", "vault/site.crt",
+        "vault/site.cer", "vault/site.der", "vault/AppKey.p8", "vault/release.jks", "vault/app.keystore",  # keys, certs
+        "vault/id_rsa", "vault/id_rsa.pub", "vault/id_ed25519", "vault/id_ecdsa", "vault/id_dsa",  # ssh keys
+        "vault/api-token.txt", "vault/client_secret.txt", "vault/credentials.txt", "vault/login.sh",
+        "vault/password.txt", "vault/codex-auth.json", "vault/.netrc", "vault/.npmrc", "vault/.pypirc",  # names
+        ".git/config", "vault/.git/HEAD",  # git
+        "vault/db.sql", "vault/pg.dump", "vault/notes.bak", "vault/site.backup", "vault/app.sqlite",
+        "vault/app.sqlite3", "vault/app.db", "vault/logs.gz", "vault/site.zip", "vault/site.tar", "vault/site.tgz",
+        "repos/contract-code/logins/acme.enc", "repos/contract-code/login", "vault/acme.enc",  # encrypted logins
+        "recoverCodes/github.txt", "vault/RecoverCodes/x.txt",
+        "customers/export.csv", "vault/customers/notes.txt", "vault/export/notes.txt", "vault/exports/notes.txt",
+        "vault/list.csv", "vault/book.xlsx", "vault/book.xls",  # customer exports
+        "repos/shop/playwright/.auth/user.json", "repos/shop/playwright/.auth-2/admin.json",  # browser logins
+    )
+
+    def shown_in_list(self, rel):
+        """True when notes_list on its folder shows `rel`, a path under ~/Developer."""
+        parent, _, name = ("/" + rel).rpartition("/")
+        try:
+            entries = notes.list_dir("~/Developer" + parent)["entries"]
+        except mcp_bridge.ToolError:
+            return False
+        return name in [e["name"] for e in entries]
+
+    def test_developer_blocked_kinds_refused_by_read_search_list(self):
+        dev = self.home / "Developer"
+        for rel in self.BLOCKED:
+            put(dev / rel, "kiwi secret value 31\n")
+        put(dev / "vault" / "ok.txt", "kiwi plain note\n")
+        put(dev / "vault" / "exported.md", "kiwi export steps\n")  # a name only near a blocked kind
+        put(dev / "vault" / ".github" / "ci.md", "kiwi ci\n")
+        self.assertEqual(notes.read("~/Developer/vault/ok.txt"), "kiwi plain note\n")
+        self.assertEqual({r["path"] for r in notes.search("kiwi")},
+                         {"~/Developer/vault/ok.txt", "~/Developer/vault/exported.md", "~/Developer/vault/.github/ci.md"})
+        self.assertEqual(notes.search("kiwi secret value"), [])
+        for rel in self.BLOCKED:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(f"~/Developer/{rel}")
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(str(dev / rel))
+            self.assertFalse(self.shown_in_list(rel), rel)
+        for folder in (".git", "recoverCodes", "customers", "vault/export", "vault/exports", "vault/customers",
+                       "repos/contract-code/logins", "repos/shop/playwright/.auth"):
+            with self.assertRaises(mcp_bridge.ToolError, msg=folder):
+                notes.list_dir(f"~/Developer/{folder}")
+            self.assertFalse(self.shown_in_list(folder), folder)
+        self.assertEqual([e["name"] for e in notes.list_dir("~/Developer/vault")["entries"]],
+                         [".github", "exported.md", "ok.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()
