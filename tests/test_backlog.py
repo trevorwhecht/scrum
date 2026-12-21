@@ -268,7 +268,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.feature_text("Plain item"), "Plain item\n")
 
     def test_inline_runs_on_becomes_header_line_and_tags_without_jev(self):
-        item = "Fix the thing. Lane: lilguy. Runs on: main."
+        item = "Fix the thing. Lane: simple. Runs on: main."
         d = self.root / "jobs" / "103-x"
         d.mkdir(parents=True)
         (d / "feature.md").write_text(board.feature_text(item))
@@ -314,12 +314,12 @@ class BacklogTest(unittest.TestCase):
             self.assertEqual([ln for ln in out.splitlines() if ln.startswith("Runs on")], ["Runs on: main"], item)
 
     def test_lane_dash_qualifier_kept_to_its_sentence_end(self):
-        """Job 2051: `Lane: lilguy — mechanical ...` / `— bug, cause pinned: ...` route the lilguy lane (_lilguy_trigger,
+        """Job 2051: `Lane: simple — mechanical ...` / `— bug, cause pinned: ...` route the simple lane (_simple_trigger,
         ESCAPE_BUG_LANE_RE), so a Lane clause keeps its em-dash qualifier, but only up to the end of its sentence."""
-        out = board.feature_text("Rename x to y. Lane: lilguy — mechanical rename. It touches 40 files (from 1-a)")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — mechanical rename"])
-        out = board.feature_text("Fix z. Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates. More text")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates"])
+        out = board.feature_text("Rename x to y. Lane: simple — mechanical rename. It touches 40 files (from 1-a)")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — mechanical rename"])
+        out = board.feature_text("Fix z. Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates. More text")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates"])
         self.assertEqual(board.feature_text("Fix it. Lane: fast — one file").splitlines()[1:], ["Lane: fast — one file"])
 
     def test_quoted_clause_key_pins_nothing(self):
@@ -348,7 +348,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(out.splitlines()[1:], ["Lane: fast — x"])
 
     def test_backticked_clause_key_pins_nothing(self):
-        quoted = ("Builder runs on Opus: 1x, job 1570 (fit lilguy; lilguy-fit said `feature.md Lane: fast` against its "
+        quoted = ("Builder runs on Opus: 1x, job 1570 (fit simple; simple-fit said `feature.md Lane: fast` against its "
                   "estimate). It matched the backticked `Lane: fast (feature.md)` and `Complex: no` and `Runs on: main` here.")
         self.assertEqual(board.feature_text(quoted), quoted + "\n")
         self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast")

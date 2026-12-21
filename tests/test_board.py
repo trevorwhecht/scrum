@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 tempfile.tempdir = os.path.realpath(tempfile.gettempdir())  # macOS: /var/folders is a symlink to /private/var; code logs resolved paths
 os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
-os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B lilguy-fit (job 1400)
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 os.environ["SCRUM_FREE_RAM"] = "100"  # machine_ok passes unless a test says so; no test runs memory_pressure
 os.environ["SCRUM_VM_PRESSURE"] = "1"  # kernel memory pressure normal unless a test says so; no test runs sysctl
 os.environ["SCRUM_COOLDOWN"] = os.path.join(os.devnull, "no-cooldown")  # never Trevor's real cool-down flag
@@ -409,7 +409,7 @@ class BoardTest(unittest.TestCase):
     def test_set_lane_stored(self):
         job_id = board.cmd_new(self.root, "x")
         self.assertNotIn("lane", self.jobs()[0])  # no lane key = standard
-        for lane in ("fast", "standard", "debug", "bigboy", "lilguy"):
+        for lane in ("fast", "standard", "debug", "bigboy", "simple"):
             board.cmd_set(self.root, job_id, [f"lane={lane}"])
             self.assertEqual(self.jobs()[0]["lane"], lane)
         board.cmd_set(self.root, job_id, ["lane="])
@@ -732,9 +732,9 @@ class BoardTest(unittest.TestCase):
             "aborted job": (gone, "Q?", [f"A=approve {gone}", f"B=abort {gone}"]),
         }
         allowed = ('allowed: approve <id>, rework <id> "<text>", followup <id> "<fix>", abort <id> [--requeue|--cascade], resume <id>, '
-                   "lilguy <id>, apply <id>, datafix <id>, shell: <command>")
+                   "simple <id>, apply <id>, datafix <id>, shell: <command>")
         cases["datafix extra word"] = (job_id, "Q?", [f"Go=datafix {job_id} now", ok])
-        cases["lilguy extra word"] = (job_id, "Q?", [f"Go=lilguy {job_id} now", ok])
+        cases["simple extra word"] = (job_id, "Q?", [f"Go=simple {job_id} now", ok])
         cases["cascade and requeue"] = (job_id, "Q?", [f"Go=abort {job_id} --cascade --requeue", ok])
         cases["misspelt cascade"] = (job_id, "Q?", [f"Go=abort {job_id} --cascad", ok])
         for name, (jid, q, opts) in cases.items():
@@ -743,7 +743,7 @@ class BoardTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     board.cmd_ask(self.root, jid, q, opts, title="MERGE_CONFLICT")
                 self.assertTrue(str(e.exception.code))
-                if name in ("cascade and requeue", "misspelt cascade", "lilguy extra word", "datafix extra word"):
+                if name in ("cascade and requeue", "misspelt cascade", "simple extra word", "datafix extra word"):
                     self.assertIn(allowed, str(e.exception.code))
                 self.assertEqual((self.root / "board.json").read_bytes(), before)
                 self.assertEqual(len(self.log_lines()), 1)
@@ -2232,12 +2232,12 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.child(c3)["stage"], "waiting")
         self.assertIn(c1, self.child(c3)["overlap_hold"]["ids"])
 
-    def test_ready_lilguy_child_skips_unbuilt_outside_holder(self):
+    def test_ready_simple_child_skips_unbuilt_outside_holder(self):
         out = board.cmd_new(self.root, "Outside")  # stage spec, another tree's leaf job
         self.spec(out, "src/a.py")
         parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
         c1, _ = plan_applied(self.root, parent)["children"]
-        board.cmd_set(self.root, c1, ["lane=lilguy"])
+        board.cmd_set(self.root, c1, ["lane=simple"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
     def outside_holder_ready(self, files):
@@ -2362,7 +2362,7 @@ class BoardTest(unittest.TestCase):
             self.lane_spec(c1, lane, *kid_files, name=name)
             return parent, c1, out
         for lane, name, claimed in (("fast", "spec.md", True), ("standard", "spec.md", False),
-                                    ("lilguy", "spec.md", False), ("fast", "feature.md", True)):
+                                    ("simple", "spec.md", False), ("fast", "feature.md", True)):
             with self.subTest(outside=lane, file=name):
                 parent, c1, out = setup(lane, name=name)
                 self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1] if claimed else [])
@@ -3801,7 +3801,7 @@ class BoardTest(unittest.TestCase):
             ("no stage pair", {}, ["reason=x"], "cli", None, False),
             ("manual_run", {"manual_run": True}, ["stage=build"], "cli", None, False),
             ("hand job, feature.md newer than the flag", {"started_by": "hand"}, ["stage=build"], "cli", future, False),
-            ("lilguy lane", {"lane": "lilguy"}, ["stage=build"], "cli", None, False),
+            ("simple lane", {"lane": "simple"}, ["stage=build"], "cli", None, False),
             ("another job's session", {"pid": 999}, ["stage=build"], "cli", None, False),
             ("interactive chat (not claude -p)", {}, ["stage=build"], "chat", None, False),
             ("serve.py itself (in-process cmd_set)", {}, ["stage=build"], "serve", None, False),
@@ -3914,12 +3914,12 @@ class BoardTest(unittest.TestCase):
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
-            ("merging falls back to standard", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}],
+            ("merging falls back to standard", [{"stage": "merging", "lane": "simple", "updatedAt": iso(9900)}],
              {**med, ("standard", "merging"): [150]}, 10050),
             ("own merging median wins", [{"stage": "merging", "lane": "fast", "updatedAt": iso(9980)}],
              {**med, ("standard", "merging"): [150], ("fast", "merging"): [60]}, 10040),
-            ("no merging median anywhere", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
-            ("other stage never falls back", [{"stage": "build", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
+            ("no merging median anywhere", [{"stage": "merging", "lane": "simple", "updatedAt": iso(9900)}], med, None),
+            ("other stage never falls back", [{"stage": "build", "lane": "simple", "updatedAt": iso(9900)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
@@ -3982,10 +3982,10 @@ class BoardTest(unittest.TestCase):
         job("d", 300, lane="fast")
         put("e", "feature.md", 0); put("e", "spec.md", 100); put("e", "build.md", 50); put("e", "round-1/check.md", 240)
         job("e", 340, lane="fast")
-        # L (lilguy): only feature.md and spec.md, so spec 70 and no merging span (no decision.md, so the whole life
+        # L (simple): only feature.md and spec.md, so spec 70 and no merging span (no decision.md, so the whole life
         # to done is not a merge)
         put("l", "feature.md", 0); put("l", "spec.md", 70)
-        job("l", 5000, lane="lilguy")
+        job("l", 5000, lane="simple")
         # skipped: a shop job, an API job, a shop pid with no worker field, and a job not done
         for job_id, fields in (("f", {"worker": "shopmac"}), ("h", {"runner": "api"}), ("i", {"shop": "4242"}),
                                ("g", {"stage": "build"})):
@@ -3998,7 +3998,7 @@ class BoardTest(unittest.TestCase):
                           ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
                           ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200],
                           ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140],
-                          ("lilguy", "spec"): [70]})
+                          ("simple", "spec"): [70]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
             self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
@@ -4152,7 +4152,7 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.ram_room(floor=0), 1, "MAX_SESSIONS still caps at ample RAM")
 
     def test_ram_room_light_share(self):
-        """Digest 088: a fast or lilguy job sizes at LIGHT_SESSION_RAM_PCT, so it fits where a standard one waits."""
+        """Digest 088: a fast or simple job sizes at LIGHT_SESSION_RAM_PCT, so it fits where a standard one waits."""
         self.assertEqual(board.LIGHT_SESSION_RAM_PCT, 3)
         with self.machine("24", "1000"):
             self.assertEqual((board.ram_room(floor=0), board.ram_room(floor=0, light=True)), (0, 1))
@@ -4183,7 +4183,7 @@ class BoardTest(unittest.TestCase):
         d = self.root / "jobs" / "5-x"
         d.mkdir(parents=True)
         self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "fast"}))
-        self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "lilguy"}))
+        self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "simple"}))
         for lane in ("standard", "debug", "bigboy"):
             self.assertFalse(board.light_job(self.root, {"id": "5-x", "lane": lane}), lane)
         self.assertFalse(board.light_job(self.root, {"id": "5-x"}), "no feature.md or spec.md")
@@ -4191,7 +4191,7 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(board.light_job(self.root, {"id": "9-missing"}), "no job folder")
         (d / "spec.md").write_text("# T\nLane: fast\n\n## Problem\n")
         self.assertTrue(board.light_job(self.root, {"id": "5-x"}), "spec.md header")
-        (d / "feature.md").write_text("Lane: lilguy\nDo it.\n")
+        (d / "feature.md").write_text("Lane: simple\nDo it.\n")
         self.assertTrue(board.light_job(self.root, {"id": "5-x"}), "feature.md header")
         (d / "feature.md").write_text("Lane: standard\nDo it.\n")
         self.assertFalse(board.light_job(self.root, {"id": "5-x"}), "feature.md's lane wins over spec.md's")
@@ -4199,10 +4199,10 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(board.light_job(self.root, {"id": "5-x", "lane": "standard"}), "the board lane wins")
 
     def test_two_lane_clause_pins_nothing(self):
-        """`Lane: lilguy or fast.` names two lanes: feature_text writes no header line and header_in reads None (job 1560)."""
-        item = "Fix x. Lane: lilguy or fast. Hard stop auth."
+        """`Lane: simple or fast.` names two lanes: feature_text writes no header line and header_in reads None (job 1560)."""
+        item = "Fix x. Lane: simple or fast. Hard stop auth."
         self.assertEqual(board.feature_text(item), item + "\n")
-        self.assertIsNone(board.header_in("Fix x\nLane: lilguy or fast.\n", "Lane", board.LANES))
+        self.assertIsNone(board.header_in("Fix x\nLane: simple or fast.\n", "Lane", board.LANES))
         self.assertEqual(board.header_in("Fix x\nLane: fast, then more.\n", "Lane", board.LANES), "fast")
         self.assertIn("Lane: debug", board.feature_text("Fix x. Lane: debug, cause unknown. Complex: no."))
 
@@ -6574,31 +6574,31 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(text)
 
     def test_digest_start_escapes_bug_lane_line_outside_debug(self):
-        """Job 1528: a lilguy job whose feature.md, or a fast job whose spec.md, has a `Lane:` line naming bug is traced
+        """Job 1528: a simple job whose feature.md, or a fast job whose spec.md, has a `Lane:` line naming bug is traced
         to its origin job like a debug job."""
         self.round_file("100-origin", 1, "review-code.md", "VERDICT: PASS\nreal\n")
-        self.write("200-lilbug/feature.md", "Fix b\nLane: lilguy — bug, cause pinned: b is wrong\n")
+        self.write("200-lilbug/feature.md", "Fix b\nLane: simple — bug, cause pinned: b is wrong\n")
         self.write("300-fastbug/feature.md", "Fix c\nLane: fast.\n")
         self.write("300-fastbug/spec.md", "Fix c\nLane: fast — Bug, cause pinned: c is wrong\nHard stops: none\n")
         commits = [({"app.py": "a\nb\nc\n"}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
                    ({"app.py": "a\nB\nc\n"}, "Fix b\n\nJob files: scrum/jobs/200-lilbug/"),
                    ({"app.py": "a\nB\nC\n"}, "Fix c\n\nJob files: scrum/jobs/300-fastbug/")]
         jobs = [{"id": "100-origin", "rounds": [{"check": "PASS", "code": "PASS"}]},
-                {"id": "200-lilbug", "lane": "lilguy"}, {"id": "300-fastbug", "lane": "fast"}]
+                {"id": "200-lilbug", "lane": "simple"}, {"id": "300-fastbug", "lane": "fast"}]
         text, _, _ = self.escape_digest(jobs, commits)
         self.assertEqual(text, "- 200-lilbug ← 100-origin · 1 lines in app.py · passed by: code\n"
                                "- 300-fastbug ← 100-origin · 1 lines in app.py · passed by: code\n")
 
     def test_digest_start_escapes_bug_word_off_the_lane_line(self):
-        """Job 1528: bug written outside a `Lane:` line, or only inside a longer word on it, leaves a fast or lilguy job
+        """Job 1528: bug written outside a `Lane:` line, or only inside a longer word on it, leaves a fast or simple job
         untraced."""
         self.write("200-fast/feature.md", "Fix the bug in b\nLane: fast.\n")
-        self.write("300-lil/spec.md", "Fix c\nLane: lilguy — debugger output, bugs list\n")
+        self.write("300-lil/spec.md", "Fix c\nLane: simple — debugger output, bugs list\n")
         commits = [({"app.py": "a\nb\nc\n"}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
                    ({"app.py": "a\nB\nc\n"}, "Fix b\n\nJob files: scrum/jobs/200-fast/"),
                    ({"app.py": "a\nB\nC\n"}, "Fix c\n\nJob files: scrum/jobs/300-lil/")]
         jobs = [{"id": "100-origin", "rounds": [{"check": "PASS", "code": "PASS"}]},
-                {"id": "200-fast", "lane": "fast"}, {"id": "300-lil", "lane": "lilguy"}]
+                {"id": "200-fast", "lane": "fast"}, {"id": "300-lil", "lane": "simple"}]
         text, _, _ = self.escape_digest(jobs, commits)
         self.assertEqual(text, "No bug jobs\n")
 
@@ -7237,7 +7237,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells[7], "20m")
         self.assertEqual(cells[6], "1h00m")
 
-    def test_timing_no_round_folder_shows_human_wait(self):  # an ops or lilguy job with one answered ask (job 1691)
+    def test_timing_no_round_folder_shows_human_wait(self):  # an ops or simple job with one answered ask (job 1691)
         t0 = 1_700_000_000
         for rel in ("feature.md",):
             p = self.write(f"j/{rel}", "x\n")
@@ -8488,8 +8488,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertEqual(self.get(cloud)["stage"], "cloud")
 
-    def test_watchdog_never_flags_lilguy_jobs(self):
-        lil = self.aged("Lil change", 45, stage="build", lane="lilguy")
+    def test_watchdog_never_flags_simple_jobs(self):
+        lil = self.aged("Lil change", 45, stage="build", lane="simple")
         std = self.aged("Std build", 45, stage="build", lane="standard")
         old = self.get(lil)["updatedAt"]
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [std])
@@ -8498,9 +8498,9 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertEqual((self.get(lil)["stage"], self.get(lil)["updatedAt"]), ("build", old))
 
-    def test_watchdog_flags_pipeline_started_lilguy_without_worktree(self):
-        died = self.aged("Lil died early", 45, stage="spec", lane="lilguy", runlog="runs/x.log")
-        here = self.aged("Lil by hand", 45, stage="spec", lane="lilguy")
+    def test_watchdog_flags_pipeline_started_simple_without_worktree(self):
+        died = self.aged("Lil died early", 45, stage="spec", lane="simple", runlog="runs/x.log")
+        here = self.aged("Lil by hand", 45, stage="spec", lane="simple")
         for jid in (died, here):
             (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
             (self.root / "jobs" / jid / "feature.md").write_text("x\n")
@@ -8509,24 +8509,24 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.get(here)["stage"], "spec")
         self.assertNotIn("stalled", self.get(here))
 
-    def test_watchdog_flags_lilguy_with_worktree(self):
-        wt = self.aged("Lil in worktree", 45, stage="build", lane="lilguy", worktree="/tmp/wt-lil")
-        here = self.aged("Lil in checkout", 45, stage="build", lane="lilguy")
+    def test_watchdog_flags_simple_with_worktree(self):
+        wt = self.aged("Lil in worktree", 45, stage="build", lane="simple", worktree="/tmp/wt-lil")
+        here = self.aged("Lil in checkout", 45, stage="build", lane="simple")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [wt])
         self.assertEqual((self.get(wt)["stage"], self.get(wt)["stalled"]), ("build", True))
         self.assertEqual(self.get(wt)["reason"], "stalled: no board update for 30 min and no live session")
         self.assertEqual(self.get(here)["stage"], "build")
 
-    def test_watchdog_net_flags_a_day_old_lilguy_job_that_died_in_spec(self):
-        """Job 1498, onewitharts 1510: lilguy, spec, runlog, no worktree, 24 h old, nothing alive."""
-        dead = self.aged("Dead lilguy", 25 * 60, stage="spec", lane="lilguy", runlog="runs/x.log")
-        fresh = self.aged("Fresh lilguy", 23 * 60, stage="spec", lane="lilguy")
+    def test_watchdog_net_flags_a_day_old_simple_job_that_died_in_spec(self):
+        """Job 1498, onewitharts 1510: simple, spec, runlog, no worktree, 24 h old, nothing alive."""
+        dead = self.aged("Dead simple", 25 * 60, stage="spec", lane="simple", runlog="runs/x.log")
+        fresh = self.aged("Fresh simple", 23 * 60, stage="spec", lane="simple")
         for jid in (dead, fresh):
             (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
             (self.root / "jobs" / jid / "feature.md").write_text("x\n")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [dead])
         self.assertTrue(self.get(dead)["stalled"])
-        by_hand = self.aged("Hand-run", 25 * 60, stage="spec", lane="lilguy")
+        by_hand = self.aged("Hand-run", 25 * 60, stage="spec", lane="simple")
         (self.root / "jobs" / by_hand).mkdir(parents=True, exist_ok=True)
         (self.root / "jobs" / by_hand / "feature.md").write_text("x\n")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [by_hand])
@@ -8534,14 +8534,14 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("stalled", self.get(fresh))
 
     def test_watchdog_net_marks_a_day_old_job_under_every_skip_reason_except_the_excused(self):
-        by_hand = self.aged("By hand", 25 * 60, stage="build", lane="lilguy")
+        by_hand = self.aged("By hand", 25 * 60, stage="build", lane="simple")
         ops = self.aged("Ops", 25 * 60, stage="build", lane="ops")
         past = self.aged("Past reset", 25 * 60, stage="review", limitResetAt=1)
         future = self.aged("Future reset", 25 * 60, stage="review", limitResetAt=4_000_000_000)
         paused = self.aged("Paused", 25 * 60, stage="review", paused=True)
-        shop = self.aged("Shop", 25 * 60, stage="review", lane="lilguy", shop="123", worker="shopmac")
+        shop = self.aged("Shop", 25 * 60, stage="review", lane="simple", shop="123", worker="shopmac")
         queued = self.aged("Queued", 25 * 60, stage="check", reason="waiting: E2E queue")
-        live = self.aged("Live", 25 * 60, stage="build", lane="lilguy")
+        live = self.aged("Live", 25 * 60, stage="build", lane="simple")
         got = board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live)
         self.assertEqual(sorted(got), sorted([by_hand, ops, past]))
         for jid in (future, paused, shop, queued, live):
@@ -8670,7 +8670,7 @@ class BoardTest(unittest.TestCase):
             board.cmd_set(self.root, c1, stalled, internal=True)
             return c1, out
         for lane, name, free in (("fast", "spec.md", True), ("fast", "feature.md", True),
-                                 ("standard", "spec.md", False), ("lilguy", "spec.md", False)):
+                                 ("standard", "spec.md", False), ("simple", "spec.md", False)):
             with self.subTest(lane=lane, file=name):
                 c1, out = setup(lane, name=name)
                 got = board.resume_blocker(self.root, c1)
@@ -8979,7 +8979,7 @@ class BoardTest(unittest.TestCase):
 
     def test_watchdog_dead_net_spares_short_number_session(self):
         """Job 2706: the board pid of a hand-started `rework 029` session is live, so the 24 h net never flags it."""
-        job_id = self.aged("Hand-run rework", 25 * 60, stage="build", lane="lilguy", pid=29336, tty="ttys001")
+        job_id = self.aged("Hand-run rework", 25 * 60, stage="build", lane="simple", pid=29336, tty="ttys001")
         line = "29336 ttys001 claude -p /trevskills-scrum rework 029\n"
         with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=line, returncode=0)):
             self.assertTrue(board.session_alive_fn()({"id": "999-mismatch", "pid": 29336, "tty": None}))
@@ -9143,7 +9143,7 @@ class BoardTest(unittest.TestCase):
         self.edit_jobs(**{c2: {"stage": "build", "stalled": True, "reason": "stalled: no live session"}})
         kid = self.child(c2)
         self.assertTrue(board.idle(kid))
-        self.assertEqual(board.resume_first([kid, dict(kid, lane="lilguy")]), 1)
+        self.assertEqual(board.resume_first([kid, dict(kid, lane="simple")]), 1)
         self.assertEqual(board.resume_first([dict(kid, paused=True)]), 1)
         self.edit_jobs(**{c3: {"stage": "needs-human", "reason": "stalled in check: x"}})
         self.assertIsNone(board.resume_blocker(self.root, c3))  # c3 has no spec: it runs alone beside any busy sibling
@@ -10632,16 +10632,19 @@ print("stub err", file=sys.stderr)
 
     def test_spawn_lean_start(self):
         """Job 1253: no MCP server, every plugin the account or repo settings name turned off (hookify kept while the
-        repo has hookify rules), and CLAUDE.md off for every lane but lilguy."""
+        repo has hookify rules), and CLAUDE.md off for every lane but simple."""
         (self.account / "settings.json").write_text(json.dumps({"enabledPlugins": {
             "vercel@claude-plugins-official": True, "hookify@claude-plugins-official": True, "claude-seo@seo": False}}))
         (self.repo / ".claude").mkdir()
         (self.repo / ".claude" / "settings.local.json").write_text(json.dumps({"enabledPlugins": {"claude-seo@seo": True}}))
         (self.root / "board.json").write_text(json.dumps({"jobs": [
-            {"id": "001-std", "stage": "build", "lane": "standard"}, {"id": "002-lil", "stage": "build", "lane": "lilguy"},
-            {"id": "003-pinned", "stage": "spec"}]}))
+            {"id": "001-std", "stage": "build", "lane": "standard"}, {"id": "002-lil", "stage": "build", "lane": "simple"},
+            {"id": "003-pinned", "stage": "spec"}, {"id": "004-task", "stage": "spec", "lane": "task"},
+            {"id": "005-task-pin", "stage": "spec"}]}))
         (self.root / "jobs" / "003-pinned").mkdir(parents=True)
-        (self.root / "jobs" / "003-pinned" / "feature.md").write_text("# Tiny\n\nLane: lilguy — one line\n")
+        (self.root / "jobs" / "003-pinned" / "feature.md").write_text("# Tiny\n\nLane: simple — one line\n")
+        (self.root / "jobs" / "005-task-pin").mkdir(parents=True)
+        (self.root / "jobs" / "005-task-pin" / "feature.md").write_text("# Text Nick\nLane: task\n\nText Nick the order is ready\n")
 
         def run(job_id):
             self.out.unlink(missing_ok=True)
@@ -10652,7 +10655,8 @@ print("stub err", file=sys.stderr)
             return rec, settings
 
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}):  # a Run-all parent's own settings (job 1481)
-            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None)):
+            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None),
+                                ("004-task", None), ("005-task-pin", None)):  # job 2976: a task job runs skills by the global rules
                 rec, settings = run(job_id)
                 self.assertEqual(rec["argv"][:7], ["-p", "/p", "--model", "sonnet", "--permission-mode", "acceptEdits", "--strict-mcp-config"], job_id)
                 self.assertEqual(rec["argv"][7], "--settings", job_id)
@@ -10661,7 +10665,7 @@ print("stub err", file=sys.stderr)
                     "hookify@claude-plugins-official": False, "claude-seo@seo": False}, job_id)
                 self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task", job_id)
                 self.assertEqual(rec["claude_mds"], mds, job_id)
-                self.assertEqual(rec["auto_memory"], mds, job_id)  # job 1469: lilguy keeps memory with CLAUDE.md
+                self.assertEqual(rec["auto_memory"], mds, job_id)  # job 1469: simple keeps memory with CLAUDE.md
                 self.assertEqual(rec["argv"][-5:], ["--disallowedTools", *board.UNUSED_TOOLS], job_id)  # job 1469
         with mock.patch.dict(os.environ):
             os.environ.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
@@ -10700,7 +10704,7 @@ print("stub err", file=sys.stderr)
         self.assertEqual((job["runlog"], job["pid"]), (log, proc.pid))
 
     def test_spawn_lets_the_jobs_own_session_hand_off(self):
-        """Job 1275: `B spawn <id> start` run from the job's own session (a lilguy hand-off from Trevor's chat, a
+        """Job 1275: `B spawn <id> start` run from the job's own session (a simple hand-off from Trevor's chat, a
         cloud-home schema auto-migrate) is not refused for that session; any other live claude line for it still is."""
         job_id = "912-handoff"
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", "pid": 5151}]}))
@@ -10991,7 +10995,7 @@ class GitGuardStubTest(unittest.TestCase):
 
 
 class RetiredCommandsTest(unittest.TestCase):
-    """Job 497 retired digest-verify and rules-check; RULES_RE stays for the Lilguy promotion trigger."""
+    """Job 497 retired digest-verify and rules-check; RULES_RE stays for the Simple scrum promotion trigger."""
 
     def test_rules_re_covers_lane_files(self):
         self.assertTrue(board.RULES_RE.search("skills/trevskills-scrum/lanes/cloud.md"))
@@ -11102,7 +11106,7 @@ class CloudSyncTest(unittest.TestCase):
         return self.pr(state="closed", merged_at="2026-10-01T00:00:00Z", body=body)
 
     def lane_fit_run(self, feature, lane="fast"):
-        """Sync a merged `lane` PR for self.job whose feature.md is `feature`; (lilguy-fit.json or None, process lines)."""
+        """Sync a merged `lane` PR for self.job whose feature.md is `feature`; (simple-fit.json or None, process lines)."""
         folder = self.root / "jobs" / self.job
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "feature.md").write_text(feature)
@@ -11111,13 +11115,13 @@ class CloudSyncTest(unittest.TestCase):
                 mock.patch.object(board, "_append_log", side_effect=lambda p, r, l: log.open("a").write(json.dumps(r) + "\n")), \
                 self.gh([self.merged(f"Summary\n\nScrum lane: {lane}\n")]):
             board.cmd_cloud_sync(self.root)
-        fit = folder / "lilguy-fit.json"
+        fit = folder / "simple-fit.json"
         lines = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
         return (json.loads(fit.read_text()) if fit.exists() else None), lines
 
     def test_merged_fast_job_without_fit_file_records_fit_verdict(self):
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
-        self.assertEqual((fit["fit"], fit["at"], fit["why"]), (True, "home", "feature.md Lane: lilguy"))
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n")
+        self.assertEqual((fit["fit"], fit["at"], fit["why"]), (True, "home", "feature.md Lane: simple"))
         self.assertEqual([(l["process"], l["result"], l["job"], l["lane"]) for l in lines],
                          [("Cloud jobs", "lane over fit", self.job, "fast")])
 
@@ -11129,12 +11133,12 @@ class CloudSyncTest(unittest.TestCase):
     def test_merged_job_keeps_existing_fit_file_and_other_lanes_write_none(self):
         folder = self.root / "jobs" / self.job
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "lilguy-fit.json").write_text('{"fit": false, "why": "shop"}')
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
+        (folder / "simple-fit.json").write_text('{"fit": false, "why": "shop"}')
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n")
         self.assertEqual(fit, {"fit": False, "why": "shop"})
         self.assertEqual(lines, [])
-        (folder / "lilguy-fit.json").unlink()
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n", lane="debug")
+        (folder / "simple-fit.json").unlink()
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n", lane="debug")
         self.assertEqual((fit, lines), (None, []))
 
     def test_cloud_sync_merged_records_lane(self):
@@ -14104,8 +14108,8 @@ class GuardTestsTest(unittest.TestCase):
         self.assertIn("board.py guard-tests <id>", board.__doc__)
 
 
-class LilguyTestsTest(unittest.TestCase):
-    """board.py lilguy-tests: the test files a lilguy Check runs, mechanically (job 2073)."""
+class SimpleTestsTest(unittest.TestCase):
+    """board.py simple-tests: the test files a simple Check runs, mechanically (job 2073)."""
 
     FILES = {"app/store.py": "x = 1\n", "app/dashboard.html": "<p>\n", "README.md": "doc\n",
              "tests/test_a.py": "import store\n", "tests/test_b.py": "reads dashboard.html\n",
@@ -14131,7 +14135,7 @@ class LilguyTestsTest(unittest.TestCase):
         self.git(self.repo, "init", "-q", "-b", "main")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "base")
-        self.job = board.cmd_new(self.root, "Lilguy tests")
+        self.job = board.cmd_new(self.root, "Simple scrum tests")
         self.git(self.repo, "worktree", "add", "-q", "-b", f"scrum/{self.job}", str(self.wt))
         board.cmd_set(self.root, self.job, [f"worktree={self.wt}", "base=main"])
 
@@ -14146,7 +14150,7 @@ class LilguyTestsTest(unittest.TestCase):
         self.git(self.wt, "commit", "-q", "-m", "change")
 
     def listed(self):
-        r = run_board("--dir", str(self.root), "lilguy-tests", self.job)
+        r = run_board("--dir", str(self.root), "simple-tests", self.job)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -14182,10 +14186,10 @@ class LilguyTestsTest(unittest.TestCase):
 
     def test_base_starting_with_a_dash_is_refused(self):
         with self.assertRaises(SystemExit):
-            board.lilguy_tests(self.wt, "-x")
+            board.simple_tests(self.wt, "-x")
 
     def test_usage_names_the_command(self):
-        self.assertIn("board.py lilguy-tests <id>", board.__doc__)
+        self.assertIn("board.py simple-tests <id>", board.__doc__)
 
 
 class MoveRatioTest(unittest.TestCase):
@@ -14629,12 +14633,12 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
 
-    def test_route_check_5_files_20_lines_stays_fast_and_lilguy(self):
+    def test_route_check_5_files_20_lines_stays_fast_and_simple(self):
         self.assertIsNone(self.promote({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
         self.git("reset", "-q", "--hard", "main")
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
         self.git("reset", "-q", "--hard", "main")
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" for i in range(10)}))
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" for i in range(10)}))
         self.git("reset", "-q", "--hard", "main")
         self.assertIsNone(self.promote({f"src/f{i}.py": "x\n" for i in range(10)}))
 
@@ -14904,47 +14908,47 @@ class RouteCheckTest(unittest.TestCase):
         self.round(1, check="FAIL")
         self.assertFalse(self.route(clean_start=True)["approver_sonnet"])
 
-    # --- lilguy promotion (job 244) ---
-    def lilguy(self, files, feature="Tiny change\n", **kw):
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
+    # --- simple promotion (job 244) ---
+    def simple(self, files, feature="Tiny change\n", **kw):
+        board.cmd_set(self.root, self.job, ["lane=simple"])
         (self.jd / "feature.md").write_text(feature)
         if files:
             self.commit(files)
         return self.route(**kw)["promote"]
 
-    def test_route_check_lilguy_30_lines_stays(self):
-        self.assertIsNone(self.lilguy({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))
+    def test_route_check_simple_30_lines_stays(self):
+        self.assertIsNone(self.simple({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))
 
-    def test_route_check_lilguy_31_lines_promotes(self):
-        self.assertEqual(self.lilguy({"src/a.py": "x\n" * 31}), "diff over 30 added lines (31)")
+    def test_route_check_simple_31_lines_promotes(self):
+        self.assertEqual(self.simple({"src/a.py": "x\n" * 31}), "diff over 30 added lines (31)")
 
-    def test_route_check_lilguy_cause_pinned_excludes_test_files(self):
+    def test_route_check_simple_cause_pinned_excludes_test_files(self):
         files = {"src/a.py": "x\n" * 20, "tests/test_a.py": "y\n" * 40}
-        self.assertIsNone(self.lilguy(files, feature="Bug\nLane: lilguy — bug, cause pinned: x\n"))
+        self.assertIsNone(self.simple(files, feature="Bug\nLane: simple — bug, cause pinned: x\n"))
 
-    def test_route_check_lilguy_plain_counts_test_files(self):
+    def test_route_check_simple_plain_counts_test_files(self):
         files = {"src/a.py": "x\n" * 20, "tests/test_a.py": "y\n" * 40}
-        self.assertEqual(self.lilguy(files), "diff over 30 added lines (60)")
+        self.assertEqual(self.simple(files), "diff over 30 added lines (60)")
 
-    def test_route_check_lilguy_11_files_promotes(self):
-        self.assertEqual(self.lilguy({f"src/f{i}.py": "x\n" for i in range(11)}),
+    def test_route_check_simple_11_files_promotes(self):
+        self.assertEqual(self.simple({f"src/f{i}.py": "x\n" for i in range(11)}),
                          "more than 10 files with added lines (11)")
 
-    def test_route_check_lilguy_mechanical_ignores_size(self):
-        feature = "Rename\nLane: lilguy — mechanical rename\n"
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" * 5 for i in range(11)}, feature=feature))
-        self.assertEqual(self.lilguy({"skills/trevskills-scrum/SKILL.md": "x\n"}, feature=feature),
+    def test_route_check_simple_mechanical_ignores_size(self):
+        feature = "Rename\nLane: simple — mechanical rename\n"
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" * 5 for i in range(11)}, feature=feature))
+        self.assertEqual(self.simple({"skills/trevskills-scrum/SKILL.md": "x\n"}, feature=feature),
                          "rules file skills/trevskills-scrum/SKILL.md not in feature.md")
 
-    def test_route_check_lilguy_deletions_dont_count(self):
+    def test_route_check_simple_deletions_dont_count(self):
         self.big_base({f"src/f{i}.py": "x\n" * 50 for i in range(5)})
         self.git("rm", "-q", "src/f0.py", "src/f1.py", "src/f2.py")
         self.commit({"src/f3.py": "y\n" * 5 + "x\n" * 45, "src/f4.py": "z\n" * 5 + "x\n" * 10})
         # +10 -200 over 5 files, 2 with added lines
-        self.assertIsNone(self.lilguy({}))
+        self.assertIsNone(self.simple({}))
 
-    def test_route_check_lilguy_rules_file_outside_ticket_promotes(self):
-        self.assertEqual(self.lilguy({"skills/trevskills-scrum/SKILL.md": "x\n"}),
+    def test_route_check_simple_rules_file_outside_ticket_promotes(self):
+        self.assertEqual(self.simple({"skills/trevskills-scrum/SKILL.md": "x\n"}),
                          "rules file skills/trevskills-scrum/SKILL.md not in feature.md")
         (self.jd / "feature.md").write_text("Edit skills/trevskills-scrum/SKILL.md wording\n")
         self.assertIsNone(self.route()["promote"])
@@ -14961,37 +14965,37 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Edit merge.md wording\n")
         self.assertEqual(self.route()["promote"], "rules file skills/trevskills-scrum/lanes/merge.md not in feature.md")
 
-    def lilguy_lint(self, project_lint, check_lint):
+    def simple_lint(self, project_lint, check_lint):
         (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n- Lint: {project_lint}\n")
         self.jd.mkdir(parents=True, exist_ok=True)
         (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
-        return self.lilguy({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
+        return self.simple({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
 
-    def test_route_check_lilguy_narrowed_npm_run_lint_promotes(self):
-        self.assertEqual(self.lilguy_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
+    def test_route_check_simple_narrowed_npm_run_lint_promotes(self):
+        self.assertEqual(self.simple_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
 
-    def test_route_check_lilguy_whole_npm_run_lint_stays(self):
-        self.assertIsNone(self.lilguy_lint("npm run lint", "pass (npm run lint)"))
+    def test_route_check_simple_whole_npm_run_lint_stays(self):
+        self.assertIsNone(self.simple_lint("npm run lint", "pass (npm run lint)"))
 
-    def test_route_check_lilguy_lint_read_from_latest_round(self):
+    def test_route_check_simple_lint_read_from_latest_round(self):
         self.round(1)
         (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
-        self.assertEqual(self.lilguy_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
+        self.assertEqual(self.simple_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
 
-    def test_route_check_lilguy_narrowed_eslint_dot_stays(self):
-        self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
-        self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
+    def test_route_check_simple_narrowed_eslint_dot_stays(self):
+        self.assertIsNone(self.simple_lint("eslint .", "pass (eslint on the 3 changed files)"))
+        self.assertIsNone(self.simple_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
 
-    def test_route_check_lilguy_test_narrowed_by_filter_promotes(self):
+    def test_route_check_simple_test_narrowed_by_filter_promotes(self):
         # job 2607's check.md: `tests/test_board.py -k route_check_` is the only mention of the test file
         (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
         self.jd.mkdir(parents=True, exist_ok=True)
         check = self.jd / "check.md"
         check.write_text("CHECK: PASS\nTypecheck: none\nLint: none\nTest: related only\n"
                          "- tests/test_board.py -k route_check_: 77 tests OK; new case fails without the fix\n"
-                         "Build: skipped, lilguy lane\nE2E: skipped, lilguy lane\nProof: none — no UI glob match\n"
+                         "Build: skipped, simple lane\nE2E: skipped, simple lane\nProof: none — no UI glob match\n"
                          "Test: related only (66 files OK + test_board -k route_check_ 77 OK)\n")
-        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test narrowed")
+        self.assertEqual(self.simple({"src/a.py": "x\n"}), "test narrowed")
         check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py::RouteTest::test_a: OK\n")
         self.assertEqual(self.route()["promote"], "test narrowed")
         check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py -k route_check_: OK\n- tests/test_board.py: OK\n")
@@ -15002,38 +15006,38 @@ class RouteCheckTest(unittest.TestCase):
         check.write_text("CHECK: PASS\nTest: pre-existing, tests/test_serve.py -k a fails on origin/main\n")
         self.assertIsNone(self.route()["promote"])
 
-    def test_route_check_lilguy_test_skipped_on_code_diff_promotes(self):
+    def test_route_check_simple_test_skipped_on_code_diff_promotes(self):
         # mygirlfriendsbox job 034: `Test: skipped` on a footer change left 2 tests red on main
         (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
         self.jd.mkdir(parents=True, exist_ok=True)
         check = self.jd / "check.md"
         check.write_text("CHECK: PASS\nLint: none\nTest: skipped, footer copy only\n")
-        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test skipped")
+        self.assertEqual(self.simple({"src/a.py": "x\n"}), "test skipped")
         check.write_text("CHECK: FAIL\nTest: skipped\n")
         self.assertIsNone(self.route()["promote"])
         check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py: OK\n")
         self.assertIsNone(self.route()["promote"])
         check.write_text("CHECK: PASS\nTest: skipped, docs only\n")
         self.git("reset", "-q", "--hard", "main")
-        self.assertIsNone(self.lilguy({"docs/a.md": "x\n"}))
+        self.assertIsNone(self.simple({"docs/a.md": "x\n"}))
 
-    def test_route_check_lilguy_check_fails_3(self):
+    def test_route_check_simple_check_fails_3(self):
         self.round(1, check="FAIL")
-        self.assertIsNone(self.lilguy({"src/a.py": "x\n"}, check_fails=2))
+        self.assertIsNone(self.simple({"src/a.py": "x\n"}, check_fails=2))
         self.assertEqual(self.route(check_fails=3)["promote"], "check failed 3 times")
         board.cmd_set(self.root, self.job, ["worktree="])
         self.assertEqual(self.route(check_fails=3)["promote"], "worktree unset")
 
-    def test_route_check_lilguy_worktree_unset_no_folder_promotes(self):
+    def test_route_check_simple_worktree_unset_no_folder_promotes(self):
         self.round(1)
-        self.lilguy({"src/a.py": "x\n"})
+        self.simple({"src/a.py": "x\n"})
         board.cmd_set(self.root, self.job, ["worktree="])
         self.assertEqual(self.route()["promote"], "worktree unset")
         self.assertFalse(board.find(board.read_board(self.root), self.job).get("worktree"))
 
-    def test_route_check_lilguy_worktree_unset_reads_repo_worktree_folder(self):
+    def test_route_check_simple_worktree_unset_reads_repo_worktree_folder(self):
         self.round(1)
-        self.lilguy({"src/a.py": "x\n" * 31})
+        self.simple({"src/a.py": "x\n" * 31})
         board.cmd_set(self.root, self.job, ["worktree="])
         folder = Path(self.tmp.name) / ".claude" / "worktrees" / f"scrum-{self.job}"
         folder.parent.mkdir(parents=True)
@@ -15231,8 +15235,8 @@ class BuildCriteriaTest(unittest.TestCase):
         self.assertNotEqual(run_board("--dir", str(self.root), "build-criteria", "999-nope").returncode, 0)
 
 
-class LilguyPromptTest(unittest.TestCase):
-    """board.lilguy_prompt (job 1927): the slim lilguy prompt serve.slim_prompt and `B spawn <id> start` both run."""
+class SimplePromptTest(unittest.TestCase):
+    """board.simple_prompt (job 1927): the slim simple prompt serve.slim_prompt and `B spawn <id> start` both run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -15241,7 +15245,7 @@ class LilguyPromptTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
         env.start()
         self.addCleanup(env.stop)
-        read = mock.patch.object(board, "lilguy_read", return_value="sed -n '1,9p' /lanes/newjob.md")
+        read = mock.patch.object(board, "simple_read", return_value="sed -n '1,9p' /lanes/newjob.md")
         read.start()
         self.addCleanup(read.stop)
 
@@ -15257,30 +15261,30 @@ class LilguyPromptTest(unittest.TestCase):
 
     def prompt_for(self, title, feature, parent=None):
         job_id = self.make(title, feature, parent)
-        return job_id, board.lilguy_prompt(self.root, board.find(board.read_board(self.root), job_id))
+        return job_id, board.simple_prompt(self.root, board.find(board.read_board(self.root), job_id))
 
     def test_relative_dir_is_embedded_absolute(self):
         """Job 1944: a relative --dir would resolve against the session's cwd (root.parent), so F= and REPO= embed absolute paths."""
-        job_id = self.make("Rel dir", "# Rel\nLane: lilguy\n\nFix a typo in README.md\n")
+        job_id = self.make("Rel dir", "# Rel\nLane: simple\n\nFix a typo in README.md\n")
         job = board.find(board.read_board(self.root), job_id)
         old = os.getcwd()
         os.chdir(self.tmp.name)
         self.addCleanup(os.chdir, old)
-        prompt = board.lilguy_prompt(Path("scrum"), job)
+        prompt = board.simple_prompt(Path("scrum"), job)
         want = os.path.abspath("scrum")
         self.assertTrue(os.path.isabs(want))
         self.assertIn(f"REPO={shlex.quote(os.path.dirname(want))}; F={shlex.quote(want)}; ID={job_id}; ", prompt)
         self.assertNotIn("F=scrum;", prompt)
 
-    def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
-        """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
-        job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+    def test_start_of_a_simple_fit_job_gets_the_slim_prompt(self):
+        """Job 1869: fit: true starts the session on a slim prompt (simple.md and its read parts), not the whole SKILL.md."""
+        job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: simple\n\nFix a typo in README.md\n")
         self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
         self.assertIn(f"/trevskills-scrum start {job_id}", prompt)  # the leftover-session scan still names the job
-        self.assertIn("lanes/lilguy.md", prompt)
+        self.assertIn("lanes/simple.md", prompt)
         self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
         self.assertIn(f"ID={job_id}; ", prompt)
-        self.assertIn("(1) `B lilguy-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
+        self.assertIn("(1) `B simple-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
         self.assertIn("never read SKILL.md", prompt)
         self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
         self.assertIn("Schema guard", prompt)
@@ -15292,7 +15296,7 @@ class LilguyPromptTest(unittest.TestCase):
         self.assertNotIn("## Migrate", out)
         self.assertIn("five Bash calls", prompt)
         self.assertIn("(5) `grep ", prompt)
-        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph lilguy.md step 3 waits on
+        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph simple.md step 3 waits on
         out = subprocess.run(["sh", "-c", grep], capture_output=True, text=True).stdout
         self.assertTrue(out.startswith("**Headless sessions block.**"), out)
         self.assertEqual(out.count("\n"), 1)
@@ -15301,7 +15305,7 @@ class LilguyPromptTest(unittest.TestCase):
     def test_start_keeps_the_full_prompt_when_not_slim(self):
         """Not fit, or a BigBoy child (a parent that is not a Run-all), keeps the /trevskills-scrum prompt."""
         cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", None),
-                 ("Slim child", "# x\nLane: lilguy\n\nChange README.md\n", "900-parent"))
+                 ("Slim child", "# x\nLane: simple\n\nChange README.md\n", "900-parent"))
         for title, feature, parent in cases:
             with self.subTest(title):
                 job_id, prompt = self.prompt_for(title, feature, parent)
@@ -15311,19 +15315,19 @@ class LilguyPromptTest(unittest.TestCase):
         """An ops-data or ops-content job is fit by the verdict but runs New job step 1d (Ops route) in the full skill."""
         for kind in ("ops-data", "ops-content"):
             with self.subTest(kind):
-                job_id, prompt = self.prompt_for(f"Slim {kind}", f"# x\nKind: {kind}\nLane: lilguy\n\nChange README.md\n")
+                job_id, prompt = self.prompt_for(f"Slim {kind}", f"# x\nKind: {kind}\nLane: simple\n\nChange README.md\n")
                 self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
 
     def test_run_all_child_gets_the_slim_prompt(self):
         """A child of a Run-all parent is fit like a top-level job."""
         parent = self.make("Run all parent", "# p\n", lane="runall")
-        job_id, prompt = self.prompt_for("Slim runall child", "# x\nLane: lilguy\n\nFix a typo in README.md\n", parent)
+        job_id, prompt = self.prompt_for("Slim runall child", "# x\nLane: simple\n\nFix a typo in README.md\n", parent)
         self.assertIn("never read SKILL.md", prompt)
 
     def test_spawn_cli_start_without_a_prompt_gets_the_slim_prompt(self):
         """Job 1927: `B spawn <id> start` with no prompt passes board.spawn the slim prompt; an explicit prompt, or a
         resume, passes through as given (None, so spawn builds the plain one)."""
-        job_id = self.make("Slim cli", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+        job_id = self.make("Slim cli", "# Slim\nLane: simple\n\nFix a typo in README.md\n")
         proc = mock.Mock(pid=1)
         with mock.patch.object(board, "spawn", return_value=(proc, "runs/x.log")) as sp, \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -15393,8 +15397,8 @@ class SpawnCooldownTest(unittest.TestCase):
         self.assertEqual(len(sp.call_args_list), 1)
 
 
-class LilguyFitTest(unittest.TestCase):
-    """board.py lilguy-fit: whether a new job is tiny and safe enough for Lilguy Worktree mode."""
+class SimpleFitTest(unittest.TestCase):
+    """board.py simple-fit: whether a new job is tiny and safe enough for Simple scrum Worktree mode."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -15414,32 +15418,32 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "jev.log").write_text("".join(f"2026-10-23T10:00:00\tmodel\tHow hard\t{r}\tsonnet\t0.10\n" for r in raws))
 
     def fit(self):
-        return board.cmd_lilguy_fit(self.root, self.job)
+        return board.cmd_simple_fit(self.root, self.job)
 
     def touch(self, *names):
-        """Create each repo-relative file under the repo (the scrum dir's parent), so lilguy_estimate counts it."""
+        """Create each repo-relative file under the repo (the scrum dir's parent), so simple_estimate counts it."""
         for name in names:
             p = self.root.parent / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("")
 
-    def test_lilguy_fit_writes_and_overwrites_verdict_file(self):
+    def test_simple_fit_writes_and_overwrites_verdict_file(self):
         self.points(1)
         out = self.fit()
         self.assertEqual(out, {"fit": True, "why": "backlog item is 1 point"})
-        self.assertEqual({k: json.loads((self.jd / "lilguy-fit.json").read_text())[k] for k in out}, out)
+        self.assertEqual({k: json.loads((self.jd / "simple-fit.json").read_text())[k] for k in out}, out)
         (self.jd / "feature.md").write_text("Lane: standard\n")
         out = self.fit()
         self.assertEqual(out, {"fit": False, "why": "feature.md Lane: standard"})
-        self.assertEqual({k: json.loads((self.jd / "lilguy-fit.json").read_text())[k] for k in out}, out)
+        self.assertEqual({k: json.loads((self.jd / "simple-fit.json").read_text())[k] for k in out}, out)
 
-    def test_lilguy_fit_hand_started_outside_spawn_hands_off(self):
+    def test_simple_fit_hand_started_outside_spawn_hands_off(self):
         self.points(1)
         with mock.patch.dict(os.environ):
             os.environ.pop("SCRUM_SPAWN")
             out = self.fit()
             self.assertEqual(out["hand off"], f"B spawn {self.job} start")
-            self.assertEqual(board.find(board.read_board(self.root), self.job).get("lane"), "lilguy")
+            self.assertEqual(board.find(board.read_board(self.root), self.job).get("lane"), "simple")
             job_file = self.root / "board.json"
             data = json.loads(job_file.read_text())
             data["jobs"][0]["started_by"] = "runall"
@@ -15447,14 +15451,14 @@ class LilguyFitTest(unittest.TestCase):
             self.assertNotIn("hand off", self.fit())
         self.assertNotIn("hand off", self.fit())  # inside a spawn session
 
-    def test_lilguy_fit_no_folder_writes_nothing(self):
+    def test_simple_fit_no_folder_writes_nothing(self):
         shutil.rmtree(self.jd)
         out = self.fit()
         self.assertIs(out["fit"], False)
         self.assertFalse(self.jd.exists())
 
-    def test_lilguy_fit_refuses_ask_trevor_line(self):
-        """Job 2494: a request that asks Trevor a question first needs the spec step, which Lilguy has not got."""
+    def test_simple_fit_refuses_ask_trevor_line(self):
+        """Job 2494: a request that asks Trevor a question first needs the spec step, which Simple scrum has not got."""
         self.points(1)
         (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
@@ -15481,17 +15485,17 @@ class LilguyFitTest(unittest.TestCase):
         row = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
         self.assertEqual(row["stopTitle"], "SPEC_QUESTION")
 
-    def test_lilguy_fit_points_1_passes(self):
+    def test_simple_fit_points_1_passes(self):
         self.points(1)
         out = io.StringIO()
         with redirect_stdout(out):
-            code = board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+            code = board.main(["--dir", str(self.root), "simple-fit", self.job])
         self.assertIn(code, (0, None))
         got = json.loads(out.getvalue())
         self.assertEqual(set(got), {"fit", "why", "read"})
         self.assertIs(got["fit"], True)
         self.assertEqual(out.getvalue().count("\n"), 1)
-        self.assertNotIn("read", json.loads((self.jd / "lilguy-fit.json").read_text()))
+        self.assertNotIn("read", json.loads((self.jd / "simple-fit.json").read_text()))
         lane = str(board.LANE_DIR)
         self.assertEqual(got["read"].count("sed -n "), 3)
         self.assertIn("; sed -n ", got["read"])
@@ -15506,11 +15510,11 @@ class LilguyFitTest(unittest.TestCase):
             out += [(Path(toks[3]).name, *map(int, r[:-1].split(","))) for r in toks[2].split(";")]
         return out
 
-    def test_lilguy_read_ranges_start_at_headings(self):
+    def test_simple_read_ranges_start_at_headings(self):
         want = [("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"), ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
                 ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "), ("merge.md", r"3\. \*\*PR\.\*\*", r"## Resuming the builder"),
                 ("prodcheck.md", r"# Prod check", None)]
-        parts = self._parts(board.lilguy_read())
+        parts = self._parts(board.simple_read())
         self.assertEqual(len(parts), 5)
         for (name, a, b), (wname, ws, we) in zip(parts, want):
             lines = (board.LANE_DIR / name).read_text().splitlines()
@@ -15518,8 +15522,8 @@ class LilguyFitTest(unittest.TestCase):
             self.assertRegex(lines[a - 1], "^" + ws)
             self.assertRegex(lines[b], "^" + we) if we else self.assertEqual(b, len(lines))
 
-    def test_lilguy_read_prints_only_lilguy_parts(self):
-        read = board.lilguy_read()
+    def test_simple_read_prints_only_simple_parts(self):
+        read = board.simple_read()
         res = subprocess.run(read, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
         for want in ("2. **Base:**", "4. **Worktree:**", "2. **Runtime files**", "Write `round-$N/check.md`", "3. **PR.**",
@@ -15530,32 +15534,32 @@ class LilguyFitTest(unittest.TestCase):
         whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md", "prodcheck.md"))
         self.assertLess(len(res.stdout), whole * 2 / 3)
 
-    def test_lilguy_fit_false_prints_no_read(self):
+    def test_simple_fit_false_prints_no_read(self):
         for setup in (lambda: self.points(3), lambda: (self.points(1), (self.jd / "feature.md").write_text("Lane: fast\n"))):
             setup()
             out = io.StringIO()
             with redirect_stdout(out):
-                board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+                board.main(["--dir", str(self.root), "simple-fit", self.job])
             got = json.loads(out.getvalue())
             self.assertIs(got["fit"], False)
             self.assertNotIn("read", got)
 
-    def test_lilguy_read_missing_heading_prints_none(self):
+    def test_simple_read_missing_heading_prints_none(self):
         tmp = Path(self.tmp.name) / "lanes"
         tmp.mkdir()
-        self.assertIsNone(board.lilguy_read(tmp))
+        self.assertIsNone(board.simple_read(tmp))
         for n in ("newjob.md", "merge.md"):
             shutil.copy(board.LANE_DIR / n, tmp / n)
-        self.assertIsNone(board.lilguy_read(tmp))  # prodcheck.md missing
+        self.assertIsNone(board.simple_read(tmp))  # prodcheck.md missing
         shutil.copy(board.LANE_DIR / "prodcheck.md", tmp / "prodcheck.md")
-        self.assertIsNotNone(board.lilguy_read(tmp))
+        self.assertIsNotNone(board.simple_read(tmp))
         text = (tmp / "newjob.md").read_text()
         (tmp / "newjob.md").write_text(text.replace("4. **Worktree:**", "4. **Tree:**"))
-        self.assertIsNone(board.lilguy_read(tmp))
+        self.assertIsNone(board.simple_read(tmp))
         self.points(1)
         out = io.StringIO()
         with mock.patch.object(board, "LANE_DIR", tmp), redirect_stdout(out):
-            code = board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+            code = board.main(["--dir", str(self.root), "simple-fit", self.job])
         self.assertIn(code, (0, None))
         got = json.loads(out.getvalue())
         self.assertIs(got["fit"], True)
@@ -15654,24 +15658,24 @@ class LilguyFitTest(unittest.TestCase):
                 board.main(["--dir", str(self.root), *argv])
             self.assertEqual(cm.exception.code, 2, argv)
 
-    def test_lilguy_fit_points_1_naming_skill_md_passes(self):
+    def test_simple_fit_points_1_naming_skill_md_passes(self):
         self.points(1)
-        (self.jd / "feature.md").write_text("Reword SKILL.md, agents/scrum-builder.md and lanes/lilguy.md\n")
+        (self.jd / "feature.md").write_text("Reword SKILL.md, agents/scrum-builder.md and lanes/simple.md\n")
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_reads_feature_points_header_without_backlog_item(self):
+    def test_simple_fit_reads_feature_points_header_without_backlog_item(self):
         """job 1586: a shop run's throwaway board has no backlog item naming the job; feature.md's Points: line decides."""
         (self.root / "backlog.md").write_text("# Backlog\n")
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 1))
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["points"], 1)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["points"], 1)
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 2))
-        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"})
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"})
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 13))
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: 13 points, no Jev model answer"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["points"], 13)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["points"], 13)
 
-    def test_lilguy_fit_backlog_points_win_over_header(self):
+    def test_simple_fit_backlog_points_win_over_header(self):
         self.points(1)
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 8))
         self.assertEqual(self.fit()["why"], "backlog item is 1 point")
@@ -15690,11 +15694,11 @@ class LilguyFitTest(unittest.TestCase):
         feats = [(self.root / "jobs" / k / "feature.md").read_text() for k in out["children"]]
         self.assertEqual(feats, ["Reword the legend again\nPoints: 3\n", "Unsized item\n"])
 
-    def test_lilguy_fit_points_2_within_estimate_passes(self):
+    def test_simple_fit_points_2_within_estimate_passes(self):
         self.points(2)
-        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"})
-        self.touch("board.py", "serve.py", "dashboard.html", "lanes/lilguy.md")
-        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/lilguy.md\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"})
+        self.touch("board.py", "serve.py", "dashboard.html", "lanes/simple.md")
+        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/simple.md\n")
         got = self.fit()
         self.assertIs(got["fit"], False)
         self.assertIn("about 40 added lines in 4 files", got["why"])
@@ -15702,26 +15706,26 @@ class LilguyFitTest(unittest.TestCase):
         self.points(3)
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: 3 points, no Jev model answer"})
 
-    def test_lilguy_fit_jev_confident_low_score_passes(self):
+    def test_simple_fit_jev_confident_low_score_passes(self):
         self.jev('{"type":"score","score":2.8,"confidence":0.9}', '{"type":"score","score":1.2,"confidence":0.79}')
         self.assertIs(self.fit()["fit"], True)
         self.jev('{"type":"score","score":1.2,"confidence":0.79}', '{"type":"score","score":2.8,"confidence":0.9}')
         self.assertIs(self.fit()["fit"], False)  # the last model line decides
 
-    def test_lilguy_fit_counts_only_repo_paths(self):
+    def test_simple_fit_counts_only_repo_paths(self):
         self.touch("skills/trevskills-scrum/board.py")
         (self.jd / "feature.md").write_text(
             "Fix skills/trevskills-scrum/board.py; examples named: promoted.md, feature.md, SKILL.md, scrum-builder.md, "
             "lanes/merge.md and nowhere/x.py\n")
         self.jev('{"type":"score","score":1.2,"confidence":0.79}')
         self.assertIs(self.fit()["fit"], True)
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["estimate"], {"files": 1, "lines": 10})
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["estimate"], {"files": 1, "lines": 10})
 
-    def test_lilguy_fit_jev_low_confidence_fails(self):
+    def test_simple_fit_jev_low_confidence_fails(self):
         self.jev('{"type":"score","score":1.2,"confidence":0.69}')
         self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_missing_confidence_fails(self):
+    def test_simple_fit_missing_confidence_fails(self):
         for raw in ('{"type":"score","score":1.2}', '{"type":"score","score":1.2,"confidence":"0.9"}', "JevError", "-"):
             with self.subTest(raw):
                 self.jev(raw)
@@ -15751,24 +15755,24 @@ class LilguyFitTest(unittest.TestCase):
         self.jev_lines(("spec-model", "JevError"))
         self.assertIsNone(board._jev_model(self.jd))
 
-    def test_lilguy_fit_uses_spec_model_rating(self):
+    def test_simple_fit_uses_spec_model_rating(self):
         self.jev_lines(("spec-model", '{"score":0.26,"confidence":0.75}'))
         self.assertEqual(self.fit(), {"fit": True, "why": "Jev score 0.26 at confidence 0.75"})
 
-    def test_lilguy_fit_missing_jevlog_fails(self):
+    def test_simple_fit_missing_jevlog_fails(self):
         self.assertIs(self.fit()["fit"], False)
         self.points(1)
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_promoted_job_stays_put(self):
+    def test_simple_fit_promoted_job_stays_put(self):
         self.points(1)
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["why"], "already on fast lane")
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "already on fast lane")
+        board.cmd_set(self.root, self.job, ["lane=simple"])
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_hard_stop_word_fails(self):
+    def test_simple_fit_hard_stop_word_fails(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total on the receipt\n")
         got = self.fit()
@@ -15779,36 +15783,36 @@ class LilguyFitTest(unittest.TestCase):
                 (self.jd / "feature.md").write_text(text + "\n")
                 self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_hard_stop_word_leaves_verdict_file(self):
+    def test_simple_fit_hard_stop_word_leaves_verdict_file(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total on the receipt\n")
         self.fit()
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertIs(saved["fit"], False)
         self.assertEqual(saved["why"], "hard-stop word 'Payment' in feature.md")
         self.assertEqual(saved["hard_stop"], "Payment")
 
-    def test_lilguy_fit_logs_check_inputs(self):
+    def test_simple_fit_logs_check_inputs(self):
         self.points(2)
         self.touch("src/a.ts")
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/a.ts (from 016-x)\n")
         self.jev('{"score":1.2,"confidence":0.8}')
         self.fit()
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertEqual((saved["parent"], saved["points"], saved["hard_stop"]), ("016-x", 2, None))
         self.assertEqual(saved["estimate"], {"files": 1, "lines": 10})
         self.assertEqual(saved["jev"], {"score": 1.2, "confidence": 0.8})
 
-    def test_lilguy_fit_keeps_first_refusal(self):
+    def test_simple_fit_keeps_first_refusal(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total\n")
         self.fit()
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertEqual((saved["why"], saved["hard_stop"]), ("hard-stop word 'Payment' in feature.md", "Payment"))
 
-    def test_lilguy_fit_session_word_only_with_auth(self):
+    def test_simple_fit_session_word_only_with_auth(self):
         self.points(1)
         for text, fit in (("Rework the single session flow in src/a.ts", True), ("Fix the login session expiry", False),
                           ("Change the session token", False), ("Read the session cookie", False)):
@@ -15816,12 +15820,12 @@ class LilguyFitTest(unittest.TestCase):
                 (self.jd / "feature.md").write_text(text + "\n")
                 self.assertIs(self.fit()["fit"], fit)
 
-    def test_lilguy_refuses_session_word(self):
+    def test_simple_refuses_session_word(self):
         (self.jd / "feature.md").write_text("Reword the fresh session note in a.md\n")
-        self.assertIs(board._lilguy_refuses(self.jd), False)
+        self.assertIs(board._simple_refuses(self.jd), False)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), False)
 
-    def test_lilguy_fit_from_suffix_ignored(self):
+    def test_simple_fit_from_suffix_ignored(self):
         self.points(2)
         self.touch("src/services/leadService.ts")
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/services/leadService.ts (from 1287-fix-login-schema)\n")
@@ -15833,25 +15837,25 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIs(got["fit"], False)
         self.assertIn("login", got["why"])
 
-    def test_lilguy_refuses_ignores_from_suffix(self):
+    def test_simple_refuses_ignores_from_suffix(self):
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/a.ts (from 1287-fix-login-schema)\n")
-        self.assertIs(board._lilguy_refuses(self.jd), False)
+        self.assertIs(board._simple_refuses(self.jd), False)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), False)
         (self.jd / "feature.md").write_text("Fix login in src/a.ts (from 1287-fix-things)\n")
-        self.assertIs(board._lilguy_refuses(self.jd), True)
+        self.assertIs(board._simple_refuses(self.jd), True)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), True)
 
-    def test_lilguy_fit_delete_cascade_description_passes(self):
+    def test_simple_fit_delete_cascade_description_passes(self):
         self.points(2)
         self.touch("src/services/leadService.ts")
         (self.jd / "feature.md").write_text("mergeLeads in src/services/leadService.ts deletes rows by cascade\n")
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_claude_path_fails(self):
+    def test_simple_fit_claude_path_fails(self):
         self.points(1)
         for text in ("Edit `.claude/skills/scrum-code-map/SKILL.md`", ".claude/settings.json gets a line"):
             with self.subTest(text):
-                (self.jd / "feature.md").write_text(f"# Tweak\nLane: lilguy — tiny\n\n{text}\n")
+                (self.jd / "feature.md").write_text(f"# Tweak\nLane: simple — tiny\n\n{text}\n")
                 self.assertEqual(self.fit(), {"fit": False, "why": "names a .claude/ path"})
         (self.jd / "feature.md").write_text("Tweak the label\n")
         (self.jd / "spec.md").write_text("## Likely files\n- `.claude/rules/x.md`\n")
@@ -15859,22 +15863,22 @@ class LilguyFitTest(unittest.TestCase):
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
 
-    def test_lilguy_fit_home_claude_path_passes(self):
+    def test_simple_fit_home_claude_path_passes(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Edit ~/.claude/CLAUDE.md, $HOME/.claude/x, ${HOME}/.claude/y, "
                                             "/Users/t/.claude/z, foo.claude/a, x/.claude/b and .claude/worktrees/c\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
-    def test_lilguy_fit_feature_lane_lilguy_overrides(self):
+    def test_simple_fit_feature_lane_simple_overrides(self):
         self.points(2)
-        (self.jd / "feature.md").write_text("# Show the payment total\n\nLane: lilguy — one label\n\nShow the Payment total\n")
-        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: lilguy"})
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
-        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: lilguy"})
+        (self.jd / "feature.md").write_text("# Show the payment total\n\nLane: simple — one label\n\nShow the Payment total\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: simple"})
+        board.cmd_set(self.root, self.job, ["lane=simple"])
+        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: simple"})
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
 
-    def test_lilguy_fit_feature_lane_other_skips_fit(self):
+    def test_simple_fit_feature_lane_other_skips_fit(self):
         self.points(1)
         for lane in ("fast", "standard", "debug", "bigboy"):
             with self.subTest(lane):
@@ -15885,18 +15889,18 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("# Tweak\nlane: STANDARD — case does not matter\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md Lane: standard"})
 
-    def test_lilguy_fit_feature_lane_ignored_when_malformed_or_below_heading(self):
+    def test_simple_fit_feature_lane_ignored_when_malformed_or_below_heading(self):
         self.points(1)
         for text in ("# Tweak\nLane: weird — not a lane\n", "# Tweak\n\n## Q&A\nLane: standard — quoted\n",
                      "# Tweak\nSee Lane: standard below\n"):
             with self.subTest(text):
                 (self.jd / "feature.md").write_text(text)
                 self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
-        (self.jd / "feature.md").write_text("# Tweak\n\n## Q&A\nLane: lilguy — quoted\nShow the Payment total\n")
+        (self.jd / "feature.md").write_text("# Tweak\n\n## Q&A\nLane: simple — quoted\nShow the Payment total\n")
         self.points(2)
         self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_author_is_not_auth(self):
+    def test_simple_fit_author_is_not_auth(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the author name and the OAuthor badge\n")
         self.assertIs(self.fit()["fit"], True)
@@ -15905,10 +15909,10 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIs(got["fit"], False)
         self.assertIn("auth", got["why"])
 
-    def test_lilguy_fit_over_estimate_refused(self):
+    def test_simple_fit_over_estimate_refused(self):
         self.points(1)
-        self.touch("board.py", "serve.py", "dashboard.html", "lanes/lilguy.md")
-        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/lilguy.md\n")
+        self.touch("board.py", "serve.py", "dashboard.html", "lanes/simple.md")
+        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/simple.md\n")
         got = self.fit()
         self.assertIs(got["fit"], False)
         self.assertIn("about 40 added lines in 4 files", got["why"])
@@ -15916,7 +15920,7 @@ class LilguyFitTest(unittest.TestCase):
         self.jev('{"type":"score","score":0.5,"confidence":0.95}')
         self.assertIs(self.fit()["fit"], False)  # a confident Jev answer does not override it either
 
-    def test_lilguy_fit_names_file_passes(self):
+    def test_simple_fit_names_file_passes(self):
         self.touch("skills/trevskills-scrum/dashboard.html", "board.py", "tests/test_board.py", "README.md")
         (self.jd / "feature.md").write_text("Reword the hint in skills/trevskills-scrum/dashboard.html\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "names 1 file(s), estimate about 10 added lines"})
@@ -15926,7 +15930,7 @@ class LilguyFitTest(unittest.TestCase):
         self.assertTrue(got["why"].startswith("names "), got["why"])
         self.assertIn("about 30 added lines", got["why"])
 
-    def test_lilguy_fit_five_points_naming_file_refused(self):  # job 2225
+    def test_simple_fit_five_points_naming_file_refused(self):  # job 2225
         self.touch("board.py")
         (self.jd / "feature.md").write_text("Reword the hint in board.py\n")
         self.points(5)
@@ -15936,7 +15940,7 @@ class LilguyFitTest(unittest.TestCase):
         self.points(3)
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_names_file_still_refused(self):
+    def test_simple_fit_names_file_still_refused(self):
         self.touch("dashboard.html", "a.py", "b.py", "c.md", "d.html")
         for text in ("Fix the login copy in dashboard.html", "Edit .claude/rules/x.md",
                      "Edit a.py, b.py, c.md and d.html"):
@@ -15946,36 +15950,36 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Tweak the dashboard label text\n")
         self.assertTrue(self.fit()["why"].startswith("not tiny"))
 
-    def test_lilguy_fit_estimate_counts_distinct_paths(self):
+    def test_simple_fit_estimate_counts_distinct_paths(self):
         self.touch("board.py", "x.md")
         repo = self.root.parent
-        self.assertEqual(board.lilguy_estimate("Edit board.py, then board.py again and `board.py`; also x.md\n", repo),
+        self.assertEqual(board.simple_estimate("Edit board.py, then board.py again and `board.py`; also x.md\n", repo),
                          (2, 20))
-        self.assertEqual(board.lilguy_estimate("No paths here\n", repo), (0, 0))
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("No paths here\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (0, 0))
         self.touch("src/a.ts")
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 40))
-        self.assertEqual(board.lilguy_estimate("Add src/a.ts and src/new.md\n", repo), (2, 20))
+        self.assertEqual(board.simple_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 40))
+        self.assertEqual(board.simple_estimate("Add src/a.ts and src/new.md\n", repo), (2, 20))
 
-    def test_lilguy_fit_new_code_file_estimated_over_limit(self):
+    def test_simple_fit_new_code_file_estimated_over_limit(self):
         """Job 2962: a new non-.md file is built at about 4x the per-file lines (job 1623: 10 estimated, +123 built)."""
         self.points(1)
         self.touch("src/a.ts")
         (self.jd / "feature.md").write_text("Add src/new.ts that reads the cookie jar\n")
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts\n", self.root.parent)[1], 40)
+        self.assertEqual(board.simple_estimate("Add src/new.ts\n", self.root.parent)[1], 40)
         out = self.fit()
         self.assertIs(out["fit"], False)
         self.assertIn("about 40 added lines", out["why"])
         (self.jd / "feature.md").write_text("Edit src/a.ts to read the jar\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
-    def test_lilguy_fit_refuses_critical_item(self):
-        """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point lilguy fit."""
+    def test_simple_fit_refuses_critical_item(self):
+        """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point simple fit."""
         self.points(1)
         self.touch("src/route.ts")
         (self.jd / "feature.md").write_text("Critical: scope the lookup in src/route.ts to the shop\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "request starts Critical:"})
-        (self.jd / "feature.md").write_text("Lane: lilguy\nCritical: scope the lookup in src/route.ts\n")
+        (self.jd / "feature.md").write_text("Lane: simple\nCritical: scope the lookup in src/route.ts\n")
         self.assertEqual(self.fit()["fit"], True)  # the header Lane: pin is checked first
         (self.jd / "feature.md").write_text("Scope the lookup in src/route.ts; Critical: no\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
@@ -15991,8 +15995,8 @@ class LilguyFitTest(unittest.TestCase):
         for args in (("init", "-q"), ("add", "-A")):
             subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
-    def test_lilguy_fit_price_change_naming_no_file_passes(self):
-        """Job 017 (the-ritzy-mist-google): a price change that names no file fits when 1 to LILGUY_MAX_FILES repo
+    def test_simple_fit_price_change_naming_no_file_passes(self):
+        """Job 017 (the-ritzy-mist-google): a price change that names no file fits when 1 to SIMPLE_MAX_FILES repo
         files hold the price it changes from; the job's own tracked feature.md is not counted."""
         (self.jd / "feature.md").write_text("on the services page the mobile spray tan needs to change from starting at "
                                             "$75 to starting at $90 (Weslee text 2026-11-21)\n")
@@ -16000,19 +16004,19 @@ class LilguyFitTest(unittest.TestCase):
                       "src/lib/prices.ts": 'export const spray = "$75";\n', "src/lib/lash.ts": 'export const lash = "$90";\n'})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes '$75', held by 2 repo file(s)"})
 
-    def test_lilguy_fit_quoted_copy_change_passes(self):
+    def test_simple_fit_quoted_copy_change_passes(self):
         (self.jd / "feature.md").write_text('Change the hero button from "Book now" to "Get a quote"\n')
         self.tracked({"src/Hero.tsx": "<button>Book now</button>\n", "src/Footer.tsx": "<a>Get a quote</a>\n"})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes 'Book now', held by 1 repo file(s)"})
         (self.jd / "feature.md").write_text('Change the hero button “Book now” to “Get a quote” in src/Hero.tsx\n')
         self.assertEqual(self.fit(), {"fit": True, "why": "names 1 file(s), estimate about 10 added lines"})
 
-    def test_lilguy_fit_copy_change_with_leading_dash_is_text(self):
+    def test_simple_fit_copy_change_with_leading_dash_is_text(self):
         (self.jd / "feature.md").write_text('Change the sale badge "-10% off" to "-15% off"\n')
         self.tracked({"src/Badge.tsx": "<b>-10% off</b>\n", "src/Other.tsx": "<b>sale</b>\n"})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes '-10% off', held by 1 repo file(s)"})
 
-    def test_lilguy_fit_copy_change_file_count_limits(self):
+    def test_simple_fit_copy_change_file_count_limits(self):
         (self.jd / "feature.md").write_text("Change the spray tan from $75 to $90\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: no points, no Jev model answer"})  # not a git repo
         self.tracked({"src/a.ts": "price $60\n"})
@@ -16039,12 +16043,12 @@ class LilguyFitTest(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(board.copy_from_literals(text), want)
 
-    def test_lilguy_fit_unknown_job_exits(self):
-        r = run_board("--dir", str(self.root), "lilguy-fit", "999-nope")
+    def test_simple_fit_unknown_job_exits(self):
+        r = run_board("--dir", str(self.root), "simple-fit", "999-nope")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("999-nope", r.stderr)
         with self.assertRaises(SystemExit):
-            board.cmd_lilguy_fit(self.root, "999-nope")
+            board.cmd_simple_fit(self.root, "999-nope")
 
 
 class ClaudePathsTest(unittest.TestCase):
@@ -16170,12 +16174,12 @@ class ClaudeBatchTest(unittest.TestCase):
         self.assertEqual(job["reason"], board.TERMINAL_BATCH_QUESTION)
         self.assertEqual(job["question"], board.TERMINAL_BATCH_QUESTION)
         self.assertEqual(job["options"], [
-            {"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {bid}"},
+            {"key": "a", "label": "Run it in a Terminal window", "command": f"simple {bid}"},
             {"key": "b", "label": "Remove this job", "command": f"abort {bid} --cascade"}])
         self.assertEqual(job["recommend"]["key"], "a")
         feature = self.feature(bid)
-        self.assertTrue(feature.startswith("Lane: lilguy\nComplex: no\n"), feature)
-        self.assertEqual(board.header_value(self.root / "jobs" / bid / "feature.md", "Lane", board.LANES), "lilguy")
+        self.assertTrue(feature.startswith("Lane: simple\nComplex: no\n"), feature)
+        self.assertEqual(board.header_value(self.root / "jobs" / bid / "feature.md", "Lane", board.LANES), "simple")
         self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/hooks/c.md`: add the line `- Never X.`\n", feature)
         self.assertNotIn("for the full requirements", feature)
         spec = self.spec.read_text()
@@ -16375,7 +16379,7 @@ class ClaudeMigrateTest(unittest.TestCase):
     def parked(self, title, likely):
         job_id = board.cmd_new(self.root, title)
         (self.root / "jobs" / job_id / "spec.md").write_text(f"# {title}\n## Likely files\n{likely}")
-        board.cmd_ask(self.root, job_id, self.OLD, [f"Run it in a Terminal window=lilguy {job_id}",
+        board.cmd_ask(self.root, job_id, self.OLD, [f"Run it in a Terminal window=simple {job_id}",
                       f"Remove this job=abort {job_id} --cascade"], title="BUILDER_BLOCKED")
         return job_id
 
@@ -16441,8 +16445,8 @@ class ClaudeMigrateTest(unittest.TestCase):
         self.assertEqual(board_json.stat().st_mtime_ns, mtime)
 
 
-class RunAllLilguyTest(unittest.TestCase):
-    """A Run all child crosses lilguy-fit routing, then the lilguy-with-worktree done guard (needs a merged PR)."""
+class RunAllSimpleTest(unittest.TestCase):
+    """A Run all child crosses simple-fit routing, then the simple-with-worktree done guard (needs a merged PR)."""
 
     PR = "https://github.com/o/r/pull/7"
 
@@ -16467,31 +16471,31 @@ class RunAllLilguyTest(unittest.TestCase):
                                  return_value=subprocess.CompletedProcess(["gh"], 0, state + "\n", ""))
 
     def worktree_child(self):
-        board.cmd_set(self.root, self.one, ["lane=lilguy", "worktree=/tmp/wt-one"])
+        board.cmd_set(self.root, self.one, ["lane=simple", "worktree=/tmp/wt-one"])
         return self.job(self.one)
 
-    def test_runall_child_points_1_fits_lilguy(self):
-        self.assertEqual(board.cmd_lilguy_fit(self.root, self.one), {"fit": True, "why": "backlog item is 1 point"})
-        self.assertIs(board.cmd_lilguy_fit(self.root, self.three)["fit"], False)
+    def test_runall_child_points_1_fits_simple(self):
+        self.assertEqual(board.cmd_simple_fit(self.root, self.one), {"fit": True, "why": "backlog item is 1 point"})
+        self.assertIs(board.cmd_simple_fit(self.root, self.three)["fit"], False)
         for kid in (self.one, self.three):
             self.assertEqual(self.job(kid)["parent"], self.parent)
             self.assertNotIn("lane", self.job(kid))
 
-    def test_runall_child_hard_stop_word_not_lilguy(self):
+    def test_runall_child_hard_stop_word_not_simple(self):
         (self.root / "jobs" / self.one / "feature.md").write_text("Fix the login button\n")
-        got = board.cmd_lilguy_fit(self.root, self.one)
+        got = board.cmd_simple_fit(self.root, self.one)
         self.assertIs(got["fit"], False)
         self.assertIn("login", got["why"])
 
-    def test_runall_lilguy_worktree_child_needs_pr_for_done(self):
+    def test_runall_simple_worktree_child_needs_pr_for_done(self):
         job = self.worktree_child()
-        self.assertIs(board.lilguy_in_checkout(job), False)
+        self.assertIs(board.simple_in_checkout(job), False)
         self.assertEqual(board.merge_refusal(job), "not done: no PR recorded")
         with self.assertRaises(SystemExit):
             board.cmd_set(self.root, self.one, ["stage=done"])
         self.assertEqual(self.job(self.one)["stage"], "waiting")
 
-    def test_runall_lilguy_worktree_child_done_after_merged_pr(self):
+    def test_runall_simple_worktree_child_done_after_merged_pr(self):
         self.worktree_child()
         board.cmd_set(self.root, self.one, [f"pr={self.PR}"])
         with self.gh("OPEN"), self.assertRaises(SystemExit):
@@ -16501,7 +16505,7 @@ class RunAllLilguyTest(unittest.TestCase):
             board.cmd_set(self.root, self.one, ["stage=done"])
         job = self.job(self.one)
         self.assertEqual((job["stage"], job["lane"], job["worktree"], job["pr"]),
-                         ("done", "lilguy", "/tmp/wt-one", self.PR))
+                         ("done", "simple", "/tmp/wt-one", self.PR))
 
 
 JEV_STUB = """import json, sys
@@ -16574,11 +16578,11 @@ class DigestTrevorTest(unittest.TestCase):
         """Job 1551: under a ## Chat entry, one `  matched:` line per job whose feature.md holds 6 words of the quote in
         a row, case and punctuation folded; the line comes after the context line and is not counted as a quote."""
         self.digest("001")
-        ask = "For digitizing why not have some kind of lilguy set up so we dont need a reviewer at the end"
+        ask = "For digitizing why not have some kind of simple set up so we dont need a reviewer at the end"
         self.job(self.root, "101-a", "done",
-                 'Trevor 2026-11-25: "for Digitizing, WHY not have some kind of lilguy set-up"\n')
+                 'Trevor 2026-11-25: "for Digitizing, WHY not have some kind of simple set-up"\n')
         self.job(self.root, "102-b", "done", "Trevor says so we don't need a reviewer at all.\n")
-        self.job(self.root, "103-c", "done", "A lilguy set up for small edits.\n")
+        self.job(self.root, "103-c", "done", "A simple set up for small edits.\n")
         self.transcript("a.jsonl", self.user("scrum ask"), {"type": "assistant", "message": {"content": "ok"}},
                         self.user(ask))
         got, text = self.run_trevor("001")
@@ -17354,7 +17358,7 @@ class PipelineFitTest(unittest.TestCase):
         j = self.fit()["jobs"][0]
         self.assertEqual((j["added"], j["deleted"], j["files"]), (20, 0, 2))
         self.assertEqual(j["agents"], ["spec", "builder", "review-ux", "review-ui", "review-code", "approver"])
-        self.assertEqual((j["over_routed"], j["fit"]), (True, "lilguy"))
+        self.assertEqual((j["over_routed"], j["fit"]), (True, "simple"))
         self.assertIs(j["sensitive"], False)
 
     def test_pipeline_fit_bumped_lane_not_over_routed(self):
@@ -17430,7 +17434,7 @@ class PipelineFitTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("repos/acme/app/pulls/42/files", calls[1])
         self.assertEqual((j["added"], j["deleted"], j["files"], j["over_routed"], j["fit"]),
-                         (20, 5, 2, True, "lilguy"))
+                         (20, 5, 2, True, "simple"))
         j, calls = run_with(small, renamed)
         self.assertEqual(len(calls), 2)
         self.assertEqual((j["added"], j["over_routed"], j["fit"]), (20, False, "standard"))
@@ -17513,10 +17517,10 @@ class PipelineFitTest(unittest.TestCase):
         j = self.fit()["jobs"][0]
         return j["over_routed"], j["fit"]
 
-    def test_pipeline_fit_fast_job_fits_lilguy(self):
-        self.assertEqual(self.fast_fit(), (False, "lilguy"))
-        self.assertEqual(self.fast_fit(lines=30, files=2), (False, "lilguy"))
-        self.assertEqual(self.fast_fit(lines=31), (False, "fast"))  # over LILGUY_MAX_LINES
+    def test_pipeline_fit_fast_job_fits_simple(self):
+        self.assertEqual(self.fast_fit(), (False, "simple"))
+        self.assertEqual(self.fast_fit(lines=30, files=2), (False, "simple"))
+        self.assertEqual(self.fast_fit(lines=31), (False, "fast"))  # over SIMPLE_MAX_LINES
         self.assertEqual(self.fast_fit(rounds=2), (False, "fast"))  # a fix round: not a cheap job
         self.assertEqual(self.fast_fit(code="VERDICT: CHANGES\nfix\n"), (False, "fast"))
         board.cmd_set(self.root, self.fit()["jobs"][0]["id"], ["worktree="])  # unreadable diff
@@ -17524,7 +17528,7 @@ class PipelineFitTest(unittest.TestCase):
 
     def test_pipeline_fit_promoted_on_purpose_stays_fast(self):
         for line, fit in (("Promoted to fast: measured run", "fast"), ("Promoted to fast: new E2E test", "fast"),
-                          ("Promoted to fast: binary file", "lilguy")):
+                          ("Promoted to fast: binary file", "simple")):
             with self.subTest(line=line):
                 self.git("checkout", "-q", "main")
                 self.git("checkout", "-q", "-B", "work")
@@ -17539,14 +17543,14 @@ class PipelineFitTest(unittest.TestCase):
         board.cmd_set(self.root, job, ["lane=fast"])
         self.put(job, "api-result.json", "{}\n")
         self.digest(job)
-        self.assertEqual(self.fit()["jobs"][0]["fit"], "fast")  # the API runner has no lilguy route
+        self.assertEqual(self.fit()["jobs"][0]["fit"], "fast")  # the API runner has no simple route
 
     def test_pipeline_fit_fast_ui_job_stays_fast(self):
         self.root.mkdir()
         (self.root / "project.md").write_text("- UI globs: src/f0.py\n")
         self.assertEqual(self.fast_fit(), (False, "fast"))
         (self.root / "project.md").write_text("- UI globs: web/*.html\n")
-        self.assertEqual(self.fast_fit(), (False, "lilguy"))
+        self.assertEqual(self.fast_fit(), (False, "simple"))
 
     def fit_and_cheaper(self):
         """(pipeline-fit's only row, cheaper_lane_jobs ids) for digest 001, health read from that pipeline-fit.json."""
@@ -17564,7 +17568,7 @@ class PipelineFitTest(unittest.TestCase):
                 self.digest(job)
                 j, cheaper = self.fit_and_cheaper()
                 self.assertEqual((j["excluded"], j["over_routed"], j["fit"]),
-                                 (True, False, "standard") if excluded else (False, True, "lilguy"))
+                                 (True, False, "standard") if excluded else (False, True, "simple"))
                 self.assertEqual(cheaper, [] if excluded else [job])
 
     def test_fit_excludes_hard_stop(self):
@@ -17586,7 +17590,7 @@ class PipelineFitTest(unittest.TestCase):
         board.cmd_set(self.root, job, ["lane=debug"])
         self.digest(job)
         j, cheaper = self.fit_and_cheaper()
-        self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (False, True, "lilguy", [job]))
+        self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (False, True, "simple", [job]))
         self.put(job, "assessment.md", "# a\n")
         j, cheaper = self.fit_and_cheaper()
         self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (True, False, "debug", []))
@@ -17669,12 +17673,12 @@ class ProcessHealthTest(unittest.TestCase):
         self.digest("001", *ids)
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-a", "lane": "fast", "fit": "fast", "added": 10, "files": 1, "over_routed": False},
-            {"id": "102-b", "lane": "fast", "fit": "lilguy", "added": 10, "files": 1, "over_routed": False},
+            {"id": "102-b", "lane": "fast", "fit": "simple", "added": 10, "files": 1, "over_routed": False},
             {"id": "103-c", "lane": "debug", "fit": "fast", "over_routed": True},
             {"id": "104-d", "lane": "standard", "added": 5, "files": 1},
-            {"id": "105-e", "lane": "bigboy", "fit": "lilguy"},
+            {"id": "105-e", "lane": "bigboy", "fit": "simple"},
             {"id": "106-f", "lane": "runall", "fit": "fast"},
-            {"id": "107-g", "lane": "lilguy", "fit": "lilguy"},
+            {"id": "107-g", "lane": "simple", "fit": "simple"},
             {"id": "108-h", "lane": "standard", "fit": "debug"}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "103-c"]))
@@ -17757,7 +17761,7 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("board.json", json.dumps({"jobs": jobs}))
         self.digest("001", *ids)
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": i, "lane": "fast", "fit": "lilguy"} for i in ids]}))
+            {"id": i, "lane": "fast", "fit": "simple"} for i in ids]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "104-d"]))
 
@@ -17783,11 +17787,11 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-a", "lane": "standard", "fit": "fast", "over_routed": True, "sensitive": True},
             {"id": "102-b", "lane": "standard", "fit": "fast", "over_routed": True, "sensitive": False},
-            {"id": "103-c", "lane": "standard", "fit": "lilguy", "over_routed": True}]}))
+            {"id": "103-c", "lane": "standard", "fit": "simple", "over_routed": True}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "103-c"]))
 
-    def test_process_health_cheaper_skips_lilguy_refused(self):
+    def test_process_health_cheaper_skips_simple_refused(self):
         ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
         self.board(*((i, "done", "fast", "", "merged") for i in ids))
         self.digest("001", *ids)
@@ -17797,35 +17801,35 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("jobs/104-d/feature.md", "Tweak the label, see ~/.claude/CLAUDE.md\n")
         self.put("jobs/105-e/feature.md", "Fix the auth redirect\n")
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": "101-a", "lane": "fast", "fit": "lilguy"},
-            {"id": "102-b", "lane": "fast", "fit": "lilguy"},
-            {"id": "103-c", "lane": "fast", "fit": "lilguy"},
-            {"id": "104-d", "lane": "fast", "fit": "lilguy"},
-            {"id": "105-e", "lane": "standard", "fit": "lilguy", "over_routed": True}]}))
+            {"id": "101-a", "lane": "fast", "fit": "simple"},
+            {"id": "102-b", "lane": "fast", "fit": "simple"},
+            {"id": "103-c", "lane": "fast", "fit": "simple"},
+            {"id": "104-d", "lane": "fast", "fit": "simple"},
+            {"id": "105-e", "lane": "standard", "fit": "simple", "over_routed": True}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["104-d", "105-e"]))
 
-    def test_process_health_cheaper_uses_recorded_lilguy_fit(self):
+    def test_process_health_cheaper_uses_recorded_simple_fit(self):
         ids = ("101-a", "102-b", "103-c", "104-d")
         self.board(*((i, "done", "fast", "", "merged") for i in ids))
         self.digest("001", *ids)
         self.put("jobs/101-a/feature.md", "Tweak the label\n")
-        self.put("jobs/101-a/lilguy-fit.json", json.dumps({"fit": False, "why": "x"}))
+        self.put("jobs/101-a/simple-fit.json", json.dumps({"fit": False, "why": "x"}))
         self.put("jobs/102-b/feature.md", "Edit `.claude/rules/x.md`\n")
-        self.put("jobs/102-b/lilguy-fit.json", json.dumps({"fit": True, "why": "x"}))
+        self.put("jobs/102-b/simple-fit.json", json.dumps({"fit": True, "why": "x"}))
         self.put("jobs/103-c/feature.md", "Edit `.claude/rules/x.md`\n")
-        self.put("jobs/103-c/lilguy-fit.json", "[1]")
+        self.put("jobs/103-c/simple-fit.json", "[1]")
         self.put("jobs/104-d/feature.md", "Tweak the label\n")
-        self.put("jobs/104-d/lilguy-fit.json", "not json")
+        self.put("jobs/104-d/simple-fit.json", "not json")
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": i, "lane": "fast", "fit": "lilguy"} for i in ids]}))
+            {"id": i, "lane": "fast", "fit": "simple"} for i in ids]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual(m["jobs"], ["102-b", "104-d"])
 
     def test_test_waste_fast_ui(self):
         ui, other = "skills/trevskills-scrum/dashboard.html", "skills/trevskills-scrum/board.py"
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"),
-                   ("103-c", "done", "lilguy", "", "merged"))
+                   ("103-c", "done", "simple", "", "merged"))
         self.digest("001", "101-a", "102-b", "103-c")
         for job, path in (("101-a", ui), ("102-b", other), ("103-c", ui)):
             self.put(f"jobs/{job}/spec.md", f"# s\n## Likely files\n- `{path}`\n")
@@ -17975,7 +17979,7 @@ class ProcessHealthTest(unittest.TestCase):
         self.board(("101-alpha", "done", "standard", "", "merged"),
                    ("102-beta", "done", "fast", "https://github.com/x/y/pull/1", "merged, not live: deploy failed"),
                    ("103-gamma", "done", "standard", "https://github.com/x/y/pull/2", "merged"),
-                   ("104-delta", "done", "lilguy", None, "merged"),
+                   ("104-delta", "done", "simple", None, "merged"),
                    ("199-other", "done", "standard", None, "merged"))
         self.digest("001", "101-alpha", "102-beta", "103-gamma", "104-delta")
         self.put("jobs/101-alpha/spec.md", "# a\n## Likely files\n- `skills/trevskills-scrum/board.py`\n")
@@ -18015,9 +18019,9 @@ class ProcessHealthTest(unittest.TestCase):
              "options": [{"command": "resume 199-other"}, {"command": "abort 199-other"}]}, "garbage"])
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-alpha", "lane": "standard", "fit": "fast", "added": 50, "files": 3, "over_routed": True},
-            {"id": "102-beta", "lane": "fast", "fit": "lilguy", "added": 20, "files": 2},
+            {"id": "102-beta", "lane": "fast", "fit": "simple", "added": 20, "files": 2},
             {"id": "103-gamma", "lane": "standard", "added": 500, "files": 4, "over_routed": False},
-            {"id": "104-delta", "lane": "lilguy", "added": 5, "files": 1},
+            {"id": "104-delta", "lane": "simple", "added": 5, "files": 1},
             {"id": "199-other", "lane": "standard", "added": 1, "files": 1, "over_routed": True}]}))
         self.put("digests/001/windows.json", json.dumps([
             {"window": "five_hour", "resets_at": 1000000,
@@ -18064,6 +18068,15 @@ class ProcessHealthTest(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "Fix thing (#948)")
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assertEqual(flagged(), ["102-beta"])  # #948 on main; the job with no pr stays flagged
+
+    def test_not_shipped_skips_task_and_ops_jobs(self):
+        """Job 2976 round 3: a done Lilguy lane (task) or ops job has no PR by design, so it is never not_shipped."""
+        self.board(("101-alpha", "done", "task", None, "done"), ("102-beta", "done", "ops", None, "done"),
+                   ("103-gamma", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta", "103-gamma")
+        (self.root / "jobs" / "101-alpha").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "101-alpha" / "report.md").write_text("- Sent: Nick, iMessage, \"Your order is ready\"\nDone: sent\n")
+        self.assertEqual(self.run_health("001")["metrics"]["not_shipped"]["jobs"], ["103-gamma"])
 
     def test_auto_lines_not_stops(self):
         # Job 825: self-resumed stalls and CPU-load waits carry "auto": true and count for no metric.
@@ -18226,7 +18239,7 @@ class ProcessHealthTest(unittest.TestCase):
             self.assertEqual((got["metrics"][name]["previous"], got["metrics"][name]["flag"]), (None, None), name)
 
     def test_missing_inputs_give_zero(self):
-        self.board(("101-alpha", "done", "lilguy", None, "merged"))
+        self.board(("101-alpha", "done", "simple", None, "merged"))
         self.digest("001")
         for name, text in (("pipeline-fit.json", "not json"), ("windows.json", "{"), ("questions.log", "garbage")):
             self.put(f"digests/001/{name}" if name.endswith(".json") else name, text)
@@ -19499,7 +19512,7 @@ class FableTest(unittest.TestCase):
 
     def setup_jobs(self):
         lanes = {"001-std": None, "002-empty": "", "003-standard": "standard", "004-fast": "fast", "005-debug": "debug",
-                 "006-lil": "lilguy", "007-cloud": "cloud", "008-bigboy": "bigboy", "009-road": "roadmap",
+                 "006-lil": "simple", "007-cloud": "cloud", "008-bigboy": "bigboy", "009-road": "roadmap",
                  "010-small": None, "011-unlinked": None, "012-simple": None, "013-noline": None,
                  "014-speconly": None, "015-below": None, "016-featureno": None, "017-weird": None}
         headers = {"012-simple": ("Complex: no — rule change\n", None), "013-noline": ("", None),
@@ -21325,9 +21338,9 @@ class HeavyCapReasonTest(HeavyCapBase):
 
     def test_light_job_never_held(self):
         self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"},
-                  {"id": "003-f", "stage": "spec", "lane": "fast"}, {"id": "004-l", "stage": "spec", "lane": "lilguy"})
+                  {"id": "003-f", "stage": "spec", "lane": "fast"}, {"id": "004-l", "stage": "spec", "lane": "simple"})
         self.assertIsNotNone(board.heavy_cap_reason(self.root))
-        for lane in ("fast", "lilguy"):
+        for lane in ("fast", "simple"):
             self.assertIsNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": lane}))
         self.assertIsNotNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": "standard"}))
         self.assertIsNone(board.heavy_cap_reason(self.root, {"text": "Fix it", "points": 2, "done": False}))
@@ -21409,7 +21422,7 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.assertTrue(board.heavy_job(self.root, line("Normal thing Lane: standard", None)))
         spec = board.spec_path(self.root, "Specced thing")
         spec.parent.mkdir(exist_ok=True)
-        spec.write_text("# Spec\nLane: lilguy\n## Likely files\n")
+        spec.write_text("# Spec\nLane: simple\n## Likely files\n")
         self.assertFalse(board.heavy_job(self.root, line("Specced thing", None)), "the pre-written spec's Lane")
 
 
@@ -21673,8 +21686,8 @@ class RewriteProjectMdTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
 
 
-class ShopLilguyRouteGuardTest(unittest.TestCase):
-    """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B lilguy-fit has run."""
+class ShopSimpleRouteGuardTest(unittest.TestCase):
+    """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B simple-fit has run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -21692,26 +21705,26 @@ class ShopLilguyRouteGuardTest(unittest.TestCase):
         for lane in ("fast", "standard"):
             with self.assertRaises(SystemExit) as e:
                 board.cmd_set(self.root, self.id, [f"lane={lane}"])
-            self.assertEqual(str(e.exception), f"run B lilguy-fit {self.id} first (New job step 3 Lilguy route)")
+            self.assertEqual(str(e.exception), f"run B simple-fit {self.id} first (New job step 3 Simple scrum route)")
             self.assertIsNone(self.lane(self.id))
-        (self.root / "jobs" / self.id / "lilguy-fit.json").write_text('{"fit": false}')
+        (self.root / "jobs" / self.id / "simple-fit.json").write_text('{"fit": false}')
         board.cmd_set(self.root, self.id, ["lane=fast"])
         board.cmd_set(self.root, self.id, ["lane=standard"])
         self.assertEqual(self.lane(self.id), "standard")
 
-    def test_fit_true_refuses_fast_and_standard_until_lilguy_lane(self):
-        (self.root / "jobs" / self.id / "lilguy-fit.json").write_text('{"fit": true}')
+    def test_fit_true_refuses_fast_and_standard_until_simple_lane(self):
+        (self.root / "jobs" / self.id / "simple-fit.json").write_text('{"fit": true}')
         for lane in ("fast", "standard"):
             with self.assertRaises(SystemExit) as e:
                 board.cmd_set(self.root, self.id, [f"lane={lane}"])
-            self.assertIn("Lilguy lane", str(e.exception))
+            self.assertIn("Simple scrum lane", str(e.exception))
             self.assertIsNone(self.lane(self.id))
-        board.cmd_set(self.root, self.id, ["lane=lilguy"])
-        board.cmd_set(self.root, self.id, ["lane=fast"])  # a Lilguy-lane Promotion
+        board.cmd_set(self.root, self.id, ["lane=simple"])
+        board.cmd_set(self.root, self.id, ["lane=fast"])  # a Simple scrum-lane Promotion
         self.assertEqual(self.lane(self.id), "fast")
 
     def test_other_lanes_and_non_shop_runs_pass(self):
-        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        board.cmd_set(self.root, self.id, ["lane=simple"])
         board.cmd_set(self.root, self.id, ["lane=debug"])
         with mock.patch.dict(os.environ):
             os.environ.pop("SCRUM_SHOP")
@@ -22159,7 +22172,7 @@ class MainHealTest(unittest.TestCase):
         self.assertEqual(self.dirty(), "")
         self.assertEqual(self.git("apply", "--check", str(patches[0])).returncode, 0)
         first = (self.root / "backlog.md").read_text().splitlines()[0]
-        for want in ("{p:5}", "Lane: lilguy", patches[0].name, "a.txt"):
+        for want in ("{p:5}", "Lane: simple", patches[0].name, "a.txt"):
             self.assertIn(want, first)
 
     def test_fresh_edit_waits(self):
@@ -22242,3 +22255,182 @@ class MainHealTest(unittest.TestCase):
         self.assertFalse((self.root / "attachments").exists())
         self.assertEqual((self.root / "backlog.md").read_text(), "")
 
+
+
+class LegacyLilguyLaneTest(unittest.TestCase):
+    """Job 2976: data written before the rename (`lilguy`) still reads as Simple scrum, never as the task lane."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Tweak a label")
+        self.jd = self.root / "jobs" / self.id
+
+    def feature(self, text):
+        (self.jd / "feature.md").write_text(text)
+
+    def test_legacy_lane_maps_only_lilguy(self):
+        self.assertEqual(board.legacy_lane("lilguy"), "simple")
+        self.assertEqual(board.legacy_lane("task"), "task")
+        self.assertEqual(board.legacy_lane("fast"), "fast")
+        self.assertIsNone(board.legacy_lane(None))
+
+    def test_board_lane_lilguy_reads_as_simple(self):
+        job = {"id": self.id, "lane": "lilguy"}
+        self.assertEqual(board.job_lane(self.root, job), "simple")
+        self.assertTrue(board.simple_in_checkout(job))
+        self.assertTrue(board.light_job(self.root, job))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.no_pr_job(job))
+        self.assertTrue(board.shop_excluded(self.root, job, [job]))
+
+    def test_board_json_lilguy_job_reads_as_simple(self):
+        b = json.loads((self.root / "board.json").read_text())
+        b["jobs"][0]["lane"] = "lilguy"
+        (self.root / "board.json").write_text(json.dumps(b))
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+
+    def test_feature_header_lilguy_forms_read_as_simple(self):
+        for header in ("Lane: lilguy", "Lane: lilguy — mechanical", "Lane: lilguy — bug, cause pinned: x"):
+            with self.subTest(header=header):
+                self.feature(f"{header}\nTweak the label\n")
+                self.assertEqual(board.job_lane(self.root, {"id": self.id}), "simple")
+                self.assertEqual(board.header_value(self.jd / "feature.md", "Lane", board.LANES), "simple")
+                self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_feature_lilguy_qualifiers_keep_their_triggers(self):
+        rows = [(40, 0, "a.py")]
+        self.assertEqual(board._simple_trigger(rows, ["a.py"], "Lane: simple\n"), "diff over 30 added lines (40)")
+        self.assertIsNone(board._simple_trigger(rows, ["a.py"], "Lane: lilguy — mechanical\n"))
+        tests = [(40, 0, "tests/test_a.py"), (2, 0, "a.py")]
+        self.assertIsNone(board._simple_trigger(tests, ["a.py"], "Lane: lilguy — bug, cause pinned: x\n"))
+
+    def test_simple_fit_reads_lilguy_header_as_simple(self):
+        self.feature("Lane: lilguy\nTweak the dashboard label text\n")
+        self.assertEqual(board.cmd_simple_fit(self.root, self.id), {"fit": True, "why": "feature.md Lane: simple"})
+
+    def test_folder_with_only_lilguy_fit_json_reads_as_simple(self):
+        self.feature("Tweak the label\n")
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "lilguy-fit.json")
+        (self.jd / "simple-fit.json").write_text(json.dumps({"fit": False, "why": "feature.md Lane: standard"}))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "simple-fit.json")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_set_lane_lilguy_stores_simple(self):
+        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["lane"], "simple")
+
+    def test_ask_option_lilguy_id_still_accepted(self):
+        board.cmd_ask(self.root, self.id, "Run it?", [f"Run it=lilguy {self.id}", f"Drop it=abort {self.id}"],
+                      title="BUILDER_BLOCKED")
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["options"][0]["command"], f"lilguy {self.id}")
+
+    def test_cloud_pr_body_lilguy_lane_line(self):
+        self.assertEqual(board.CLOUD_LANE.search("- Scrum lane: lilguy\n")[1], "lilguy")
+        self.assertEqual(board.CLOUD_LANE.search("Scrum lane: simple\n")[1], "simple")
+
+    def test_cli_lilguy_fit_alias_matches_simple_fit(self):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] [1] Tweak a label → {self.id}\n")
+        self.feature("Tweak the dashboard label text\n")
+        new = run_board("--dir", str(self.root), "simple-fit", self.id)
+        old = run_board("--dir", str(self.root), "lilguy-fit", self.id)
+        self.assertEqual((old.returncode, json.loads(old.stdout)["fit"]), (0, True))
+        self.assertEqual(old.stdout, new.stdout)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
+        self.assertFalse((self.jd / "lilguy-fit.json").exists())
+
+    def test_shop_excluded_reads_lilguy_anywhere_in_feature(self):
+        self.feature("Tweak the label\n\n## Notes\nLane: lilguy\n")
+        self.assertIsNone(board.job_lane(self.root, {"id": self.id}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_backlog_item_lane_lilguy_is_light(self):
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy, fix the typo in a.md"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy — mechanical. rename x in a.md"}))
+        self.assertTrue(board.heavy_job(self.root, {"text": "Lane: standard, fix the typo in a.md"}), "control")
+
+    def test_shop_set_fast_reads_legacy_fit_file(self):
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertTrue(str(e.exception).startswith(f"simple-fit says fit: true for {self.id}"), str(e.exception))
+
+
+class TaskLaneTest(unittest.TestCase):
+    """Job 2976: the Lilguy lane (board lane `task`): one session does a non-code task, with no PR and nothing to resume."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Text Nick")
+        self.jd = self.root / "jobs" / self.id
+
+    def test_lanes_pin_task_and_simple(self):
+        for lane in ("simple", "task"):
+            self.assertIn(lane, board.LANES)
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        self.assertEqual(board.job_lane(self.root, {"id": self.id}), "task")
+
+    def test_task_job_has_no_pr_and_nothing_resumes_it(self):
+        job = {"id": self.id, "lane": "task", "stage": "spec"}
+        self.assertTrue(board.no_pr_job(job))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.simple_in_checkout(job))
+        self.assertEqual(board.merge_refusal({"id": self.id, "lane": "fast"}), board.NO_PR_REFUSAL)
+
+    def test_set_lane_task_and_done_without_pr(self):
+        board.cmd_set(self.root, self.id, ["lane=task"])
+        board.cmd_set(self.root, self.id, ["stage=done"])
+        job = board.find(board.read_board(self.root), self.id)
+        self.assertEqual((job["lane"], job["stage"]), ("task", "done"))
+
+    def test_task_job_stays_home_even_when_held(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        (self.jd / "queue-gates.txt").write_text("cpu_load(95%)\n")
+        (self.jd / board.CURRENT_GATES).write_text(json.dumps({"cpu_load": {"at": 1.0, "held": 99999}}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id, "lane": "task"}, []))
+        (self.jd / "feature.md").write_text("Lane: simple\nFix a typo\n")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), "control: a long-held simple job may go")
+
+    def test_cloud_claim_skips_task_item(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, f in (("Lane: task. text Nick that the order is ready", "n.py"), ("Free", "f.py")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"## Likely files\n- `{f}`\n")
+        out = board.cmd_cloud_claim(self.root, 5)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Free"])
+        self.assertTrue((self.root / "backlog.md").read_text().startswith(
+            "# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n"))
+
+    def test_task_job_and_item_are_light(self):
+        self.assertTrue(board.light_job(self.root, {"id": self.id, "lane": "task"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: task. text Nick that the order is ready"}))
+
+    def test_cloud_claim_skips_item_whose_spec_pins_task(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, head in (("Text Nick that the order is ready", "Lane: task\n"), ("Free", "")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"# {text}\n{head}\n## Likely files\n- `{text[0].lower()}.py`\n")
+        self.assertEqual([c["feature"] for c in board.cmd_cloud_claim(self.root, 5)["claimed"]], ["Free"])
+
+    def test_start_of_a_task_job_gets_the_task_prompt(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        prompt = board.simple_prompt(self.root, board.find(board.read_board(self.root), self.id))
+        self.assertIn(str(board.LANE_DIR / "task.md"), prompt)
+        self.assertIn(f"Lilguy lane session for /trevskills-scrum start {self.id}", prompt)
+        self.assertNotIn("simple.md", prompt)
+        self.assertNotIn("simple-fit", prompt)

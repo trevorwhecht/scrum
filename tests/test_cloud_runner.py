@@ -388,14 +388,14 @@ class ApiRouteTest(Base):
 
     def test_cap_is_lane_cap_or_what_is_left(self):
         fast, std = SPEC.replace("# Spec\n", "# Spec\nLane: fast\n"), SPEC.replace("# Spec\n", "# Spec\nLane: standard\n")
-        self.assertEqual(cloud_runner.LANE_CAP_USD, {"fast": 8, "standard": 20, "lilguy": 4})
-        for text, want in ((fast, 8), (std, 20), ("Lane: debug\n", 20), ("Lane: lilguy — mechanical\n", 4),
+        self.assertEqual(cloud_runner.LANE_CAP_USD, {"fast": 8, "standard": 20, "simple": 4})
+        for text, want in ((fast, 8), (std, 20), ("Lane: debug\n", 20), ("Lane: simple — mechanical\n", 4), ("Lane: lilguy — mechanical\n", 4), ("Lane: lilguy\n", 4),
                            ("Lane: bigboy\n", 20), (SPEC, 20), ("", 20), ("Use Lane: fast here\n", 20)):
             with self.subTest(text=text):
                 self.assertEqual(cloud_runner.lane_cap(text), want)
         self.assertEqual(cloud_runner.session_cap(fast, 100, 0), 8)  # the lane cap
-        self.assertEqual(cloud_runner.session_cap(std, 100, 0, lilguy=True), 4)  # a lilguy sized item: the lilguy cap
-        self.assertEqual(cloud_runner.session_cap(std, 25, 2.5, lilguy=True), 4)
+        self.assertEqual(cloud_runner.session_cap(std, 100, 0, simple=True), 4)  # a simple sized item: the simple cap
+        self.assertEqual(cloud_runner.session_cap(std, 25, 2.5, simple=True), 4)
         self.assertEqual(cloud_runner.session_cap(std, 16, 2.5), 12.5)  # what is left: 16 - 2.5 - 1
         self.assertEqual(cloud_runner.session_cap(std, 3.4, 0), 3.4)  # the last session: no floor
         self.assertEqual(cloud_runner.session_cap(std, 3.4, 1), 1.4)

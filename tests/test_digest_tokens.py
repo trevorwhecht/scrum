@@ -450,9 +450,9 @@ class WriteTokensTest(unittest.TestCase):
             {"id": "2-b", "stage": "done", "lane": "fast", "shop": True},
             {"id": "3-c", "stage": "done", "lane": "fast", "worker": "shopmac"},
             {"id": "4-d", "stage": "done", "lane": "fast", "cloud": {"session": "x"}},
-            {"id": "5-e", "stage": "done", "lane": "lilguy", "shop": True},
-            {"id": "7-g", "stage": "done", "lane": "lilguy", "worker": "shopmac"},
-            {"id": "8-h", "stage": "done", "lane": "lilguy", "shop": True}]}))
+            {"id": "5-e", "stage": "done", "lane": "simple", "shop": True},
+            {"id": "7-g", "stage": "done", "lane": "simple", "worker": "shopmac"},
+            {"id": "8-h", "stage": "done", "lane": "simple", "shop": True}]}))
         self.jobs_txt("1-a", "6-f", "2-b", "3-c", "4-d", "5-e", "7-g", "8-h")
         for sid, job, usd in (("s1", "1-a", 0.90), ("s6", "6-f", 0.40), ("s2", "2-b", 0.10), ("s3", "3-c", 0.10),
                               ("s4", "4-d", 0.10), ("s5", "5-e", 0.10), ("s7", "7-g", 0.10), ("s8", "8-h", 0.10)):
@@ -462,13 +462,13 @@ class WriteTokensTest(unittest.TestCase):
         for job in ("2-b", "3-c", "4-d", "5-e", "7-g", "8-h"):  # left out of the median, still listed
             self.assertIn(f"- {job} · lane ", jobs)
         # fast has 2 local jobs (1-a, 6-f): no median, no reason (with the shop runs it was $0.10, flagging 1-a at 9.0x);
-        # lilguy has no local job: its 3 remote jobs share the remote median $0.10, so none is flagged
+        # simple has no local job: its 3 remote jobs share the remote median $0.10, so none is flagged
         self.assertEqual(text[text.index("## Flagged\n"):], "## Flagged\nNone\n")
 
     def test_remote_jobs_get_their_own_lane_median(self):
-        """Digest 020: shop lilguy runs at $0.28-$0.42 read 2.9x-5.4x a $0.07 median of two local jobs."""
-        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "lilguy", "shop": True} for i in range(1, 5)] \
-            + [{"id": f"{i}-l", "stage": "done", "lane": "lilguy"} for i in range(5, 7)]
+        """Digest 020: shop simple runs at $0.28-$0.42 read 2.9x-5.4x a $0.07 median of two local jobs."""
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)] \
+            + [{"id": f"{i}-l", "stage": "done", "lane": "simple"} for i in range(5, 7)]
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
         self.jobs_txt(*(j["id"] for j in jobs))
         for i, (job, usd) in enumerate(zip((j["id"] for j in jobs), (0.28, 0.30, 0.35, 0.42, 0.02, 0.12))):
@@ -477,7 +477,7 @@ class WriteTokensTest(unittest.TestCase):
         self.assertNotIn("lane median", text[text.index("## Flagged\n"):])  # 2 local jobs: no local median, shop median $0.325
 
     def test_remote_job_over_its_own_remote_median_is_flagged(self):
-        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "lilguy", "shop": True} for i in range(1, 5)]
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)]
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
         self.jobs_txt(*(j["id"] for j in jobs))
         for i, usd in enumerate((0.30, 0.30, 0.30, 0.90)):
@@ -486,8 +486,8 @@ class WriteTokensTest(unittest.TestCase):
 
     def test_remote_only_lane_scales_by_its_own_file_median(self):
         """A lane of only shop jobs gets a file median from them; local jobs' file counts do not enter it."""
-        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "lilguy", "shop": True} for i in range(1, 5)] \
-            + [{"id": f"{i}-l", "stage": "done", "lane": "lilguy"} for i in range(5, 8)]
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)] \
+            + [{"id": f"{i}-l", "stage": "done", "lane": "simple"} for i in range(5, 8)]
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
         self.jobs_txt(*(j["id"] for j in jobs))
         self.added = {j["id"]: 10 for j in jobs}

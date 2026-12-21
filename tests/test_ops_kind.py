@@ -1,5 +1,5 @@
 """Job 1426: board.tag_kind / jev_ops_kind / `B ops-kind` route a job to the ops lane (lanes/ops.md), the routing text in
-newjob.md, SKILL.md, lilguy.md and the shop notes."""
+newjob.md, SKILL.md, simple.md and the shop notes."""
 import io, json, os, re, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -111,7 +111,7 @@ class TagKindTest(unittest.TestCase):
         self.assertEqual(self.tag(answers(0.95, 0.0))[0], "ops-data")
 
     def test_lane_line_or_repo_file_path_is_code(self):
-        self.feature("Save the fact\nLane: lilguy — knowledge save\n")
+        self.feature("Save the fact\nLane: simple — knowledge save\n")
         self.assertIsNone(self.tag()[0])
         self.feature("Publish the note in docs/shop.md and the caption\n")
         self.assertIsNone(self.tag(answers(0.0, 0.95))[0])
@@ -209,7 +209,7 @@ class OpsRouteTextTest(unittest.TestCase):
         start = next(l for l in (SKILL / "lanes" / "commands.md").read_text().splitlines()
                      if l.startswith("- **`/trevskills-scrum start <id>`**"))
         self.assertIn("first run **New job** step 1d", start)
-        self.assertLess(start.index("step 1d"), start.index("B lilguy-fit $ID"))
+        self.assertLess(start.index("step 1d"), start.index("B simple-fit $ID"))
         pattern = re.search(r"`grep -F '([^']+)' \"\$HOME/\.claude/skills/trevskills-scrum/lanes/newjob\.md\"`", start)
         self.assertIsNotNone(pattern, start)
         lines = [l for l in (SKILL / "lanes" / "newjob.md").read_text().splitlines() if pattern.group(1) in l]
@@ -227,12 +227,12 @@ class OpsRouteTextTest(unittest.TestCase):
         self.assertNotIn("has a `Kind:` line", edit)
         self.assertLessEqual(len(text), 20000)
 
-    def test_lilguy_knowledge_kind(self):
-        text = (SKILL / "lanes" / "lilguy.md").read_text()
+    def test_simple_knowledge_kind(self):
+        text = (SKILL / "lanes" / "simple.md").read_text()
         step1 = text[text.index("1. **Worktree.**"):text.index("2. **Build.**")]
-        self.assertIn("`Lane: lilguy — knowledge save`", step1)
+        self.assertIn("`Lane: simple — knowledge save`", step1)
         self.assertIn("B set $ID kind=knowledge", step1)
-        self.assertIn("B set $ID lane=lilguy", step1)
+        self.assertIn("B set $ID lane=simple", step1)
 
     def test_shop_notes_cannot_run_ops_kinds(self):
         terms = board.main_only_terms()

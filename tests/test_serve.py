@@ -925,12 +925,12 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(held, "resume", f"/trevskills-scrum resume {held}")])
         job = self.stage_of(held)
         self.assertEqual((job["stage"], job["reason"], job["limitResetAt"]), ("build", None, held_at))
-        lil = b.cmd_new(self.root, "Held lilguy")
-        self.edit_job(lil, lane="lilguy", stage="build", reason=None, limitResetAt=1_800_000_000)
+        lil = b.cmd_new(self.root, "Held simple")
+        self.edit_job(lil, lane="simple", stage="build", reason=None, limitResetAt=1_800_000_000)
         with mock.patch.object(self.serve, "spawn") as spawn:
             code, out = self.raw_post(f"/api/p/repo/jobs/{lil}/resume", {})
         self.assertEqual(code, 409)
-        self.assertTrue(out["error"].startswith("lilguy job: there is no pipeline to resume."), out)
+        self.assertTrue(out["error"].startswith("simple job: there is no pipeline to resume."), out)
         spawn.assert_not_called()
         self.assertEqual((self.stage_of(lil)["stage"], self.stage_of(lil)["limitResetAt"]), ("build", 1_800_000_000))
         live = b.cmd_new(self.root, "Held but running")
@@ -1176,7 +1176,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.gates_file(named).read_text(), "ram_room(free=100%,est=5%,min=20%,young=0/2,sessions=0/14)\nram_room:900-live\nram_room:901-live\n")
 
     def test_spawn_light_job_ram_gate(self):
-        """Digest 088: a fast or lilguy job asks ram_room for a light share; a standard one does not."""
+        """Digest 088: a fast or simple job asks ram_room for a light share; a standard one does not."""
         b = self.serve.board
         for lane, light in (("fast", True), ("standard", False)):
             job_id = self.gate_job(f"Light {lane}")
@@ -1348,7 +1348,7 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(b, "ram_room", return_value=1), \
                 mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
                 mock.patch.object(b, "live_sessions", return_value=0), \
-                mock.patch.object(b, "lilguy_read", return_value="sed -n '1,9p' /lanes/newjob.md"), \
+                mock.patch.object(b, "simple_read", return_value="sed -n '1,9p' /lanes/newjob.md"), \
                 mock.patch.object(b, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-{action}.log")) as bspawn:
             self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id}")
         return job_id, bspawn.call_args.args[3]
@@ -1383,8 +1383,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(serve.slim_prompt(self.root, {"id": "7-x"}, "cloud-home", "other"), "other")
 
     def test_a_non_start_action_keeps_the_full_prompt(self):
-        """An approve of a lilguy-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.lilguy_prompt)."""
-        job_id, prompt = self.slim_prompt_run("Slim approve", "# x\nLane: lilguy\n\nChange README.md\n", "approve")
+        """An approve of a simple-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.simple_prompt)."""
+        job_id, prompt = self.slim_prompt_run("Slim approve", "# x\nLane: simple\n\nChange README.md\n", "approve")
         self.assertEqual(prompt, f"/trevskills-scrum approve {job_id}")
 
     def test_slim_start_queues_the_original_prompt(self):
@@ -1392,7 +1392,7 @@ class ServeTest(unittest.TestCase):
         b = self.serve.board
         job_id = self.gate_job("Slim queued", stage="spec")
         (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
-        (self.root / "jobs" / job_id / "feature.md").write_text("# x\nLane: lilguy\n\nChange README.md\n")
+        (self.root / "jobs" / job_id / "feature.md").write_text("# x\nLane: simple\n\nChange README.md\n")
         with mock.patch.dict(self.serve.RUNS, {}, clear=True), mock.patch.object(b, "ram_room", return_value=0):
             self.assertIsNone(self.serve.spawn("repo", self.root, job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], f"/trevskills-scrum start {job_id}")
@@ -1816,24 +1816,24 @@ class ServeTest(unittest.TestCase):
         self.serve.unqueue(self.root, self.stage_of(job_id))
         self.assertNotIn("ram_hold", self.stage_of(job_id))
 
-    def test_resume_refuses_lilguy_job(self):
+    def test_resume_refuses_simple_job(self):
         b = self.serve.board
-        refusal = {"error": "lilguy job: there is no pipeline to resume. Fix: finish the change by hand in the main "
+        refusal = {"error": "simple job: there is no pipeline to resume. Fix: finish the change by hand in the main "
                             "checkout and run /trevskills-commitpush, or discard it, then click Abort."}
         for reason in ("stalled in build: no board update for 30 min and no live session. Fix: click Resume.",
                        "stalled in build: paused by Trevor"):
             lil = b.cmd_new(self.root, "Lil fix")
-            self.edit_job(lil, lane="lilguy", stage="needs-human", reason=reason)
+            self.edit_job(lil, lane="simple", stage="needs-human", reason=reason)
             with mock.patch.object(self.serve, "spawn") as spawn:
                 self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{lil}/resume", {}), (409, refusal), reason)
             spawn.assert_not_called()
             self.assertEqual((self.stage_of(lil)["stage"], self.stage_of(lil)["reason"]), ("needs-human", reason))
 
-    def test_resume_allows_lilguy_with_worktree(self):
+    def test_resume_allows_simple_with_worktree(self):
         b = self.serve.board
         reason = "stalled in build: no board update for 30 min and no live session. Fix: click Resume."
         lil = b.cmd_new(self.root, "Lil in worktree")
-        self.edit_job(lil, lane="lilguy", worktree="/tmp/wt-lil", stage="needs-human", reason=reason)
+        self.edit_job(lil, lane="simple", worktree="/tmp/wt-lil", stage="needs-human", reason=reason)
         with mock.patch.object(self.serve, "spawn") as spawn:
             self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{lil}/resume", {}), (202, {"id": lil, "action": "resume"}))
         self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(lil, "resume", f"/trevskills-scrum resume {lil}")])
@@ -2408,10 +2408,10 @@ class ServeTest(unittest.TestCase):
         spawn.assert_not_called()
         resume.assert_not_called()
 
-    def test_option_command_lilguy(self):
-        self.assertEqual(self.serve.option_command("lilguy 012"), ("lilguy", None))
-        self.assertIsNone(self.serve.option_command("lilguy 012 x"))
-        self.assertIsNone(self.serve.option_command("lilguy"))
+    def test_option_command_simple(self):
+        self.assertEqual(self.serve.option_command("simple 012"), ("simple", None))
+        self.assertIsNone(self.serve.option_command("simple 012 x"))
+        self.assertIsNone(self.serve.option_command("simple"))
 
     def window_env(self, job_id):
         """terminal_env() with the SCRUM_JOB_WINDOW word open_job_window inserts after `env`."""
@@ -2421,48 +2421,61 @@ class ServeTest(unittest.TestCase):
     def test_answer_raises_only_on_manual(self):
         for body, mode in (({"key": "a"}, "keep"), ({"key": "a", "manual": False}, "keep"), ({"key": "a", "manual": "yes"}, "keep"),
                            ({"key": "a", "manual": True}, "raise")):
-            job_id = self.asked("lilguy 77", "abort 77 --cascade")
+            job_id = self.asked("simple 77", "abort 77 --cascade")
             tries = []
             with mock.patch.object(self.serve, "run_terminal",
                                    side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Ghostty window."})):
-                code, out, m = self.answer(job_id, body, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+                code, out, m = self.answer(job_id, body, {"key": "a", "label": "Run it", "command": "simple 77"})
             self.assertEqual(code, 200, body)
             self.assertEqual(tries[0][0][0][4], mode, body)
 
     def test_terminal_batch_pick_uses_keep(self):
-        job_id = self.asked("lilguy 77", "abort 77")
-        job = {"id": job_id, "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": "lilguy 77"}]}
+        job_id = self.asked("simple 77", "abort 77")
+        job = {"id": job_id, "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": "simple 77"}]}
         with mock.patch.object(self.serve, "run_terminal", return_value=(200, {})) as term, \
                 mock.patch.object(self.serve, "running", return_value=False):
             self.serve.answer_job(self.root.parent, self.root, job, [job], "a")
         self.assertEqual(term.call_args[0][0][0][0][4], "keep")
 
-    def test_answer_dispatch_lilguy_opens_terminal(self):
+    def test_answer_dispatch_simple_opens_terminal(self):
+        job_id = self.asked("simple 77", "abort 77 --cascade")
+        tries = []
+        with mock.patch.object(self.serve, "run_terminal",
+                               side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Ghostty window."})):
+            code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "simple 77"})
+        self.assertEqual((code, out), (200, {"message": "Opened in a Ghostty window."}))
+        m["answer"].assert_called_once_with(self.root.resolve(), job_id, "a")
+        script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
+        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "keep", "",
+                                    *self.window_env(job_id), self.serve.CLAUDE, f"/trevskills-scrum simple {job_id}"],
+                                   "Opened in a Ghostty window.")]])
+        for name in ("spawn", "stop", "abort", "resume"):
+            m[name].assert_not_called()
+
+    def test_answer_legacy_lilguy_option_opens_simple(self):
+        """Job 2976: an option stored before the rename (`lilguy <id>`) still opens the Simple scrum window."""
+        self.assertEqual(self.serve.option_command("lilguy 012"), ("simple", None))
         job_id = self.asked("lilguy 77", "abort 77 --cascade")
         tries = []
         with mock.patch.object(self.serve, "run_terminal",
                                side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Ghostty window."})):
             code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
         self.assertEqual((code, out), (200, {"message": "Opened in a Ghostty window."}))
-        m["answer"].assert_called_once_with(self.root.resolve(), job_id, "a")
-        script = str(Path(self.serve.__file__).with_name("job-window.applescript"))
-        self.assertEqual(tries, [[(["osascript", script, str(self.root.resolve().parent), job_id, "keep", "",
-                                    *self.window_env(job_id), self.serve.CLAUDE, f"/trevskills-scrum lilguy {job_id}"],
-                                   "Opened in a Ghostty window.")]])
+        self.assertEqual(tries[0][0][0][-1], f"/trevskills-scrum simple {job_id}")
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
 
-    def test_answer_lilguy_appends_terminal_open(self):
+    def test_answer_simple_appends_terminal_open(self):
         # Job 1823: each window opened appends its epoch, which board._timing_row counts as Human wait, not Queue.
-        job_id = self.asked("lilguy 77", "abort 77 --cascade")
+        job_id = self.asked("simple 77", "abort 77 --cascade")
         opens = self.root / "jobs" / job_id / "terminal-opens.txt"
         with mock.patch.object(self.serve, "run_terminal", return_value=(500, {"error": "couldn't open the terminal"})):
-            self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+            self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "simple 77"})
         self.assertFalse(opens.exists(), "a failed open stamps nothing")
         before = int(time.time())
         with mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "Opened in a Ghostty window."})):
             for _ in range(2):
-                self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+                self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "simple 77"})
         lines = opens.read_text().splitlines()
         self.assertEqual(len(lines), 2, lines)
         for line in lines:
@@ -2641,7 +2654,7 @@ class ServeTest(unittest.TestCase):
         (acc / ".claude.json").write_text(json.dumps({"projects": {}}))
         (d / "scrum").mkdir()
         (d / "scrum" / "board.json").write_text(json.dumps({"jobs": [
-            {"id": "5-x", "stage": "needs-human", "reason": "r", "question": "q", "options": [{"key": "a", "label": "L", "command": "lilguy 5-x"}]}]}))
+            {"id": "5-x", "stage": "needs-human", "reason": "r", "question": "q", "options": [{"key": "a", "label": "L", "command": "simple 5-x"}]}]}))
         with mock.patch.object(self.serve, "job_window_live", return_value=False), \
                 mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "m"})):
             self.serve.open_job_window(d, "5-x", *words)
@@ -2746,8 +2759,8 @@ class ServeTest(unittest.TestCase):
         self.assertLess(i, text.index("end try", i))
         self.assertLess(text.index("end try", i), text.index('if frontName is "Ghostty"'))
 
-    def test_answer_lilguy_terminal_failure_keeps_question(self):
-        job_id = self.asked("lilguy 77", "abort 77 --cascade")
+    def test_answer_simple_terminal_failure_keeps_question(self):
+        job_id = self.asked("simple 77", "abort 77 --cascade")
         with mock.patch.object(self.serve, "run_terminal", return_value=(500, {"error": "couldn't open the terminal"})), \
                 mock.patch.object(self.serve, "spawn") as spawn:
             code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
@@ -2756,14 +2769,14 @@ class ServeTest(unittest.TestCase):
         self.assertFalse(self.serve.terminal_ids_path().exists())  # a failed open stores no id
         job = self.stage_of(job_id)
         self.assertEqual((job["stage"], job["question"], [o["command"] for o in job["options"]]),
-                         ("needs-human", "Which way?", ["lilguy 77", "abort 77 --cascade"]))
+                         ("needs-human", "Which way?", ["simple 77", "abort 77 --cascade"]))
 
     def batch_job(self, **fields):
         """A parked Terminal batch job, as board.claude_batch parks it; aborted after the test so no later tick opens it.
         Returns its id."""
         job_id = self.asked("x", "y")
         self.edit_job(job_id, **{"title": "Terminal batch: project .claude edits",
-                                 "options": [{"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {job_id}"},
+                                 "options": [{"key": "a", "label": "Run it in a Terminal window", "command": f"simple {job_id}"},
                                              {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
                                  **fields})
         self.addCleanup(self.edit_job, job_id, stage="aborted")
@@ -2783,13 +2796,22 @@ class ServeTest(unittest.TestCase):
             return 200, {"message": "Opened"}
         with mock.patch.object(self.serve, "run_terminal", side_effect=run) as rt:
             self.batch_tick(job_id)
-            self.assertEqual(seen, [(f"/trevskills-scrum lilguy {job_id}", True)])
+            self.assertEqual(seen, [(f"/trevskills-scrum simple {job_id}", True)])
             self.assertEqual(rt.call_args.args[0][0][0][:2],
                              ["osascript", str(Path(self.serve.__file__).with_name("job-window.applescript"))])
             self.assertTrue(self.stage_of(job_id).get("terminal_opened"))
             self.batch_tick(job_id)
         self.assertEqual(len(seen), 1, "a second tick opens no second window")
         self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
+
+    def test_terminal_batch_tick_opens_legacy_lilguy_option(self):
+        """Job 2976: a batch parked before the rename (option a `lilguy <id>`) still opens its Simple scrum window."""
+        job_id = self.batch_job()
+        self.edit_job(job_id, options=[{"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {job_id}"},
+                                       {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}])
+        with mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "Opened"})) as rt:
+            self.batch_tick(job_id)
+        self.assertEqual(rt.call_args.args[0][0][0][-1], f"/trevskills-scrum simple {job_id}")
 
     def test_terminal_batch_tick_appends_terminal_open(self):
         job_id = self.batch_job()
@@ -2852,7 +2874,7 @@ class ServeTest(unittest.TestCase):
         live = self.batch_job()
         opened = self.batch_job(terminal_opened="2026-11-01T00:00:00")
         wrong = self.batch_job()
-        self.edit_job(wrong, options=[{"key": "a", "label": "Run it", "command": "lilguy 999-other"}])
+        self.edit_job(wrong, options=[{"key": "a", "label": "Run it", "command": "simple 999-other"}])
         with mock.patch.object(self.serve, "run_terminal") as rt, \
                 mock.patch.object(self.serve, "running", side_effect=lambda p, j: j == live):
             self.batch_tick(other, built, live, opened, wrong)
@@ -2861,9 +2883,9 @@ class ServeTest(unittest.TestCase):
             self.assertNotIn("terminal_opened", self.stage_of(j))
 
     def test_answer_resume_refusal(self):
-        lil = self.asked("resume 1", lane="lilguy")
+        lil = self.asked("resume 1", lane="simple")
         code, out, m = self.answer(lil, {"key": "a"}, {"key": "a", "label": "Go", "command": "resume 1"})
-        self.assertEqual((code, out), (409, {"error": "lilguy job: there is no pipeline to resume. Fix: finish the change "
+        self.assertEqual((code, out), (409, {"error": "simple job: there is no pipeline to resume. Fix: finish the change "
                                                       "by hand in the main checkout and run /trevskills-commitpush, or "
                                                       "discard it, then click Abort."}))
         self.assert_nothing_ran(m)
@@ -3360,9 +3382,9 @@ class ServeTest(unittest.TestCase):
             self.addCleanup(b.cmd_abort, self.root, stalled, False)
             self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{stalled}/resume", {}), (202, {**queued, "id": stalled}))
             self.assertIn("play_queued", self.stage_of(stalled))
-            lil = self.paused_job("Lil queued", lane="lilguy")
+            lil = self.paused_job("Lil queued", lane="simple")
             code, out = self.raw_post(f"/api/p/repo/jobs/{lil}/resume", {})
-            self.assertEqual((code, out["error"][:12]), (409, "lilguy job: "))
+            self.assertEqual((code, out["error"][:12]), (409, "simple job: "))
             self.assertNotIn("play_queued", self.stage_of(lil))
         spawn.assert_not_called()
         kid = self.paused_job("Blocked kid", parent="100-parent")
@@ -3557,10 +3579,10 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(stalled, "resume"), (paused, "resume")])
 
     def test_cooldown_holds_answer_without_bypass(self):
-        """Job 2041: while cooling down, an /answer pick that starts work (resume, rework, approve, lilguy, datafix, shell)
+        """Job 2041: while cooling down, an /answer pick that starts work (resume, rework, approve, simple, datafix, shell)
         is refused 409 with the cool-down text and records no pick; abort still runs; the bypass flag lets the pick through."""
         text = {"error": self.serve.board.COOLDOWN_CHAT}
-        for command in ("resume 77", 'rework 77 "x"', "approve 77", "lilguy 77", "datafix 77", "shell: ls"):
+        for command in ("resume 77", 'rework 77 "x"', "approve 77", "simple 77", "datafix 77", "shell: ls"):
             with self.subTest(command), self.cooling():
                 job_id = self.asked(command)
                 code, out, m = self.answer(job_id, {"key": "a", "manual": True})
@@ -4170,6 +4192,17 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([p.name for p in calls if p.name == "routing.log"], ["routing.log"])
         self.assertTrue(all(j["routed"] is False for j in data["jobs"]))
 
+    def test_board_cache_reads_legacy_lilguy_lane_as_simple(self):
+        """Job 2976: a done job stored as `lane: lilguy` counts and lists under the dashboard's simple filter."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.addCleanup(self.serve.BOARD_CACHE.pop, str(root), None)
+        jobs = [{"id": "j1", "stage": "done", "lane": "lilguy"}, {"id": "j2", "stage": "done", "lane": "task"}]
+        (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        data = self.serve.cached_board(root)
+        self.assertEqual([j["lane"] for j in data["jobs"]], ["simple", "task"])
+        self.assertEqual(self.serve.active_board(data, root)["doneByLane"], {"simple": 1, "task": 1})
+
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"
         good = path.read_bytes()
@@ -4455,12 +4488,12 @@ class ServeTest(unittest.TestCase):
         b = self.serve.board
         free, lil, kid = (b.cmd_new(self.root, t) for t in ("Free paused", "Lil paused", "Kid low RAM"))
         self.edit_job(free, stage="build", paused=True)
-        self.edit_job(lil, lane="lilguy", stage="spec", paused=True)
+        self.edit_job(lil, lane="simple", stage="spec", paused=True)
         self.edit_job(kid, parent="100-parent", stage="build", paused=True)
         jobs = self.board_jobs()
         self.assertEqual((jobs[free]["resumeRefusal"], jobs[free]["waitingOn"]), (None, None))
         self.assertEqual((jobs[lil]["resumeRefusal"], jobs[lil]["waitingOn"]),
-                         ("lilguy job: there is no pipeline to resume. Fix: finish the change by hand in the main "
+                         ("simple job: there is no pipeline to resume. Fix: finish the change by hand in the main "
                           "checkout and run /trevskills-commitpush, or discard it, then click Abort.", None))
         blocker = b.Blocker("sibling 123-sib shares src/x.py", ["123-sib"])
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"), mock.patch.object(b, "resume_blocker", return_value=blocker):
@@ -4831,20 +4864,20 @@ class ServeTest(unittest.TestCase):
             self.assertEqual((self.stage_of(k)["stage"], self.stage_of(k)["paused"]), ("build", True),
                              "its resume session clears the pause with B set --unpause")
 
-    def lilguy_play_parent(self, *kids):
-        """A paused run-all parent with one lilguy child per (stage, round, worktree) in kids. Returns (parent, ids)."""
+    def simple_play_parent(self, *kids):
+        """A paused run-all parent with one simple child per (stage, round, worktree) in kids. Returns (parent, ids)."""
         self.settle_board()
         b = self.serve.board
-        parent = b.cmd_new(self.root, "Lilguy play parent")
-        ids = [b.cmd_new(self.root, f"Lilguy kid {i}") for i in range(len(kids))]
+        parent = b.cmd_new(self.root, "Simple scrum play parent")
+        ids = [b.cmd_new(self.root, f"Simple scrum kid {i}") for i in range(len(kids))]
         self.edit_job(parent, lane="runall", stage="running", children=ids)
         for k, (stage, rnd, wt) in zip(ids, kids):
-            self.edit_job(k, parent=parent, lane="lilguy", stage=stage, round=rnd, **({"worktree": wt} if wt else {}))
+            self.edit_job(k, parent=parent, lane="simple", stage=stage, round=rnd, **({"worktree": wt} if wt else {}))
         b.cmd_pause(self.root, parent)
         return parent, ids
 
-    def test_play_on_paused_parent_sends_refused_lilguy_child_back_to_waiting(self):
-        parent, (k,) = self.lilguy_play_parent(("spec", 0, None))
+    def test_play_on_paused_parent_sends_refused_simple_child_back_to_waiting(self):
+        parent, (k,) = self.simple_play_parent(("spec", 0, None))
         self.assertTrue(self.stage_of(k)["paused"])
         with mock.patch.object(self.serve, "spawn") as spawn, mock.patch.object(self.serve, "start_ready") as ready:
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{parent}/resume", {})[0], 202)
@@ -4856,17 +4889,17 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(ready.call_args.args, ("repo", self.root.resolve(), parent))
         spawn.assert_not_called()
 
-    def test_play_reclaims_refused_lilguy_child(self):
-        parent, (k,) = self.lilguy_play_parent(("spec", 0, None))
+    def test_play_reclaims_refused_simple_child(self):
+        parent, (k,) = self.simple_play_parent(("spec", 0, None))
         with mock.patch.object(self.serve, "spawn") as spawn:
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{parent}/resume", {})[0], 202)
         self.assertEqual(self.stage_of(k)["stage"], "spec")
         self.assertEqual([c.args[2:] for c in spawn.call_args_list], [(k, "start", f"/trevskills-scrum start {k}")])
 
-    def test_play_keeps_stalled_path_for_lilguy_child_past_spec(self):
-        wt = Path(self.tmp.name) / "wt-lilguy-pr"
+    def test_play_keeps_stalled_path_for_simple_child_past_spec(self):
+        wt = Path(self.tmp.name) / "wt-simple-pr"
         wt.mkdir()
-        parent, (r1, built, pr) = self.lilguy_play_parent(("spec", 1, None), ("build", 0, None), ("spec", 0, str(wt)))
+        parent, (r1, built, pr) = self.simple_play_parent(("spec", 1, None), ("build", 0, None), ("spec", 0, str(wt)))
         with mock.patch.object(self.serve, "spawn"), mock.patch.object(self.serve, "start_ready"), \
                 mock.patch.object(self.serve, "resume_refusal", wraps=self.serve.resume_refusal) as refusal:
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{parent}/resume", {})[0], 202)
@@ -8150,7 +8183,7 @@ class DigestTest(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertEqual((self.reg / "agents" / "scrum-x.md").read_text(), "keep A\nnew line\nkeep B\n")
         self.assert_worktree_runs(runs(), 1)
-        self.assertEqual((job["lane"], job["stage"]), ("lilguy", "done"))
+        self.assertEqual((job["lane"], job["stage"]), ("simple", "done"))
         self.assertEqual((self.scrum / "jobs" / job["id"] / "feature.md").read_text(),
                          "Apply digest 001 proposals:\n\n- digest 001 p1 → agents/scrum-x.md: Seen in 001-a and 002-b (p1).\n")
         self.assert_landed(2)
@@ -8197,7 +8230,7 @@ class DigestTest(unittest.TestCase):
                                                              "reason": "contract tests failed"}]})
         self.assert_worktree_runs(runs(), 3)  # the third names the failing test
         self.assertEqual((x.read_text(), y.read_text()), ("keep A\nnew line\nkeep B\n", "keep A\nold line\nkeep B\n"))
-        self.assertEqual((job["lane"], job["stage"]), ("lilguy", "done"))
+        self.assertEqual((job["lane"], job["stage"]), ("simple", "done"))
         self.assert_landed(2)
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["agents/scrum-x.md"])
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -8937,7 +8970,7 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD").split(), ["agents/scrum-x.md", "agents/scrum-y.md"])
         self.assertEqual((x.read_text(), y.read_text()), ("keep A\nnew line\nkeep B\n",) * 2)
         self.assertEqual(self.git("status", "--porcelain"), "")
-        self.assertEqual((job["lane"], job["stage"], job.get("reason") or ""), ("lilguy", "done", ""))
+        self.assertEqual((job["lane"], job["stage"], job.get("reason") or ""), ("simple", "done", ""))
         self.assertEqual(job["started_by"], "digest")  # job 1206: write_pulse skips it, it is no hand start
         self.assertEqual(self.statuses(), ["applied", "applied"])
 
@@ -9044,7 +9077,7 @@ class DigestTest(unittest.TestCase):
                     self.assertEqual(self.git("stash", "list"), "")
                 self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
 
-    def test_digest_revert_repo_edit_commits_under_lilguy_job(self):
+    def test_digest_revert_repo_edit_commits_under_simple_job(self):
         self.git_repo(text="keep A\nnew line\nkeep B\n")
         runs = self.contract_tests()
         agent = self.reg / "agents" / "scrum-x.md"
@@ -9054,7 +9087,7 @@ class DigestTest(unittest.TestCase):
         self.assertEqual((code, body), (200, {"id": "p1", "target": str(agent), "why": "Seen in 001-a and 002-b (p1).",
                                               "old": "old line", "new": "new line", "status": "reverted", "kind": "edit"}))
         self.assertEqual(agent.read_bytes(), b"keep A\nold line\nkeep B\n")
-        self.assertEqual((job["lane"], job["stage"], job["title"]), ("lilguy", "done", "Revert digest 001 p1"))
+        self.assertEqual((job["lane"], job["stage"], job["title"]), ("simple", "done", "Revert digest 001 p1"))
         self.assertEqual(job["started_by"], "digest")  # job 1206: the revert job goes through digest_apply too
         self.assertEqual((self.scrum / "jobs" / job["id"] / "feature.md").read_text(),
                          "Revert digest 001 p1:\n\n- digest 001 p1 → agents/scrum-x.md: Seen in 001-a and 002-b (p1).\n")
@@ -9129,7 +9162,7 @@ class DigestTest(unittest.TestCase):
         self.digest([self.prop("p1", notes), self.prop("p2", state), self.prop("p3", hooks), self.prop("p4", tracked)])
         out = self.serve.digest_auto(self.scrum, "001")
         [job] = self.jobs()
-        self.assertEqual((out["job"], job["lane"]), (job["id"], "lilguy"))
+        self.assertEqual((out["job"], job["lane"]), (job["id"], "simple"))
         self.assertEqual(out["applied"], [])
         self.assertEqual(sorted((s["id"], s["reason"]) for s in out["skipped"]),
                          [("p1", "old text found 0 times"), ("p2", "old text found 0 times"), ("p3", "settings or hooks file")])
@@ -9857,6 +9890,26 @@ class AutoResumeTest(unittest.TestCase):
                     with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
                         self.assertEqual(self.sweep(), want)
 
+    def test_auto_resume_skips_task_job(self):
+        """Job 2976: a stalled or needs-human Lilguy lane (lane task) job is never resumed; the same job as standard is."""
+        s = self.serve
+        (self.root / "runs" / "t.log").write_text("Traceback: something else broke")
+        for lane, want in (("task", []), ("standard", ["t"])):
+            for stage, reason in (("needs-human", "stalled in plan: no live session"),
+                                  ("spec", "stalled: no board update for 30 min and no live session")):
+                with self.subTest(lane=lane, stage=stage):
+                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
+                    self.jobs = [{"id": "t", "stage": stage, "lane": lane, "stalled": stage == "spec",
+                                  "reason": reason, "runlog": "runs/t.log"}]
+                    with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
+                        self.assertEqual(self.sweep(), want)
+
+    def test_task_resume_refusal(self):
+        s = self.serve
+        for manual in (False, True):
+            self.assertTrue(s.resume_refusal("p", self.root, {"id": "t", "lane": "task", "stage": "spec"}, manual=manual)
+                            .startswith("task job: a Lilguy lane task has no worktree"))
+
     def test_ops_resume_refusal(self):
         s = self.serve
         self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build"}))
@@ -10054,7 +10107,7 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(self.sweep(), ["net"])
 
     @mock.patch("board.session_alive_fn", new=lambda: (lambda job: job["id"] == "sib"))  # the in-progress sibling has a live session
-    def test_auto_resume_skips_lilguy_and_slot_blocked_children(self):
+    def test_auto_resume_skips_simple_and_slot_blocked_children(self):
         s = self.serve
         stalled = "stalled in plan: no board update for 30 min and no live session. Fix: click Resume."
         for jid in ("lil", "kid"):
@@ -10064,13 +10117,13 @@ class AutoResumeTest(unittest.TestCase):
         for jid in ("kid", "sib"):
             (self.root / "jobs" / jid / "spec.md").write_text(f"# x\n## Likely files\n- `src/shared.py`: why\n- `src/{jid}.py`: why\n")
         self.jobs = [{"id": "par", "stage": "running", "lane": "runall", "reason": None, "children": ["kid", "sib"]},
-                     {"id": "lil", "stage": "needs-human", "lane": "lilguy", "reason": stalled},
+                     {"id": "lil", "stage": "needs-human", "lane": "simple", "reason": stalled},
                      {"id": "kid", "stage": "needs-human", "parent": "par", "parallel": True, "reason": stalled,
                       "runlog": "runs/kid.log"},
                      {"id": "sib", "stage": "build", "parent": "par", "parallel": True, "reason": None}]
         write = lambda: (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
         write()
-        self.assertEqual(self.sweep(), [], "lilguy never; kid waits on sib, which shares src/shared.py")
+        self.assertEqual(self.sweep(), [], "simple never; kid waits on sib, which shares src/shared.py")
         self.assertEqual(self.sweep(), [], "still blocked on a later tick")
         self.assertNotIn("p/lil", s.AUTO_RESUME)
         self.assertNotIn("p/kid", s.AUTO_RESUME, "a blocked child uses none of its tries")
@@ -10478,13 +10531,13 @@ class AutoResumeTest(unittest.TestCase):
         s.board.note_limit("owa", int(time.time()) + 3600)
         self.assertEqual(s.terminal_env(), ("env", "-u", "CLAUDE_CONFIG_DIR", "CLAUDE_NOTIFIER_DISABLE=1", "FORCE_COLOR=2", "COLORTERM="))  # no account
 
-    def test_job_windows_for_a_lilguy_and_a_datafix_pick_open_on_the_account_with_room(self):
+    def test_job_windows_for_a_simple_and_a_datafix_pick_open_on_the_account_with_room(self):
         s = self.serve
         self.two_accounts()
         s.board.note_limit("main", int(time.time()) + 3600)  # main used up, owa free: job 163 opened its window on main
         (self.root / "jobs" / "777-window-pick").mkdir(parents=True)
         (self.root / "jobs" / "777-window-pick" / "runs.md").write_text("- datafix: fix the thing\n")
-        for command, words in (("lilguy 777-window-pick", "/trevskills-scrum lilguy 777-window-pick"), ("datafix 777-window-pick", "/trevskills-datafix fix the thing")):
+        for command, words in (("simple 777-window-pick", "/trevskills-scrum simple 777-window-pick"), ("datafix 777-window-pick", "/trevskills-datafix fix the thing")):
             job = {"id": "777-window-pick", "stage": "needs-human", "options": [{"key": "a", "label": "Run it", "command": command}]}
             (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
             with mock.patch.object(s, "run_terminal", return_value=(200, {})) as term, mock.patch.object(s, "running", return_value=False):
@@ -10526,7 +10579,7 @@ class AutoResumeTest(unittest.TestCase):
         (self.root / "runs" / "crash.log").write_text("Traceback: something else broke")
         self.jobs = [{"id": "solo", "stage": "needs-human", "reason": stalled, "runlog": "runs/crash.log"},
                      {"id": "pz", "stage": "needs-human", "paused": True, "reason": stalled, "runlog": "runs/crash.log"},
-                     {"id": "lil", "stage": "needs-human", "lane": "lilguy", "reason": stalled}]
+                     {"id": "lil", "stage": "needs-human", "lane": "simple", "reason": stalled}]
         self.assertEqual(self.sweep(), ["solo"])
         self.assertEqual(self.sweep(), [], "same stage: once only")
         self.jobs[0]["reason"] = "stalled in check: no board update for 30 min and no live session. Fix: click Resume."
@@ -11500,7 +11553,7 @@ class ResumeFirstTest(unittest.TestCase):
         jobs = [{"id": "1", "stage": "build", "paused": True, "reason": self.PAUSED},
                 {"id": "2", "stage": "needs-human", "reason": stalled},
                 {"id": "3", "stage": "needs-human", "reason": "review: approve the PR"},
-                {"id": "4", "stage": "needs-human", "lane": "lilguy", "reason": stalled},
+                {"id": "4", "stage": "needs-human", "lane": "simple", "reason": stalled},
                 {"id": "5", "stage": "done", "paused": True},
                 {"id": "6", "stage": "aborted", "paused": True},
                 {"id": "7", "stage": "build", "reason": None},
@@ -12988,7 +13041,7 @@ class ExitedRunSweepTest(unittest.TestCase):
 
     def test_exited_run_ignored_outside_watched_stages(self):
         jobs = [{"id": f"s-{st}", "stage": st} for st in ("done", "needs-human", "running", "plan", "aborted")]
-        jobs += [{"id": "wait", "stage": "build", "waiting": True}, {"id": "lil", "stage": "build", "lane": "lilguy"},
+        jobs += [{"id": "wait", "stage": "build", "waiting": True}, {"id": "lil", "stage": "build", "lane": "simple"},
                  {"id": "appr", "stage": "build"}, {"id": "live", "stage": "build"}]
         self.write(jobs)
         for j in jobs:
@@ -14430,7 +14483,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         cases = [("fresh", {"minutes": 2}, {}), ("alive", {}, {"alive": lambda job: job["id"] == "002-claimed"}),
                  ("running", {}, {"running": lambda p, j: j == "002-claimed"}), ("chain lock", {}, {}),
                  ("parent not running", {"parent": "needs-human"}, {}), ("standard lane", {"parent_lane": "standard"}, {}),
-                 ("waiting question", {"waiting": {"question": "x?"}}, {}), ("lilguy", {"lane": "lilguy"}, {}),
+                 ("waiting question", {"waiting": {"question": "x?"}}, {}), ("simple", {"lane": "simple"}, {}),
                  ("plan", {"stage": "plan"}, {}), ("cloud", {"stage": "cloud"}, {})]
         for case, kw, tick_kw in cases:
             with self.subTest(case=case):
@@ -14766,7 +14819,7 @@ class AutoContinueTest(unittest.TestCase):
         nothing else."""
         repo = self.base / "a"
         wt = lambda name: repo / ".claude" / "worktrees" / name
-        main = repo / "checkout"  # a lilguy job's main checkout: outside .claude/worktrees/
+        main = repo / "checkout"  # a simple job's main checkout: outside .claude/worktrees/
         for d in (wt("done"), wt("aborted"), wt("build"), wt("nowt"), main):
             for sub in ("node_modules/pkg", ".next/cache", "src"):
                 (d / sub).mkdir(parents=True)
@@ -14774,7 +14827,7 @@ class AutoContinueTest(unittest.TestCase):
             {"id": "001-done", "stage": "done", "worktree": str(wt("done"))},
             {"id": "002-aborted", "stage": "aborted", "worktree": str(wt("aborted"))},
             {"id": "003-build", "stage": "build", "worktree": str(wt("build"))},
-            {"id": "004-lil", "stage": "done", "lane": "lilguy", "worktree": str(main)},
+            {"id": "004-lil", "stage": "done", "lane": "simple", "worktree": str(main)},
             {"id": "005-gone", "stage": "done", "worktree": str(wt("missing"))},
             {"id": "006-none", "stage": "done", "worktree": None},
             {"id": "007-escape", "stage": "done", "worktree": str(wt("..") / ".." / "checkout")}])
@@ -17084,13 +17137,13 @@ class MemAlertTest(HogAlertTest):
 
     def test_claude_chats_logs_pids_and_full_commands(self):
         self.holders = [{"name": "claude chats", "gb": 4.0, "pids": [77, 78],
-                         "cmds": ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"]},
+                         "cmds": ["claude /trevskills-scrum simple 382-route", "claude --resume mine"]},
                         {"name": "other", "gb": 3.5, "top": "node 3.5 GB", "pids": [9], "cmds": ["node"]}]
         self.put(("1-a", "swap"))
         self.assertEqual(self.serve.mem_alert("2026-11-22"), "1-a wait for memory. claude chats uses 4.0 GB, quit it to start them.")
         log = [json.loads(l) for l in (self.tmp / "waste.log").read_text().splitlines()]
         self.assertEqual([(c["name"], c["pids"], c["cmds"]) for c in log],
-                         [("claude chats", [77, 78], ["claude /trevskills-scrum lilguy 382-route", "claude --resume mine"])])
+                         [("claude chats", [77, 78], ["claude /trevskills-scrum simple 382-route", "claude --resume mine"])])
 
     def test_chrome_logs_pids_and_full_commands(self):
         """Job 2211: the Chrome group's pids and cmds reach the mem-hog line, so each --user-data-dir shows."""
@@ -18045,7 +18098,7 @@ class WeeklyTest(unittest.TestCase):
         rule, path, job = self.ask_global()
         shown = self.serve.home_short(str(rule))
         title = f"Weekly digest 001 p1: {shown}"[:60]
-        self.assertEqual((job["title"], job["stage"], job["stopTitle"], job["lane"]), (title, "needs-human", "DIGEST", "lilguy"))
+        self.assertEqual((job["title"], job["stage"], job["stopTitle"], job["lane"]), (title, "needs-human", "DIGEST", "simple"))
         self.assertEqual(job["reason"], f"Weekly digest 001 p1 proposes an edit to the global file {Path(shown).stem}. The reason and "
                                         "the exact edit are in the stop.md tab. Apply it writes it now after a backup, Skip it drops it.")
         self.assertFalse(self.board.unreadable_question(job["reason"]))
@@ -26773,7 +26826,7 @@ class AutoAnswerTest(unittest.TestCase):
         self.assertFalse(self.candidate(jid))
 
     def test_unsafe_commands(self):
-        for cmd in ("shell: rm -rf x", "datafix {id}", "lilguy {id}"):
+        for cmd in ("shell: rm -rf x", "datafix {id}", "simple {id}"):
             with self.subTest(cmd=cmd):
                 self.assertFalse(self.candidate(self.ask(command=cmd)))
         for cmd in ("abort {id}", "abort {id} --cascade", "apply {id}"):
@@ -27109,7 +27162,7 @@ class StuckTickTest(unittest.TestCase):
         self.assertIs(shown[jid]["stuck"], True)  # the dashboard's colOf reads it
 
     def test_no_recommend_or_refused_verb_is_eligible(self):
-        for kw in ({"recommend": None}, {"command": "datafix {id}"}, {"command": "lilguy {id}"}):
+        for kw in ({"recommend": None}, {"command": "datafix {id}"}, {"command": "simple {id}"}):
             with self.subTest(**kw):
                 jid = self.ask(**kw)
                 self.assertFalse(self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg"))
@@ -27609,7 +27662,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             return False
         self._request_state()
         with mock.patch.object(s, "cached_board", return_value={"jobs": [job]}), \
-                mock.patch.object(s.board, "lilguy_in_checkout", slow_checkout), \
+                mock.patch.object(s.board, "simple_in_checkout", slow_checkout), \
                 mock.patch.object(s, "resumable", return_value=True), \
                 mock.patch.object(s, "running", return_value=False), \
                 mock.patch.object(s.board, "resume_gate", return_value=None), \
