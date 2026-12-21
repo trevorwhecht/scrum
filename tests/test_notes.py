@@ -136,6 +136,8 @@ class NotesTest(unittest.TestCase):
                            ("~/Developer/home/repos/inner/scrum/jobs/002-b/spec.md", "zebra inner job\n")):
             self.assertEqual(notes.read(path), text)
             self.assertNotIn(path, notes.note_files())  # still not on the note list
+        put(self.home / ".ssh" / "config", "Host zebra\n")
+        put(self.home / ".claude" / "trevskills-scrum" / "projects.json", "[]\n")  # the registry's own place
         opened = []
         real_open, real_os_open = builtins.open, os.open
 
@@ -151,7 +153,8 @@ class NotesTest(unittest.TestCase):
                    "~/Developer/repos/acme/docs/outside-link.md", str(self.outside),
                    "~/Developer/repos/acme/.claude/worktrees/wt/CLAUDE.md", "~/Developer/repos/acme/docs/env-link.md",
                    "~/Developer/repos/acme/docs/docs-env-link.md", "~/Developer/repos/acme/docs/dead.md",
-                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md")
+                   str(self.home / "Developer" / "repos" / "acme" / "docs" / ".." / "CLAUDE.md"), "", "~/nope.md",
+                   "~/.ssh/config", "~/.claude/trevskills-scrum/projects.json", os.environ["SCRUM_REGISTRY"])
         with mock.patch("builtins.open", spy), mock.patch("io.open", spy), mock.patch("os.open", spy_os):
             for path in refused:
                 with self.assertRaises(mcp_bridge.ToolError, msg=path):
@@ -663,7 +666,7 @@ class NotesTest(unittest.TestCase):
     def test_developer_search_ranks_md_first_and_caps_at_20(self):
         dev = self.home / "Developer"
         for i in range(25):  # more matching lines and the word in the path: these would come first by those alone
-            put(dev / "garage" / f"ibis-log-{i:02}.txt", "ibis\n" * 6)
+            put(dev / "garage" / f"ibis-log-{i:02}.{'txt' if i % 2 else 'py'}", "ibis\n" * 6)
         for i in range(4):
             put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
         put(self.acme / "docs" / "birds.md", "an ibis note\n")  # a note on the list ranks with the .md files
@@ -673,7 +676,8 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(set(found[:6]), {"~/Developer/repos/acme/docs/birds.md", "~/Developer/garage/README.MD",
                                           *(f"~/Developer/garage/notes/n{i}.md" for i in range(4))})
         self.assertTrue(all(p.startswith("~/Developer/garage/ibis-log-") for p in found[6:]), found)
-        self.assertEqual(found[6], "~/Developer/garage/ibis-log-00.txt")
+        self.assertEqual(found[6], "~/Developer/garage/ibis-log-00.py")
+        self.assertEqual({Path(p).suffix for p in found[6:]}, {".py", ".txt"})  # .py and .txt both after every .md
         for i in range(4, 22):
             put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
         opened = []
