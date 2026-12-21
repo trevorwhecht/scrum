@@ -40,6 +40,10 @@ send_me_text sends an iMessage from this Mac's Messages app to the one number or
 goes to osascript as an argument, never pasted into the script.
 sonos_rooms, sonos_play, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos speakers through
 SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to install it).
+spotify_devices, spotify_play (search text, a Spotify URI or link), spotify_transfer, spotify_pause, spotify_resume,
+spotify_next, spotify_previous, spotify_volume, spotify_now_playing and spotify_save_current run Trevor's Spotify
+Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
+return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
@@ -358,6 +362,51 @@ def t_text(a):
     return "Sent."
 
 
+def _spotify(fn, *a):
+    import spotify  # beside this file, so on sys.path when the connector runs as a script
+    return getattr(spotify, fn)(*a)
+
+
+def t_spotify_devices(_a):
+    return _spotify("devices")
+
+
+def t_spotify_play(a):
+    return _spotify("play", a.get("query"), a.get("kind"), a.get("device"))
+
+
+def t_spotify_transfer(a):
+    return _spotify("transfer", a.get("device"))
+
+
+def t_spotify_pause(a):
+    return _spotify("transport", "pause", a.get("device"))
+
+
+def t_spotify_resume(a):
+    return _spotify("transport", "resume", a.get("device"))
+
+
+def t_spotify_next(a):
+    return _spotify("transport", "next", a.get("device"))
+
+
+def t_spotify_previous(a):
+    return _spotify("transport", "previous", a.get("device"))
+
+
+def t_spotify_volume(a):
+    return _spotify("set_volume", a.get("level"), a.get("device"))
+
+
+def t_spotify_now_playing(_a):
+    return _spotify("now_playing")
+
+
+def t_spotify_save_current(_a):
+    return _spotify("save_current")
+
+
 def _sonos(fn, *a):
     import sonos  # beside this file, so on sys.path when the connector runs as a script
     return getattr(sonos, fn)(*a)
@@ -389,6 +438,7 @@ def t_sonos_volume(a):
 
 PROJECT = {"type": "string", "description": "Project name, as scrum_projects lists it"}
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
+DEVICE = {"type": "string", "description": "Spotify Connect device name, as spotify_devices lists it (optional)"}
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -465,6 +515,25 @@ TOOLS = {
     "sonos_next": (t_sonos_next, "Skip to the next track in a room's group.", {"room": ROOM}, ["room"], RW),
     "sonos_volume": (t_sonos_volume, "Set one room's own volume, 0 to 100. Start low, such as 10.",
                      {"room": ROOM, "level": {"type": "integer", "minimum": 0, "maximum": 100}}, ["room", "level"], RW),
+    "spotify_devices": (t_spotify_devices, "List Spotify Connect devices (such as Sonos speakers) with type, active flag "
+                        "and volume.", {}, [], RO),
+    "spotify_play": (t_spotify_play, "Play a song, album, playlist or artist on Spotify. query is search text (top hit "
+                     "plays), a spotify: URI or an open.spotify.com link. device names a Connect device; a wrong or "
+                     "ambiguous name returns the choices.",
+                     {"query": {"type": "string"}, "kind": {"type": "string", "enum": ["track", "album", "playlist", "artist"],
+                                                           "description": "What to search for; default track"},
+                      "device": DEVICE}, ["query"], RW),
+    "spotify_transfer": (t_spotify_transfer, "Move Spotify playback to a Connect device and keep playing.",
+                         {"device": DEVICE}, ["device"], RW),
+    "spotify_pause": (t_spotify_pause, "Pause Spotify.", {"device": DEVICE}, [], RW),
+    "spotify_resume": (t_spotify_resume, "Resume Spotify.", {"device": DEVICE}, [], RW),
+    "spotify_next": (t_spotify_next, "Skip to the next Spotify track.", {"device": DEVICE}, [], RW),
+    "spotify_previous": (t_spotify_previous, "Go back to the previous Spotify track.", {"device": DEVICE}, [], RW),
+    "spotify_volume": (t_spotify_volume, "Set Spotify volume on a device, 0 to 100. Start low, such as 10.",
+                       {"level": {"type": "integer", "minimum": 0, "maximum": 100}, "device": DEVICE}, ["level"], RW),
+    "spotify_now_playing": (t_spotify_now_playing, "What Spotify is playing: track, artists, album, device and progress.",
+                            {}, [], RO),
+    "spotify_save_current": (t_spotify_save_current, "Save the song Spotify is playing to Trevor's library.", {}, [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
@@ -505,6 +574,7 @@ def rpc(msg):
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
                                   "question and options to him and confirm before scrum_answer, approve or run. "
                                   "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
+                                  "Play a song, album or artist with spotify_play, optionally on a Connect device. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
                                   "and read one with notes_read. When he teaches a fact, save it with memory_save, "
                                   "or as a knowledge save job through scrum_add, never in claude.ai memory. Never "
