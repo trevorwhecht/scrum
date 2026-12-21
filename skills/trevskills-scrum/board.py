@@ -7251,6 +7251,9 @@ def in_quote(text: str, pos: int) -> bool:
     return dq or sq
 
 
+FOR_LATER_RE = re.compile(r"[ \t]*\{for-later\}", re.I)  # job 2987: backlog text marker for a task-lane task that preps now and finishes on approval
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
@@ -7261,6 +7264,9 @@ def feature_text(text: str, points: int | None = None) -> str:
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
+    later = FOR_LATER_RE.search(text) is not None  # job 2987: `{for-later}` is a marker, written as `For later: yes`, never left in the title
+    if later:
+        text = FOR_LATER_RE.sub("", text)
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()):  # inside a backtick span or quotes
             continue
@@ -7277,6 +7283,8 @@ def feature_text(text: str, points: int | None = None) -> str:
     lead = f"Kind: {kind[1]}\n" if kind else ""
     if lead and not first:  # nothing after the kind on its line (`Kind: edit-photo.`): the kind line is the first line
         lead, first = "", lead.rstrip("\n")
+    if later:
+        hdr["For later"] = "yes"
     return hoist_headers(lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else ""))
 
 

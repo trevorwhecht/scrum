@@ -10061,6 +10061,15 @@ class HoistHeadersTest(unittest.TestCase):
         out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
         self.assertEqual(board.header_in(out, "Lane", board.LANES), "debug")
 
+    def test_for_later_marker_reaches_feature_md(self):
+        """Job 2987: a `{for-later}` marker becomes a `For later: yes` header line and is not left in the title."""
+        out = board.feature_text("Lane: task. {for-later} draft a New Year note to Nick")
+        self.assertEqual(out, "Lane: task. draft a New Year note to Nick\nLane: task\nFor later: yes\n")
+        self.assertEqual(board.header_in(out, "For later", ("yes",)), "yes")
+        plain = board.feature_text("Lane: task. draft a New Year note to Nick")
+        self.assertNotIn("For later", plain)
+        self.assertNotIn("for-later", plain)
+
     def test_hoist_feature_idempotent(self):
         p = self.write("001-a/feature.md", self.BELOW)
         self.assertTrue(board.hoist_feature(p.parent))

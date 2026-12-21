@@ -262,6 +262,8 @@ def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
         raise ToolError("lane must be lilguy or scrum")
+    if a.get("for_later") and lane != "lilguy":  # job 2987: only a Lilguy task has a prep-now, finish-on-approval flow
+        raise ToolError("for_later needs lane=lilguy")
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
@@ -279,7 +281,8 @@ def t_add(a):
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
-    text = f"Lane: task. {a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
+    marker = "{for-later} " if a.get("for_later") else ""
+    text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                        {"op": "add", "text": text, "urgency": urgency,
                                         **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
@@ -633,6 +636,8 @@ TOOLS = {
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
+                   "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
+                                 "research), sends nothing, and waits for Trevor's approval on the dashboard"},
                    "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now",
                                           "properties": {"recipient": {"type": "string"}, "message": {"type": "string"}},
                                           "required": ["recipient", "message"], "additionalProperties": False}},
