@@ -1,0 +1,3 @@
+Phone connector: show the dashboard's status bar (Trevor 2026-12-21, by voice). The Scrum phone MCP gives chats the jobs but not what the top of the dashboard shows, so a chat can't tell why work is held or which Mac is busy. Add a read-only tool (e.g. scrum_status) returning what the dashboard header shows: per Mac (main Mac and each shop worker): CPU load, memory and swap left, sessions running, cool-down, the gates holding work (e.g. CPU busy > 90%) and how long; 5h/7d usage; and each running job with its project, stage and which Mac or worker it's on (board runs_on / worker field). Read the same sources the dashboard uses (pulse.log, shop-room.json, board.json). Also add the Mac/worker to scrum_board and scrum_job results.
+Points: 5
+Lane: standard
