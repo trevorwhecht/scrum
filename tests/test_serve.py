@@ -17264,11 +17264,50 @@ class CheckoutAlertTest(unittest.TestCase):
         g.assert_not_called()
         self.assertEqual(self.serve.CHECKOUT_ALERT, {})
 
-    def test_watchdog_tick_refreshes_every_project(self):
-        """The tick, not a request, runs the git check: watchdog_tick calls checkout_alert_refresh for each registered repo."""
-        src = Path(self.serve.__file__).read_text()
-        tick = src[src.index("def watchdog_tick"):]
-        self.assertIn("checkout_alert_refresh(repo)", tick[:tick.index("\ndef ", 10)])
+    def test_bg_thread_refreshes_every_repo(self):
+        """checkout_alert_bg runs checkout_alert_refresh for each repo on its own thread; a failing repo prints and the next runs."""
+        seen = []
+
+        def fake(repo):
+            seen.append(repo)
+            if repo == "a":
+                raise RuntimeError("boom")
+        err = io.StringIO()
+        with mock.patch.object(self.serve, "checkout_alert_refresh", fake), contextlib.redirect_stderr(err):
+            self.assertTrue(self.serve.checkout_alert_bg(["a", "b"]))
+            for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+        self.assertEqual(seen, ["a", "b"])
+        self.assertIn("watchdog: checkout alert: boom", err.getvalue())
+        self.assertFalse(self.serve.CHECKOUT_ALERT_LOCK.locked())
+
+    def test_bg_slow_git_does_not_block_starter(self):
+        """A blocked git_run keeps the thread busy, yet checkout_alert_bg returns at once and a second call starts nothing."""
+        root = self.repo(ahead=1)
+        entered, release, calls = threading.Event(), threading.Event(), []
+
+        def slow(*a, **k):
+            calls.append(a)
+            entered.set()
+            release.wait(30)
+            return subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.object(self.serve, "git_run", slow):
+            started = time.time()
+            self.assertTrue(self.serve.checkout_alert_bg([root.parent]))
+            self.assertLess(time.time() - started, 5)
+            self.assertTrue(entered.wait(30))
+            self.assertFalse(self.serve.checkout_alert_bg([root.parent]))  # the last thread still runs
+            self.assertEqual(len(calls), 1)
+            release.set()
+            for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+        self.assertTrue(self.serve.checkout_alert_bg([root.parent]))  # free again
+        for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+
+    def test_watchdog_tick_starts_bg_for_every_project(self):
+        """watchdog_tick hands every registered repo to checkout_alert_bg and calls checkout_alert_refresh itself nowhere
+        (running the whole tick here would start real work; the thread's behaviour is the two tests above)."""
+        tick = inspect.getsource(self.serve.watchdog_tick)
+        self.assertIn("checkout_alert_bg(list(board.projects().values()))", tick)
+        self.assertNotIn("checkout_alert_refresh(", tick)
 
 
 class JobCostTest(unittest.TestCase):
