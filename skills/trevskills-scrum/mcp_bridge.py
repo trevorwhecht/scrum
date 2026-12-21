@@ -44,6 +44,8 @@ spotify_devices, spotify_play (search text, a Spotify URI or link), spotify_tran
 spotify_next, spotify_previous, spotify_volume, spotify_now_playing and spotify_save_current run Trevor's Spotify
 Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
 return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
+scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
+running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
@@ -132,8 +134,29 @@ def jobs_of(project):
     return board.get("jobs", []) if isinstance(board, dict) else []
 
 
+RUNNING_STAGES = ("spec", "build", "check", "review", "approve", "merging", "deploying", "cloud")
+
+
+def mac_of(job):
+    """Where a job runs: its worker alias, else "shop" when shop is set, else its runsOn/runs_on, else "main"."""
+    for v in (job.get("worker"), "shop" if job.get("shop") else None, job.get("runsOn"), job.get("runs_on")):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return "main"
+
+
+def has_mac(job):
+    return bool(job.get("worker") or job.get("shop") or job.get("runsOn") or job.get("runs_on") or is_running(job))
+
+
+def is_running(job):
+    return job.get("stage") in RUNNING_STAGES and not job.get("paused") and not job.get("stalled")
+
+
 def brief(job, full=False):
     out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if has_mac(job):
+        out["mac"] = mac_of(job)
     if job.get("paused"):
         out["paused"] = True
     if job.get("stage") == "needs-human" or full:
@@ -453,7 +476,115 @@ DEVICE = {"type": "string", "description": "Spotify Connect device name, as spot
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+def state_dir() -> Path:
+    return Path(os.environ.get("SCRUM_REGISTRY") or Path.home() / ".claude" / "trevskills-scrum" / "projects.json").parent
+
+
+def read_pulse_tail():
+    """The parsed JSON lines in the last 64 KB of pulse.log, oldest first; [] when missing or unreadable."""
+    path = Path(os.environ.get("SCRUM_PULSE") or state_dir() / "pulse.log")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            raw = fh.read().decode(errors="replace")
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def read_shop_room():
+    """The workers shop-room.json lists when it is at most 180 s old, else []."""
+    try:
+        d = json.loads((state_dir() / "shop-room.json").read_text())
+        if isinstance(d, dict) and isinstance(d.get("at"), (int, float)) and 0 <= time.time() - d["at"] <= 180 \
+                and isinstance(d.get("workers"), list):
+            return d["workers"]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def pulse_gates(lines):
+    """[{gate, held_for_min}] for the newest line's gates: whole minutes the token is in every consecutive line back."""
+    lines = [l for l in lines if num(l.get("t")) is not None]
+    if not lines:
+        return []
+    last = lines[-1]
+    out = []
+    for g in last.get("gates") if isinstance(last.get("gates"), list) else []:
+        oldest = last["t"]
+        for l in reversed(lines):
+            if not (isinstance(l.get("gates"), list) and g in l["gates"]):
+                break
+            oldest = l["t"]
+        out.append({"gate": g, "held_for_min": int((last["t"] - oldest) // 60)})
+    return out
+
+
+def board_of(project):
+    board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
+    return board if isinstance(board, dict) else {}
+
+
+def t_status(_a):
+    machine = ok_or_raise(*call_dashboard("GET", "/api/machine"))
+    machine = machine if isinstance(machine, dict) else {}
+    got, missed = each_board(project_names(), lambda n: (n, board_of(n)))
+    running = [{"project": n, "id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "mac": mac_of(j)}
+               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and is_running(j)]
+    holds = [{"gate": "claim_hold", "project": n, "text": b["claimHold"]} for n, b in got
+             if isinstance(b.get("claimHold"), str) and b["claimHold"].strip()]
+    main = {"name": "main", **{k: num(machine.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct", "cpu_busy_pct",
+                                                              "max_cpu_busy_pct", "max_cpu_load_pct")},
+            "sessions": machine.get("sessions"), "cooldown": bool(machine.get("cooldown")),
+            "cooldown_eta_at": machine.get("eta_at"), "verdict": machine.get("verdict") or None}
+    macs = [main]
+    for sh in machine.get("shop") if isinstance(machine.get("shop"), list) else []:
+        if isinstance(sh, dict) and sh.get("name"):
+            macs.append({"name": sh["name"], **{k: num(sh.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct")},
+                         "sessions": sum(1 for r in running if r["mac"] == sh["name"]),
+                         "cooldown": bool(sh.get("cooldown")), "cooldown_eta_at": sh.get("eta_at")})
+    lines = read_pulse_tail()
+    last = lines[-1] if lines else {}
+    gates = pulse_gates(lines)
+    if isinstance(last.get("guard"), str) and last["guard"]:
+        gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]
+    usage = {"u5h": num(last.get("u5h")), "u7d": num(last.get("u7d"))}
+    mu = machine.get("usage")
+    if isinstance(mu, dict):
+        usage["accounts"] = [{k: a.get(k) for k in ("name", "seven_day_pct", "resets_at", "stale")}
+                             for a in mu.get("accounts") or [] if isinstance(a, dict)]
+        for k in ("allowance", "hold_until"):
+            if mu.get(k) is not None:
+                usage[k] = mu[k]
+    elif isinstance(mu, str):
+        usage["machine"] = mu
+    out = {"macs": macs, "gates": gates + holds, "usage": usage, "running": running,
+           "shop_workers_with_room": read_shop_room()}
+    if missed:
+        out["not answered"] = missed
+    return out
+
+
 TOOLS = {
+    "scrum_status": (t_status, "What the dashboard's top bar shows: each Mac's load and cool-down, the gates holding new "
+                     "work and for how long, 5h/7d usage, the running jobs with the Mac each is on, and the shop "
+                     "workers with room.", {}, [], RO),
     "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
                       "options. Omit project for every project.", {"project": PROJECT}, [], RO),
@@ -584,7 +715,8 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
+                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. "
+                                  "scrum_status shows why work is held and which Mac runs what. Read scrum_map to find "
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
                                   "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
