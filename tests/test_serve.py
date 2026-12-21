@@ -23979,12 +23979,14 @@ class ReinstallBackgroundTest(unittest.TestCase):
 
     def test_manual_start_installs_inline_before_launching(self):
         self.release.set()
+        self.addCleanup(setattr, serve, "WATCHDOG_THREAD", serve.WATCHDOG_THREAD)
+        serve.WATCHDOG_THREAD = None  # a click is never on the watchdog thread, whatever an earlier test left set
         with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
                 mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
             out = serve.spawn("repo", self.root, self.job_id, "resume", "/x", manual=True)
         self.assertEqual(out, f"runs/{self.job_id}-resume.log")
         self.assertEqual(self.order, ["install", "spawn"])
-        self.assertEqual(serve.REINSTALL_THREADS, {})
+        self.assertNotIn(self.wt.resolve(), serve.REINSTALL_THREADS)  # this worktree only: another test's thread is not ours
 
     def test_manual_retry_on_watchdog_thread_queues_while_install_runs(self):
         """Job 2802: an auto_resume BUILD_CHECK_STOP retry is a manual launch on the watchdog thread; a slow install leaves
