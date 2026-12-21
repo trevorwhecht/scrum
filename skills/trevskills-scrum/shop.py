@@ -259,10 +259,11 @@ HOOK = ("mkdir -p \"$d/.git/hooks\" && printf %s '" + HOOK_SH + "' > \"$d/.git/h
 # An existing clone is put back on origin's default branch first (a lilguy shop job leaves it on scrum/<id>).
 # The raw origin URL (config, not `remote get-url`, which expands insteadOf) must equal the one asked for. Never resets.
 # lowSpeed: git gives up on a fetch or clone under 1 KB/s for 60 s. fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
-CLONE = ('d="$HOME/scrum-work/{p}"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
-         ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
-         ' | sed "s,^origin/,,")" && git -C "$d" merge --ff-only refs/remotes/origin/HEAD;'
-         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi && ' + HOOK + " && " + TRUST)
+CLONE = ('d="$HOME/scrum-work/{p}"; b={b}; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
+         ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "${{b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
+         ' | sed "s,^origin/,,")}}" && git -C "$d" merge --ff-only "refs/remotes/origin/${{b:-HEAD}}";'
+         ' else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- {u} "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi; fi && ' + HOOK + " && " + TRUST)
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 WHY_MAX = 300  # clone()'s why: git's stderr on one line, cut here so a shop line stays one line
 # The clone's modified or staged tracked files go into one named stash (git diff HEAD); untracked files stay. Never
 # resets, cleans, checks files out, pops or drops. Paths follow the STASHED marker, so shell startup output is skipped.
@@ -687,15 +688,17 @@ def profile_copy(project: str, repo: str, alias: str = ALIAS) -> str:
     return "copied"
 
 
-def clone(project: str, url: str, alias: str = ALIAS) -> tuple[bool, str]:
+def clone(project: str, url: str, alias: str = ALIAS, branch: str | None = None) -> tuple[bool, str]:
     """Clone `url` into the shop's ~/scrum-work/<project>, or fetch and fast-forward that clone to origin's HEAD when
     its origin is `url`: (True, "") or (False, why). why is "bad project or URL" with no ssh for a name off PROJECT_RE
     or a URL off REPO_URL_RE (https GitHub only), `origin is not <url>` for another origin, else the call's stderr on
     one line (whitespace runs collapsed, cut to WHY_MAX), or `exit <code>` with none (a merge that is not a
-    fast-forward, local changes it would overwrite, a failed call). Never resets or deletes."""
-    if not PROJECT_RE.fullmatch(project) or not REPO_URL_RE.fullmatch(url):
+    fast-forward, local changes it would overwrite, a failed call). `branch` (the project's `- Base branch:`, job 2949) is
+    cloned, checked out and fast-forwarded instead of origin's HEAD; "bad project or URL" for one off BRANCH_RE.
+    Never resets or deletes."""
+    if not PROJECT_RE.fullmatch(project) or not REPO_URL_RE.fullmatch(url) or (branch and not BRANCH_RE.fullmatch(branch)):
         return False, "bad project or URL"
-    r = run(CLONE.format(p=project, u=shlex.quote(url)), INSTALL_TIMEOUT, alias=alias)
+    r = run(CLONE.format(p=project, u=shlex.quote(url), b=shlex.quote(branch or "")), INSTALL_TIMEOUT, alias=alias)
     if r.returncode == 0:
         return True, ""
     if r.returncode == 3:

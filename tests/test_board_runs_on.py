@@ -260,9 +260,9 @@ class RunsOnTest(unittest.TestCase):
             del os.environ["SCRUM_REGISTRY"]  # a test that forgot to move the registry never reads the real file
             self.assertFalse(board.shop_room(self.root))
 
-    def test_shop_room_false_for_docker_and_base_branch(self):
+    def test_shop_room_false_for_docker_and_runs_on_main(self):
         self.room()
-        for profile in ("# Project\n- Base branch: dev\n", "# Project\n- Runs on: main\n", "# Project\n- E2E: DOCKER compose up\n",
+        for profile in ("# Project\n- Runs on: main\n", "# Project\n- E2E: DOCKER compose up\n",
                         "# Project\n- Notes: runs in a docker container\n"):
             with self.subTest(profile):
                 (self.root / "project.md").write_text(profile)
@@ -278,8 +278,7 @@ class RunsOnTest(unittest.TestCase):
         self.assertTrue(board.shop_room(self.root), "shop_room ignores docker with the line")
         self.assertFalse(board.shop_project_excluded(self.root, shop=True))
         self.assertTrue(board.shop_project_excluded(self.root), "the cloud offload still skips docker")
-        for profile in ("# Project\n- Notes: docker\n- Shop database: ready\n- Base branch: dev\n",
-                        "# Project\n- Notes: docker\n- Shop database: ready\n- Runs on: main\n",
+        for profile in ("# Project\n- Notes: docker\n- Shop database: ready\n- Runs on: main\n",
                         "# Project\n- Notes: docker\n- Shop database: ready\n- Git: none\n"):
             with self.subTest(profile):
                 (self.root / "project.md").write_text(profile)
@@ -681,7 +680,7 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.ready(), ["010-a"])
             self.runall(self.kid("010-a", "a"))
             self.room()
-            (self.root / "project.md").write_text("# Project\n- Base branch: dev\n")  # never a shop project
+            (self.root / "project.md").write_text("# Project\n- Runs on: main\n")  # never a shop project
             self.assertEqual(self.ready(), ["010-a"])
         tag.assert_not_called()
 

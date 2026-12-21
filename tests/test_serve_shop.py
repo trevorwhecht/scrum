@@ -1385,7 +1385,6 @@ class ShopTickTest(unittest.TestCase):
             "setup pending launch": (plain, [self.queued(setup="pending")]),
             "digest proposals": (plain, self.runall({"id": "043-a", "feature": "Apply scrum/digests/012/proposals.json\n"})),
             "queued approve": (plain, [self.queued(action="approve")]),
-            "base branch": ("# Project\n- Base branch: dev\n- Test: x\n", self.runall({"id": "043-a"})),
             "docker": ("# Project\n- Dev command: DOCKER compose up\n", self.runall({"id": "043-a"})),
         }
         for why, (profile, jobs) in cases.items():
@@ -1399,6 +1398,16 @@ class ShopTickTest(unittest.TestCase):
         with self.subTest("control: a plain child goes"):
             root = self.project("mm", self.runall({"id": "043-a"}))
             self.assertIs(self.tick()[0], True)
+
+    def test_base_branch_project_dispatches_and_clones_its_base_branch(self):
+        """Job 2949: a Base branch line no longer keeps a job home; its clone is asked for that branch, a plain project's for none."""
+        self.project("mm", self.runall({"id": "043-a"}), "# Project\n- Base branch: dev\n- Test: x\n")
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual([c.kwargs.get("branch") for c in self.sh.mock_calls if c[0] == "clone"], ["dev"])
+        self.sh.reset_mock()
+        self.project("mm", self.runall({"id": "043-a"}))
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual([c.kwargs.get("branch") for c in self.sh.mock_calls if c[0] == "clone"], [None])
 
     def test_lowest_id_first(self):
         root = self.project("mm", [self.queued("1000-late")] + self.runall({"id": "999-b"}, {"id": "998-a"}))

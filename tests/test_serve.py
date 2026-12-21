@@ -26360,7 +26360,7 @@ class ShopTunnelTest(unittest.TestCase):
     def test_no_tunnel_without_the_line_or_for_an_excluded_project(self):
         self.room()
         for lines in ("- Notes: docker\n- Shop database: ready\n", "- Notes: docker\n",
-                      "- Shop database: tunnel 5434\n- Base branch: dev\n", "- Shop database: tunnel 5434\n- Runs on: main\n",
+                      "- Shop database: tunnel 5434\n- Runs on: main\n",
                       "- Shop database: tunnel 5434\n- Git: none\n", "- Shop database: tunnel 0\n"):
             with self.subTest(lines):
                 self.profile(lines)
