@@ -745,6 +745,8 @@ def pick(items, index):
 
 
 FLAG_HINT = 'flags go before -- (backlog-add --priority 3 -- "item text")'
+# An item saying an art job must make its input first (billmeez #g5lj, job 1319: claimed with no {setup:}, the builder stopped BUILDER_BLOCKED twice)
+ART_FIRST_RE = re.compile(r"\b(?:edit|photo|vector|reel|animation)\b[^.;]{0,30}\bjob (?:makes|must make|first makes)\b", re.I)
 
 
 def flag_item(text) -> bool:
@@ -1757,6 +1759,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     check_priority(priority)
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    if setup is None and (art := [clean(i, ITEM_MAX) for i in items if ART_FIRST_RE.search(clean(i, ITEM_MAX))]):
+        raise SystemExit(f"backlog item {art[0]!r} waits on art another job makes; nothing added: add --setup '<step>' (approve the art item; upload it) so no builder claims it first")
     for item in items:
         check_item_length(item or "")  # every item, Manual check: ones too, before the first write
     added = []
