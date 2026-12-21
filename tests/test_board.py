@@ -22337,6 +22337,16 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
         self.assertFalse((self.jd / "lilguy-fit.json").exists())
 
+    def test_shop_excluded_reads_lilguy_anywhere_in_feature(self):
+        self.feature("Tweak the label\n\n## Notes\nLane: lilguy\n")
+        self.assertIsNone(board.job_lane(self.root, {"id": self.id}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_backlog_item_lane_lilguy_is_light(self):
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy, fix the typo in a.md"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy — mechanical. rename x in a.md"}))
+        self.assertTrue(board.heavy_job(self.root, {"text": "Lane: standard, fix the typo in a.md"}), "control")
+
     def test_shop_set_fast_reads_legacy_fit_file(self):
         (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
         with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
@@ -22395,6 +22405,10 @@ class TaskLaneTest(unittest.TestCase):
         self.assertEqual([c["feature"] for c in out["claimed"]], ["Free"])
         self.assertTrue((self.root / "backlog.md").read_text().startswith(
             "# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n"))
+
+    def test_task_job_and_item_are_light(self):
+        self.assertTrue(board.light_job(self.root, {"id": self.id, "lane": "task"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: task. text Nick that the order is ready"}))
 
     def test_start_of_a_task_job_gets_the_task_prompt(self):
         (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
