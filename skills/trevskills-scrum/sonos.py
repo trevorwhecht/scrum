@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Sonos (S1) control for the phone connector (mcp_bridge.py), through SoCo over the local network.
+
+rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name) plays a Sonos
+favorite, Sonos playlist or radio station on the room's group coordinator; transport(room, action) pauses, resumes or
+skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
+so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
+"""
+import sys  # noqa: E401
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcp_bridge import ToolError  # noqa: E402
+
+INSTALL = "python3 -m pip install --user soco"
+KINDS = {"favorite": "get_sonos_favorites", "playlist": "get_sonos_playlists", "station": "get_favorite_radio_stations"}
+ACTIONS = {"pause": "pause", "resume": "play", "next": "next"}
+
+
+def _soco():
+    try:
+        import soco
+    except ImportError:
+        raise ToolError(f"SoCo is not installed on the Mac that runs the scrum connector; run `{INSTALL}` and "
+                        "restart the scrum MCP")
+    return soco
+
+
+def _speakers():
+    found = _soco().discover(timeout=5)
+    if not found:
+        raise ToolError("no Sonos speakers answered; check the Mac is on the speakers' Wi-Fi/network")
+    by_name = {}
+    for s in found:
+        by_name.setdefault(s.player_name, s)
+    return by_name
+
+
+def _pick(wanted, names, what):
+    """Case-insensitive exact match wins, else a unique substring; otherwise a ToolError listing the candidates."""
+    w = str(wanted or "").strip().lower()
+    if not w:
+        raise ToolError(f"{what} is required; choices: {', '.join(names) or 'none'}")
+    exact = [n for n in names if n.lower() == w]
+    if len(exact) == 1:
+        return exact[0]
+    near = exact or [n for n in names if w in n.lower()]
+    if len(near) == 1:
+        return near[0]
+    if near:
+        raise ToolError(f"{what} {wanted!r} matches more than one: {', '.join(near)}")
+    raise ToolError(f"no {what} {wanted!r}; choices: {', '.join(names) or 'none'}")
+
+
+def _room(name):
+    spk = _speakers()
+    return spk[_pick(name, sorted(spk), "room")]
+
+
+def rooms():
+    out = []
+    for name, s in sorted(_speakers().items()):
+        try:
+            state = s.get_current_transport_info().get("current_transport_state")
+            out.append({"room": name, "state": state, "volume": s.volume, "group": s.group.coordinator.player_name})
+        except Exception as e:  # a speaker that dropped off mid-listing
+            out.append({"room": name, "error": f"{e.__class__.__name__}: {e}"})
+    return out
+
+
+def play(room, kind, name):
+    if kind not in KINDS:
+        raise ToolError(f"kind must be one of {', '.join(KINDS)}")
+    spk = _room(room)
+    coord = spk.group.coordinator
+    items = list(getattr(spk.music_library, KINDS[kind])())
+    titles = {}
+    for it in items:
+        titles.setdefault(it.title, it)
+    title = _pick(name, list(titles), kind)
+    item = titles[title]
+    try:
+        if kind == "playlist":
+            coord.clear_queue()
+            coord.add_to_queue(item)
+            coord.play_from_queue(0)
+        else:
+            res = getattr(item, "resources", None) or []
+            if not res:
+                raise ToolError(f"{title!r} has no playable address; pick another {kind}")
+            coord.play_uri(res[0].uri, getattr(item, "resource_meta_data", "") or "", title=title)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError(f"{spk.player_name} would not play {title!r}: {e}")
+    return f"Playing {title} on {coord.player_name}."
+
+
+def transport(room, action):
+    if action not in ACTIONS:
+        raise ToolError(f"action must be one of {', '.join(ACTIONS)}")
+    coord = _room(room).group.coordinator
+    try:
+        getattr(coord, ACTIONS[action])()
+    except Exception as e:
+        raise ToolError(f"{coord.player_name} refused {action}: {e}")
+    return f"{action} sent to {coord.player_name}."
+
+
+def set_volume(room, level):
+    if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 100:
+        raise ToolError("level must be a whole number from 0 to 100")
+    spk = _room(room)
+    try:
+        spk.volume = level
+    except Exception as e:
+        raise ToolError(f"{spk.player_name} refused the volume change: {e}")
+    return {"room": spk.player_name, "volume": level}
