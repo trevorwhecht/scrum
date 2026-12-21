@@ -1621,6 +1621,36 @@ class ContractTest(unittest.TestCase):
         self.assertIn("headless", resuming)
         self.assertIn("skip SendMessage", resuming)
 
+    def test_task_lane_contract(self):
+        """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
+        skill_md = (SKILL_DIR / "SKILL.md").read_text()
+        section = self.h2(skill_md, "## Lilguy lane")
+        self.assertIn("board lane is `task`, or whose feature.md has a `Lane: task` header line, runs only this lane", section)
+        self.assertIn("Read `$HOME/.claude/skills/trevskills-scrum/lanes/task.md` when this lane runs.", section)
+        description = frontmatter(SKILL_DIR / "SKILL.md")["description"]
+        for phrase in ('"/trevskills-scrum lilguy <task>"', '"task <task>"', "(do a one-off task now)",
+                       '"/trevskills-scrum simple <feature>" (cheap build mode'):
+            self.assertIn(phrase, description)
+        commands = self.lane("commands")
+        self.assertIn("- **`/trevskills-scrum lilguy <task text>`** or **`/trevskills-scrum task <task text>`**: run the "
+                      "**Lilguy lane**", commands)
+        task = self.lane("task")
+        for phrase in ("report.md", "stage=done", "no worktree", "never sends a message to anyone feature.md does not name",
+                       "--title BUILDER_BLOCKED", "ambiguous", "report.md first", "never re-sends", "add it as Scrum",
+                       "keeps its own send rules", "recipient, channel"):
+            self.assertIn(phrase, task, phrase)
+        recipients = next(l for l in task.splitlines() if "**Recipients.**" in l)
+        self.assertIn("sends nothing and stops: `B ask $ID", recipients)
+        self.assertIn("--title BUILDER_BLOCKED", recipients)
+        code = next(l for l in task.splitlines() if "**Code changes.**" in l)
+        self.assertIn("no commit", code)
+        self.assertIn("`B ask $ID 'blocked: this needs a code change, so add it as Scrum", code)
+        for banned in ("scrum-spec-writer", "git worktree add", "gh pr create", "stage=merging", "B review-plan"):
+            self.assertNotIn(banned, task, banned)
+        self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
+        self.assertIn("follows `$HOME/.claude/skills/trevskills-scrum/lanes/task.md` (**Lilguy lane**) and stops New job",
+                      self.lane("newjob"))
+
     def test_skill_documents_simple_lane(self):
         text = skill_text()
         self.assertIn("simple", frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"])

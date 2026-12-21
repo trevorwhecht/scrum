@@ -1,6 +1,6 @@
 ---
 name: trevskills-scrum
-description: Run the scrum team. "/trevskills-scrum <feature>" builds a feature end to end (spec → build → check → reviews → approver → squash-merged PR). Also "/trevskills-scrum now"/"next"/"later <feature>" (start, queue first, or backlog), "/trevskills-scrum approve <id>", "/trevskills-scrum rework <id> <feedback>", "/trevskills-scrum discuss <id> [note]", "/trevskills-scrum resume <id>" (restart a stalled job), "/trevskills-scrum askme [1-3] <feature>" (questions first), "/trevskills-scrum bigboy <feature>" (plan a big request into chained jobs), "/trevskills-scrum digest" (learn from done jobs), "/trevskills-scrum run-all" (triage the backlog, then run every open item in parallel), "/trevskills-scrum run-all askme <1-3>", "/trevskills-scrum simple <feature>" (cheap mode: no subagents; builds in the job's own worktree), "/trevskills-scrum cloud [N]" (run N backlog items in the cloud), "/trevskills-scrum cloud-sync", "/trevskills-scrum cloud-home <id>" (bring one synced job home), and bare "/trevskills-scrum" for status.
+description: Run the scrum team. "/trevskills-scrum <feature>" builds a feature end to end (spec → build → check → reviews → approver → squash-merged PR). Also "/trevskills-scrum now"/"next"/"later <feature>" (start, queue first, or backlog), "/trevskills-scrum approve <id>", "/trevskills-scrum rework <id> <feedback>", "/trevskills-scrum discuss <id> [note]", "/trevskills-scrum resume <id>" (restart a stalled job), "/trevskills-scrum askme [1-3] <feature>" (questions first), "/trevskills-scrum bigboy <feature>" (plan a big request into chained jobs), "/trevskills-scrum digest" (learn from done jobs), "/trevskills-scrum run-all" (triage the backlog, then run every open item in parallel), "/trevskills-scrum run-all askme <1-3>", "/trevskills-scrum lilguy <task>" or "task <task>" (do a one-off task now), "/trevskills-scrum simple <feature>" (cheap build mode: no subagents; builds in the job's own worktree), "/trevskills-scrum cloud [N]" (run N backlog items in the cloud), "/trevskills-scrum cloud-sync", "/trevskills-scrum cloud-home <id>" (bring one synced job home), and bare "/trevskills-scrum" for status.
 hooks:
   PermissionRequest:
     - hooks:
@@ -152,8 +152,6 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/review.md` when this section r
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/migrate.md` when this section runs.
 
-When **Prod check** fails on the deploy wait or the smoke check and no `## Prod runs` bullet ran, or a `## Prod runs` bullet exited non-zero or had an error line (never a `prod run refused`, `not allowed` or `changes the schema` failure), it waits 2 minutes and reruns once from its top (the default answer, Try again); only a second failure runs its `B ask`.
-
 ## Merge (APPROVE, or /trevskills-scrum approve)
 
 1. **Preconditions:**
@@ -199,3 +197,9 @@ End with the job id, the final stage, for a BigBoy parent or child the children 
 A job whose feature.md has a `Kind: ops-*` line runs only this lane, for every command.
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/ops.md` when this lane runs.
+
+## Lilguy lane
+
+A job whose board lane is `task`, or whose feature.md has a `Lane: task` header line, runs only this lane, for every command.
+
+Read `$HOME/.claude/skills/trevskills-scrum/lanes/task.md` when this lane runs.
