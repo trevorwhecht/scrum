@@ -263,6 +263,29 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
+    def test_add_for_later_marks_text(self):
+        """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
+        r = self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", "for_later": True})
+        self.assertFalse(r["isError"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a New Year note to Nick",
+                                                      "urgency": "now"})
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["for_later"]["type"], "boolean")
+
+    def test_add_without_for_later_has_no_marker(self):
+        for extra in ({}, {"for_later": False}):
+            self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", **extra})
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. draft a New Year note to Nick")
+
+    def test_add_for_later_needs_lilguy_lane(self):
+        posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        before = posts()
+        for args in ({}, {"lane": "scrum"}):
+            r = self.call("scrum_add", {"project": "vanguard", "text": "draft a note", "for_later": True, **args})
+            self.assertTrue(r["isError"])
+            self.assertIn("for_later needs lane=lilguy", r["content"][0]["text"])
+        self.assertEqual(posts(), before)
+
     def test_scrum_add_schema_has_approval(self):
         tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         schema = tools["scrum_add"]["inputSchema"]
