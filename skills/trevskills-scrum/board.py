@@ -283,7 +283,7 @@ from the files. --dir points at the project's scrum/ folder (default ./scrum).
 import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10446,7 +10446,7 @@ def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False):
+              specs_done=False, timed=None):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -10476,10 +10476,15 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     the lock (Jev is a network call), then leaves an `any` child (an untagged one counts as any; under the lock only the
     header and stored field are read) in waiting for the shop, setting `shop_first_since` once, until it is older than
     SHOP_FIRST_MAX_S; a claim keeps the stamp (job 1612: a shop claim put back to waiting never restarts the 300 s). Job 1314: a call without `shop` and not `manual`, while heavy_cap_reason(root)
-    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here."""
+    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here.
+    `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
+    .machine_ok, .finish_first and, per child, .heavy_job and .slot_conflict, so a slow-step line names the slow part.
+    The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child)."""
+    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
     jobs_dir = Path(root) / "jobs"
     shop_first = not shop and shop_room(root)  # a worker has room: an `any` child goes there first
-    if shop_first:
+
+    def tag_waiting():
         jobs = read_board(root)["jobs"]
         by_id = {j["id"]: j for j in jobs}
         for k in [by_id[i] for i in (by_id.get(parent_id) or {}).get("children") or [] if i in by_id]:
@@ -10489,7 +10494,10 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                     tag_runs_on(root, k["id"], k)
                 except SystemExit:
                     pass  # gone meanwhile: the lock below reads the live board
-    with locked_board(root) as board:
+    if shop_first:
+        timed("cmd_ready.shop_first", tag_waiting)
+    with ExitStack() as _locks:
+        board = timed("cmd_ready.lock", _locks.enter_context, locked_board(root))
         parent = find(board, check_id(parent_id))
         was = parent["stage"]
         kids = [find(board, k) for k in parent.get("children") or []]
@@ -10511,9 +10519,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                            and reason.startswith((WAITING_ON, MACHINE_WAIT))))
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
-        machine = go and not shop and machine_ok(root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True)  # a shop claim runs off this Mac
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
-            machine = finish_first(root, board["jobs"]) or False
+            machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
         cap = None  # the usage ladder's slots left this call; None = no taper
         if go and not machine:
             n_live = live_sessions()
@@ -10558,6 +10566,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             room = min(room, cap)
         light_room = None  # read once a light kid meets a spent standard room: spawn's size for it (job 955)
         ready = []
+        backlog_items = None  # read_backlog(root)[1], read once at the first child that needs it
         heavy_n = None  # heavy_count read once the first heavy waiting child is met (job 1314)
         left = []  # children left in waiting for a shop Mac: the parent keeps running
         heavy_left = []  # children held at this Mac's heavy cap (job 1623: noted heavy_cap, never runs_on_shop)
@@ -10581,7 +10590,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 left.append(k["id"])
                 continue
             undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
-            heavy = not shop and not manual and heavy_job(root, k, parent_lane=parent.get("lane"))
+            if backlog_items is None and not shop and not manual and "stage" in k:
+                backlog_items = read_backlog(root)[1]  # once per call, for every lane-less child's _job_points
+            heavy = not shop and not manual and timed("cmd_ready.heavy_job", heavy_job, root, k, parent_lane=parent.get("lane"), items=backlog_items)
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
                     heavy_n = heavy_count(root)
@@ -10622,7 +10633,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                            if o.get("stage") == "spec" and not shared_files(files[k["id"]], files[o["id"]])]
                 k_slots, k_outside = ([o for o in pool if o["id"] not in skipped] for pool in (k_slots, k_outside))
             fast = file_lane == "fast"
-            hit = slot_conflict(dict(k, parallel=True) if only else k, k_slots, files, k_outside, fast, funcs, big=big)  # only: never runs alone
+            hit = timed("cmd_ready.slot_conflict", slot_conflict, dict(k, parallel=True) if only else k, k_slots, files, k_outside, fast, funcs, big=big)  # only: never runs alone
             out_hit = None if hit else slot_conflict(dict(k, parallel=True), k_outside, files, k_slots, fast, funcs, big)
             since = (k.get("overlap_hold") or {}).get("since")
             try:  # a hold older than OVERLAP_HOLD_MAX_S is released: the Merge Conflicts step handles any clash

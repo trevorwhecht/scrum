@@ -949,7 +949,7 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     if timed("start_ready.cpu_hot", cpu_hot, manual):
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
         return {"ready": []}
-    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual)
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
     if held := out.get("held"):
         timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
@@ -1751,7 +1751,7 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
         if started:
             timed("claim_cause", claim_cause, pick["id"], project)  # job 1640
         return started
-    out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"])  # re-checks the live child under the lock
+    out = timed("cmd_ready", board.cmd_ready, root, pick["parent"], live_ids(project), only=pick["id"], timed=timed)  # re-checks the live child under the lock
     started = [c for c in out["ready"] if timed("spawn", spawn, project, root, c, "start", f"/trevskills-scrum start {c}",
                                                      idle=True) is not None]
     if started:

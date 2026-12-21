@@ -364,6 +364,25 @@ class RunsOnTest(unittest.TestCase):
     def ago(self, seconds):
         return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
+    def test_ready_reads_backlog_once_for_lane_less_children(self):
+        """Job 2945: heavy_job's _job_points parsed backlog.md once per lane-less waiting child (27-51 s on billmeez)."""
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{n}-k", f"k{n}") for n in range(3)))
+        (self.root / "backlog.md").write_text("- [ ] an item {#abcd}\n")
+        with mock.patch.object(board, "read_backlog", wraps=board.read_backlog) as rb, \
+                mock.patch.object(board, "_job_points", wraps=board._job_points) as jp:
+            board.cmd_ready(self.root, PAR)
+        self.assertEqual(jp.call_count, 3, "each lane-less child asks for its points")
+        self.assertLessEqual(rb.call_count, 1, "backlog.md is read once per call")
+
+    def test_ready_times_its_parts(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        names = []
+        board.cmd_ready(self.root, PAR, timed=lambda name, fn, *a, **kw: (names.append(name), fn(*a, **kw))[1])
+        for part in ("lock", "machine_ok", "heavy_job", "slot_conflict"):
+            self.assertIn(f"cmd_ready.{part}", names)
+
     def test_ready_leaves_any_child_to_shop_and_claims_main(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"), self.kid("011-b", "b", feature="Separate the art in PhotoCraft\n"))
