@@ -32,6 +32,12 @@ NAME = re.compile(r"[a-z0-9_-]{1,80}")  # a memory note's file name, without .md
 TYPES = ("user", "feedback", "project", "reference")
 FACT_MAX = 4000  # characters in one saved fact
 LIST_PART = 500  # entries of a big folder in one notes_list reply
+SIZE_MAX = 512 * 1024  # bytes in the biggest ~/Developer file a chat may search or read
+PEEK = 8192  # bytes read to tell a binary file: a NUL in them makes it one
+# Extensions of images, media, fonts and PDFs: binary, so never listed, searched or read.
+MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".icns", ".bmp", ".tif", ".tiff", ".psd",
+         ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".aac", ".flac", ".ogg", ".webm", ".avi", ".mkv",
+         ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
 # Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees.
 DEV_SKIP = {"node_modules", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__"} | claude_map.SKIP_DIRS
 # File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
@@ -123,15 +129,28 @@ def dev_root():
     return home() / "Developer"
 
 
-def text_of(real):
-    """The text of a regular file (undecodable bytes replaced), or None when it is not one or cannot be read."""
+def head(real, size):
+    """Up to `size` bytes from the start of a regular file, or None when it is not one or cannot be read."""
     try:
         if not stat.S_ISREG(os.stat(real).st_mode):  # a FIFO or device would block or never end
             return None
         with open(real, "rb") as f:
-            return f.read().decode("utf-8", errors="replace")
+            return f.read(size)
     except OSError:
         return None
+
+
+def binary(data):
+    return b"\x00" in data[:PEEK]
+
+
+def text_of(real):
+    """The text of a regular text file of at most SIZE_MAX bytes (undecodable bytes replaced), or None when it is not
+    one or cannot be read."""
+    data = head(real, SIZE_MAX + 1)  # one byte over shows a file that grew past the cap
+    if data is None or len(data) > SIZE_MAX or binary(data):
+        return None
+    return data.decode("utf-8", errors="replace")
 
 
 def blocked(name):
@@ -147,6 +166,8 @@ def refusal(parts, folder):
             return f"{part} is a secret, key, login, dump or export, never shown"
         if (folder or i < len(parts) - 1) and part.lower() in DEV_SKIP:
             return f"{part} holds packages, build output, caches or worktrees, never shown"
+    if parts and not folder and Path(parts[-1]).suffix.lower() in MEDIA:
+        return "is an image, media, font or PDF file, never shown"
     return ""
 
 
@@ -170,10 +191,16 @@ def dev_check(p, folder, listed=frozenset):
         return None, "leads outside ~/Developer"
     if why:
         return None, "is a link to a file or folder never shown"
-    if folder and not real.is_dir():
-        return None, "is not a folder under ~/Developer"
-    if not folder and not real.is_file():
+    if folder:
+        return (real, "") if real.is_dir() else (None, "is not a folder under ~/Developer")
+    try:
+        st = os.stat(real)
+    except OSError:
         return None, "is not a file under ~/Developer"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a file under ~/Developer"
+    if st.st_size > SIZE_MAX:  # checked before the file is opened
+        return None, "is over 512 KB, never shown"
     return real, ""
 
 
@@ -220,7 +247,8 @@ def list_dir(path, part=1):
     out = []
     for name in names:
         is_dir = (real / name).is_dir()
-        if dev_check(folder / name, is_dir, old)[0] is not None:
+        r = dev_check(folder / name, is_dir, old)[0]
+        if r is not None and (is_dir or ((data := head(r, PEEK)) is not None and not binary(data))):
             out.append({"name": name, "kind": "folder" if is_dir else "file"})
     total = max(1, -(-len(out) // LIST_PART))
     if not 1 <= part <= total:
@@ -279,7 +307,7 @@ def read(path, part=1):
         raise ToolError("part is a whole number from 1")
     text = claude_map.read(real) if listed else text_of(real)
     if text is None:
-        raise ToolError(f"could not read {path}")
+        raise ToolError(f"could not read {path}" + ("" if listed else ": it is binary, over 512 KB or unreadable"))
     if len(text) <= mcp_bridge.MAP_MAX:
         if part != 1:
             raise ToolError(f"{path} has only one part")

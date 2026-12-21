@@ -507,6 +507,58 @@ class NotesTest(unittest.TestCase):
             with self.assertRaises(mcp_bridge.ToolError, msg=folder):
                 notes.list_dir(folder)
 
+    SKIPPED = ("node_modules/pkg/readme.md", ".next/server/page.md", "build/out.md", "dist/a.md", "out/b.md",
+               ".venv/lib/c.md", "venv/lib/d.md", "__pycache__/e.md", "worktrees/wt/CLAUDE.md", ".trash/f.md",
+               "synced/g.md")
+
+    def test_developer_skips_build_binary_and_large(self):
+        dev = self.home / "Developer"
+        shop = dev / "shop"
+        for rel in self.SKIPPED:
+            put(shop / rel, "okapi folder copy\n")
+        (shop / "blob.dat").write_bytes(b"okapi" + b"\x00" * 3 + b"okapi data\n")  # a NUL in the first 8 KB
+        (shop / "late-nul.txt").write_bytes(b"okapi " + b"x" * 8180 + b"\x00\n")  # a NUL just inside 8 KB
+        for ext in ("png", "jpg", "JPEG", "gif", "webp", "heic", "ico", "pdf", "mp3", "mp4", "mov", "wav", "ttf",
+                    "otf", "woff", "woff2"):
+            put(shop / "media" / f"pic.{ext}", "okapi media\n")  # text inside, skipped by its kind
+        big = put(shop / "big.txt", "okapi " + "y" * 512 * 1024)
+        edge = put(shop / "edge.txt", "okapi " + "z" * (512 * 1024 - 7) + "\n")
+        put(shop / "scripts" / "build", "okapi a file named build\n")
+        self.assertEqual(edge.stat().st_size, 512 * 1024)
+        self.assertEqual(big.stat().st_size, 512 * 1024 + 6)
+        self.assertEqual(notes.read("~/Developer/shop/edge.txt").partition("\n")[2][:9], "okapi zzz")  # in parts
+        self.assertEqual(notes.read("~/Developer/shop/scripts/build"), "okapi a file named build\n")
+        walked, opened = [], []
+        real_walk, real_open = os.walk, builtins.open
+
+        def spy_walk(top, *a, **k):
+            for step in real_walk(top, *a, **k):
+                walked.append(step[0])
+                yield step
+
+        def spy_open(f, *a, **k):
+            opened.append(str(f))
+            return real_open(f, *a, **k)
+        with mock.patch("os.walk", spy_walk), mock.patch("builtins.open", spy_open):
+            found = {r["path"] for r in notes.search("okapi")}
+            for rel in [f"shop/{s}" for s in self.SKIPPED] + ["shop/big.txt"]:
+                with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                    notes.read(f"~/Developer/{rel}")
+        self.assertEqual(found, {"~/Developer/shop/edge.txt", "~/Developer/shop/scripts/build"})
+        self.assertEqual([w for w in walked if set(Path(w).parts) & notes.DEV_SKIP], [])  # pruned, never entered
+        self.assertNotIn(str(big), opened)  # the size is checked before the file is opened
+        for rel in ["blob.dat", "late-nul.txt"] + [f"media/pic.{e}" for e in ("png", "JPEG", "pdf", "woff2")]:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.read(f"~/Developer/shop/{rel}")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.read("~/Developer/shop/NODE_MODULES/pkg/readme.md")  # any case
+        self.assertEqual([e["name"] for e in notes.list_dir("~/Developer/shop")["entries"]],
+                         ["edge.txt", "media", "scripts"])
+        self.assertEqual(notes.list_dir("~/Developer/shop/media")["entries"], [])
+        for rel in self.SKIPPED:
+            with self.assertRaises(mcp_bridge.ToolError, msg=rel):
+                notes.list_dir(f"~/Developer/shop/{rel.rsplit('/', 1)[0]}")
+
 
 if __name__ == "__main__":
     unittest.main()
