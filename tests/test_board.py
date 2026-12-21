@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, unittest
+import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -10011,6 +10011,30 @@ class StoredRunsOnCacheTest(unittest.TestCase):
                 os.utime(f, ns=(1, f.stat().st_mtime_ns + 5_000_000_000))
                 self.assertEqual(board.stored_runs_on(root, job), "main")
                 self.assertEqual(len(reads), 2)
+
+
+class StoredRunsOnThreadTest(unittest.TestCase):
+    def test_threads_with_changing_mtime_never_raise(self):
+        """Job 2964 review: threads reading one feature.md while it changes each get a value, never a KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "feature.md"
+            errors = []
+            def work(n):
+                try:
+                    for i in range(40):
+                        f.write_text("Runs on: %s\n\n## B\n" % ("shop", "main")[n % 2])
+                        os.utime(f, ns=(1, 1_000_000_000 * (n * 100 + i + 1)))
+                        self.assertIn(board._header_runs_on(f), (None, "shop", "main"))  # None: a read between truncate and write
+                except Exception as e:  # noqa: BLE001
+                    errors.append(repr(e))
+            ts = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+            [t.start() for t in ts]
+            [t.join(60) for t in ts]
+            self.assertEqual(errors, [])
+            f.write_text("Runs on: any\n\n## B\n")
+            os.utime(f, ns=(1, 999_000_000_000))
+            self.assertEqual(board._header_runs_on(f), "any")
+            self.assertEqual(board._RUNS_ON_CACHE[str(f)], (999_000_000_000, "any"))
 
 
 class HoistHeadersTest(unittest.TestCase):

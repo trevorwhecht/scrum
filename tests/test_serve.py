@@ -13576,6 +13576,31 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(self.serve.held_by(self.root, job, {}), "cpu_load(9)")
             self.assertEqual(len(reads), 2)
 
+    def test_current_gates_cache_survives_mtime_change_between_calls(self):
+        """Job 2964 review: many threads reading while the file changes each get a value, never a KeyError or a stale one."""
+        d = self.root / "jobs" / "009-x"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "current-gates.json"
+        errors, seen = [], []
+        def work(n):
+            try:
+                for i in range(40):
+                    f.write_text(json.dumps({"g%d" % n: 1}))
+                    os.utime(f, ns=(1, 1_000_000_000 * (n * 100 + i + 1)))
+                    got = self.serve._read_current_gates(f)
+                    seen.append(got is None or isinstance(got, dict))
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+        ts = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+        [t.start() for t in ts]
+        [t.join(60) for t in ts]
+        self.assertEqual(errors, [])
+        self.assertTrue(all(seen) and len(seen) == 160)
+        f.write_text(json.dumps({"final": 2}))
+        os.utime(f, ns=(1, 999_000_000_000))
+        self.assertEqual(self.serve._read_current_gates(f), {"final": 2})
+        self.assertEqual(self.serve._GATES_CACHE[str(f)][1], {"final": 2})
+
     def test_held_by_plain_reason_without_gate(self):
         """Job 1437: a waiting job with done dependencies and no fresh gate says so; an open blocker or another stage gets None."""
         self.queue_board({"id": "001-first", "stage": "done"}, {"id": "009-open", "stage": "running"},

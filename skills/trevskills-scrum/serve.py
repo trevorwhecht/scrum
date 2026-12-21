@@ -392,24 +392,27 @@ def gate_held(root, job, gates):
 GATE_FRESH_SECS = 900  # a gate last hit this long ago is no current hold (per gate in current-gates.json; else the queue-gates.txt mtime)
 
 
-_GATES_CACHE = {}  # {(path, st_mtime_ns): parsed current-gates.json (None when unreadable)}; re-read only when the key changes
+_GATES_CACHE = {}  # {path: (st_mtime_ns, parsed current-gates.json or None)}; re-read only when the mtime changes
+_GATES_LOCK = threading.Lock()  # board requests run on threads
 
 
 def _read_current_gates(path):
-    """The parsed current-gates.json at path, kept per (path, st_mtime_ns) so each board request re-reads only a changed file."""
+    """The parsed current-gates.json at path, kept per path and st_mtime_ns so each board request re-reads only a changed file."""
     try:
-        key = (str(path), path.stat().st_mtime_ns)
+        mtime = path.stat().st_mtime_ns
     except OSError:
         return None
-    if key not in _GATES_CACHE:
+    key = str(path)
+    with _GATES_LOCK:
+        hit = _GATES_CACHE.get(key)
+        if hit and hit[0] == mtime:
+            return hit[1]
         try:
             seen = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             seen = None
-        for k in [k for k in _GATES_CACHE if k[0] == key[0]]:
-            del _GATES_CACHE[k]
-        _GATES_CACHE[key] = seen
-    return _GATES_CACHE[key]
+        _GATES_CACHE[key] = (mtime, seen)
+        return seen
 
 
 def gate_entries(root, job):
