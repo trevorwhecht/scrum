@@ -38,6 +38,19 @@ PEEK = 8192  # bytes read to tell a binary file: a NUL in them makes it one
 MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".icns", ".bmp", ".tif", ".tiff", ".psd",
          ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".aac", ".flac", ".ogg", ".webm", ".avi", ".mkv",
          ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
+# A KEY=value or key: value pair whose key names a secret: the value (inside its quotes, if any) becomes [redacted].
+SECRET_PAIR = re.compile(r"""(["']?[\w.-]*(?:key|token|secret|passw(?:or)?d|credential|auth)[\w.-]*["']?[ \t]*[:=][ \t]*)"""
+                         r"""(?:(["'])[^"'\n]*\2|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
+# Secrets known by their shape, each replaced whole by [redacted], one kind a line.
+SECRET_SHAPES = (
+    r"-----BEGIN [A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|\Z)",  # PEM blocks, to the end when unclosed
+    r"\bsk-[A-Za-z0-9_-]{16,}",  # OpenAI and Anthropic keys
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}",  # GitHub tokens
+    r"\bxox[a-z]-[A-Za-z0-9-]{10,}",  # Slack tokens
+    r"\bAKIA[0-9A-Z]{16}\b",  # AWS access keys
+    r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*",  # JWTs
+)
+SHAPES = re.compile("|".join(f"(?:{s})" for s in SECRET_SHAPES))
 # Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees.
 DEV_SKIP = {"node_modules", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__"} | claude_map.SKIP_DIRS
 # File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
@@ -151,6 +164,12 @@ def text_of(real):
     if data is None or len(data) > SIZE_MAX or binary(data):
         return None
     return data.decode("utf-8", errors="replace")
+
+
+def redact(text):
+    """`text` with each secret-shaped token, PEM block and secret key's value replaced by [redacted]."""
+    text = SHAPES.sub("[redacted]", text)
+    return SECRET_PAIR.sub(lambda m: m[1] + (f"{m[2]}[redacted]{m[2]}" if m[2] else "[redacted]"), text)
 
 
 def blocked(name):
@@ -282,7 +301,7 @@ def search(query):
         if real in seen:
             continue
         seen.add(real)
-        text = (claude_map.read(real) if path in listed else text_of(real)) or ""
+        text = (claude_map.read(real) if path in listed else redact(text_of(real) or "")) or ""  # matched redacted
         if hit := search_hit(query, q, path, text):
             hits.append(hit)
     hits.sort(key=lambda h: h[0])
@@ -308,6 +327,8 @@ def read(path, part=1):
     text = claude_map.read(real) if listed else text_of(real)
     if text is None:
         raise ToolError(f"could not read {path}" + ("" if listed else ": it is binary, over 512 KB or unreadable"))
+    if not listed:
+        text = redact(text)
     if len(text) <= mcp_bridge.MAP_MAX:
         if part != 1:
             raise ToolError(f"{path} has only one part")
