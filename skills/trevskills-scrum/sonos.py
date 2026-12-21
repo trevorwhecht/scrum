@@ -7,6 +7,7 @@ skips on the coordinator; set_volume(room, level) sets the room's own volume. So
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
 import functools
+import types
 import sys
 from pathlib import Path
 
@@ -66,6 +67,14 @@ def _pick(wanted, names, what):
     raise ToolError(f"no {what} {wanted!r}; choices: {', '.join(names) or 'none'}")
 
 
+def _entry(e):
+    """A dict entry {"title", "uri"} becomes an item with .title and .resources like a DIDL item."""
+    if not isinstance(e, dict):
+        return e
+    return types.SimpleNamespace(title=e.get("title", ""), resources=[types.SimpleNamespace(uri=e["uri"])] if e.get("uri") else [],
+                                 resource_meta_data=e.get("meta", ""))
+
+
 def _room(name):
     spk = _speakers()
     return spk[_pick(name, sorted(spk), "room")]
@@ -89,7 +98,10 @@ def play(room, kind, name):
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
     spk = _room(room)
     coord = spk.group.coordinator
-    items = list(getattr(spk.music_library, KINDS[kind])())
+    got = getattr(spk.music_library, KINDS[kind])()
+    if isinstance(got, dict):  # get_favorite_radio_stations returns {"favorites": [{"title", "uri"}, ...], ...}
+        got = got.get("favorites") or []
+    items = [_entry(e) for e in got]
     titles = {}
     for it in items:
         titles.setdefault(it.title, it)

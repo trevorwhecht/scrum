@@ -39,9 +39,11 @@ class Spk:
 
 class SonosTest(unittest.TestCase):
     def setUp(self):
+        self.stations = {"favorites": [{"title": "KBSU", "uri": "x-sonosapi:kbsu"}, {"title": "KBSX", "uri": "x-sonosapi:kbsx"}],
+                         "returned": 2, "total": 2}
         self.fav = [Item("Morning Jazz"), Item("Morning Rock"), Item("Dinner")]
         self.lib = {"get_sonos_favorites": lambda: self.fav, "get_sonos_playlists": lambda: [Item("Mix", None)],
-                    "get_favorite_radio_stations": lambda: [Item("KBSU")]}
+                    "get_favorite_radio_stations": lambda: self.stations}
         self.kitchen = Spk("Kitchen", 15, self.lib)
         self.den = Spk("Den", 30, self.lib)
         self.den.group = types.SimpleNamespace(coordinator=self.kitchen)
@@ -65,6 +67,9 @@ class SonosTest(unittest.TestCase):
         self.assertIn("Dinner", sonos.play("den", "favorite", "dinner"))
         self.assertEqual(self.kitchen.calls[-1], ("play_uri", ("x-sonosapi:1", "META-Dinner"), {"title": "Dinner"}))
         self.assertEqual(self.den.calls, [])
+        sonos.play("Kitchen", "station", "kbsu")
+        self.assertEqual(self.kitchen.calls[-1], ("play_uri", ("x-sonosapi:kbsu", ""), {"title": "KBSU"}))
+        self.stations = [Item("KBSU")]  # an iterable of items works too
         sonos.play("Kitchen", "station", "kbs")
         self.assertEqual(self.kitchen.calls[-1][1][0], "x-sonosapi:1")
         sonos.play("Kitchen", "playlist", "Mix")
@@ -75,6 +80,10 @@ class SonosTest(unittest.TestCase):
                                 ("Den", "Opera", "Dinner")]:
             with self.assertRaisesRegex(mcp_bridge.ToolError, msg):
                 sonos.play(room, "favorite", name)
+        self.assertEqual(self.kitchen.calls, [])
+        for name, msg in [("kbs", "KBSU, KBSX"), ("npr", "KBSU")]:
+            with self.assertRaisesRegex(mcp_bridge.ToolError, msg):
+                sonos.play("Den", "station", name)
         self.assertEqual(self.kitchen.calls, [])
 
     def test_sonos_transport_uses_coordinator(self):
@@ -115,7 +124,7 @@ class SonosTest(unittest.TestCase):
         with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
             sonos.transport("Den", "pause")
         with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
-            sonos.play("Den", "station", "kbs")
+            sonos.play("Den", "station", "kbsu")
         fake = types.SimpleNamespace(discover=lambda timeout=5: (_ for _ in ()).throw(OSError("net down")))
         with unittest.mock.patch.dict(sys.modules, {"soco": fake}):
             with self.assertRaisesRegex(mcp_bridge.ToolError, "net down"):
