@@ -2143,6 +2143,8 @@ class ContractTest(unittest.TestCase):
                     for i, part in enumerate(parts):
                         if "note_queue_gate" in (getattr(part, "id", None), getattr(part, "attr", None)):
                             found += literals(parts[i + 3])
+                        if {"note_held", "note_hold"} & {getattr(part, "id", None), getattr(part, "attr", None)} and i + 2 < len(parts):
+                            found += literals(parts[i + 2])  # job 2966: the reason after root, direct or through timed()
         # job 2905: gates passed through a variable (a gates list, a cause, a loop) have no literal for the walk above
         by_variable = {"net_down": "serve.py", "reinstalling": "serve.py", "chain_lock": "serve.py", "shop_step_failed": "serve.py"}
         for gate, name in by_variable.items():
