@@ -98,6 +98,23 @@ class BridgeTest(unittest.TestCase):
         self.assertGreaterEqual(len(self.secret), 32)
         self.assertEqual(mcp_bridge.load_secret(), self.secret)
 
+    def test_connector_url_uses_public_url_file_when_present(self):
+        p = Path(self.tmp.name) / "mcp-public-url"
+        os.environ["SCRUM_MCP_PUBLIC_URL_FILE"] = str(p)
+        try:
+            p.write_text("https://scrum-phone.vercel.app\n")
+            self.assertEqual(mcp_bridge.connector_url(), f"https://scrum-phone.vercel.app/mcp/{self.secret}")
+        finally:
+            os.environ.pop("SCRUM_MCP_PUBLIC_URL_FILE", None)
+
+    def test_connector_url_falls_back_to_tailnet_without_public_url_file(self):
+        os.environ["SCRUM_MCP_PUBLIC_URL_FILE"] = str(Path(self.tmp.name) / "no-such-file")
+        try:
+            with unittest.mock.patch.object(mcp_bridge, "tailnet_name", return_value="mac.tail1.ts.net"):
+                self.assertEqual(mcp_bridge.connector_url(), f"https://mac.tail1.ts.net:8443/mcp/{self.secret}")
+        finally:
+            os.environ.pop("SCRUM_MCP_PUBLIC_URL_FILE", None)
+
     def test_wrong_or_missing_secret_is_404(self):
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         self.assertEqual(self.post(ping, "/mcp/nope")[0], 404)
