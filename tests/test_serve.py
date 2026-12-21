@@ -22643,6 +22643,20 @@ class ProdErrorsTest(unittest.TestCase):
         later = self.sweep(rows, now=self.NOW + 86400)  # cached: no second inspect
         self.assertEqual([c.args[0][1] for c in later.call_args_list], ["logs"])
 
+    def test_many_hosts_are_capped_and_later_signatures_still_added(self):
+        """150 hosts on one signature: the item names the top 5 and `+145 more`, stays within ITEM_MAX, ends the head
+        with its sig marker, and the next signature is still added."""
+        rows = [dict(self.row("/a", "Error: x", 1762736400000 + i), domain=f"h{i:03d}-{'d' * 40}.example.com") for i in range(150)]
+        rows.append(dict(self.row("/b", "Error: y", 1762736500000), domain="one.example.com"))
+        self.sweep(rows)
+        items = self.backlog()
+        self.assertEqual(len(items), 2)
+        first = items[0]["text"]
+        self.assertIn(" 1x, +145 more (sig ", first)
+        self.assertEqual(first.count(".example.com "), 5)
+        self.assertLessEqual(len(first), self.serve.board.ITEM_MAX)
+        self.assertIn("Prod error on `/b`", items[1]["text"])
+
     def test_signature_strips_ids_and_numbers(self):
         sig = self.serve.prod_error_signature
         a = sig({"requestPath": "/api/orders/123?x=1", "message": "\n  Error: upstream   503\n    at l (x.js:1:2)"})

@@ -6373,6 +6373,7 @@ def shop_reclaim_tick() -> None:
 
 PROD_ERRORS_EVERY = 86400  # seconds between one project's successful prod error sweeps (watchdog only)
 PROD_ERRORS_RETRY = 3600  # seconds before a failed vercel logs fetch is tried again
+PROD_ERRORS_HOSTS = 5  # request hosts named in one item; the rest show as `+N more`
 PROD_ERRORS_CAP = 5  # signature items one sweep adds to one project's backlog; the excess gets one summary line
 PROD_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 PROD_ID_SEGMENT_RE = re.compile(r"\d+|[0-9a-f]{8,}|(?=[a-z0-9]*\d)[a-z0-9]{8,}", re.I)  # digits, hex, cuid-like
@@ -6782,7 +6783,9 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         sha = commits.get(g["deployment"])
         text += f" (commit {sha[:12]})" if isinstance(sha, str) else ""
         hosts = sorted(g["hosts"].items(), key=lambda kv: (-kv[1], kv[0]))
-        text += f", hosts {', '.join(f'{h.replace(chr(96), chr(39))} {n}x' for h, n in hosts)}" if hosts else ""
+        shown = ", ".join(f"{h.replace(chr(96), chr(39))[:80]} {n}x" for h, n in hosts[:PROD_ERRORS_HOSTS])  # the head stays bounded
+        shown += f", +{len(hosts) - PROD_ERRORS_HOSTS} more" if len(hosts) > PROD_ERRORS_HOSTS else ""
+        text += f", hosts {shown}" if hosts else ""
         text += f" (sig {sig})"
         full = prod_error_full_line(g["full"])[:max(0, board.ITEM_MAX - len(text) - 5)]  # the item stays within ITEM_MAX
         text += f" — `{full}`" if full else ""
