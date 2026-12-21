@@ -9719,7 +9719,7 @@ class BoardTest(unittest.TestCase):
             self.assertIsNone(board.moved_to({"reason": reason}))
 
     def moved_board(self, backlog, registered=True):
-        """001-first moved to billmeez; 002-second waits on it (and 003-gone, aborted without a move, listed first)."""
+        """001-first moved to billmeez; 002-second waits on it (and 003-gone, listed first: done unless a test changes it)."""
         other = Path(self.tmp.name) / "billmeez"
         (other / "scrum").mkdir(parents=True)
         (other / "scrum" / "backlog.md").write_text(backlog)
@@ -9729,7 +9729,7 @@ class BoardTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.wait_board({"id": "001-first", "stage": "aborted", "reason": "moved to billmeez backlog"},
-                        {"id": "003-gone", "stage": "aborted"},
+                        {"id": "003-gone", "stage": "done"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["003-gone", "001-first"]})
         (self.root / "jobs" / "002-second").mkdir(parents=True)
         (self.root / "jobs" / "002-second").joinpath("feature.md").write_text("Add the\nsecond thing\n")
@@ -9746,12 +9746,43 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("question", job)
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
 
-    def test_wake_waiting_moved_job_has_no_needs_without_the_blockers_item(self):
+    def test_wake_waiting_keeps_the_ask_when_the_blockers_item_is_not_found_there(self):
         path = self.moved_board("- [ ] Other thing\n")
         board.wake_waiting(self.root)
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
+    def set_dep_stage(self, job_id, **fields):
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
+        (self.root / "board.json").write_text(json.dumps(data))
+
+    def test_wake_waiting_moved_job_needs_every_moved_blocker(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n- [ ] Gone thing (moved from 003-gone) {#cd34}\n")
+        self.set_dep_stage("003-gone", stage="aborted", reason="moved to billmeez backlog")
+        board.wake_waiting(self.root)
         first = path.read_text().splitlines()[0]
-        self.assertIn("(moved from 002-second)", first)
-        self.assertNotIn("needs", first)
+        self.assertIn("(moved from 002-second) {needs #cd34} {needs #ab12}", first)
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
+
+    def assert_ask_kept_with_blocker(self, **fields):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        self.set_dep_stage("003-gone", **fields)
+        board.wake_waiting(self.root)
+        self.assertNotIn("002-second", path.read_text())
+        return self.jobs()[2]
+
+    def test_wake_waiting_keeps_the_ask_when_another_blocker_was_aborted(self):
+        self.assertEqual(self.assert_ask_kept_with_blocker(stage="aborted")["stage"], "needs-human")
+
+    def test_wake_waiting_keeps_the_ask_when_another_blocker_moved_elsewhere(self):
+        job = self.assert_ask_kept_with_blocker(stage="aborted", reason="moved to other backlog")
+        self.assertEqual(job["stage"], "needs-human")
+
+    def test_wake_waiting_keeps_the_ask_when_another_blocker_still_runs(self):
+        self.assertEqual(self.assert_ask_kept_with_blocker(stage="running")["stage"], "needs-human")
 
     def test_wake_waiting_moved_job_needs_the_blockers_claimed_item(self):
         path = self.moved_board("- [x] First thing (moved from 001-first) {#ab12} \u2192 005-x\n")
