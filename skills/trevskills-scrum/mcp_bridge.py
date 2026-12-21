@@ -38,6 +38,8 @@ truth, a short fact or preference is a memory note, repo, skill and shop knowled
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
+sonos_rooms, sonos_play, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos speakers through
+SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to install it).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
@@ -356,8 +358,38 @@ def t_text(a):
     return "Sent."
 
 
+def _sonos(fn, *a):
+    import sonos  # beside this file, so on sys.path when the connector runs as a script
+    return getattr(sonos, fn)(*a)
+
+
+def t_sonos_rooms(_a):
+    return _sonos("rooms")
+
+
+def t_sonos_play(a):
+    return _sonos("play", a.get("room"), a.get("kind"), a.get("name"))
+
+
+def t_sonos_pause(a):
+    return _sonos("transport", a.get("room"), "pause")
+
+
+def t_sonos_resume(a):
+    return _sonos("transport", a.get("room"), "resume")
+
+
+def t_sonos_next(a):
+    return _sonos("transport", a.get("room"), "next")
+
+
+def t_sonos_volume(a):
+    return _sonos("set_volume", a.get("room"), a.get("level"))
+
+
 PROJECT = {"type": "string", "description": "Project name, as scrum_projects lists it"}
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
+ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 TOOLS = {
@@ -423,6 +455,16 @@ TOOLS = {
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
+    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
+    "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
+                   "match case-insensitively; a wrong or ambiguous name returns the choices.",
+                   {"room": ROOM, "kind": {"type": "string", "enum": ["favorite", "playlist", "station"]},
+                    "name": {"type": "string"}}, ["room", "kind", "name"], RW),
+    "sonos_pause": (t_sonos_pause, "Pause the music in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_resume": (t_sonos_resume, "Resume the music in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_next": (t_sonos_next, "Skip to the next track in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_volume": (t_sonos_volume, "Set one room's own volume, 0 to 100. Start low, such as 10.",
+                     {"room": ROOM, "level": {"type": "integer", "minimum": 0, "maximum": 100}}, ["room", "level"], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
@@ -462,6 +504,7 @@ def rpc(msg):
                                   "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
                                   "question and options to him and confirm before scrum_answer, approve or run. "
+                                  "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
                                   "and read one with notes_read. When he teaches a fact, save it with memory_save, "
                                   "or as a knowledge save job through scrum_add, never in claude.ai memory. Never "

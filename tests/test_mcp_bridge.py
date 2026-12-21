@@ -137,6 +137,25 @@ class BridgeTest(unittest.TestCase):
         names = {t["name"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         self.assertEqual(names, set(mcp_bridge.TOOLS))
 
+        ann = {t["name"]: t["annotations"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertTrue(ann["sonos_rooms"]["readOnlyHint"])
+        for n in ("sonos_play", "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume"):
+            self.assertFalse(ann[n]["readOnlyHint"])
+            self.assertFalse(ann[n]["destructiveHint"])
+        self.assertIn("sonos_play", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("sonos_play", init)
+
+    def test_sonos_missing_soco_is_a_tool_error(self):
+        with unittest.mock.patch.dict(sys.modules, {"soco": None}):
+            for n, a in [("sonos_rooms", {}), ("sonos_play", {"room": "a", "kind": "favorite", "name": "b"}),
+                         ("sonos_pause", {"room": "a"}), ("sonos_resume", {"room": "a"}), ("sonos_next", {"room": "a"}),
+                         ("sonos_volume", {"room": "a", "level": 5})]:
+                r = self.call(n, a)
+                self.assertTrue(r["isError"], n)
+                self.assertIn("python3 -m pip install --user soco", r["content"][0]["text"])
+        self.assertFalse(self.call("scrum_projects")["isError"])
+
     def test_unknown_method(self):
         r = self.post({"jsonrpc": "2.0", "id": 3, "method": "nope"})[1]
         self.assertEqual(r["error"]["code"], -32601)

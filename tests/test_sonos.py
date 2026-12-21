@@ -1,0 +1,135 @@
+"""sonos.py with SoCo faked through sys.modules."""
+import sys, types, unittest, unittest.mock  # noqa: E401
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
+import mcp_bridge  # noqa: E402
+import sonos  # noqa: E402
+
+
+class Item:
+    def __init__(self, title, uri="x-sonosapi:1"):
+        self.title = title
+        self.resources = [types.SimpleNamespace(uri=uri)] if uri else []
+        self.resource_meta_data = "META-" + title
+
+
+class Spk:
+    def __init__(self, name, vol=20, lib=None):
+        self.player_name, self.volume, self.calls = name, vol, []
+        self.group = types.SimpleNamespace(coordinator=self)
+        self.music_library = types.SimpleNamespace(**(lib or {}))
+        self.refuse = None
+
+    def get_current_transport_info(self):
+        return {"current_transport_state": "PLAYING"}
+
+    def _rec(self, n):
+        def f(*a, **k):
+            if self.refuse == n:
+                raise RuntimeError("Illegal seek target")
+            self.calls.append((n, a, k))
+        return f
+
+    def __getattr__(self, n):
+        if n in ("pause", "play", "next", "play_uri", "clear_queue", "add_to_queue", "play_from_queue"):
+            return self._rec(n)
+        raise AttributeError(n)
+
+
+class SonosTest(unittest.TestCase):
+    def setUp(self):
+        self.stations = {"favorites": [{"title": "KBSU", "uri": "x-sonosapi:kbsu"}, {"title": "KBSX", "uri": "x-sonosapi:kbsx"}],
+                         "returned": 2, "total": 2}
+        self.fav = [Item("Morning Jazz"), Item("Morning Rock"), Item("Dinner")]
+        self.lib = {"get_sonos_favorites": lambda: self.fav, "get_sonos_playlists": lambda: [Item("Mix", None)],
+                    "get_favorite_radio_stations": lambda: self.stations}
+        self.kitchen = Spk("Kitchen", 15, self.lib)
+        self.den = Spk("Den", 30, self.lib)
+        self.den.group = types.SimpleNamespace(coordinator=self.kitchen)
+        self.found = {self.kitchen, self.den}
+        fake = types.SimpleNamespace(discover=lambda timeout=5: self.found)
+        p = unittest.mock.patch.dict(sys.modules, {"soco": fake})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_sonos_rooms(self):
+        self.assertEqual(sonos.rooms(), [
+            {"room": "Den", "state": "PLAYING", "volume": 30, "group": "Kitchen"},
+            {"room": "Kitchen", "state": "PLAYING", "volume": 15, "group": "Kitchen"}])
+
+    def test_sonos_rooms_none_found(self):
+        self.found = None
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "no Sonos speakers answered.*network"):
+            sonos.rooms()
+
+    def test_sonos_play_kinds(self):
+        self.assertIn("Dinner", sonos.play("den", "favorite", "dinner"))
+        self.assertEqual(self.kitchen.calls[-1], ("play_uri", ("x-sonosapi:1", "META-Dinner"), {"title": "Dinner"}))
+        self.assertEqual(self.den.calls, [])
+        sonos.play("Kitchen", "station", "kbsu")
+        self.assertEqual(self.kitchen.calls[-1], ("play_uri", ("x-sonosapi:kbsu", ""), {"title": "KBSU"}))
+        self.stations = [Item("KBSU")]  # an iterable of items works too
+        sonos.play("Kitchen", "station", "kbs")
+        self.assertEqual(self.kitchen.calls[-1][1][0], "x-sonosapi:1")
+        sonos.play("Kitchen", "playlist", "Mix")
+        self.assertEqual([c[0] for c in self.kitchen.calls[-3:]], ["clear_queue", "add_to_queue", "play_from_queue"])
+
+    def test_sonos_play_unknown_and_ambiguous(self):
+        for room, name, msg in [("Garage", "Dinner", "Den, Kitchen"), ("Den", "Morning", "Morning Jazz, Morning Rock"),
+                                ("Den", "Opera", "Dinner")]:
+            with self.assertRaisesRegex(mcp_bridge.ToolError, msg):
+                sonos.play(room, "favorite", name)
+        self.assertEqual(self.kitchen.calls, [])
+        for name, msg in [("kbs", "KBSU, KBSX"), ("npr", "KBSU")]:
+            with self.assertRaisesRegex(mcp_bridge.ToolError, msg):
+                sonos.play("Den", "station", name)
+        self.assertEqual(self.kitchen.calls, [])
+
+    def test_sonos_transport_uses_coordinator(self):
+        sonos.transport("Den", "pause")
+        sonos.transport("Den", "resume")
+        sonos.transport("Den", "next")
+        self.assertEqual([c[0] for c in self.kitchen.calls], ["pause", "play", "next"])
+        self.assertEqual(self.den.calls, [])
+
+    def test_sonos_next_refusal(self):
+        self.kitchen.refuse = "next"
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "Illegal seek target"):
+            sonos.transport("Kitchen", "next")
+
+    def test_sonos_volume_bounds(self):
+        self.assertEqual(sonos.set_volume("DEN", 10), {"room": "Den", "volume": 10})
+        self.assertEqual(self.den.volume, 10)
+        self.assertEqual(self.kitchen.volume, 15)
+        for bad in (None, "5", 5.5, -1, 101, True):
+            with self.assertRaises(mcp_bridge.ToolError):
+                sonos.set_volume("Den", bad)
+        self.assertEqual(self.den.volume, 10)
+        self.found = {Spk("Den One"), Spk("Den Two")}
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "Den One, Den Two"):
+            sonos.set_volume("den", 5)
+
+    def test_sonos_unexpected_errors_become_tool_errors(self):
+        def boom():
+            raise OSError("speaker offline")
+        self.kitchen.music_library.get_sonos_favorites = boom
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "speaker offline"):
+            sonos.play("Kitchen", "favorite", "Dinner")
+        class Bad:
+            @property
+            def coordinator(self):
+                raise OSError("group gone")
+        self.den.group = Bad()
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
+            sonos.transport("Den", "pause")
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "group gone"):
+            sonos.play("Den", "station", "kbsu")
+        fake = types.SimpleNamespace(discover=lambda timeout=5: (_ for _ in ()).throw(OSError("net down")))
+        with unittest.mock.patch.dict(sys.modules, {"soco": fake}):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, "net down"):
+                sonos.rooms()
+
+
+if __name__ == "__main__":
+    unittest.main()
