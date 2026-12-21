@@ -15905,7 +15905,31 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(board.lilguy_estimate("No paths here\n", repo), (0, 0))
         self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (0, 0))
         self.touch("src/a.ts")
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 10))
+        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 40))
+        self.assertEqual(board.lilguy_estimate("Add src/a.ts and src/new.md\n", repo), (2, 20))
+
+    def test_lilguy_fit_new_code_file_estimated_over_limit(self):
+        """Job 2962: a new non-.md file is built at about 4x the per-file lines (job 1623: 10 estimated, +123 built)."""
+        self.points(1)
+        self.touch("src/a.ts")
+        (self.jd / "feature.md").write_text("Add src/new.ts that reads the cookie jar\n")
+        self.assertEqual(board.lilguy_estimate("Add src/new.ts\n", self.root.parent)[1], 40)
+        out = self.fit()
+        self.assertIs(out["fit"], False)
+        self.assertIn("about 40 added lines", out["why"])
+        (self.jd / "feature.md").write_text("Edit src/a.ts to read the jar\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_lilguy_fit_refuses_critical_item(self):
+        """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point lilguy fit."""
+        self.points(1)
+        self.touch("src/route.ts")
+        (self.jd / "feature.md").write_text("Critical: scope the lookup in src/route.ts to the shop\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "request starts Critical:"})
+        (self.jd / "feature.md").write_text("Lane: lilguy\nCritical: scope the lookup in src/route.ts\n")
+        self.assertEqual(self.fit()["fit"], True)  # the header Lane: pin is checked first
+        (self.jd / "feature.md").write_text("Scope the lookup in src/route.ts; Critical: no\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
     def tracked(self, files):
         """Write each repo-relative path -> text under the repo (the scrum dir's parent), then make it a git repo that
