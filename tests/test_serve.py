@@ -23021,6 +23021,7 @@ class ProdErrorsTest(unittest.TestCase):
             self.serve.ACTIONS_ALERT.clear()
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # actions_alert runs on slow_ticks_bg's thread
             self.serve.ACTIONS_ALERT.clear()
         self.assertEqual([c.args[0] for c in tick.call_args_list], ["p1", "p2"])
         self.assertEqual(tick.call_args.args[1:], (self.repo, self.root))
