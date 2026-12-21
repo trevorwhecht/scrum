@@ -9713,6 +9713,11 @@ class BoardTest(unittest.TestCase):
                          "blocked: 003-third was aborted or removed, so this job has nothing to wait for.")
         self.assertEqual(jobs[1]["options"][0]["command"], "abort 002-second --requeue")
 
+    def test_moved_to_reads_the_folder_from_cloud_moved(self):
+        self.assertEqual(board.moved_to({"reason": "moved to my-repo.v2 backlog"}), "my-repo.v2")
+        for reason in ("moved to a/b backlog", "moved to a b backlog", "moved to x backlog now", "moved to Terminal batch 3", None):
+            self.assertIsNone(board.moved_to({"reason": reason}))
+
     def moved_board(self, backlog, registered=True):
         """001-first moved to billmeez; 002-second waits on it (and 003-gone, aborted without a move, listed first)."""
         other = Path(self.tmp.name) / "billmeez"
