@@ -14,7 +14,7 @@ and a link whose real file is outside every root never are.
 search() and read() reach only that list, and read() takes nothing else. save() writes only to the home memory
 folder, under one lock, replacing each file whole. Stdlib only; errors are mcp_bridge.ToolError.
 """
-import contextlib, datetime, fcntl, json, os, re, sys  # noqa: E401
+import contextlib, datetime, fcntl, json, os, re, stat, sys  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -102,21 +102,72 @@ def note_files():
     return out
 
 
+def dev_root():
+    return home() / "Developer"
+
+
+def text_of(real):
+    """The text of a regular file (undecodable bytes replaced), or None when it is not one or cannot be read."""
+    try:
+        if not stat.S_ISREG(os.stat(real).st_mode):  # a FIFO or device would block or never end
+            return None
+        with open(real, "rb") as f:
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def dev_file(path):
+    """The real file behind `path`, a ~/Developer/... path; a ToolError says why a path is not one."""
+    p = home() / path[2:] if path.startswith("~/") else Path(path)
+    if not claude_map.under(p, dev_root()):
+        raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned "
+                        "or a file under ~/Developer")
+    real = claude_map.realpath(p)
+    if not real.is_file():
+        raise ToolError(f"{path} is not a file under ~/Developer")
+    return real
+
+
+def dev_files():
+    """[(~/... path, real file)] of every file under ~/Developer, in walk order."""
+    out = []
+    for dirpath, dirs, files in os.walk(dev_root()):
+        dirs.sort()
+        for name in sorted(files):
+            f = Path(dirpath) / name
+            out.append((shown(f), claude_map.realpath(f)))
+    return out
+
+
+def search_hit(query, q, path, text):
+    """(rank key, hit) when `text` at `path` matches `query`, else None. A cheap substring test on the lowered text
+    comes first, so a file with too few of the words is never split into words."""
+    low = f"{path}\n{text}".lower()
+    if sum(w in low for w in q) < (len(q) if len(q) <= 2 else len(q) - 1) or not mcp_bridge.matches(query, f"{path}\n{text}"):
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
+    return (-len(q & mcp_bridge.words(path)), -len(lines)), {"path": path, "lines": lines[:LINES_MAX]}
+
+
 def search(query):
-    """At most SEARCH_MAX notes matching `query` (mcp_bridge.matches on the path and text), each with up to LINES_MAX
-    lines holding a query word; notes whose path holds the words come first."""
+    """At most SEARCH_MAX notes and ~/Developer files matching `query` (mcp_bridge.matches on the path and text), each
+    with up to LINES_MAX lines holding a query word; notes whose path holds the words come first. A file reached by
+    two paths is searched once, by its note_files() path when it has one."""
     q = mcp_bridge.words(query)
     if not q:
         raise ToolError("query needs at least one real word")
-    hits = []
-    for path, real in note_files().items():
-        text = claude_map.read(real) or ""
-        if not mcp_bridge.matches(query, f"{path}\n{text}"):
+    hits, seen = [], set()
+    listed = note_files()
+    for path, real in list(listed.items()) + dev_files():
+        if real in seen:
             continue
-        lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
-        hits.append((-len(q & mcp_bridge.words(path)), -len(lines), {"path": path, "lines": lines[:LINES_MAX]}))
-    hits.sort(key=lambda h: h[:2])
-    return [h[2] for h in hits[:SEARCH_MAX]]
+        seen.add(real)
+        text = (claude_map.read(real) if path in listed else text_of(real)) or ""
+        if hit := search_hit(query, q, path, text):
+            hits.append(hit)
+    hits.sort(key=lambda h: h[0])
+    return [h[1] for h in hits[:SEARCH_MAX]]
 
 
 def read(path, part=1):
@@ -129,11 +180,12 @@ def read(path, part=1):
     if path.startswith(str(home()) + os.sep):
         path = shown(path)
     real = note_files().get(path)
-    if real is None:
-        raise ToolError(f"{path} is not one of the notes a chat may read: use a ~/... path that notes_search returned")
+    listed = real is not None
+    if not listed:
+        real = dev_file(path)
     if isinstance(part, bool) or not isinstance(part, int):
         raise ToolError("part is a whole number from 1")
-    text = claude_map.read(real)
+    text = claude_map.read(real) if listed else text_of(real)
     if text is None:
         raise ToolError(f"could not read {path}")
     if len(text) <= mcp_bridge.MAP_MAX:

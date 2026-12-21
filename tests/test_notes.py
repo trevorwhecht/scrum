@@ -365,6 +365,24 @@ class NotesTest(unittest.TestCase):
             self.assertNotIn(f"{notes.shown(acme)}/docs/{n}.md", shown)
         self.assertIn(f"{notes.shown(acme)}/docs/to-pricing.md", shown)
 
+    # ---- the ~/Developer tier: any text file, read-only ----
+
+    def test_developer_note_found_and_read(self):
+        dev = self.home / "Developer"
+        put(dev / "mechanical" / "CLAUDE.md", "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        put(dev / "mechanical" / "tacoma" / "brakes.txt", "Wombat pads, front axle.\n")
+        self.assertEqual(notes.read("~/Developer/mechanical/CLAUDE.md"), "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        self.assertEqual(notes.read(str(dev / "mechanical" / "CLAUDE.md")),  # the full path is the same file
+                         "# Mechanical\nTorque the wombat bolts to 25 ft-lb.\n")
+        self.assertEqual(notes.read("~/Developer/mechanical/tacoma/brakes.txt"), "Wombat pads, front axle.\n")
+        found = {r["path"]: r["lines"] for r in notes.search("wombat")}
+        self.assertEqual(found, {"~/Developer/mechanical/CLAUDE.md": ["Torque the wombat bolts to 25 ft-lb."],
+                                 "~/Developer/mechanical/tacoma/brakes.txt": ["Wombat pads, front axle."]})
+        self.assertEqual([r["path"] for r in notes.search("mechanical torque")], ["~/Developer/mechanical/CLAUDE.md"])
+        for missing in ("~/Developer/mechanical/nope.md", "~/Developer/mechanical", "~/Developer"):
+            with self.assertRaises(mcp_bridge.ToolError, msg=missing):  # no such file, or a folder
+                notes.read(missing)
+
 
 if __name__ == "__main__":
     unittest.main()
