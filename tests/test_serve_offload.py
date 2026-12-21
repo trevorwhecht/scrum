@@ -324,6 +324,16 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
         self.assertIn("- [ ] [1] Lane: task. text Nick that the order is ready\n", self.backlog())
 
+    def test_task_lane_in_spec_only_stays_home(self):
+        """Job 2976 round 1: an item whose pre-written spec alone pins `Lane: task` never goes to the cloud runner."""
+        self.api_credit(150, expires=self.expires_in(3))
+        root = self.simple_items("[1] Text Nick that the order is ready", "[3] Fix the widget")
+        spec = self.board.spec_path(root, "Text Nick that the order is ready")
+        spec.write_text("# Spec\nLane: task\n\n## Likely files\n- `src/f.py`\n")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Text Nick that the order is ready\n", self.backlog())
+
     def test_owa_on_pace_keeps_simple_items_home(self):
         self.api_credit(15, expires=self.expires_in(3))  # 90% of the window gone, 92.5% spent
         self.simple_items("[1] Fix the gadget. Lane: simple.")

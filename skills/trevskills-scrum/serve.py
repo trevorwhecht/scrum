@@ -5195,7 +5195,8 @@ def shop_tick(project, repo, root) -> bool:
             text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else None
             if not simple_ok and (re.search(r"\bLane:\s*(?:simple|lilguy)\b", item["text"], re.I)  # legacy lilguy = simple
                                   or board.header_value(spec, "Lane", board.LANES) == "simple") \
-                    or board.header_in(board.feature_text(item["text"]), "Lane", board.LANES) == "task" \
+                    or "task" in (board.header_in(board.feature_text(item["text"]), "Lane", board.LANES),
+                                  board.header_value(spec, "Lane", board.LANES)) \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms):

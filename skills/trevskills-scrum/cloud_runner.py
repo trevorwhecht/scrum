@@ -245,7 +245,7 @@ def held_by_account(boards) -> dict:
 def lane_cap(spec_text: str) -> int:
     """LANE_CAP_USD for the spec's first `Lane:` line (its first word), 20 for any other or missing lane."""
     m = re.search(r"^Lane:[ \t]*([A-Za-z]+)", spec_text or "", re.M)
-    return LANE_CAP_USD.get(m[1].lower() if m else "", LANE_CAP_USD["standard"])
+    return LANE_CAP_USD.get(board.legacy_lane(m[1].lower()) if m else "", LANE_CAP_USD["standard"])  # legacy lilguy = simple
 
 
 def session_cap(spec_text: str, left_usd: float, held: float, simple: bool = False) -> float:

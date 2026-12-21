@@ -2696,6 +2696,16 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Lane: task. text Nick that the order is ready {p:5}\n"
                          "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
 
+    def test_task_lane_in_spec_only_stays_home(self):
+        """Job 2976 round 1: an item whose pre-written spec alone pins `Lane: task` stays home too."""
+        self.pulse(["CPU busy"] * 21, 1200)
+        root = self.project("mm", [], AUTO)
+        self.backlog(root, "Text Nick that the order is ready {p:5}", "Fix the gadget {p:3}",
+                     specs={"Text Nick that the order is ready": "# Text Nick\nLane: task\n\n## Likely files\n- none\n"})
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Text Nick that the order is ready {p:5}\n"
+                         "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
+
     def test_new_work_non_simple_item_unchanged_by_long_hold(self):
         self.pulse(["CPU busy"] * 21, 1200)
         root = self.project("mm", [], AUTO)

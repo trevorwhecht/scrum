@@ -22410,6 +22410,14 @@ class TaskLaneTest(unittest.TestCase):
         self.assertTrue(board.light_job(self.root, {"id": self.id, "lane": "task"}))
         self.assertFalse(board.heavy_job(self.root, {"text": "Lane: task. text Nick that the order is ready"}))
 
+    def test_cloud_claim_skips_item_whose_spec_pins_task(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, head in (("Text Nick that the order is ready", "Lane: task\n"), ("Free", "")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"# {text}\n{head}\n## Likely files\n- `{text[0].lower()}.py`\n")
+        self.assertEqual([c["feature"] for c in board.cmd_cloud_claim(self.root, 5)["claimed"]], ["Free"])
+
     def test_start_of_a_task_job_gets_the_task_prompt(self):
         (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
         prompt = board.simple_prompt(self.root, board.find(board.read_board(self.root), self.id))
