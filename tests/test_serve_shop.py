@@ -3149,14 +3149,18 @@ class ShopTunnelStderrTest(unittest.TestCase):
         for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json")),
                   mock.patch.object(serve.board, "projects", return_value={"billmeez": self.root.parent}),
                   mock.patch.dict(serve.SHOP_TUNNELS, clear=True),
+                  mock.patch.dict(serve.SHOP_TUNNEL_BLAME, clear=True),
                   mock.patch.object(serve.subprocess, "Popen", side_effect=popen),
                   mock.patch.object(serve.subprocess, "run", side_effect=run)):
             p.start()
             self.addCleanup(p.stop)
 
-    def tick(self):
+    def tick(self, join=True):
         with mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.serve.shop_tunnel_tick()
+            for t in list(self.serve.SHOP_TUNNEL_BLAME.values()) if join else []:
+                t.join(30)
+                self.assertFalse(t.is_alive())
         return err.getvalue()
 
     def lsof_runs(self):
@@ -3177,6 +3181,8 @@ class ShopTunnelStderrTest(unittest.TestCase):
         out = self.tick()
         self.assertIn("pid 4321 (sshd)", out)
         self.assertEqual(self.kills(), [["ssh", "shopmac", *self.serve.shop.SSH_OPTS, "kill", "4321"]])
+        self.assertEqual(len(self.kwargs), 1, "the next tunnel starts only after the kill")
+        self.tick()
         self.assertEqual(len(self.kwargs), 2)
         self.tick()
         self.assertEqual(len(self.kwargs), 2, "the second tunnel stays up")
@@ -3190,6 +3196,7 @@ class ShopTunnelStderrTest(unittest.TestCase):
         out = self.tick()
         self.assertIn("pid 777 (postgres)", out)
         self.assertEqual(self.kills(), [])
+        self.tick()
         self.assertEqual(len(self.kwargs), 2, "still restarts")
 
     def test_other_stderr_runs_no_lsof(self):
@@ -3213,7 +3220,33 @@ class ShopTunnelStderrTest(unittest.TestCase):
                 self.tick()
                 out = self.tick()
                 self.assertIn("holder lookup failed", out)
+                self.tick()
                 self.assertEqual(len(self.kwargs), 2)
+
+    def test_hung_lookup_never_holds_the_tick(self):
+        release, started, lookups = threading.Event(), threading.Event(), []
+        plain = self.serve.subprocess.run.side_effect
+
+        def hung(argv, **kw):
+            if "lsof" in argv:
+                lookups.append(argv)
+                started.set()
+                release.wait(60)
+            return plain(argv, **kw)
+        self.addCleanup(release.set)
+        self.serve.subprocess.run.side_effect = hung
+        self.tick()
+        t0 = time.monotonic()
+        self.tick(join=False)
+        self.assertTrue(started.wait(30))
+        self.tick(join=False)
+        self.assertLess(time.monotonic() - t0, 10, "the ticks return while the lookup hangs")
+        self.assertEqual(len(lookups), 1, "a second tick starts no second lookup")
+        self.assertEqual(len(self.kwargs), 1, "the restart waits for the lookup")
+        release.set()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2)
 
     def test_tunnel_stderr_goes_to_file(self):
         self.codes = [None]

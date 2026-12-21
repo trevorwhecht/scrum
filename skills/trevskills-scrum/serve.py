@@ -4833,6 +4833,7 @@ def write_shop_room():
 
 
 SHOP_TUNNELS = {}  # jobs 2275, 2278: (port, worker alias) -> subprocess.Popen of shop_tunnel_tick's ssh -R tunnels; memory only
+SHOP_TUNNEL_BLAME = {}  # job 2990: (port, worker alias) -> the shop_tunnel_blame thread; that tunnel's restart waits for it
 
 
 def shop_tunnel_aliases(root, project=None) -> list:
@@ -4918,7 +4919,9 @@ def shop_tunnel_tick():
     which shop_tick reads as that worker having the database, and board.shop_project_excluded as the project being
     shop-able, while it is under board.SHOP_ROOM_TTL seconds old; a tunnel started this tick writes none yet, since its
     forward may still fail. One that exited prints `watchdog: shop tunnel <port> to <alias> exited <code>; restarting`,
-    loses its marker and starts again; one whose worker is no longer wanted is stopped with its marker, the port's other
+    loses its marker and starts again (job 2990: with its last stderr line; when that says `remote port forwarding
+    failed`, shop_tunnel_blame runs on its own thread, one per (port, alias) in SHOP_TUNNEL_BLAME, and the restart waits
+    for the first tick after it ends, so a stale sshd holder is killed first); one whose worker is no longer wanted is stopped with its marker, the port's other
     workers untouched. A project whose read fails keeps every tunnel of its port as it is. Under unittest it runs only
     with SCRUM_REGISTRY set."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
@@ -4940,6 +4943,10 @@ def shop_tunnel_tick():
     for key in [k for k in SHOP_TUNNELS if k not in want and k[0] not in keep]:
         shop_tunnel_stop(*key, SHOP_TUNNELS.pop(key))
     for port, alias in want:
+        blame = SHOP_TUNNEL_BLAME.get((port, alias))
+        if blame and blame.is_alive():  # its holder lookup or kill still runs: the restart waits for the next tick
+            continue
+        SHOP_TUNNEL_BLAME.pop((port, alias), None)
         proc = SHOP_TUNNELS.get((port, alias))
         if proc and proc.poll() is None:
             board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
@@ -4952,10 +4959,17 @@ def shop_tunnel_tick():
             except OSError:
                 lines = []
             last = lines[-1] if lines else ""
-            print(f"watchdog: shop tunnel {port} to {alias} exited {proc.poll()}{": " + last if last else ""}; restarting", file=sys.stderr,
+            tail = f": {last}" if last else ""
+            print(f"watchdog: shop tunnel {port} to {alias} exited {proc.poll()}{tail}; restarting", file=sys.stderr,
                   flush=True)
             shop_tunnel_stop(port, alias, proc)
-            shop_tunnel_blame(port, alias, last)
+            if "remote port forwarding failed" in last:  # job 2990: its ssh calls run off the watchdog thread
+                del SHOP_TUNNELS[(port, alias)]
+                t = threading.Thread(target=shop_tunnel_blame, args=(port, alias, last), name="shop-tunnel-blame",
+                                     daemon=True)
+                t.start()
+                SHOP_TUNNEL_BLAME[(port, alias)] = t
+                continue
         else:
             shop_tunnel_leftover(port, alias)
         argv = ["ssh", alias, *shop.SSH_OPTS, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{port}:127.0.0.1:{port}"]
