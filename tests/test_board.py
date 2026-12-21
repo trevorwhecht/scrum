@@ -9767,8 +9767,8 @@ class BoardTest(unittest.TestCase):
         self.assertIn("(moved from 002-second) {needs #cd34} {needs #ab12}", first)
         self.assertEqual(self.jobs()[2]["stage"], "aborted")
 
-    def assert_ask_kept_with_blocker(self, **fields):
-        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+    def assert_ask_kept_with_blocker(self, backlog="", **fields):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n" + backlog)
         self.set_dep_stage("003-gone", **fields)
         board.wake_waiting(self.root)
         self.assertNotIn("002-second", path.read_text())
@@ -9778,7 +9778,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.assert_ask_kept_with_blocker(stage="aborted")["stage"], "needs-human")
 
     def test_wake_waiting_keeps_the_ask_when_another_blocker_moved_elsewhere(self):
-        job = self.assert_ask_kept_with_blocker(stage="aborted", reason="moved to other backlog")
+        job = self.assert_ask_kept_with_blocker("- [ ] Gone thing (moved from 003-gone) {#cd34}\n",
+                                                 stage="aborted", reason="moved to other backlog")
         self.assertEqual(job["stage"], "needs-human")
 
     def test_wake_waiting_keeps_the_ask_when_another_blocker_still_runs(self):
