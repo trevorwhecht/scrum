@@ -518,8 +518,11 @@ class NotesTest(unittest.TestCase):
             with self.assertRaises(mcp_bridge.ToolError, msg=rel):
                 notes.read(str(dev / rel))
             self.assertFalse(self.shown_in_list(rel), rel)
+        for alias in ("vault/paßword.txt", "vault/app.keyﬆore", "vault/cuﬆomers/notes.txt"):  # APFS opens each as
+            with self.assertRaises(mcp_bridge.ToolError, msg=alias):  # the blocked file above by its plain name
+                notes.read(f"~/Developer/{alias}")
         for folder in (".git", "recoverCodes", "customers", "vault/export", "vault/exports", "vault/customers",
-                       "repos/contract-code/logins", "repos/shop/playwright/.auth", "fold/cuﬆomers"):
+                       "repos/contract-code/logins", "repos/shop/playwright/.auth", "fold/cuﬆomers", "vault/cuﬆomers"):
             with self.assertRaises(mcp_bridge.ToolError, msg=folder):
                 notes.list_dir(f"~/Developer/{folder}")
             self.assertFalse(self.shown_in_list(folder), folder)
@@ -625,6 +628,10 @@ class NotesTest(unittest.TestCase):
                 notes.list_dir(f"~/Developer/shop/{rel.rsplit('/', 1)[0]}")
         with self.assertRaises(mcp_bridge.ToolError):
             notes.list_dir("~/Developer/kit/diſt")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.read("~/Developer/shop/diſt/a.md")  # APFS opens it as dist/a.md above
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.list_dir("~/Developer/shop/diſt")
 
     def test_developer_values_redacted(self):
         gh, aws, jwt = "gh" + "p_" + "Ab1" * 12, "AK" + "IA" + "ABCDEFGH23456789", "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
