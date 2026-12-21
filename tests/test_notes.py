@@ -473,7 +473,7 @@ class NotesTest(unittest.TestCase):
         "vault/id_rsa", "vault/id_rsa.pub", "vault/id_ed25519", "vault/id_ecdsa", "vault/id_dsa",  # ssh keys
         "vault/api-token.txt", "vault/client_secret.txt", "vault/credentials.txt", "vault/login.sh",
         "vault/password.txt", "vault/codex-auth.json", "vault/.netrc", "vault/.npmrc", "vault/.pypirc",  # names
-        ".git/config", "vault/.git/HEAD",  # git
+        ".git/config", "vault/.git/HEAD", "repos/shop/.git",  # git, and a worktree's .git file
         "vault/db.sql", "vault/pg.dump", "vault/notes.bak", "vault/site.backup", "vault/app.sqlite",
         "vault/app.sqlite3", "vault/app.db", "vault/logs.gz", "vault/site.zip", "vault/site.tar", "vault/site.tgz",
         "repos/contract-code/logins/acme.enc", "repos/contract-code/login", "vault/acme.enc",  # encrypted logins
@@ -586,6 +586,9 @@ class NotesTest(unittest.TestCase):
         put(shop / "scripts" / "build", "okapi a file named build\n")
         put(dev / "kit" / "Node_Modules" / "pkg" / "p.md", "okapi package in any case\n")
         put(dev / "kit" / "reel.mov" / "cut.md", "okapi notes in a folder named like a video\n")  # a near miss
+        put(self.acme / "docs" / "long.md", "tapir " + "w" * 600 * 1024)  # a note on the list keeps its own rules
+        self.assertEqual(notes.read("~/Developer/repos/acme/docs/long.md").partition("\n")[2][:9], "tapir www")
+        self.assertEqual([r["path"] for r in notes.search("tapir")], ["~/Developer/repos/acme/docs/long.md"])
         self.assertEqual(edge.stat().st_size, 512 * 1024)
         self.assertEqual(big.stat().st_size, 512 * 1024 + 6)
         self.assertEqual(notes.read("~/Developer/shop/edge.txt").partition("\n")[2][:9], "okapi zzz")  # in parts

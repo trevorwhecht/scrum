@@ -60,8 +60,9 @@ SECRET_SHAPES = (
     r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*",  # JWTs
 )
 SHAPES = re.compile("|".join(f"(?:{s})" for s in SECRET_SHAPES))
-# Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees.
-DEV_SKIP = {"node_modules", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__"} | claude_map.SKIP_DIRS
+# Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees
+# (claude_map.SKIP_DIRS brings node_modules, __pycache__, .git, .trash, synced and worktrees).
+DEV_SKIP = {".next", "dist", "build", "out", ".venv", "venv"} | claude_map.SKIP_DIRS
 # File and folder names under ~/Developer never listed, searched or read, one kind a line (matched whole, any case).
 BLOCK = (
     claude_map.NEVER_OPEN.pattern,  # .env*, .credentials.json, .claude.json, mcp-secret, mcp-public-url

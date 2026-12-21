@@ -780,8 +780,8 @@ class Builder:
                  "it returns that note of this map, built fresh from the files. Start at [[index]].",
                  "- `notes_search`, `notes_read` and `notes_list` reach the local notes (see [[what lives where]]) and, "
                  "read-only, any text file under `~/Developer`: secrets, keys, logins, dumps, exports, `.git`, build "
-                 "and package folders and files over 512 KB are never shown, and secret values come back as "
-                 "`[redacted]`.")
+                 "and package folders, binaries and files over 512 KB are never shown, and secret values come back "
+                 "as `[redacted]`.")
 
     def render_other_repos(self):
         self.note("other repos", "Folders the home CLAUDE.md repo map names that are not registered scrum projects. "
