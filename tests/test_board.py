@@ -15532,7 +15532,7 @@ class SimpleFitTest(unittest.TestCase):
         for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Steps 0-7 only", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md", "prodcheck.md"))
-        self.assertLess(len(res.stdout), whole * 2 / 3)
+        self.assertLess(len(res.stdout), whole * 3 / 4)  # job 2992: Fast lane left newjob.md, so the simple parts are a larger share
 
     def test_simple_fit_false_prints_no_read(self):
         for setup in (lambda: self.points(3), lambda: (self.points(1), (self.jd / "feature.md").write_text("Lane: fast\n"))):
@@ -15571,9 +15571,9 @@ class SimpleFitTest(unittest.TestCase):
         self.assertEqual(start.count("sed -n "), 2)
         res = subprocess.run(start, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
-        for want in ("2. **Base:**", "## Fast lane", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
+        for want in ("2. **Base:**", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
             self.assertIn(want, res.stdout)
-        for bad in ("1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
+        for bad in ("## Fast lane", "Applies only while the job's `lane` is `fast`", "1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         merge = board.pipeline_read("merge")
         self.assertEqual(merge.count("sed -n "), 2)

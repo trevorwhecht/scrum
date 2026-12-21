@@ -6955,7 +6955,8 @@ SIMPLE_READ_PARTS = (
 )
 
 
-# Same shape for a fast or standard job, keyed by the part `lane-read` takes: `start` at the job's start, `merge` when
+# Same shape for a fast or standard job, keyed by the part `lane-read` takes: `start` at the job's start (newjob.md holds no
+# Fast lane: SKILL.md's pointer sends a fast job to lanes/fast.md, job 2992), `merge` when
 # the session first reaches Merge (job 1553: merge.md read at the start rode every later turn); an end of None reads to
 # the file's last line
 PIPELINE_READ_PARTS = {

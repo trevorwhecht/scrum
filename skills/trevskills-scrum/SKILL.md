@@ -111,7 +111,7 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/runall.md` when this lane runs
 
 ## Fast lane
 
-Read `$HOME/.claude/skills/trevskills-scrum/lanes/newjob.md` when this section runs.
+Read `$HOME/.claude/skills/trevskills-scrum/lanes/fast.md` when this section runs.
 
 ## Debug lane
 
