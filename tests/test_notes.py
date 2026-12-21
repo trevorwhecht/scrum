@@ -589,6 +589,31 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(notes.read("~/Developer/repos/acme/docs/commits.md"), "Co-Authored-By: Claude\nkey: the price sheet\n")
         self.assertEqual(notes.search("price sheet")[0]["lines"], ["key: the price sheet"])  # notes come back as before
 
+    def test_developer_search_ranks_md_first_and_caps_at_20(self):
+        dev = self.home / "Developer"
+        for i in range(25):  # more matching lines and the word in the path: these would come first by those alone
+            put(dev / "garage" / f"ibis-log-{i:02}.txt", "ibis\n" * 6)
+        for i in range(4):
+            put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
+        put(self.acme / "docs" / "birds.md", "an ibis note\n")  # a note on the list ranks with the .md files
+        put(dev / "garage" / "README.MD", "ibis readme\n")
+        found = [r["path"] for r in notes.search("ibis")]
+        self.assertEqual(len(found), 20)
+        self.assertEqual(set(found[:6]), {"~/Developer/repos/acme/docs/birds.md", "~/Developer/garage/README.MD",
+                                          *(f"~/Developer/garage/notes/n{i}.md" for i in range(4))})
+        self.assertTrue(all(p.startswith("~/Developer/garage/ibis-log-") for p in found[6:]), found)
+        self.assertEqual(found[6], "~/Developer/garage/ibis-log-00.txt")
+        for i in range(4, 22):
+            put(dev / "garage" / "notes" / f"n{i}.md", "one ibis line\n")
+        found = [r["path"] for r in notes.search("ibis")]
+        self.assertEqual(len(found), 20)
+        self.assertTrue(all(p.lower().endswith(".md") for p in found), found)  # 24 .md hits fill every place
+        put(self.acme / "scrum" / "jobs" / "003-c" / "review.md", "heron in a job\n")  # a project's scrum folder
+        put(dev / "vid" / "scrum" / "plan.txt", "heron in a scrum folder\n")
+        self.assertEqual(notes.search("heron"), [])  # not searched: jobs are scrum_find's
+        self.assertEqual(notes.read("~/Developer/vid/scrum/plan.txt"), "heron in a scrum folder\n")  # still read
+        self.assertEqual(notes.list_dir("~/Developer/vid/scrum")["entries"], [{"name": "plan.txt", "kind": "file"}])
+
 
 if __name__ == "__main__":
     unittest.main()

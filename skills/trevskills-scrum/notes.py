@@ -39,8 +39,9 @@ MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".i
          ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".aac", ".flac", ".ogg", ".webm", ".avi", ".mkv",
          ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pdf"}
 # A KEY=value or key: value pair whose key names a secret: the value (inside its quotes, if any) becomes [redacted].
-SECRET_PAIR = re.compile(r"""(["']?[\w.-]*(?:key|token|secret|passw(?:or)?d|credential|auth)[\w.-]*["']?[ \t]*[:=][ \t]*)"""
-                         r"""(?:(["'])[^"'\n]*\2|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
+# A key starts where a word does and runs at most 80 characters, so a long run of letters is scanned once.
+SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?[\w.-]{0,80}?(?:key|token|secret|passw(?:or)?d|credential|auth)[\w.-]{0,80}"""
+                         r"""["']?[ \t]*[:=][ \t]*)(?:(["'])[^"'\n]*\2|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
 # Secrets known by their shape, each replaced whole by [redacted], one kind a line.
 SECRET_SHAPES = (
     r"-----BEGIN [A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*-----|\Z)",  # PEM blocks, to the end when unclosed
@@ -238,11 +239,12 @@ def dev_path(path, folder=False, listed=frozenset):
 
 def dev_files():
     """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order, links to a file
-    last (so a file reached both ways is found by its own path); blocked and skipped folders are pruned before they
-    are entered, and links to folders are not followed."""
+    last (so a file reached both ways is found by its own path); blocked and skipped folders, and the projects'
+    scrum/ folders (jobs and digests, well over half the files, which scrum_find reaches), are pruned before they are
+    entered, and links to folders are not followed."""
     plain, linked = [], []
     for dirpath, dirs, files in os.walk(dev_root()):
-        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.lower() not in DEV_SKIP)
+        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.lower() not in DEV_SKIP | {"scrum"})
         for name in sorted(files):
             f = Path(dirpath) / name
             real, _why = dev_check(f, False)
@@ -278,32 +280,45 @@ def list_dir(path, part=1):
     return reply
 
 
-def search_hit(query, q, path, text):
-    """(rank key, hit) when `text` at `path` matches `query`, else None. A cheap substring test on the lowered text
-    comes first, so a file with too few of the words is never split into words."""
+def search_hit(query, q, path, text, secret=False):
+    """(rank key, hit) when `text` at `path` matches `query`, else None; `secret` matches and shows the text redacted.
+    A cheap substring test on the lowered text comes first, so a file with too few of the words is never redacted or
+    split into words (redacting only removes words, and adds "redacted")."""
     low = f"{path}\n{text}".lower()
-    if sum(w in low for w in q) < (len(q) if len(q) <= 2 else len(q) - 1) or not mcp_bridge.matches(query, f"{path}\n{text}"):
+    if sum(w in low or (secret and w == "redacted") for w in q) < (len(q) if len(q) <= 2 else len(q) - 1):
+        return None
+    if secret:
+        text = redact(text)
+    if not mcp_bridge.matches(query, f"{path}\n{text}"):
         return None
     lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
     return (-len(q & mcp_bridge.words(path)), -len(lines)), {"path": path, "lines": lines[:LINES_MAX]}
 
 
+def is_md(path):
+    return Path(path).suffix.lower() == ".md"
+
+
 def search(query):
     """At most SEARCH_MAX notes and ~/Developer files matching `query` (mcp_bridge.matches on the path and text), each
-    with up to LINES_MAX lines holding a query word; notes whose path holds the words come first. A file reached by
-    two paths is searched once, by its note_files() path when it has one."""
+    with up to LINES_MAX lines holding a query word: .md files first, then by how many query words the path holds,
+    then by matching lines. A file reached by two paths is searched once, by its note_files() path when it has one;
+    a ~/Developer file is matched redacted, and the other files are not read when the .md files fill the reply."""
     q = mcp_bridge.words(query)
     if not q:
         raise ToolError("query needs at least one real word")
-    hits, seen = [], set()
-    listed = note_files()
-    for path, real in list(listed.items()) + dev_files():
-        if real in seen:
-            continue
-        seen.add(real)
-        text = (claude_map.read(real) if path in listed else redact(text_of(real) or "")) or ""  # matched redacted
-        if hit := search_hit(query, q, path, text):
-            hits.append(hit)
+    listed, seen = note_files(), set()
+    files = [(p, r) for p, r in list(listed.items()) + dev_files() if not (r in seen or seen.add(r))]
+    hits = []
+    for md in (True, False):
+        if not md and len(hits) >= SEARCH_MAX:
+            break  # every place already holds a .md file, which ranks first
+        for path, real in files:
+            if is_md(path) != md:
+                continue
+            text = (claude_map.read(real) if path in listed else text_of(real)) or ""
+            if hit := search_hit(query, q, path, text, secret=path not in listed):
+                hits.append(((not md, *hit[0]), hit[1]))
     hits.sort(key=lambda h: h[0])
     return [h[1] for h in hits[:SEARCH_MAX]]
 
