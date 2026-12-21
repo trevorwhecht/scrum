@@ -35,6 +35,7 @@ brew install gh && gh auth login   # needed to open and merge PRs
 | --- | --- |
 | `/trevskills-scrum <feature>` | runs a new job |
 | `/trevskills-scrum simple "<feature>"` | makes the change in the job's own worktree with no subagents, runs the checks, then squash-merges it as a PR |
+| `/trevskills-scrum lilguy "<task>"` (or `task`) | does a one-off task that is not a code change (a text, an email, a skill run, a check) right away and writes what it did to the job's report.md: no spec, worktree, PR or review |
 | `/trevskills-scrum next` | runs the first `- [ ]` item in `scrum/backlog.md` |
 | `/trevskills-scrum approve <id>` | merges a needs-human job |
 | `/trevskills-scrum rework <id> "<feedback>"` | sends a job back to the builder with 2 more rounds |

@@ -1621,6 +1621,28 @@ class ContractTest(unittest.TestCase):
         self.assertIn("headless", resuming)
         self.assertIn("skip SendMessage", resuming)
 
+    def test_lilguy_names_only_the_task_lane(self):
+        """Job 2976: after the Lilguy lane became Simple scrum, `lilguy` outside tests names only the new Lilguy (task)
+        lane or a legacy read marked `legacy lilguy = simple`."""
+        out = subprocess.run(["git", "grep", "-n", "-i", "lilguy", "--", "skills", "agents", "tests", "README.md",
+                              "CLAUDE.md", ".claude"], cwd=ROOT, capture_output=True, text=True)
+        self.assertIn(out.returncode, (0, 1), out.stderr)
+        task_files = ("skills/trevskills-scrum/lanes/task.md", "skills/trevskills-scrum/mcp_bridge.py")
+        task_line = re.compile(r'Lilguy lane|lilguy "?<task|<option value="task">lilguy</option>')
+        bad = []
+        for hit in out.stdout.splitlines():
+            path, _, rest = hit.partition(":")
+            text = rest.partition(":")[2]
+            if path.startswith("tests/"):
+                continue
+            self.assertNotIn("LILGUY_", text, hit)
+            self.assertIsNone(re.search(r"\bdef \w*lilguy", text, re.I), hit)
+            if path in task_files or "legacy lilguy" in text or task_line.search(text):
+                continue
+            bad.append(hit)
+        self.assertEqual(bad, [])
+        self.assertIn("legacy lilguy = simple", (SKILL_DIR / "board.py").read_text())  # the check above saw real hits
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()

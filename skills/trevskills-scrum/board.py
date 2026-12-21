@@ -6723,7 +6723,7 @@ def _simple_trigger(rows, names, feature_text: str) -> str | None:
     if binary := next((p for a, _, p in rows if a is None), None):
         return f"binary file {binary}"
     mechanical = re.search(r"^Lane: (?:simple|lilguy) — mechanical", feature_text, re.M)  # renames, config, docs: any size; legacy lilguy = simple
-    if re.search(r"^Lane: (?:simple|lilguy) — bug, cause pinned", feature_text, re.M):  # legacy lilguy = simple;  # its required repro test is not counted
+    if re.search(r"^Lane: (?:simple|lilguy) — bug, cause pinned", feature_text, re.M):  # legacy lilguy = simple; its required repro test is not counted
         rows = [r for r in rows if not is_test_path(r[2])]
     if not mechanical and (lines := sum(a for a, _, _ in rows)) > SIMPLE_MAX_LINES:
         return f"diff over {SIMPLE_MAX_LINES} added lines ({lines})"
@@ -7117,8 +7117,8 @@ LANES = ("fast", "standard", "debug", "bigboy", "simple", "task", "lilguy")  # t
 
 
 def legacy_lane(lane: str | None) -> str | None:
-    """Job 2976: "simple" for a lane written before the Lilguy lane was renamed Simple scrum (`lilguy`), else lane
-    unchanged. The new Lilguy lane is stored as `task`, so a stored `lilguy` always means Simple scrum."""
+    """Job 2976: "simple" for a lane written before Simple scrum got its name, else lane unchanged (legacy lilguy = simple).
+    The new Lilguy lane is stored as `task`, so an old stored value always means Simple scrum."""
     return "simple" if lane == "lilguy" else lane  # legacy lilguy = simple
 
 
@@ -7644,8 +7644,8 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
 
 
 def fit_file(folder: Path) -> Path:
-    """The job folder's simple-fit verdict file: simple-fit.json, else a lilguy-fit.json written before job 2976
-    (legacy lilguy = simple), else simple-fit.json (the path cmd_simple_fit writes)."""
+    """The job folder's simple-fit verdict file: simple-fit.json, else the file written before job 2976 (legacy lilguy = simple),
+    else simple-fit.json (the path cmd_simple_fit writes)."""
     new, old = Path(folder) / "simple-fit.json", Path(folder) / "lilguy-fit.json"  # legacy lilguy = simple
     return old if not new.exists() and old.exists() else new
 
