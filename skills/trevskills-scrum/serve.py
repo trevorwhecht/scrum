@@ -4991,6 +4991,14 @@ def shop_tracked_tests(root) -> list[str]:
     return [ln.rstrip() for ln in text.splitlines() if re.match(r"\s*- \[ \]", ln) and "tests/" in ln]
 
 
+def shop_held_pool(project, root, jobs) -> list:
+    """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
+    paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches)."""
+    return [j for j in held_work(project, jobs)
+            if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
+            and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
+
+
 def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
@@ -5004,6 +5012,9 @@ def shop_tick(project, repo, root) -> bool:
     launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed); for a
     `- Shop database: tunnel <port>` project, the first whose own board.shop_tunnel_fresh(port, alias) marker is fresh, each
     one passed over getting `no shop tunnel <port>` in SHOP_WHY (job 2278).
+    A project refused only by its stale or missing `- Shop database: tunnel <port>` marker (job 2924: board.shop_project_excluded
+    with tunnel=True would not refuse it) sends nothing; its held jobs get a `shop_full:<alias>` gate (passed_over) for each
+    full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most board.SHOP_HEAVY_PER_WORKER heavy jobs (board.shop_heavy_by_worker):
@@ -5039,9 +5050,7 @@ def shop_tick(project, repo, root) -> bool:
     if board.shop_project_excluded(root, shop=True):
         if not board.shop_project_excluded(root, shop=True, tunnel=True):  # job 2924: only the tunnel marker refuses
             jobs = board.read_board(root)["jobs"]
-            held = [j for j in held_work(project, jobs)
-                    if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
-                    and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
+            held = shop_held_pool(project, root, jobs)
             maxed = shop_full() if held else []
             passed_over(root, held, [f"shop_full:{a}" for a in maxed] or [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
         return False
@@ -5050,9 +5059,7 @@ def shop_tick(project, repo, root) -> bool:
     jobs = board.read_board(root)["jobs"]
     capped = bool(board.heavy_cap_reason(root))  # this Mac is at its heavy cap: heavy held jobs go to the shop first
     by_id = {j["id"]: j for j in jobs}
-    pool = [j for j in held_work(project, jobs)
-            if (is_child(j) or (j.get("queued_launch") or {}).get("action") == "start") and not j.get("paused")
-            and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
+    pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
     pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"lilguy": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a lilguy job the gates held past SHOP_LILGUY_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
