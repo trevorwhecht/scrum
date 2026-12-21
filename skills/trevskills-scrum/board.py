@@ -1437,6 +1437,7 @@ def names_job(named, job_id):
 
 
 MAIN_MAC_RE = re.compile(r"\bmain\s+mac\b", re.I)  # a requeue reason that wants this Mac, not the shop (jobs 1507, 1513)
+SHOP_ENDED = "requeue: shop session ended without a PR"  # serve.py cloud_tick's abort reason for a shop job that landed nothing (job 2887)
 REQUEUE_MARKS = ("priority", "by", "needs", "setup", "added")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
 
 
@@ -1447,8 +1448,8 @@ def requeue_job(root, job, folder, feature):
     one (its id moves from the done line to the new one). Caller holds the lock. job["requeued"] records the
     item_key of the line put back, as the next read parses it, for requeue_loop. A `requeue: depends on jobs ...`
     reason adds an {after <repo>:<job>} marker for each named job on this board that is not done (requeue_after).
-    A shop job (a `shop` field) whose reason names the main Mac (MAIN_MAC_RE, any case) gets a new line ending
-    ` Runs on: main.`, which serve.py shop_tick's fits skips, unless its text already reads Runs on main there."""
+    A shop job (a `shop` field) whose reason names the main Mac (MAIN_MAC_RE, any case) or is SHOP_ENDED (the shop could
+    not land it, jobs 362, 380 and 387) gets a new line ending ` Runs on: main.`, which serve.py shop_tick's fits skips, unless its text already reads Runs on main there."""
     lines, items = read_backlog(root)
     after = requeue_after(root, job)
     claimed = next((i for i in items if i["job"] == job["id"]), None)
@@ -1461,7 +1462,8 @@ def requeue_job(root, job, folder, feature):
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
         text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], None) or job["title"]  # never cut to ITEM_MAX
-        if job.get("shop") and MAIN_MAC_RE.search(str(job.get("reason") or "")) \
+        reason = str(job.get("reason") or "")
+        if job.get("shop") and (MAIN_MAC_RE.search(reason) or reason == SHOP_ENDED) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
@@ -11605,7 +11607,7 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             if gone:
                 dep = next((d for d in gone if moved_to(by_id.get(d))), gone[0])  # any moved blocker, not only the first gone
                 lost[j["id"]] = (dep, j.pop("wake", None), moved_to(by_id.get(dep)), list(deps))
-            elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
+            elif all(dep_met(by_id.get(d)) for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
                 if j.get("wake"):  # no sound: serve.py spawns the retry right away, the card only covers a dead session

@@ -5297,13 +5297,20 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.header_in(board.feature_text(text), "Runs on", board.RUNS_ON), "main")
 
     def test_requeue_adds_runs_on_main_only_for_a_shop_job_naming_the_main_mac(self):
-        cases = {"shop job, other reason": ("requeue: shop session ended without a PR", 36943),
+        cases = {"shop job, other reason": ("requeue: spec writer produced nothing", 36943),
                  "shop job, main in a longer word": ("requeue: the domain Mac mini and mainland Mac are down", 36943),
                  "local job naming the main Mac": (self.MAIN_MAC, None)}
         for name, (reason, shop) in cases.items():
             with self.subTest(name):
                 _, lines = self.requeued("Sort checks\n", reason, shop)
                 self.assertEqual(lines[-1], "- [ ] Sort checks")
+
+    def test_requeue_shop_ended_sends_a_shop_job_to_main_but_not_a_local_one(self):
+        """Job 2887: messageManager jobs 362, 380 and 387 each failed in the shop (gmail-send.py lives outside the repo)."""
+        _, lines = self.requeued("Sort checks\n", board.SHOP_ENDED, shop=36943)
+        self.assertEqual(lines[-1], "- [ ] Sort checks Runs on: main.")
+        _, lines = self.requeued("Sort checks\n", board.SHOP_ENDED)
+        self.assertEqual(lines[-1], "- [ ] Sort checks")
 
     def test_requeue_for_the_main_mac_never_repeats_runs_on_main(self):
         _, lines = self.requeued("Sort checks Runs on: main. Lane: fast.\n", self.MAIN_MAC, 36943)
@@ -9678,6 +9685,20 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((job["stage"], job["reason"]), ("spec", None))
         self.assertNotEqual(job["updatedAt"], "2026-01-01T00:00:00+00:00")
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+
+    def test_wake_waiting_starts_when_a_blocker_closed_as_obsolete(self):
+        """Job 2887: dep_met accepts an obsolete abort, so `gone` skipped it but the start test needed stage done."""
+        for wake in (False, True):
+            with self.subTest(wake=wake):
+                job = {"id": "003-third", "stage": "waiting", "depends_on": ["001-first", "002-second"]}
+                if wake:
+                    job["wake"] = True
+                self.wait_board({"id": "001-first", "stage": "done"},
+                                {"id": "002-second", "stage": "aborted", "reason": "obsolete: done by job 1"}, job)
+                got = board.wake_waiting(self.root)
+                self.assertEqual((got["ready"], got["lost"], got.get("retry")),
+                                 ([] if wake else ["003-third"], [], ["003-third"] if wake else None))
+                self.assertEqual(self.jobs()[2]["stage"], "needs-human" if wake else "spec")
 
     def test_wake_waiting_claims_no_more_than_room(self):
         self.wait_board({"id": "001-first", "stage": "done"},
