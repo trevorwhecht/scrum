@@ -303,6 +303,16 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
         self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main")
 
+    def test_runs_on_pins_only_when_its_word_ends_its_sentence(self):
+        """Job 2944 (job 2887, digest 223): `Runs on: main and a non-shop job` is prose and pins nothing; `.`, `;` or the text end pins."""
+        prose = "Fix the requeue so a shop-ended job requeues with Runs on: main and a non-shop job gets its own gate."
+        self.assertEqual(board.feature_text(prose), prose + "\n")
+        self.assertIsNone(board.header_in(board.feature_text(prose), "Runs on", board.RUNS_ON))
+        for item in ("Fix the widget Runs on: main.", "Fix it. Runs on: main.", "Fix it. Runs on: main", "Fix it. Runs on: main; then more"):
+            out = board.feature_text(item)
+            self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main", item)
+            self.assertEqual([ln for ln in out.splitlines() if ln.startswith("Runs on")], ["Runs on: main"], item)
+
     def test_lane_dash_qualifier_kept_to_its_sentence_end(self):
         """Job 2051: `Lane: lilguy — mechanical ...` / `— bug, cause pinned: ...` route the lilguy lane (_lilguy_trigger,
         ESCAPE_BUG_LANE_RE), so a Lane clause keeps its em-dash qualifier, but only up to the end of its sentence."""
