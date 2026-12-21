@@ -7356,6 +7356,24 @@ class DigestTest(unittest.TestCase):
             {"id": "p1", "target": str(rule), "why": "Seen in 001-a and 002-b (p1).", "old": "old line", "new": "new line",
              "status": "queued", "reason": "needs a human", "kind": "edit"}]})
 
+    def test_newest_digest_stops_at_first_passing_folder(self):
+        """Job 2955: names are sorted before any stat, so 40 digest folders cost at most 2 jobs.txt checks, not 40."""
+        for n in range(1, 41):
+            self.digest([], f"{n:03d}")
+        (self.scrum / "digests" / "notes").mkdir()
+        (self.scrum / "digests" / "041").mkdir()  # newest folder has no jobs.txt: passed over
+        checked = []
+        real = Path.is_file
+
+        def counting(path):
+            if path.name == "jobs.txt":
+                checked.append(path)
+            return real(path)
+        with mock.patch.object(Path, "is_file", counting):
+            found = self.serve.newest_digest(self.scrum / "digests")
+        self.assertEqual(found.name, "040")
+        self.assertLessEqual(len(checked), 2)
+
     def test_weekly_dir_outside_claude_home(self):
         """Job 1733: headless sessions cannot Write under ~/.claude, so the default weekly folder is the repo's scrum/weekly."""
         with mock.patch.dict(os.environ):
