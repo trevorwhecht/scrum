@@ -187,6 +187,14 @@ class ControlTest(Base):
         spotify.play("spotify:track:x", None, "KITCHEN")  # exact beats substring
         self.assertEqual(self.play_call()[2], {"device_id": "d2"})
 
+    def test_duplicate_device_name_is_an_error(self):
+        self.routes["GET /me/player/devices"] = (200, {"devices": [
+            {"id": "a1", "name": "Den", "type": "Speaker"}, {"id": "a2", "name": "Den", "type": "Smartphone"}]})
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.play("spotify:track:x", None, "den")
+        self.assertIn("more than one device is named 'Den' (Speaker, Smartphone)", str(cm.exception))
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play")])
+
     def test_transport_endpoints(self):
         for action, method, path in [("pause", "PUT", "/me/player/pause"), ("resume", "PUT", "/me/player/play"),
                                      ("next", "POST", "/me/player/next"), ("previous", "POST", "/me/player/previous")]:

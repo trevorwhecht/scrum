@@ -167,10 +167,13 @@ def _device_id(device):
     """The id of the device matching the name, or None when no device is asked for."""
     if device in (None, ""):
         return None
-    devs = {}
-    for d in (_api("GET", "/me/player/devices")[1] or {}).get("devices") or []:
-        devs.setdefault(d.get("name", ""), d.get("id"))
-    return devs[_pick(device, list(devs), "device")]
+    found = (_api("GET", "/me/player/devices")[1] or {}).get("devices") or []
+    name = _pick(device, list(dict.fromkeys(d.get("name", "") for d in found)), "device")
+    same = [d for d in found if d.get("name", "") == name]
+    if len(same) > 1:
+        raise ToolError(f"more than one device is named {name!r} ({', '.join(str(d.get('type')) for d in same)}); "
+                        "rename one in Spotify so the name is distinct")
+    return same[0].get("id")
 
 
 @_tool_errors
