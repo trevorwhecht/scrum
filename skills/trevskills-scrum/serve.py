@@ -1908,6 +1908,8 @@ def option_command(command):
         words = shlex.split(command)
     except ValueError:
         return None
+    if len(words) == 2 and words[0] == "lilguy":  # legacy lilguy = simple: an option stored before job 2976
+        return "simple", None
     if len(words) == 2 and words[0] in ("approve", "resume", "simple", "apply", "datafix"):
         return words[0], None
     if words[:1] == ["approve"] and words[2:] == ["--migrated"]:
@@ -5189,7 +5191,7 @@ def shop_tick(project, repo, root) -> bool:
             nonlocal busy
             spec = board.spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else None
-            if not simple_ok and (re.search(r"\bLane:\s*simple\b", item["text"], re.I)
+            if not simple_ok and (re.search(r"\bLane:\s*(?:simple|lilguy)\b", item["text"], re.I)  # legacy lilguy = simple
                                   or board.header_value(spec, "Lane", board.LANES) == "simple") \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
@@ -8190,7 +8192,7 @@ def terminal_batch_tick(project, root, jobs):
     def openable(j):
         opt = next((o for o in j.get("options") or [] if isinstance(o, dict) and o.get("key") == "a"), None)
         return (j.get("title") == board.TERMINAL_BATCH_TITLE and j.get("stage") == "needs-human"
-                and not j.get("terminal_opened") and opt and opt.get("command") == f"simple {j['id']}"
+                and not j.get("terminal_opened") and opt and opt.get("command") in (f"simple {j['id']}", f"lilguy {j['id']}")  # legacy lilguy = simple
                 and not (held_over(j.get("terminal_failed"), -1) and not held_over(j["terminal_failed"], TERMINAL_RETRY_SECS))
                 and not running(project, j["id"]))
     for job in [j for j in jobs if openable(j)]:
@@ -12426,6 +12428,8 @@ def cached_board(root):
     # a job already final in the previous parse keeps its routed flag, so a re-parse stats only newly finished jobs
     was = {j.get("id"): j["routed"] for j in prev[1].get("jobs", []) if "routed" in j} if prev else {}
     for job in data.get("jobs", []):
+        if job.get("lane"):
+            job["lane"] = board.legacy_lane(job["lane"])  # legacy lilguy = simple: the dashboard's simple filter shows it
         if job.get("stage") in ("done", "aborted"):
             jid = job.get("id")
             job["routed"] = was[jid] if jid in was else (root / "jobs" / str(jid) / "routing.log").is_file()

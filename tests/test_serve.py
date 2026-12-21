@@ -2452,6 +2452,19 @@ class ServeTest(unittest.TestCase):
         for name in ("spawn", "stop", "abort", "resume"):
             m[name].assert_not_called()
 
+    def test_answer_legacy_lilguy_option_opens_simple(self):
+        """Job 2976: an option stored before the rename (`lilguy <id>`) still opens the Simple scrum window."""
+        self.assertEqual(self.serve.option_command("lilguy 012"), ("simple", None))
+        job_id = self.asked("lilguy 77", "abort 77 --cascade")
+        tries = []
+        with mock.patch.object(self.serve, "run_terminal",
+                               side_effect=lambda t: tries.append(t) or (200, {"message": "Opened in a Ghostty window."})):
+            code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Run it", "command": "lilguy 77"})
+        self.assertEqual((code, out), (200, {"message": "Opened in a Ghostty window."}))
+        self.assertEqual(tries[0][0][0][-1], f"/trevskills-scrum simple {job_id}")
+        for name in ("spawn", "stop", "abort", "resume"):
+            m[name].assert_not_called()
+
     def test_answer_simple_appends_terminal_open(self):
         # Job 1823: each window opened appends its epoch, which board._timing_row counts as Human wait, not Queue.
         job_id = self.asked("simple 77", "abort 77 --cascade")
@@ -2790,6 +2803,15 @@ class ServeTest(unittest.TestCase):
             self.batch_tick(job_id)
         self.assertEqual(len(seen), 1, "a second tick opens no second window")
         self.assertEqual(self.stage_of(job_id)["stage"], "needs-human")
+
+    def test_terminal_batch_tick_opens_legacy_lilguy_option(self):
+        """Job 2976: a batch parked before the rename (option a `lilguy <id>`) still opens its Simple scrum window."""
+        job_id = self.batch_job()
+        self.edit_job(job_id, options=[{"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {job_id}"},
+                                       {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}])
+        with mock.patch.object(self.serve, "run_terminal", return_value=(200, {"message": "Opened"})) as rt:
+            self.batch_tick(job_id)
+        self.assertEqual(rt.call_args.args[0][0][0][-1], f"/trevskills-scrum simple {job_id}")
 
     def test_terminal_batch_tick_appends_terminal_open(self):
         job_id = self.batch_job()
@@ -4169,6 +4191,17 @@ class ServeTest(unittest.TestCase):
             data = self.serve.cached_board(root)
         self.assertEqual([p.name for p in calls if p.name == "routing.log"], ["routing.log"])
         self.assertTrue(all(j["routed"] is False for j in data["jobs"]))
+
+    def test_board_cache_reads_legacy_lilguy_lane_as_simple(self):
+        """Job 2976: a done job stored as `lane: lilguy` counts and lists under the dashboard's simple filter."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.addCleanup(self.serve.BOARD_CACHE.pop, str(root), None)
+        jobs = [{"id": "j1", "stage": "done", "lane": "lilguy"}, {"id": "j2", "stage": "done", "lane": "task"}]
+        (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        data = self.serve.cached_board(root)
+        self.assertEqual([j["lane"] for j in data["jobs"]], ["simple", "task"])
+        self.assertEqual(self.serve.active_board(data, root)["doneByLane"], {"simple": 1, "task": 1})
 
     def test_board_cache_skips_malformed(self):
         path = self.root / "board.json"

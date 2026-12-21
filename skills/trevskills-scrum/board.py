@@ -302,7 +302,7 @@ FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "bas
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
-          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|simple|edit|ops)$"),  # no lane key = standard
+          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|simple|task|edit|ops)$"),  # no lane key = standard
           "kind": re.compile(r"^(?:edit-(?:reel|animation|vector|photo|embroidery)|ops-data|ops-content|knowledge)$"),  # an edit or ops job's kind (edit_kind, ops_kind, lanes/edit.md, lanes/ops.md)
           "setup": re.compile(r"^(?:pending|done)$"),  # a bigboy child's Human setup wait
           "account": re.compile(r"^[a-z0-9-]{1,20}$"),  # the accounts() name board.spawn ran the session on
@@ -360,7 +360,7 @@ STOP_TITLES = {
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
-ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|simple|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
+ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|simple|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'  # legacy lilguy = simple
                             r'|shell: \S.*)'
                             .format(id=ID_RE.pattern[1:-1]))
 LINE_RE = re.compile(r"^(?:VERDICT|STATUS|CHECK|DECISION)?\s*:?\s*([A-Z-]+)\b", re.I)
@@ -437,9 +437,13 @@ def read_board(root):
     """board.json as a dict (empty board when missing). Needs no lock: writers replace the file atomically."""
     path = Path(root) / "board.json"
     try:
-        return json.loads(path.read_text()) if path.exists() else {"jobs": []}
+        board = json.loads(path.read_text()) if path.exists() else {"jobs": []}
     except json.JSONDecodeError as e:
         raise SystemExit(f"board.json is not valid JSON ({e}); fix or move it aside, it was not touched")
+    for job in board.get("jobs", []) if isinstance(board, dict) else []:
+        if isinstance(job, dict) and job.get("lane"):
+            job["lane"] = legacy_lane(job["lane"])  # legacy lilguy = simple: a lane written before job 2976
+    return board
 
 
 @contextmanager
@@ -4300,7 +4304,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
                 and e.get("excluded") is not True:  # the pipeline-fit row's own fit; no second heuristic here
             if e.get("lane") == "fast":
                 folder = root / "jobs" / str(e["id"])
-                recorded = _health_file(folder / "simple-fit.json", dict).get("fit")
+                recorded = _health_file(fit_file(folder), dict).get("fit")
                 if recorded is False or (recorded is not True and _simple_refuses(folder)):
                     continue  # simple-fit refused it (recorded, else re-checked), so fast was the cheapest lane it could get
             parent = board.get(e["id"], {}).get("parent")
@@ -6717,8 +6721,8 @@ def _simple_trigger(rows, names, feature_text: str) -> str | None:
     """The first Simple scrum Worktree mode promotion trigger the diff hits, else None. Deleted lines never count."""
     if binary := next((p for a, _, p in rows if a is None), None):
         return f"binary file {binary}"
-    mechanical = re.search(r"^Lane: simple — mechanical", feature_text, re.M)  # renames, config, docs: any size
-    if re.search(r"^Lane: simple — bug, cause pinned", feature_text, re.M):  # its required repro test is not counted
+    mechanical = re.search(r"^Lane: (?:simple|lilguy) — mechanical", feature_text, re.M)  # renames, config, docs: any size; legacy lilguy = simple
+    if re.search(r"^Lane: (?:simple|lilguy) — bug, cause pinned", feature_text, re.M):  # legacy lilguy = simple;  # its required repro test is not counted
         rows = [r for r in rows if not is_test_path(r[2])]
     if not mechanical and (lines := sum(a for a, _, _ in rows)) > SIMPLE_MAX_LINES:
         return f"diff over {SIMPLE_MAX_LINES} added lines ({lines})"
@@ -7108,7 +7112,13 @@ def _jev_model(folder: Path) -> dict | None:
     return raw if isinstance(raw, dict) else None
 
 
-LANES = ("fast", "standard", "debug", "bigboy", "simple")  # the words a feature.md `Lane:` header line may pin
+LANES = ("fast", "standard", "debug", "bigboy", "simple", "task", "lilguy")  # the words a feature.md `Lane:` header line may pin; legacy lilguy = simple
+
+
+def legacy_lane(lane: str | None) -> str | None:
+    """Job 2976: "simple" for a lane written before the Lilguy lane was renamed Simple scrum (`lilguy`), else lane
+    unchanged. The new Lilguy lane is stored as `task`, so a stored `lilguy` always means Simple scrum."""
+    return "simple" if lane == "lilguy" else lane  # legacy lilguy = simple
 
 
 def spec_lane(jobs_dir: Path, job_id: str) -> str | None:
@@ -7131,7 +7141,7 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
     """header_value over text already read."""
     w = "|".join(words)
     m = re.search(rf"^{key}:\s*({w})\b(?!\W*\s+or\s+(?:{w})\b)", re.split(r"^## ", text, maxsplit=1, flags=re.M)[0], re.M | re.I)
-    return m[1].lower() if m else None  # `Lane: simple or fast.` names two words: pins neither (job 1560)
+    return legacy_lane(m[1].lower()) if m else None  # `Lane: simple or fast.` names two words: pins neither (job 1560)
 
 
 def hoist_headers(text: str) -> str:
@@ -7605,8 +7615,8 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     if DIGEST_PROPOSALS_RE.search(feature):
         return True
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
-    if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*simple\b", feature, re.I)
-            or runall and _health_file(folder / "simple-fit.json", dict).get("fit") is True):
+    if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*(?:simple|lilguy)\b", feature, re.I)  # legacy lilguy = simple
+            or runall and _health_file(fit_file(folder), dict).get("fit") is True):
         return False
     try:
         gates = (folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()
@@ -7629,6 +7639,13 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     if gates and (total > SHOP_SIMPLE_HELD_SECS or mem_total > SHOP_SIMPLE_MEM_HELD_SECS):
         return False
     return True
+
+
+def fit_file(folder: Path) -> Path:
+    """The job folder's simple-fit verdict file: simple-fit.json, else a lilguy-fit.json written before job 2976
+    (legacy lilguy = simple), else simple-fit.json (the path cmd_simple_fit writes)."""
+    new, old = Path(folder) / "simple-fit.json", Path(folder) / "lilguy-fit.json"  # legacy lilguy = simple
+    return old if not new.exists() and old.exists() else new
 
 
 def cmd_simple_fit(root, job_id: str) -> dict:
@@ -9992,7 +10009,7 @@ def hand_hold(root) -> str | None:
     return heavy_hold() or machine_ok(root, manual=True)
 
 
-LIGHT_LANES = ("fast", "simple")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
+LIGHT_LANES = ("fast", "simple", "task")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
 
 
 def job_lane(root, job: dict):
@@ -10002,7 +10019,7 @@ def job_lane(root, job: dict):
     if not lane and job.get("id"):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
-    return lane
+    return legacy_lane(lane)
 
 
 def _has_ui_no(text) -> bool:
@@ -10080,7 +10097,7 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     text = str(job.get("text") or "")
     lane = header_value(spec_path(root, text), "Lane", LANES) if text else None
     if not lane and (m := re.search(r"\bLane:\s*(" + "|".join(LANES) + r")\b", text, re.I)):
-        lane = m[1].lower()
+        lane = legacy_lane(m[1].lower())
     return lane not in LIGHT_LANES
 
 
@@ -10880,7 +10897,7 @@ def simple_in_checkout(job: dict) -> bool:
     job with a worktree (Simple scrum lane Worktree mode) is a normal PR job. A job with a runlog was launched by the
     pipeline (`spawn` writes it on every headless launch), so one that died before `B set worktree=` is stalled, not
     hand-run."""
-    return job.get("lane") == "simple" and not job.get("worktree") and not job.get("runlog")
+    return legacy_lane(job.get("lane")) == "simple" and not job.get("worktree") and not job.get("runlog")
 
 
 def no_pr_job(job: dict) -> bool:
@@ -11020,6 +11037,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                          "set never parks a job at needs-human")
     d = Path(root) / "jobs" / check_id(job_id)
     files, div = job_files(d), diverged(d)
+    pairs = [f"lane={legacy_lane(p[5:])}" if p.startswith("lane=") else p for p in pairs]  # legacy lilguy = simple
     given = dict(pair.partition("=")[::2] for pair in pairs)
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
     if "stage" in given:
@@ -11058,11 +11076,11 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
         if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
             raise SystemExit(why)
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "simple-fit.json").exists() \
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not fit_file(d).exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B simple-fit {job_id} first (New job step 3 Simple scrum route)")  # digest 113: shop jobs skipped the route
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "simple" \
-                and _health_file(d / "simple-fit.json", dict).get("fit") is True:
+                and _health_file(fit_file(d), dict).get("fit") is True:
             raise SystemExit(f"simple-fit says fit: true for {job_id}: run it in the Simple scrum lane "
                              f"(B set {job_id} lane=simple first; a Promotion then sets lane=fast)")  # job 2511 ran fast
         if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
@@ -12040,7 +12058,7 @@ CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_CLOSED_GRACE_S = 300  # a closed, unmerged PR younger than this may be a merge in flight (messageManager job 384)
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
 CLOUD_MOVED = re.compile(r"moved to ([\w.-]+) backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
-CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|simple)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
+CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|simple|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet; legacy lilguy = simple (cmd_set stores it)
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
 API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
@@ -12593,10 +12611,10 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
-                fit_file = Path(root) / "jobs" / job_id / "simple-fit.json"
-                if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
+                fit = fit_file(Path(root) / "jobs" / job_id)
+                if state == "MERGED" and lane in ("fast", "standard") and fit.parent.is_dir() and not fit.exists():
                     verdict = _simple_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
-                    _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
+                    _write_json(fit, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
                     if verdict["fit"]:
                         log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
                 worktree = cloud_worktree(repo, job_id, head) if wants_worktree else None
@@ -14302,7 +14320,7 @@ def main(argv=None):
     sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("skip-markers").add_argument("id")
     sub.add_parser("build-criteria").add_argument("id")
-    sub.add_parser("simple-fit").add_argument("id")
+    sub.add_parser("simple-fit", aliases=["lilguy-fit"]).add_argument("id")  # legacy lilguy = simple
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
     sub.add_parser("claude-batch").add_argument("id")
@@ -14361,7 +14379,7 @@ def main(argv=None):
     sub.add_parser("check-reuse").add_argument("id")
     sub.add_parser("related-tests").add_argument("id")
     sub.add_parser("guard-tests").add_argument("id")
-    sub.add_parser("simple-tests").add_argument("id")
+    sub.add_parser("simple-tests", aliases=["lilguy-tests"]).add_argument("id")  # legacy lilguy = simple
     sub.add_parser("render-paths").add_argument("id")
     sub.add_parser("ui-sweep-record").add_argument("review")
     cu = sub.add_parser("chain-unlock")
@@ -14378,6 +14396,7 @@ def main(argv=None):
     sp.add_argument("--model")
     sp.add_argument("--cooldown-bypass", action="store_true")
     a = p.parse_args(argv)
+    a.cmd = {"lilguy-fit": "simple-fit", "lilguy-tests": "simple-tests"}.get(a.cmd, a.cmd)  # legacy lilguy = simple
     if a.cmd == "hook":
         # Never block Claude Code: no output, exit 0, whatever happens (exit 2 would block the tool call).
         try:

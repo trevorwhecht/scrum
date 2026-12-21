@@ -22242,3 +22242,99 @@ class MainHealTest(unittest.TestCase):
         self.assertFalse((self.root / "attachments").exists())
         self.assertEqual((self.root / "backlog.md").read_text(), "")
 
+
+
+class LegacyLilguyLaneTest(unittest.TestCase):
+    """Job 2976: data written before the rename (`lilguy`) still reads as Simple scrum, never as the task lane."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Tweak a label")
+        self.jd = self.root / "jobs" / self.id
+
+    def feature(self, text):
+        (self.jd / "feature.md").write_text(text)
+
+    def test_legacy_lane_maps_only_lilguy(self):
+        self.assertEqual(board.legacy_lane("lilguy"), "simple")
+        self.assertEqual(board.legacy_lane("task"), "task")
+        self.assertEqual(board.legacy_lane("fast"), "fast")
+        self.assertIsNone(board.legacy_lane(None))
+
+    def test_board_lane_lilguy_reads_as_simple(self):
+        job = {"id": self.id, "lane": "lilguy"}
+        self.assertEqual(board.job_lane(self.root, job), "simple")
+        self.assertTrue(board.simple_in_checkout(job))
+        self.assertTrue(board.light_job(self.root, job))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.no_pr_job(job))
+        self.assertTrue(board.shop_excluded(self.root, job, [job]))
+
+    def test_board_json_lilguy_job_reads_as_simple(self):
+        b = json.loads((self.root / "board.json").read_text())
+        b["jobs"][0]["lane"] = "lilguy"
+        (self.root / "board.json").write_text(json.dumps(b))
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+
+    def test_feature_header_lilguy_forms_read_as_simple(self):
+        for header in ("Lane: lilguy", "Lane: lilguy — mechanical", "Lane: lilguy — bug, cause pinned: x"):
+            with self.subTest(header=header):
+                self.feature(f"{header}\nTweak the label\n")
+                self.assertEqual(board.job_lane(self.root, {"id": self.id}), "simple")
+                self.assertEqual(board.header_value(self.jd / "feature.md", "Lane", board.LANES), "simple")
+                self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_feature_lilguy_qualifiers_keep_their_triggers(self):
+        rows = [(40, 0, "a.py")]
+        self.assertEqual(board._simple_trigger(rows, ["a.py"], "Lane: simple\n"), "diff over 30 added lines (40)")
+        self.assertIsNone(board._simple_trigger(rows, ["a.py"], "Lane: lilguy — mechanical\n"))
+        tests = [(40, 0, "tests/test_a.py"), (2, 0, "a.py")]
+        self.assertIsNone(board._simple_trigger(tests, ["a.py"], "Lane: lilguy — bug, cause pinned: x\n"))
+
+    def test_simple_fit_reads_lilguy_header_as_simple(self):
+        self.feature("Lane: lilguy\nTweak the dashboard label text\n")
+        self.assertEqual(board.cmd_simple_fit(self.root, self.id), {"fit": True, "why": "feature.md Lane: simple"})
+
+    def test_folder_with_only_lilguy_fit_json_reads_as_simple(self):
+        self.feature("Tweak the label\n")
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "lilguy-fit.json")
+        (self.jd / "simple-fit.json").write_text(json.dumps({"fit": False, "why": "feature.md Lane: standard"}))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "simple-fit.json")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_set_lane_lilguy_stores_simple(self):
+        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["lane"], "simple")
+
+    def test_ask_option_lilguy_id_still_accepted(self):
+        board.cmd_ask(self.root, self.id, "Run it?", [f"Run it=lilguy {self.id}", f"Drop it=abort {self.id}"],
+                      title="BUILDER_BLOCKED")
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["options"][0]["command"], f"lilguy {self.id}")
+
+    def test_cloud_pr_body_lilguy_lane_line(self):
+        self.assertEqual(board.CLOUD_LANE.search("- Scrum lane: lilguy\n")[1], "lilguy")
+        self.assertEqual(board.CLOUD_LANE.search("Scrum lane: simple\n")[1], "simple")
+
+    def test_cli_lilguy_fit_alias_matches_simple_fit(self):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] [1] Tweak a label → {self.id}\n")
+        self.feature("Tweak the dashboard label text\n")
+        new = run_board("--dir", str(self.root), "simple-fit", self.id)
+        old = run_board("--dir", str(self.root), "lilguy-fit", self.id)
+        self.assertEqual((old.returncode, json.loads(old.stdout)["fit"]), (0, True))
+        self.assertEqual(old.stdout, new.stdout)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
+        self.assertFalse((self.jd / "lilguy-fit.json").exists())
+
+    def test_shop_set_fast_reads_legacy_fit_file(self):
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertTrue(str(e.exception).startswith(f"simple-fit says fit: true for {self.id}"), str(e.exception))
