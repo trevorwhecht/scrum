@@ -7191,6 +7191,8 @@ def feature_text(text: str, points: int | None = None) -> str:
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
+        if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
+            continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
             dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
             hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
