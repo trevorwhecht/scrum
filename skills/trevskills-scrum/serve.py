@@ -392,6 +392,26 @@ def gate_held(root, job, gates):
 GATE_FRESH_SECS = 900  # a gate last hit this long ago is no current hold (per gate in current-gates.json; else the queue-gates.txt mtime)
 
 
+_GATES_CACHE = {}  # {(path, st_mtime_ns): parsed current-gates.json (None when unreadable)}; re-read only when the key changes
+
+
+def _read_current_gates(path):
+    """The parsed current-gates.json at path, kept per (path, st_mtime_ns) so each board request re-reads only a changed file."""
+    try:
+        key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key not in _GATES_CACHE:
+        try:
+            seen = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen = None
+        for k in [k for k in _GATES_CACHE if k[0] == key[0]]:
+            del _GATES_CACHE[k]
+        _GATES_CACHE[key] = seen
+    return _GATES_CACHE[key]
+
+
 def gate_entries(root, job):
     """{gate head: why text} for the gates holding a job now: the entries in jobs/<id>/current-gates.json hit within
     GATE_FRESH_SECS (job 1408), each a number (old shape, text is the head) or {"at": epoch, "text": why}. With no
@@ -399,10 +419,7 @@ def gate_entries(root, job):
     none when that is unreadable or last noted over GATE_FRESH_SECS ago (the file keeps every gate a job ever hit, so an
     old line is not a current hold: job 1222)."""
     folder = Path(root) / "jobs" / str(job["id"])
-    try:
-        seen = json.loads((folder / board.CURRENT_GATES).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        seen = None
+    seen = _read_current_gates(folder / board.CURRENT_GATES)
     at = lambda v: v.get("at") if isinstance(v, dict) else v
     if isinstance(seen, dict) and all(type(at(v)) in (int, float) for v in seen.values()):
         now = time.time()

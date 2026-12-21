@@ -7222,10 +7222,26 @@ SHOP_ROOM_TTL = 180  # seconds serve.py's shop-room.json counts as fresh
 SHOP_FIRST_MAX_S = 300  # seconds an `any` waiting child is left to the shop before this Mac claims it anyway
 
 
+_RUNS_ON_CACHE = {}  # {(path, st_mtime_ns): feature.md's header Runs on}; re-read only when the key changes
+
+
+def _header_runs_on(path: Path) -> str | None:
+    """header_value(path, "Runs on", RUNS_ON), kept per (path, st_mtime_ns) so an unchanged feature.md is not re-read."""
+    try:
+        key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key not in _RUNS_ON_CACHE:
+        for k in [k for k in _RUNS_ON_CACHE if k[0] == key[0]]:
+            del _RUNS_ON_CACHE[k]
+        _RUNS_ON_CACHE[key] = header_value(path, "Runs on", RUNS_ON)
+    return _RUNS_ON_CACHE[key]
+
+
 def stored_runs_on(root, job: dict) -> str | None:
     """The job's tag as it stands: feature.md's header `Runs on:`, else its board `runs_on`; None when untagged.
     Never asks Jev and never writes, so it is safe under the board lock."""
-    return header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "Runs on", RUNS_ON) \
+    return _header_runs_on(Path(root) / "jobs" / str(job.get("id")) / "feature.md") \
         or (job.get("runs_on") if job.get("runs_on") in RUNS_ON else None)
 
 

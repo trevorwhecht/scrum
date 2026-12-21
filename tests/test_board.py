@@ -9988,6 +9988,31 @@ class ShopBaseBranchTest(unittest.TestCase):
                 self.assertEqual(board.base_branch(self.root(profile)), want)
 
 
+class StoredRunsOnCacheTest(unittest.TestCase):
+    def test_unchanged_feature_md_is_read_once(self):
+        """Job 2964: a second stored_runs_on over an unchanged feature.md does not read it; a changed file does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "jobs" / "001-a" / "feature.md"
+            f.parent.mkdir(parents=True)
+            f.write_text("Runs on: shop\n\n## Body\n")
+            job = {"id": "001-a"}
+            real = Path.read_text
+            reads = []
+            def counting(p, *a, **k):
+                if p.name == "feature.md":
+                    reads.append(str(p))
+                return real(p, *a, **k)
+            with mock.patch.object(Path, "read_text", counting):
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(len(reads), 1)
+                f.write_text("Runs on: main\n\n## Body\n")
+                os.utime(f, ns=(1, f.stat().st_mtime_ns + 5_000_000_000))
+                self.assertEqual(board.stored_runs_on(root, job), "main")
+                self.assertEqual(len(reads), 2)
+
+
 class HoistHeadersTest(unittest.TestCase):
     setUp, tearDown, write = BoardTest.setUp, BoardTest.tearDown, BoardTest.write
     BELOW = "Title line\n\n## Tests\nLane: fast\nComplex: no\nmore\n"
