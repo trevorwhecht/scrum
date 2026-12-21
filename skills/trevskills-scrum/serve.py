@@ -3876,6 +3876,9 @@ def auto_resume(project, root, jobs):
             continue
         hit, reset, fixed = limit_reset(root, job)
         if not hit:
+            if denied_stop(root, job):  # job 3003: no retry passes a refused permission or an absent tool
+                note_stall_hold(root, job["id"], "denied_stop")
+                continue
             if net_error(root, job):
                 if refused(job) is None:
                     busy = True
@@ -6586,6 +6589,16 @@ def auto_answer_candidate(job, now, project=None):
 AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent")
 
 
+def denied_stop(root, job):
+    """True when jobs/<id>/stop.md names a refused permission or a missing tool (AUTO_ANSWER_DENIED_PHRASES, any
+    letter case; job 3003). A missing or unreadable stop.md is not denied."""
+    try:
+        stop = (Path(root) / "jobs" / str(job.get("id")) / "stop.md").read_text(errors="replace").lower()
+    except OSError:
+        return False
+    return any(p in stop for p in AUTO_ANSWER_DENIED_PHRASES)
+
+
 def auto_answer_blocked(root, job):
     """True when the auto answer must leave `job` to Trevor (job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
     the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
@@ -6595,11 +6608,7 @@ def auto_answer_blocked(root, job):
     (AUTO_ANSWER_DENIED_PHRASES, any letter case): no retry passes it, so the unblocker gets it."""
     parsed = option_command((auto_answer_option(job) or {}).get("command"))
     if parsed and parsed[0] == "resume":
-        try:
-            stop = (Path(root) / "jobs" / str(job.get("id")) / "stop.md").read_text(errors="replace").lower()
-        except OSError:
-            stop = ""
-        if any(p in stop for p in AUTO_ANSWER_DENIED_PHRASES):
+        if denied_stop(root, job):
             return True
     decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
     if parsed and parsed[0] == "abort" and board.first_word(decision, ("APPROVE", "REWORK", "ESCALATE")) == "APPROVE":

@@ -10088,6 +10088,41 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(self.sweep(), ["net"])
         self.assertEqual(s.STALL_RESUMED, set())
 
+    def denied_job(self, text, stop=None, **extra):
+        (self.root / "runs" / "dn.log").write_text(text)
+        self.jobs = [{"id": "dn", "stage": "needs-human", "reason": "stalled in build: no live session",
+                      "runlog": "runs/dn.log"} | extra]
+        if stop is not None:
+            (self.root / "jobs" / "dn").mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / "dn" / "stop.md").write_text(stop)
+
+    def test_auto_resume_skips_denied_stop(self):
+        """Job 3003: a stop.md naming a refused permission or an absent tool is never auto-resumed, spending no try."""
+        s = self.serve
+        for phrase in ("Read of Messages chat.db DENIED BY PERMISSION", "authorization denied for gmail", "Gmail tools absent",
+                       "GMAIL TOOLS ABSENT"):
+            for log in ("Traceback: something else broke", self.NET):
+                with self.subTest(phrase=phrase, log=log):
+                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                    self.denied_job(log, stop=f"# Stop\n\n{phrase}\n")
+                    with mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "running", return_value=False):
+                        self.assertFalse(s.auto_resume("p", self.root, self.jobs))
+                    resume.assert_not_called()
+                    self.assertEqual((dict(s.AUTO_RESUME), set(s.STALL_RESUMED)), ({}, set()))
+                    holds = (self.root / "jobs" / "dn" / "stall-holds.txt").read_text().split()
+                    self.assertEqual(holds[-1], "denied_stop")
+
+    def test_auto_resume_resumes_plain_stop(self):
+        for stop in ("# Stop\n\n3 tests failed\n", None):  # a plain stop.md, and none at all
+            with self.subTest(stop=stop):
+                self.serve.AUTO_RESUME.clear(); self.serve.STALL_RESUMED.clear()
+                self.denied_job("Traceback: something else broke", stop=stop)
+                self.assertEqual(self.sweep(), ["dn"])
+
+    def test_auto_resume_denied_stop_limit_unchanged(self):
+        self.denied_job("hit your limit", stop="# Stop\n\ndenied by permission\n", reason="stalled in plan: no live session")
+        self.assertEqual(self.sweep(), ["dn"], "a limit stall outside a WATCHED stage still resumes")
+
     def test_network_error_only_on_last_line(self):
         self.serve.STALL_RESUMED.add("p/net/build")  # its one standalone stall resume is spent: only a network error resumes
         for text in ("Traceback: something else broke", "ECONNRESET\nAll done, 3 files changed.\n\n"):
