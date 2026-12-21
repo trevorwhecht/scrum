@@ -191,7 +191,7 @@ class OpsRouteTextTest(unittest.TestCase):
         text = (SKILL / "lanes" / "newjob.md").read_text()
         askme = text[text.index("   1c. **Askme**"):text.index("   1d. **Ops route")]
         self.assertIn("otherwise skip to step 1d)", askme)
-        self.assertIn("the rest of the job (step 1d onward)", askme)
+        self.assertIn("This session then runs step 1d onward.", askme)
         self.assertNotIn("step 2", askme)
 
     def test_ops_route_writes_kind_line(self):
