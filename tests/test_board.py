@@ -9713,6 +9713,79 @@ class BoardTest(unittest.TestCase):
                          "blocked: 003-third was aborted or removed, so this job has nothing to wait for.")
         self.assertEqual(jobs[1]["options"][0]["command"], "abort 002-second --requeue")
 
+    def moved_board(self, backlog, registered=True):
+        """001-first moved to billmeez; 002-second waits on it (and 003-gone, aborted without a move, listed first)."""
+        other = Path(self.tmp.name) / "billmeez"
+        (other / "scrum").mkdir(parents=True)
+        (other / "scrum" / "backlog.md").write_text(backlog)
+        reg = Path(self.tmp.name) / "moved-reg.json"
+        reg.write_text(json.dumps([str(other)] if registered else []))
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "moved to billmeez backlog"},
+                        {"id": "003-gone", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["003-gone", "001-first"]})
+        (self.root / "jobs" / "002-second").mkdir(parents=True)
+        (self.root / "jobs" / "002-second").joinpath("feature.md").write_text("Add the\nsecond thing\n")
+        return other / "scrum" / "backlog.md"
+
+    def test_wake_waiting_moves_a_job_after_its_moved_blocker_with_no_ask(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n- [ ] Other thing\n")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
+        lines = path.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("- [ ] Add the second thing (moved from 002-second) {needs #ab12}"), lines)
+        self.assertIn("{p:5}", lines[0])
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["reason"]), ("aborted", "moved to billmeez backlog"))
+        self.assertNotIn("question", job)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+
+    def test_wake_waiting_moved_job_has_no_needs_without_the_blockers_item(self):
+        path = self.moved_board("- [ ] Other thing\n")
+        board.wake_waiting(self.root)
+        first = path.read_text().splitlines()[0]
+        self.assertIn("(moved from 002-second)", first)
+        self.assertNotIn("needs", first)
+
+    def test_wake_waiting_moved_job_needs_the_blockers_claimed_item(self):
+        path = self.moved_board("- [x] First thing (moved from 001-first) {#ab12} \u2192 005-x\n")
+        board.wake_waiting(self.root)
+        first = path.read_text().splitlines()[0]
+        self.assertIn("(moved from 002-second) {needs #ab12}", first)
+
+    def test_wake_waiting_moved_job_chains_to_its_own_waiters(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        (self.root / "jobs" / "004-fourth").mkdir()
+        (self.root / "jobs" / "004-fourth" / "feature.md").write_text("Fourth thing\n")
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"].append({"id": "004-fourth", "stage": "waiting", "depends_on": ["002-second"],
+                             "updatedAt": "2026-01-01T00:00:00+00:00"})
+        (self.root / "board.json").write_text(json.dumps(data))
+        self.assertEqual(board.wake_waiting(self.root)["lost"], ["002-second"])
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
+        self.assertEqual(board.wake_waiting(self.root)["lost"], ["004-fourth"])  # next tick: follows its blocker
+        self.assertEqual(self.jobs()[3]["reason"], "moved to billmeez backlog")
+        first = path.read_text().splitlines()[0]
+        self.assertTrue(first.startswith("- [ ] Fourth thing (moved from 004-fourth) {needs #"), first)
+
+    def test_wake_waiting_keeps_the_ask_when_the_moved_folder_is_not_registered(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n", registered=False)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
+    def test_wake_waiting_keeps_the_ask_when_the_backlog_add_fails(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=SystemExit("nope")):
+            board.wake_waiting(self.root)
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
     def test_wake_waiting_asks_when_dependency_aborted(self):
         self.wait_board({"id": "001-first", "stage": "aborted"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
