@@ -20889,6 +20889,34 @@ class BacklogUnlessOpenTest(unittest.TestCase):
         self.assertEqual(board.cmd_backlog_add(self.root, ["plain"]), ["plain"], "no unless_open adds as before")
 
 
+class MainRedHeldTest(unittest.TestCase):
+    """Job 2965: a `fails on main` item is not filed again while an open or in-flight claimed item names its test file."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.new = "tests/test_x.py:88 fails on main again (from 009-y)"
+
+    def test_skips_beside_an_open_item(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] tests/test_x.py::A.b fails on main {#aaaa}\n")
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [])
+        self.assertNotIn("again", (self.root / "backlog.md").read_text())
+
+    def test_skips_beside_an_in_flight_claim_and_adds_when_done(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [x] tests/test_x.py::A.b fails on main {#aaaa} → 001-a\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "build"}]}))
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [])
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "done"}]}))
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [self.new])
+
+    def test_other_file_or_wording_is_added(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] tests/test_x.py::A.b fails on main {#aaaa}\n")
+        other = "tests/test_z.py fails on main (from 009-y)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [other]), [other])
+        plain = "tidy tests/test_x.py names (from 009-y)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [plain]), [plain])
+
+
 class ObsoleteFeaturesToTest(unittest.TestCase):
     """Job 2016: an `obsolete:` abort naming `features to <folder>` files the request in that project's backlog."""
 
