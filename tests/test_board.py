@@ -12172,8 +12172,8 @@ class ReviewPlanTest(unittest.TestCase):
         out = board.cmd_review_plan(self.root, self.job)
         self.assertNotIn("ui", out["spawn"])
         self.assertNotIn("ux", out["spawn"])
-        self.assertEqual(self.read(1, "ui"), self.NOMARKUP_SKIP)
-        self.assertEqual(self.read(1, "ux"), self.NOMARKUP_SKIP)
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+        self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
 
     MOVED = ("import { y } from './y';\nimport { z } from './z';\n\nexport function Card({ a }) {\n"
              "  return <div className=\"card\">Save your changes {a}</div>;\n}\n\nexport const n = 1;\n")

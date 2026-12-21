@@ -6619,7 +6619,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     if files is not None:
         skips = {}
         globs = ui_globs(root)
-        ui_files = [f for f in sorted(files) if f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs or [])]
+        ui_files = [f for f in sorted(files) if f and not RUNTIME_EXCLUDE_RE.search(f) and not f.endswith(".baseline.json") and glob_match(f, globs or [])]
         if (globs and not ui_files) or project_has_no_ui(root):
             skips.update(ui=UI_SKIP, ux=UI_SKIP)
         elif globs and _no_markup_change(wt, base, ui_files):
