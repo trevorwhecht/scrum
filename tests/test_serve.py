@@ -22024,8 +22024,14 @@ class StuckAlertTest(unittest.TestCase):
         """Job 2819: two claimable items, one shop job running, pick_account holding every account."""
         (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] One\n- [ ] Two\n")
         self.put_board([{"id": "003-c", "title": "On the shop", "stage": "cloud", "shop": "123"}], project_md="- Auto continue: 1\n")
-        return mock.patch.object(self.serve.board, "pick_account",
-                                 lambda *a, **k: (None, self.serve.board.Allowance(0, self.HOLD)))
+        self.route = ("api", "owa api credit $9.00 left", "owa")  # the offload route: a test sets it to (None, why, None)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(self.serve.board, "pick_account",
+                                              lambda *a, **k: (None, self.serve.board.Allowance(0, self.HOLD))))
+        stack.enter_context(mock.patch.object(self.serve.cloud_runner, "pick_route", lambda *a, **k: self.route))
+        stack.enter_context(mock.patch.object(self.serve, "credit_status", lambda *a, **k: {}))
+        stack.enter_context(mock.patch.object(self.serve, "offload_boards", lambda: []))
+        return stack
 
     def test_usage_hold_with_claimable_work_texts_once_while_a_shop_job_runs(self):
         want = f"Nothing starts on this Mac though 2 items could start: {self.HOLD}; 1 jobs run on the shop"
@@ -22038,6 +22044,14 @@ class StuckAlertTest(unittest.TestCase):
                 self.alert(m * 60, why=None)
             self.assertEqual(len(self.sent), 1, "same hold episode: no second text")
         self.assertNotRegex(self.sent[0][2], r"^\S+:")
+
+    def test_usage_hold_text_names_why_offload_has_no_route(self):
+        why = "owa api credit expired, main api credit spent; cloud credit unknown: type it on the dashboard"
+        with self.usage_hold():
+            self.route = (None, why, None)
+            self.alert(0, why=None), self.alert(60, why=None)
+        self.assertEqual(self.sent[0][2], f"Nothing starts on this Mac though 2 items could start: {self.HOLD}; "
+                                          f"1 jobs run on the shop; offload has no route: {why}")
 
     def test_a_machine_gate_lifting_inside_one_usage_hold_does_not_text_twice(self):
         """Job 2826: why set for more than STUCK_ALERT_CLEAR pulses inside a hold used to end the episode, so the text came again."""
