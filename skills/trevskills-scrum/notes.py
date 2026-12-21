@@ -51,7 +51,7 @@ MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".ico", ".i
 # is scanned once whatever its length. A quoted value runs to its own closing quote, skipping a backslash-escaped
 # character (a line break too): a triple-quoted one across lines to its closing three, or to the text's end when they
 # never come; any other to the line's end when it is never closed.
-SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?(?=[\w.-]*?(?:key|token|secret|passw(?:or)?d|credential|auth))[\w.-]+"""
+SECRET_PAIR = re.compile(r"""((?<![\w.-])["']?(?=[\w.-]*?(?:key|token|secret|passw(?:or)?d|credential|auth|[_.-](?:pass|pwd)\b))[\w.-]+"""
                          r"""["']?[ \t]*[:=][ \t]*)(?:(["'])(?:\2\2(?:\\[\s\S]|[\s\S])*?(?:\2\2\2|\Z)"""
                          r"""|(?:\\[\s\S]|(?!\2)[^\\\n])*\2?)|(?!=)[^\s"',;][^\n"',;]*)""", re.I)
 # Secrets known by their shape, each replaced whole by [redacted], one kind a line.
@@ -62,7 +62,13 @@ SECRET_SHAPES = (
     r"\bxox[a-z]-[A-Za-z0-9-]{10,}",  # Slack tokens
     r"\bAKIA[0-9A-Z]{16}\b",  # AWS access keys
     r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*",  # JWTs
+    r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}",  # Stripe keys
+    r"\bAIza[0-9A-Za-z_-]{35}",  # Google API keys
+    r"\bshp(?:at|ss)_[A-Za-z0-9]{20,}",  # Shopify tokens
+    r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",  # SendGrid keys
 )
+# A password in a URL: scheme://user:PASSWORD@host keeps scheme, user and host.
+URL_PASSWORD = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)")
 SHAPES = re.compile("|".join(f"(?:{s})" for s in SECRET_SHAPES))
 # Folders under ~/Developer never listed, searched or read: packages, build output, caches and worktrees
 # (claude_map.SKIP_DIRS brings node_modules, __pycache__, .git, .trash, synced and worktrees).
@@ -183,6 +189,7 @@ def text_of(real):
 def redact(text):
     """`text` with each secret-shaped token, PEM block and secret key's value replaced by [redacted]."""
     text = SHAPES.sub("[redacted]", text)
+    text = URL_PASSWORD.sub(lambda m: m[1] + "[redacted]", text)
     return SECRET_PAIR.sub(lambda m: m[1] + (f"{m[2]}[redacted]{m[2]}" if m[2] else "[redacted]"), text)
 
 
