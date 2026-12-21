@@ -7003,12 +7003,15 @@ def _request_text(feature_text: str) -> str:
 
 def lilguy_estimate(text: str, repo) -> tuple[int, int]:
     """(files, lines): the distinct file paths text names that exist under repo, or hold a `/` with their folder
-    existing there (a new file), and LILGUY_LINES_PER_FILE added lines per file. A bare or short name matching no
+    existing there (a new file), and LILGUY_LINES_PER_FILE added lines per file (4 x that for a new non-.md file). A bare or short name matching no
     repo path (an example in the prose) is not counted (job 1339)."""
     repo = Path(repo)
-    files = sum(1 for p in set(LILGUY_PATH_RE.findall(text))
-                if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()))
-    return files, files * LILGUY_LINES_PER_FILE
+    files = lines = 0
+    for p in set(LILGUY_PATH_RE.findall(text)):
+        if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()):
+            new_code = not (repo / p).exists() and not p.endswith(".md")  # job 2962: a new code file built +123 vs 10
+            files, lines = files + 1, lines + LILGUY_LINES_PER_FILE * (4 if new_code else 1)
+    return files, lines
 
 
 # copy_from_literals: a literal a request quotes or prices ("text", “text”, 'text', ‘text’ or a dollar amount), the
@@ -7629,7 +7632,7 @@ def _lilguy_verdict(root, job_id: str) -> dict:
     """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
     repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
     with no `## Q&A`; then a feature.md header `Lane:` line decides (lilguy
-    fits, any other lane doesn't); then a LILGUY_HARD_STOP_RE word in feature.md, or a lilguy_estimate over
+    fits, any other lane doesn't); then a request starting `Critical:` refuses; then a LILGUY_HARD_STOP_RE word in feature.md, or a lilguy_estimate over
     LILGUY_MAX_LINES / LILGUY_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
     backlog points, or, naming no file, by a copy_from_literals literal that 1 to LILGUY_MAX_FILES repo files hold."""
     job = find(read_board(root), check_id(job_id))
@@ -7647,6 +7650,8 @@ def _lilguy_verdict(root, job_id: str) -> dict:
         return {"fit": False, "why": "feature.md asks Trevor a question first"}
     if pinned := header_value(feature, "Lane", LANES):
         return {"fit": pinned == "lilguy", "why": f"feature.md Lane: {pinned}"}
+    if text.lstrip().startswith("Critical:"):  # job 2962: a security fix ships its cross-shop test (5 of 5 were promoted)
+        return {"fit": False, "why": "request starts Critical:"}
     if m := LILGUY_HARD_STOP_RE.search(text):
         return {"fit": False, "why": f"hard-stop word {m[0]!r} in feature.md"}
     files, lines = lilguy_estimate(text, Path(root).parent)
