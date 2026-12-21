@@ -156,6 +156,36 @@ class BridgeTest(unittest.TestCase):
                 self.assertIn("python3 -m pip install --user soco", r["content"][0]["text"])
         self.assertFalse(self.call("scrum_projects")["isError"])
 
+    def test_spotify_tool_annotations(self):
+        ann = {t["name"]: t["annotations"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        for n in ("spotify_devices", "spotify_now_playing"):
+            self.assertTrue(ann[n]["readOnlyHint"], n)
+        for n in ("spotify_play", "spotify_transfer", "spotify_pause", "spotify_resume", "spotify_next",
+                  "spotify_previous", "spotify_volume", "spotify_save_current"):
+            self.assertFalse(ann[n]["readOnlyHint"], n)
+            self.assertFalse(ann[n]["destructiveHint"], n)
+        self.assertIn("spotify_play", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("spotify_play", init)
+
+    def test_spotify_missing_config_is_a_tool_error(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, {
+                "SPOTIFY_ENV_FILE": d + "/none.env", "SPOTIFY_TOKEN_FILE": d + "/none.json"}):
+            calls = [("spotify_devices", {}), ("spotify_play", {"query": "x"}), ("spotify_transfer", {"device": "a"}),
+                     ("spotify_pause", {}), ("spotify_resume", {}), ("spotify_next", {}), ("spotify_previous", {}),
+                     ("spotify_volume", {"level": 5}), ("spotify_now_playing", {}), ("spotify_save_current", {})]
+            for n, a in calls:
+                r = self.call(n, a)
+                self.assertTrue(r["isError"], n)
+                self.assertIn("none.env", r["content"][0]["text"], n)
+            Path(d, "ok.env").write_text("SPOTIFY_CLIENT_ID=a\nSPOTIFY_CLIENT_SECRET=b\n")
+            os.environ["SPOTIFY_ENV_FILE"] = d + "/ok.env"
+            for n, a in calls:
+                r = self.call(n, a)
+                self.assertTrue(r["isError"], n)
+                self.assertIn("python3 skills/trevskills-scrum/spotify.py login", r["content"][0]["text"], n)
+        self.assertFalse(self.call("scrum_projects")["isError"])
+
     def test_unknown_method(self):
         r = self.post({"jsonrpc": "2.0", "id": 3, "method": "nope"})[1]
         self.assertEqual(r["error"]["code"], -32601)
