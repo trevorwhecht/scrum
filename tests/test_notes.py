@@ -585,6 +585,7 @@ class NotesTest(unittest.TestCase):
         edge = put(shop / "edge.txt", "okapi " + "z" * (512 * 1024 - 7) + "\n")
         put(shop / "scripts" / "build", "okapi a file named build\n")
         put(dev / "kit" / "Node_Modules" / "pkg" / "p.md", "okapi package in any case\n")
+        put(dev / "kit" / "reel.mov" / "cut.md", "okapi notes in a folder named like a video\n")  # a near miss
         self.assertEqual(edge.stat().st_size, 512 * 1024)
         self.assertEqual(big.stat().st_size, 512 * 1024 + 6)
         self.assertEqual(notes.read("~/Developer/shop/edge.txt").partition("\n")[2][:9], "okapi zzz")  # in parts
@@ -596,7 +597,8 @@ class NotesTest(unittest.TestCase):
             for rel in [f"shop/{s}" for s in self.SKIPPED] + ["shop/big.txt", "kit/Node_Modules/pkg/p.md"]:
                 with self.assertRaises(mcp_bridge.ToolError, msg=rel):
                     notes.read(f"~/Developer/{rel}")
-        self.assertEqual(found, {"~/Developer/shop/edge.txt", "~/Developer/shop/scripts/build"})
+        self.assertEqual(found, {"~/Developer/shop/edge.txt", "~/Developer/shop/scripts/build", "~/Developer/kit/reel.mov/cut.md"})
+        self.assertEqual(notes.list_dir("~/Developer/kit")["entries"], [{"name": "reel.mov", "kind": "folder"}])
         self.assertEqual([w for w in walked if Path(w).is_relative_to(dev)
                           and {p.lower() for p in Path(w).relative_to(dev).parts} & notes.DEV_SKIP], [])  # pruned
         self.assertNotIn(str(big), opened)  # the size is checked before the file is opened
