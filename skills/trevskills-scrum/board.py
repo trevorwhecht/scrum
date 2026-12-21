@@ -11516,9 +11516,34 @@ def moved_to(dep):
     return m[1] if m else None
 
 
+def move_after(root, job_id, dep, folder) -> bool:
+    """A waiting job whose blocker `dep` newjob.md 3b moved to registered repo `folder`: file its feature.md first in that
+    repo's backlog with ` (moved from <job_id>)` and, when that backlog holds the blocker's own open item
+    (`(moved from <dep>)`), a `{needs #<its id>}`, then abort the job here as `moved to <folder> backlog` so its own
+    waiters follow. False (nothing filed or aborted here, today's ask stands) when the folder is not registered, the job
+    has no feature.md, or the add or abort fails."""
+    try:
+        dest = add_target(root, folder)
+        if dest is None or Path(dest).resolve() == Path(root).resolve():
+            return False
+        text = " ".join((Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace").split())
+        if not text:
+            return False
+        tag = next((i["id"] for i in read_backlog(dest)[1] if i["id"] and not i["done"]
+                    and i["text"].endswith(f"(moved from {dep})")), None)
+        cmd_backlog_add(dest, [f"{text} (moved from {job_id})" + (f" {{needs #{tag}}}" if tag else "")], top=True,
+                        unless_open=f"(moved from {job_id})")
+        cmd_abort(root, job_id, False, f"moved to {folder} backlog")
+        return True
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"wake_waiting: {job_id}: move to {folder} failed: {e}", file=sys.stderr)
+        return False
+
+
 def wake_waiting(root, room=None, hold=None) -> dict:
     """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; park one
-    whose dependency was aborted or is gone with cmd_ask. A BigBoy/Run-all child is left to cmd_ready. A `wake` job
+    whose dependency was aborted or is gone with cmd_ask (a job whose blocker moved to a registered repo's backlog is
+    filed there and aborted instead, move_after). A BigBoy/Run-all child is left to cmd_ready. A `wake` job
     (cmd_wait_on then=, child or not) is never claimed into spec: it goes back to needs-human with Try again, counts
     against room and is listed under "retry" (only when any is). A job for which `hold(job)` is truthy (a sibling blocks
     the restart) is left as it is, waiting with its wake, outside room. Returns {"ready", "lost"[, "retry"]}."""
@@ -11539,7 +11564,8 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             if pending:
                 continue  # its request is on the backlog again: wait for the job that runs it
             if gone:
-                lost[j["id"]] = (gone[0], j.pop("wake", None), moved_to(by_id.get(gone[0])))
+                dep = next((d for d in gone if moved_to(by_id.get(d))), gone[0])  # any moved blocker, not only the first gone
+                lost[j["id"]] = (dep, j.pop("wake", None), moved_to(by_id.get(dep)))
             elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
@@ -11558,6 +11584,8 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                 j["started_by"] = "wake"  # serve.py's cool-down refusal lets a woken start through
     for job_id, (dep, wake, folder) in lost.items():
         try:  # one refused ask (the job was aborted meanwhile) must not hide the claimed ready jobs from the caller
+            if folder and move_after(root, job_id, dep, folder):
+                continue  # filed in that repo's backlog and aborted here: its own waiters follow next tick
             if folder:  # newjob.md 3b moved the blocker to another repo's backlog: it never merges here
                 cmd_ask(root, job_id, f"blocked: {dep} moved to the {folder} backlog, so it will never merge here and this job "
                         f"has nothing to wait for. If this change belongs in {folder} too, move it there.",
