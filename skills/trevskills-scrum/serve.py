@@ -8405,6 +8405,31 @@ def slow_ticks_bg(slows) -> bool:
     return start_bg(SLOW_TICKS_LOCK, SLOW_TICKS_THREADS, "slow-ticks", run)
 
 
+CHECKOUT_ALERT_LOCK = threading.Lock()  # job 2973: held while checkout_alert_bg's thread runs; one at a time, every repo
+CHECKOUT_ALERT_THREADS: list[threading.Thread] = []  # checkout_alert_bg's threads still alive at the last start (tests join them)
+
+
+def checkout_alert_bg(repos) -> bool:
+    """Job 2973: run checkout_alert_refresh(repo) for each repo of `repos`, in turn, on one daemon thread called
+    `checkout-alert`, so its git calls (up to 60 s each on a slow disk) never hold the watchdog thread. One thread at a
+    time (CHECKOUT_ALERT_LOCK, non-blocking): while the last one runs this returns False and starts nothing. A repo's
+    failure prints `watchdog: checkout alert: <e>` and the next repo still runs. True when it started the thread."""
+    if not repos or not CHECKOUT_ALERT_LOCK.acquire(blocking=False):
+        return False
+    refresh = checkout_alert_refresh
+
+    def run():
+        try:
+            for repo in repos:
+                try:
+                    refresh(repo)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: checkout alert: {e}", file=sys.stderr, flush=True)
+        finally:
+            CHECKOUT_ALERT_LOCK.release()
+    return start_bg(CHECKOUT_ALERT_LOCK, CHECKOUT_ALERT_THREADS, "checkout-alert", run)
+
+
 def watchdog_tick():
     """Three passes over every registered project; one project's failure never stops the others.
     1. Resume: first, across every project, start the hand-queued starts oldest first (hand_queue_tick, job 1454: a
@@ -8431,7 +8456,7 @@ def watchdog_tick():
        thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
        the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
-       checkout_alert_refresh stores each repo's ahead-of-origin alert in CHECKOUT_ALERT every tick (job 2973), so a board request runs no git.
+       checkout_alert_bg's one thread stores each repo's ahead-of-origin alert in CHECKOUT_ALERT every tick (job 2973), so a board request runs no git and the watchdog thread none.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -8499,9 +8524,8 @@ def watchdog_tick():
         write_shop_room()  # before any cmd_ready reads it this tick
     except (Exception, SystemExit) as e:
         print(f"watchdog: shop room: {e}", file=sys.stderr, flush=True)
-    try:  # job 2973: the git checks checkout_alert's board request used to run itself
-        for repo in board.projects().values():
-            checkout_alert_refresh(repo)
+    try:  # job 2973: the git checks checkout_alert's board request used to run itself, on their own thread
+        checkout_alert_bg(list(board.projects().values()))
     except (Exception, SystemExit) as e:
         print(f"watchdog: checkout alert: {e}", file=sys.stderr, flush=True)
     try:  # job 2275: after shop-room.json, which says whether a worker has room for a tunnel project's first job
