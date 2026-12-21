@@ -9965,6 +9965,29 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board._iso(0, "minutes"), "1970-01-01T00:00+00:00")
 
 
+class ShopBaseBranchTest(unittest.TestCase):
+    """Job 2949: a `- Base branch:` line no longer keeps a project off the shop Mac."""
+
+    def root(self, profile):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "project.md").write_text(profile)
+        return Path(tmp.name)
+
+    def test_base_branch_only_project_is_not_excluded_from_the_shop(self):
+        root = self.root("# Project\n- Base branch: dev\n- Test: x\n")
+        self.assertFalse(board.shop_project_excluded(root))
+        self.assertFalse(board.shop_project_excluded(root, shop=True))
+        self.assertTrue(board.shop_project_excluded(root, offload=True), "the cloud offload still opens PRs on the default branch")
+        self.assertEqual(board.base_branch(root), "dev")
+
+    def test_base_branch_reads_only_a_valid_value(self):
+        for profile, want in (("- Test: x\n", None), ("- Base branch:\n", None), ("- Base branch: a b;c\n", None),
+                              ("- Base branch: release/2.x  \n", "release/2.x")):
+            with self.subTest(profile):
+                self.assertEqual(board.base_branch(self.root(profile)), want)
+
+
 class HoistHeadersTest(unittest.TestCase):
     setUp, tearDown, write = BoardTest.setUp, BoardTest.tearDown, BoardTest.write
     BELOW = "Title line\n\n## Tests\nLane: fast\nComplex: no\nmore\n"

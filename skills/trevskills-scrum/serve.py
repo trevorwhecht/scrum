@@ -4419,7 +4419,7 @@ def offload_tick(project, repo, root, jobs, now=None):
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
     def skipped(reason):
         offload_skip_log(project, repo, reason, now)
-    if auto_continue(root) is None or board.shop_project_excluded(root):
+    if auto_continue(root) is None or board.shop_project_excluded(root, offload=True):
         return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
@@ -5015,7 +5015,7 @@ def shop_tick(project, repo, root) -> bool:
     `Lane: lilguy` anywhere in feature.md, or lilguy-fit.json fit true with no parent or a Run-all parent, unless this
     Mac's gates have held it over board.SHOP_LILGUY_HELD_SECS, or board.SHOP_LILGUY_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
-    nor any job of a board.shop_project_excluded project (a `- Base branch:` or `- Git: none` line, or docker in
+    nor any job of a board.shop_project_excluded project (a `- Git: none` line, or docker in
     project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
     launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed); for a
     `- Shop database: tunnel <port>` project, the first whose own board.shop_tunnel_fresh(port, alias) marker is fresh, each
@@ -5223,7 +5223,8 @@ def shop_tick(project, repo, root) -> bool:
         url = board._git(repo, "remote", "get-url", "origin").decode().strip()
     except (ValueError, OSError, subprocess.SubprocessError):
         url = ""
-    ok, why = timed("clone", shop.clone, repo.name, url, alias=alias)
+    on_base = {"branch": b} if (b := board.base_branch(root)) else {}  # job 2949: a Base branch project clones that branch
+    ok, why = timed("clone", shop.clone, repo.name, url, alias=alias, **on_base)
     stashed = False
     try:
         idle = not ok and board.shop_jobs_by_worker(repo.name)[alias] == 0  # no shop session in this clone: its edits are no one's work
@@ -5233,7 +5234,7 @@ def shop_tick(project, repo, root) -> bool:
         if paths := timed("clone", shop.stash_dirty, repo.name, job_id, alias=alias):
             note(f"{project}: {job_id}: set aside {', '.join(paths)} on {alias} (git stash)", "stashed")
             stashed = True
-            ok, why = timed("clone", shop.clone, repo.name, url, alias=alias)  # once: a second failure is final
+            ok, why = timed("clone", shop.clone, repo.name, url, alias=alias, **on_base)  # once: a second failure is final
     if not ok:
         return fail("clone", why)
     if timed("env_copy", shop.env_copy, repo.name, str(repo), alias=alias) == "failed":

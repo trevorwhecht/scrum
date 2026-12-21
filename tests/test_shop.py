@@ -2359,10 +2359,10 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
-CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
+CLONE = ('d="$HOME/scrum-work/onewitharts"; b=\'\'; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
          '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
-         '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
-         '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
+         '-q "${b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")}" && git -C "$d" merge '
+         '--ff-only "refs/remotes/origin/${b:-HEAD}"; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone ${b:+--branch "$b"} -- '
          'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
 ENDED = shop.ENDED.format(pid=4242, p="onewitharts", d=shop.SHOP_LOGS, j="964-shop-x")
 
@@ -2716,6 +2716,25 @@ class DispatchTest(SetupCase):
         self.assertFalse(shop.clone("onewitharts", URL)[0])
         self.assertEqual((self.head(dest), self.head(dest, "refs/remotes/origin/main")), (mine, self.head(work)))
         self.assertEqual(self.calls, [(CLONE, 600, None)] * 3)
+
+    def test_clone_checks_out_and_fast_forwards_the_base_branch(self):
+        """Job 2949: a Base branch project's clone is on that branch, never origin's default branch."""
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""))
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.git("checkout", "-q", "main", cwd=dest)  # a lilguy job left it elsewhere: back on the base branch
+        self.commit_branch(work, bare, "dev two", "dev")
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.assertFalse(shop.clone("onewitharts", URL, branch="bad;id")[0])
+
+    def commit_branch(self, work, bare, message, branch):
+        self.git("commit", "-q", "--allow-empty", "-m", message, cwd=work)
+        self.git("push", "-q", str(bare), branch, cwd=work)
 
     def test_clone_returns_to_default_branch(self):
         work, bare = self.origin()
