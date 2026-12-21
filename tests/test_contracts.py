@@ -3290,7 +3290,9 @@ class ContractTest(unittest.TestCase):
             self.assertLess(para.index("RENDER_BASE_DIR"), para.index("worktree add --detach"), name)
         ux = (ROOT / "agents" / "scrum-review-ux.md").read_text()
         para = next(l for l in ux.splitlines() if l.startswith("**Compare with the base.**"))
-        self.assertIn("or, offline, symlink WORKTREE's `node_modules` and run `next dev --webpack`", para)
+        self.assertNotIn("symlink WORKTREE's", para)
+        self.assertIn("never symlinking `node_modules`", para)
+        self.assertIn("start it with PROJECT's `Dev command`", para)
 
     def test_review_ux_ui_dev_lock_reuse(self):
         stale = "Do not decline it as possibly stale."
