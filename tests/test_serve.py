@@ -22554,12 +22554,17 @@ class ProdErrorsTest(unittest.TestCase):
     def row(path, message, ts, dep="dpl_1"):
         return {"timestamp": ts, "deploymentId": dep, "level": "error", "message": message, "requestPath": path}
 
-    def sweep(self, rows=(), code=0, now=None, machine=None, raw=None):
+    def sweep(self, rows=(), code=0, now=None, machine=None, raw=None, commits=None):
         """prod_errors_tick with vercel logs answering rows (JSON Lines) and machine_ok answering machine; returns the
-        subprocess.run mock."""
+        subprocess.run mock (vercel inspect answers the sha in commits[deployment], else fails)."""
         out = raw if raw is not None else "".join(json.dumps(r) + "\n" for r in rows)
-        with mock.patch.object(self.serve.subprocess, "run",
-                               return_value=subprocess.CompletedProcess(self.ARGV, code, out, "auth failed")) as run, \
+
+        def fake(argv, **kw):
+            if argv[1] == "inspect":
+                sha = (commits or {}).get(argv[2])
+                return subprocess.CompletedProcess(argv, 0 if sha else 1, json.dumps({"meta": {"githubCommitSha": sha}}), "")
+            return subprocess.CompletedProcess(self.ARGV, code, out, "auth failed")
+        with mock.patch.object(self.serve.subprocess, "run", side_effect=fake) as run, \
                 mock.patch.object(self.serve.board, "machine_ok", return_value=machine), \
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.serve.prod_errors_tick("owa", self.repo, self.root, self.NOW if now is None else now)
@@ -22587,11 +22592,11 @@ class ProdErrorsTest(unittest.TestCase):
 
     def test_runs_only_when_opted_in_linked_due_and_machine_ok(self):
         run = self.sweep([self.row("/a", "Error: x", 1762736400000)])
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], self.ARGV)
-        self.assertEqual(run.call_args.kwargs["cwd"], self.repo)
-        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+        self.assertEqual(len([c for c in run.call_args_list if c.args[0][1] == "logs"]), 1)
+        self.assertEqual(run.call_args_list[0].args[0], self.ARGV)
+        self.assertEqual(run.call_args_list[0].kwargs["cwd"], self.repo)
+        self.assertIs(run.call_args_list[0].kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args_list[0].kwargs["timeout"], 120)
         self.assertEqual(self.state()["lastSweep"], self.NOW)
         self.assertEqual(len(self.backlog()), 1)
         blocked = {
@@ -22619,7 +22624,24 @@ class ProdErrorsTest(unittest.TestCase):
         (self.repo / ".vercel" / "project.json").write_text("{}")
         (self.root / "prod-errors.json").write_text(json.dumps({"lastSweep": self.NOW - 86400, "errorAt": self.NOW - 3600,
                                                                 "seen": {}}))
-        self.sweep([], now=self.NOW).assert_called_once()
+        run = self.sweep([], now=self.NOW)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["logs"])
+
+    def test_item_names_request_hosts_and_deployment_commit(self):
+        """Two hosts on one deployment: the line lists each host with its count and the deployment's commit; the
+        commit is inspected once and cached in prod-errors.json."""
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        rows = [dict(self.row("/a", "Error: x", 1762736400000), domain="shop.example.com"),
+                dict(self.row("/a", "Error: x", 1762736401000), domain="www.example.com"),
+                dict(self.row("/a", "Error: x", 1762736402000), domain="shop.example.com")]
+        run = self.sweep(rows, commits={"dpl_1": sha})
+        text = self.backlog()[0]["text"]
+        self.assertIn("deployment dpl_1 (commit 0123456789ab), hosts shop.example.com 2x, www.example.com 1x (sig ", text)
+        self.assertEqual([c.args[0][:3] for c in run.call_args_list if c.args[0][1] == "inspect"],
+                         [["vercel", "inspect", "dpl_1"]])
+        self.assertEqual(self.state()["commits"], {"dpl_1": sha})
+        later = self.sweep(rows, now=self.NOW + 86400)  # cached: no second inspect
+        self.assertEqual([c.args[0][1] for c in later.call_args_list], ["logs"])
 
     def test_signature_strips_ids_and_numbers(self):
         sig = self.serve.prod_error_signature

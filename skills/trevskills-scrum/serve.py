@@ -6435,6 +6435,23 @@ def prod_errors_fetch(repo, project) -> list[dict] | None:
     return rows
 
 
+def prod_deployment_commit(repo, deployment) -> str | None:
+    """The git commit sha of a Vercel deployment id from one `vercel inspect <id> --json` in repo (meta.*CommitSha or
+    gitSource.sha); None when the CLI fails, times out, is missing or prints no sha."""
+    try:
+        r = subprocess.run(["vercel", "inspect", str(deployment), "--json", "--non-interactive"], cwd=repo,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    meta, git = data.get("meta"), data.get("gitSource")
+    cands = [meta.get(k) for k in ("githubCommitSha", "gitlabCommitSha", "bitbucketCommitSha")] if isinstance(meta, dict) else []
+    cands.append(git.get("sha") if isinstance(git, dict) else None)
+    return next((c for c in cands if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{7,40}", c, re.I)), None)
+
+
 AUTO_ANSWER_EVERY = 300  # one auto-answer sweep per project every 5 minutes
 AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
@@ -6729,11 +6746,22 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
         ts = row["timestamp"] / 1000 if num(row.get("timestamp")) is not None else now
         g = groups.setdefault(sig, {"route": route, "message": message, "count": 0, "first": ts, "last": ts,
                                     "deployment": row.get("deploymentId"), "full": row.get("message"),
-                                    "code": row.get("errorCode")})
+                                    "code": row.get("errorCode"), "hosts": {}})
         g["count"] += 1
+        host = next((row[k] for k in ("domain", "host") if isinstance(row.get(k), str) and row[k].strip()), None)
+        if host:
+            g["hosts"][host.strip()] = g["hosts"].get(host.strip(), 0) + 1
         g["first"] = min(g["first"], ts)
         if ts >= g["last"]:
             g["last"], g["deployment"], g["full"], g["code"] = ts, row.get("deploymentId"), row.get("message"), row.get("errorCode")
+    commits = state["commits"] if isinstance(state.get("commits"), dict) else {}
+    for dep in {g["deployment"] for g in groups.values() if isinstance(g["deployment"], str) and g["deployment"]}:
+        if not isinstance(commits.get(dep), str):
+            sha = prod_deployment_commit(repo, dep)
+            if sha:
+                commits[dep] = sha
+    if commits:
+        state["commits"] = commits
     for sig, g in groups.items():
         prev = seen.get(sig) if isinstance(seen.get(sig), dict) else {}
         g["first"] = min(g["first"], num(prev.get("first")) or g["first"])
@@ -6750,7 +6778,12 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
             continue
         route, msg = (str(g[k]).replace("`", "'") for k in ("route", "message"))
         text = (f"Prod error on `{route}`: `{msg}` — {g['count']}x in 24 h, first seen {iso(g['first'])}, "
-                f"last seen {iso(g['last'])}, deployment {g['deployment']} (sig {sig})")
+                f"last seen {iso(g['last'])}, deployment {g['deployment']}")
+        sha = commits.get(g["deployment"])
+        text += f" (commit {sha[:12]})" if isinstance(sha, str) else ""
+        hosts = sorted(g["hosts"].items(), key=lambda kv: (-kv[1], kv[0]))
+        text += f", hosts {', '.join(f'{h.replace(chr(96), chr(39))} {n}x' for h, n in hosts)}" if hosts else ""
+        text += f" (sig {sig})"
         full = prod_error_full_line(g["full"])[:max(0, board.ITEM_MAX - len(text) - 5)]  # the item stays within ITEM_MAX
         text += f" — `{full}`" if full else ""
         added += bool(board.cmd_backlog_add(root, [text], unless_open=f"(sig {sig})"))
