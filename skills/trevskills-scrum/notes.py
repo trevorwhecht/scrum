@@ -14,9 +14,10 @@ and a link whose real file is outside every root never are.
 The ~/Developer tier adds, read-only, any other text file under ~/Developer, by its ~/... path: search() finds it
 (.md files first; the walk prunes skipped, blocked and scrum/ folders), read() returns it and list_dir() lists a
 folder. Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP
-folder anywhere in the path, by the name used or the real target; a path with a .. part; a link whose real target
-is outside the real ~/Developer and not a note on the list; a media file, a file with a NUL in its first PEEK bytes
-and a file over SIZE_MAX bytes (checked before it is opened). Secret values in what comes back are redacted.
+folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
+(paßwords.txt is passwords.txt); a path with a .. part; a link whose real target is outside the real ~/Developer and
+not a note on the list; a media file, a file with a NUL in its first PEEK bytes and a file over SIZE_MAX bytes
+(checked before it is opened). Secret values in what comes back are redacted.
 A note on the list keeps its own rules and comes back as it is. save() writes only to the home memory folder, under
 one lock, replacing each file whole. Nothing here writes, moves or runs anything under ~/Developer. Stdlib only;
 errors are mcp_bridge.ToolError.
@@ -186,19 +187,21 @@ def redact(text):
 
 
 def blocked(name):
-    """True for a file or folder name under ~/Developer a chat never gets: a secret, key, login, dump or export."""
-    return bool(NEVER.fullmatch(name))
+    """True for a file or folder name under ~/Developer a chat never gets: a secret, key, login, dump or export. The
+    name is matched as typed and case-folded, since APFS opens a name by its case folding (paßwords.txt opens
+    passwords.txt)."""
+    return bool(NEVER.fullmatch(name) or NEVER.fullmatch(name.casefold()))
 
 
 def refusal(parts, folder):
     """Why a path under ~/Developer (its parts below it, `folder` when the last one is a folder) is never listed,
-    searched or read; "" when it may be."""
+    searched or read; "" when it may be. Names are compared case-folded, as blocked() matches them."""
     for i, part in enumerate(parts):
         if blocked(part):
             return f"{part} is a secret, key, login, dump or export, never shown"
-        if (folder or i < len(parts) - 1) and part.lower() in DEV_SKIP:
+        if (folder or i < len(parts) - 1) and part.casefold() in DEV_SKIP:
             return f"{part} holds packages, build output, caches or worktrees, never shown"
-    if parts and not folder and Path(parts[-1]).suffix.lower() in MEDIA:
+    if parts and not folder and Path(parts[-1]).suffix.casefold() in MEDIA:
         return "is an image, media, font or PDF file, never shown"
     return ""
 
@@ -256,7 +259,7 @@ def dev_files():
     entered, and links to folders are not followed."""
     plain, linked = [], []
     for dirpath, dirs, files in os.walk(dev_root()):
-        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.lower() not in DEV_SKIP | {"scrum"})
+        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.casefold() not in DEV_SKIP | {"scrum"})
         for name in sorted(files):
             f = Path(dirpath) / name
             real, _why = dev_check(f, False)

@@ -484,6 +484,8 @@ class NotesTest(unittest.TestCase):
         "customers/export.csv", "vault/customers/notes.txt", "vault/export/notes.txt", "vault/exports/notes.txt",
         "vault/list.csv", "vault/book.xlsx", "vault/book.xls",  # customer exports
         "repos/shop/playwright/.auth/user.json", "repos/shop/playwright/.auth-2/admin.json",  # browser logins
+        "fold/paßwords.txt", "fold/x.keyﬆore", "fold/cuﬆomers/list.json",  # names APFS opens as passwords, keystore
+        "fold/logİn.sh",  # and customers; and one only a case-blind match of the name as typed blocks
     )
 
     def shown_in_list(self, rel):
@@ -517,7 +519,7 @@ class NotesTest(unittest.TestCase):
                 notes.read(str(dev / rel))
             self.assertFalse(self.shown_in_list(rel), rel)
         for folder in (".git", "recoverCodes", "customers", "vault/export", "vault/exports", "vault/customers",
-                       "repos/contract-code/logins", "repos/shop/playwright/.auth"):
+                       "repos/contract-code/logins", "repos/shop/playwright/.auth", "fold/cuﬆomers"):
             with self.assertRaises(mcp_bridge.ToolError, msg=folder):
                 notes.list_dir(f"~/Developer/{folder}")
             self.assertFalse(self.shown_in_list(folder), folder)
@@ -582,12 +584,13 @@ class NotesTest(unittest.TestCase):
         (shop / "blob.dat").write_bytes(b"okapi" + b"\x00" * 3 + b"okapi data\n")  # a NUL in the first 8 KB
         (shop / "late-nul.txt").write_bytes(b"okapi " + b"x" * 8180 + b"\x00\n")  # a NUL just inside 8 KB
         for ext in ("png", "jpg", "JPEG", "gif", "webp", "heic", "ico", "pdf", "mp3", "mp4", "mov", "wav", "ttf",
-                    "otf", "woff", "woff2"):
+                    "otf", "woff", "woff2", "tiﬀ"):  # the last one APFS opens as .tiff
             put(shop / "media" / f"pic.{ext}", "okapi media\n")  # text inside, skipped by its kind
         big = put(shop / "big.txt", "okapi " + "y" * 512 * 1024)
         edge = put(shop / "edge.txt", "okapi " + "z" * (512 * 1024 - 7) + "\n")
         put(shop / "scripts" / "build", "okapi a file named build\n")
         put(dev / "kit" / "Node_Modules" / "pkg" / "p.md", "okapi package in any case\n")
+        put(dev / "kit" / "diſt" / "app.md", "okapi build output by a name APFS opens as dist\n")
         put(dev / "kit" / "reel.mov" / "cut.md", "okapi notes in a folder named like a video\n")  # a near miss
         put(self.acme / "docs" / "long.md", "tapir " + "w" * 600 * 1024)  # a note on the list keeps its own rules
         self.assertEqual(notes.read("~/Developer/repos/acme/docs/long.md").partition("\n")[2][:9], "tapir www")
@@ -600,15 +603,16 @@ class NotesTest(unittest.TestCase):
         walked, opened = [], []
         with spied(walked, opened):
             found = {r["path"] for r in notes.search("okapi")}
-            for rel in [f"shop/{s}" for s in self.SKIPPED] + ["shop/big.txt", "kit/Node_Modules/pkg/p.md"]:
+            for rel in [f"shop/{s}" for s in self.SKIPPED] + ["shop/big.txt", "kit/Node_Modules/pkg/p.md",
+                                                                     "kit/diſt/app.md"]:
                 with self.assertRaises(mcp_bridge.ToolError, msg=rel):
                     notes.read(f"~/Developer/{rel}")
         self.assertEqual(found, {"~/Developer/shop/edge.txt", "~/Developer/shop/scripts/build", "~/Developer/kit/reel.mov/cut.md"})
         self.assertEqual(notes.list_dir("~/Developer/kit")["entries"], [{"name": "reel.mov", "kind": "folder"}])
         self.assertEqual([w for w in walked if Path(w).is_relative_to(dev)
-                          and {p.lower() for p in Path(w).relative_to(dev).parts} & notes.DEV_SKIP], [])  # pruned
+                          and {p.casefold() for p in Path(w).relative_to(dev).parts} & notes.DEV_SKIP], [])  # pruned
         self.assertNotIn(str(big), opened)  # the size is checked before the file is opened
-        for rel in ["blob.dat", "late-nul.txt"] + [f"media/pic.{e}" for e in ("png", "JPEG", "pdf", "woff2")]:
+        for rel in ["blob.dat", "late-nul.txt"] + [f"media/pic.{e}" for e in ("png", "JPEG", "pdf", "woff2", "tiﬀ")]:
             with self.assertRaises(mcp_bridge.ToolError, msg=rel):
                 notes.read(f"~/Developer/shop/{rel}")
         with self.assertRaises(mcp_bridge.ToolError):
@@ -619,6 +623,8 @@ class NotesTest(unittest.TestCase):
         for rel in self.SKIPPED:
             with self.assertRaises(mcp_bridge.ToolError, msg=rel):
                 notes.list_dir(f"~/Developer/shop/{rel.rsplit('/', 1)[0]}")
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.list_dir("~/Developer/kit/diſt")
 
     def test_developer_values_redacted(self):
         gh, aws, jwt = "gh" + "p_" + "Ab1" * 12, "AK" + "IA" + "ABCDEFGH23456789", "ey" + "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
