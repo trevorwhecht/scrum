@@ -1668,6 +1668,8 @@ def idle_claim(project, root, jobs) -> bool:
     True when one started."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     started, timed = time.monotonic(), step_timer(calls, project)
+    readings = board.machine_readings()  # job 2926: refused ready jobs in one pass read free RAM, swap and ps once
+    readings.__enter__()
     try:
         held = timed("held_work", held_work, project, jobs)
         held = timed("stored_runs_on", lambda: [j for j in held if cached_runs_on(root, j) != "shop"])
@@ -1722,6 +1724,7 @@ def idle_claim(project, root, jobs) -> bool:
             if pick.get("queued_launch"):
                 timed("release_launch", release_launch, root, pick["id"])  # job 1932
     finally:
+        readings.__exit__(None, None, None)
         log_slowest("idle_claim", calls, started)
 
 
@@ -1738,8 +1741,8 @@ def claim_picked(project, root, pick, timed=None, ok=()) -> bool:
     if not timed("take_room", take_room, root, pick["id"]):
         if not solo_only(root, pick["id"]):  # the solo holder's own hold names itself; any other refusal gets a gate head
             for j in {pick["id"]: pick, **{o["id"]: o for o in ok}}.values():  # job 2454: every ready job
-                timed("take_room_note", board.note_queue_gate, root, j["id"],
-                      held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j), reason=MACHINE_WHY)  # job 2828: timed; the tick's budget is spent: queue time is never unnamed
+                timed("take_room_note", lambda j=j: board.note_queue_gate(
+                    root, j["id"], held_gate(MACHINE_WHY) if MACHINE_WHY else budget_gate(root, j), reason=MACHINE_WHY))  # job 2828: timed; job 2926: budget_gate runs inside the timed call; the tick's budget is spent: queue time is never unnamed
         return False
     IDLE_SINCE.pop(project, None)  # one try per IDLE_CLAIM_SECS, so a refused pick never spends a slot every tick
     if launch := pick.get("queued_launch"):
