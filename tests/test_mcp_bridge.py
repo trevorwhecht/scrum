@@ -511,6 +511,30 @@ class BridgeTest(unittest.TestCase):
         tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def test_contacts_search_finds_uv_off_the_launchagent_path(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, "[]", ""
+        orig, old_path, old_dirs = mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append(argv) or R()
+        with tempfile.TemporaryDirectory() as d:
+            uv = Path(d) / "uv"
+            uv.write_text("#!/bin/sh\n")
+            uv.chmod(0o755)
+            os.environ["PATH"] = "/usr/bin:/bin"
+            try:
+                mcp_bridge.UV_EXTRA_DIRS = [d]
+                self.assertFalse(self.call("contacts_search", {"query": "ann"})["isError"])
+                self.assertEqual(calls[-1][0], str(uv))
+                mcp_bridge.UV_EXTRA_DIRS = [d + "/missing"]
+                r = self.call("contacts_search", {"query": "ann"})
+                self.assertTrue(r["isError"])
+                self.assertIn("uv was not found", r["content"][0]["text"])
+                self.assertEqual(len(calls), 1)
+            finally:
+                mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS = orig, old_path, old_dirs
+
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]
         os.environ["SCRUM_DASHBOARD_URL"] = "http://127.0.0.1:1"

@@ -461,6 +461,14 @@ DEVICE = {"type": "string", "description": "Spotify Connect device name, as spot
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
+UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
+
+
+def _find_uv():
+    uv = shutil.which("uv", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
+    if not uv:
+        raise ToolError("could not run contacts_search: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
+    return uv
 
 
 def t_contacts_search(a):
@@ -469,9 +477,11 @@ def t_contacts_search(a):
         raise ToolError("query is required")
     if len(q) > CONTACTS_QUERY_MAX:
         raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
-    argv = ["uv", "run", "python", "-m", "message_manager.core.contacts_search", "--", q]  # --: a query starting with - is not an option
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.contacts_search", "--", q]  # --: a query starting with - is not an option
     try:
         r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run contacts_search: uv or {CONTACTS_DIR} was not found")
     except (OSError, subprocess.SubprocessError) as e:
         raise ToolError(f"could not run contacts_search ({e.__class__.__name__}); this tool only works on the Mac")
     out = (r.stdout or "").strip()
