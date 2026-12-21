@@ -1,6 +1,6 @@
 """Job 1429: watchdog_tick times its steps (a slow one is named on stderr), and pulse_tick runs from pulse_loop's own
 60 s timer instead of inside the tick, so a blocked tick step never delays stuck_alert."""
-import contextlib, io, sys, threading, time, unittest
+import contextlib, io, os, sys, threading, time, unittest
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_PS, SCRUM_FREE_RAM, ...) apply first
@@ -740,3 +740,50 @@ class IdleClaimOverlapNoteSlowStepTest(unittest.TestCase):
         log.assert_called_once_with("Watchdog", "slow step", step="idle_claim", call="overlap_note", project="app",
                                     secs=35, n=1, total=35)
         self.assertNotIn("untimed", log.call_args.kwargs)
+
+
+class IdleClaimReadingsOncePerPassTest(unittest.TestCase):
+    """Job 2926: idle_claim runs in board.machine_readings(), and budget_gate runs inside the timed take_room_note call, so
+    several ready jobs refused by take_room read free RAM once per pass, never once per job (slow step up to 110 s)."""
+
+    def run_pass(self, now):
+        jobs = [{"id": str(n), "parent": "1"} for n in (7, 8, 9)]
+        reads = []
+
+        def free_ram(*a, **kw):
+            reads.append(a)
+            now[0] += 35.0
+            return mock.Mock(stdout="System-wide memory free percentage: 60%\n")
+        self.addCleanup(serve.IDLE_SINCE.pop, "app", None)
+        serve.IDLE_SINCE["app"] = 0.0
+        env = {k: v for k, v in os.environ.items() if k != "SCRUM_FREE_RAM"}
+        patches = [mock.patch.dict(os.environ, env, clear=True),
+                   mock.patch.object(serve, "held_work", return_value=jobs),
+                   mock.patch.object(serve, "cached_runs_on", return_value=None),
+                   mock.patch.object(serve.board, "heavy_cap_reason", return_value=None),
+                   mock.patch.object(serve, "shop_may_send", return_value=False),
+                   mock.patch.object(serve.board, "finish_first", return_value=False),
+                   mock.patch.object(serve.board, "live_sessions", return_value=0),
+                   mock.patch.object(serve.board, "machine_ok", return_value=None),
+                   mock.patch.object(serve, "launched_since", return_value=False),
+                   mock.patch.object(serve, "busy_jobs", return_value=[]),
+                   mock.patch.object(serve.board, "child_files", return_value=["a.py"]),
+                   mock.patch.object(serve, "cpu_first_pass", return_value=None),
+                   mock.patch.object(serve, "cpu_hot", return_value=False),
+                   mock.patch.object(serve, "take_room", return_value=False),
+                   mock.patch.object(serve, "solo_only", return_value=False),
+                   mock.patch.object(serve, "SOLO_HOLDER", None), mock.patch.object(serve, "MACHINE_WHY", None),
+                   mock.patch.object(serve.board, "light_job", return_value=False),
+                   mock.patch.object(serve.board, "note_queue_gate"),
+                   mock.patch.object(serve.board, "log_process"),
+                   mock.patch.object(serve.board.subprocess, "run", side_effect=free_ram),
+                   mock.patch.object(serve.time, "time", return_value=10 ** 6),
+                   mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0])]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.assertIs(serve.idle_claim("app", "/tmp/scrum-2926", jobs), False)
+        return [r for r in reads if r and r[0] == ["/usr/bin/memory_pressure"]]
+
+    def test_refused_ready_jobs_read_free_ram_once(self):
+        self.assertLessEqual(len(self.run_pass([1000.0])), 1)
