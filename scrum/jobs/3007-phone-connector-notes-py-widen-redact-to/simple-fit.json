@@ -1,0 +1,12 @@
+{
+  "fit": false,
+  "why": "hard-stop word 'passwords' in feature.md",
+  "parent": null,
+  "points": 2,
+  "hard_stop": "passwords",
+  "estimate": {
+    "files": 1,
+    "lines": 10
+  },
+  "jev": null
+}

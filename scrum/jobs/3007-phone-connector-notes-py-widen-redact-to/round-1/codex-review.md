@@ -1,0 +1,1 @@
+No actionable defects were found in the diff. The new redaction patterns and corresponding read/search assertions are consistent with the existing behavior. Tests were inspected but not run, as instructed.

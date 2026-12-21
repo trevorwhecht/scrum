@@ -1,0 +1,7 @@
+- notes.py redact() now also hides URL passwords, *_PASS and *_PWD values, Stripe, Google AIza, Shopify and SendGrid keys
+- tests added in test_notes.py (read and search)
+
+Scrum lane: fast
+Fast lane: check gate + code review. Spec and review: scrum/jobs/3007-phone-connector-notes-py-widen-redact-to/
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
