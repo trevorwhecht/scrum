@@ -11523,7 +11523,7 @@ def parked_waiting(job) -> bool:
 
 def moved_to(dep):
     """The folder of a job newjob.md 3b aborted with `moved to <folder> backlog`, else None."""
-    m = re.fullmatch(r"moved to (\S+) backlog", str((dep or {}).get("reason") or ""))
+    m = CLOUD_MOVED.fullmatch(str((dep or {}).get("reason") or ""))
     return m[1] if m else None
 
 
@@ -11907,7 +11907,7 @@ CLOUD_LABEL = "scrum:needs-human"
 CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_CLOSED_GRACE_S = 300  # a closed, unmerged PR younger than this may be a merge in flight (messageManager job 384)
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
-CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
+CLOUD_MOVED = re.compile(r"moved to ([\w.-]+) backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
 CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
