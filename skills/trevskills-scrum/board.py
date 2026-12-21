@@ -745,6 +745,8 @@ def pick(items, index):
 
 
 FLAG_HINT = 'flags go before -- (backlog-add --priority 3 -- "item text")'
+# An item saying an art job must make its input first (billmeez #g5lj, job 1319: claimed with no {setup:}, the builder stopped BUILDER_BLOCKED twice)
+ART_FIRST_RE = re.compile(r"\b(?:edit|photo|vector|reel|animation)\b[^.;]{0,30}\bjob (?:makes|must make|first makes)\b", re.I)
 
 
 def flag_item(text) -> bool:
@@ -1757,6 +1759,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     check_priority(priority)
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    if setup is None and (art := [clean(i, ITEM_MAX) for i in items if ART_FIRST_RE.search(clean(i, ITEM_MAX))]):
+        raise SystemExit(f"backlog item {art[0]!r} waits on art another job makes; nothing added: add --setup '<step>' (approve the art item; upload it) so no builder claims it first")
     for item in items:
         check_item_length(item or "")  # every item, Manual check: ones too, before the first write
     added = []
@@ -7251,6 +7255,9 @@ def in_quote(text: str, pos: int) -> bool:
     return dq or sq
 
 
+FOR_LATER_RE = re.compile(r"[ \t]*\{for-later\}", re.I)  # job 2987: backlog text marker for a task-lane task that preps now and finishes on approval
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
@@ -7261,6 +7268,9 @@ def feature_text(text: str, points: int | None = None) -> str:
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
+    later = FOR_LATER_RE.search(text) is not None  # job 2987: `{for-later}` is a marker, written as `For later: yes`, never left in the title
+    if later:
+        text = FOR_LATER_RE.sub("", text)
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()):  # inside a backtick span or quotes
             continue
@@ -7277,6 +7287,8 @@ def feature_text(text: str, points: int | None = None) -> str:
     lead = f"Kind: {kind[1]}\n" if kind else ""
     if lead and not first:  # nothing after the kind on its line (`Kind: edit-photo.`): the kind line is the first line
         lead, first = "", lead.rstrip("\n")
+    if later:
+        hdr["For later"] = "yes"
     return hoist_headers(lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else ""))
 
 
