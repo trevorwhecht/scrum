@@ -34,7 +34,7 @@ def builder_text():  # builder rules live in agents/shared/builder-rules.md (job
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
-MOVED = ("setup", "commands", "newjob", "review", "merge", "routing", "migrate")  # lanes/ files holding sections moved out of SKILL.md
+MOVED = ("setup", "commands", "newjob", "review", "merge", "routing", "migrate", "fast")  # lanes/ files holding sections moved out of SKILL.md
 POINTER = re.compile(r"^Read `\$HOME/\.claude/skills/trevskills-scrum/lanes/(\w+)\.md` when this section runs\.$", re.M)
 
 
@@ -5639,9 +5639,10 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, cloud, phrase)
         tail = cloud[cloud.index("When the job is `done`"):]
         tail = tail[:tail.index("\n")]
-        ff, sm, bc, dd = (tail.index(x) for x in ("**Fast-forward main**", "**Scrum map**", "**BigBoy chaining** (**BigBoy lane** step 5", "`B digest-due`"))
+        ff, sm, sf, bc, dd = (tail.index(x) for x in ("**Fast-forward main**", "**Scrum map**", "**Spec follow-ups**", "**BigBoy chaining** (**BigBoy lane** step 5", "`B digest-due`"))
         self.assertLess(ff, sm)
-        self.assertLess(sm, bc)
+        self.assertLess(sm, sf)  # job 2993: shop jobs' spec.md Follow-up lines never reached the backlog
+        self.assertLess(sf, bc)
         self.assertLess(bc, dd)
         self.assertIn("when the job has a `parent`", tail)
         self.assertNotIn("B next", cloud)  # dispatch claims through cloud-claim's overlap check, never blind next calls

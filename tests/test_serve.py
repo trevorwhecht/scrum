@@ -10088,6 +10088,41 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(self.sweep(), ["net"])
         self.assertEqual(s.STALL_RESUMED, set())
 
+    def denied_job(self, text, stop=None, **extra):
+        (self.root / "runs" / "dn.log").write_text(text)
+        self.jobs = [{"id": "dn", "stage": "needs-human", "reason": "stalled in build: no live session",
+                      "runlog": "runs/dn.log"} | extra]
+        if stop is not None:
+            (self.root / "jobs" / "dn").mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / "dn" / "stop.md").write_text(stop)
+
+    def test_auto_resume_skips_denied_stop(self):
+        """Job 3003: a stop.md naming a refused permission or an absent tool is never auto-resumed, spending no try."""
+        s = self.serve
+        for phrase in ("Read of Messages chat.db DENIED BY PERMISSION", "authorization denied for gmail", "Gmail tools absent",
+                       "GMAIL TOOLS ABSENT"):
+            for log in ("Traceback: something else broke", self.NET):
+                with self.subTest(phrase=phrase, log=log):
+                    s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                    self.denied_job(log, stop=f"# Stop\n\n{phrase}\n")
+                    with mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "running", return_value=False):
+                        self.assertFalse(s.auto_resume("p", self.root, self.jobs))
+                    resume.assert_not_called()
+                    self.assertEqual((dict(s.AUTO_RESUME), set(s.STALL_RESUMED)), ({}, set()))
+                    holds = (self.root / "jobs" / "dn" / "stall-holds.txt").read_text().split()
+                    self.assertEqual(holds[-1], "denied_stop")
+
+    def test_auto_resume_resumes_plain_stop(self):
+        for stop in ("# Stop\n\n3 tests failed\n", None):  # a plain stop.md, and none at all
+            with self.subTest(stop=stop):
+                self.serve.AUTO_RESUME.clear(); self.serve.STALL_RESUMED.clear()
+                self.denied_job("Traceback: something else broke", stop=stop)
+                self.assertEqual(self.sweep(), ["dn"])
+
+    def test_auto_resume_denied_stop_limit_unchanged(self):
+        self.denied_job("hit your limit", stop="# Stop\n\ndenied by permission\n", reason="stalled in plan: no live session")
+        self.assertEqual(self.sweep(), ["dn"], "a limit stall outside a WATCHED stage still resumes")
+
     def test_network_error_only_on_last_line(self):
         self.serve.STALL_RESUMED.add("p/net/build")  # its one standalone stall resume is spent: only a network error resumes
         for text in ("Traceback: something else broke", "ECONNRESET\nAll done, 3 files changed.\n\n"):
@@ -22986,6 +23021,7 @@ class ProdErrorsTest(unittest.TestCase):
             self.serve.ACTIONS_ALERT.clear()
             self.serve.watchdog_tick()
             for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            for t in list(self.serve.SLOW_TICKS_THREADS): t.join(30)  # actions_alert runs on slow_ticks_bg's thread
             self.serve.ACTIONS_ALERT.clear()
         self.assertEqual([c.args[0] for c in tick.call_args_list], ["p1", "p2"])
         self.assertEqual(tick.call_args.args[1:], (self.repo, self.root))
@@ -26777,6 +26813,31 @@ class AutoAnswerTest(unittest.TestCase):
         gate, ans = self.tick(yes={approved, reworked, resumed})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {reworked, resumed})
         self.assertNotIn(approved, gate.call_args.args[1])
+
+    def write_stop(self, jid, text):
+        (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / jid / "stop.md").write_text(text)
+
+    def test_denied_permission_stop_is_blocked(self):
+        """Job 2994: a resume pick cannot pass a refused permission or an absent tool, so the stop goes to the unblocker."""
+        for phrase in ("Read of Messages chat.db Denied By Permission again", "authorization denied for gmail", "Gmail TOOLS ABSENT"):
+            with self.subTest(phrase=phrase):
+                jid = self.ask()
+                self.write_stop(jid, f"# Stop\n\n{phrase}\n")
+                self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+                gate, ans = self.tick(yes={jid})
+                self.assertNotIn(jid, [c.args[2]["id"] for c in ans.call_args_list])
+
+    def test_plain_failure_stop_is_still_answered(self):
+        plain = self.ask()
+        self.write_stop(plain, "# Stop\n\n3 tests failed\n")
+        missing = self.ask()
+        rework = self.ask(command="rework {id} \"fix it\"")
+        self.write_stop(rework, "# Stop\n\nRead denied by permission\n")
+        for jid in (plain, missing, rework):
+            self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(jid)), jid)
+        gate, ans = self.tick(yes={plain, missing, rework})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {plain, missing, rework})
 
     def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):

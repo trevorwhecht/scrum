@@ -15532,7 +15532,7 @@ class SimpleFitTest(unittest.TestCase):
         for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Steps 0-7 only", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md", "prodcheck.md"))
-        self.assertLess(len(res.stdout), whole * 2 / 3)
+        self.assertLess(len(res.stdout), whole * 3 / 4)  # job 2992: Fast lane left newjob.md, so the simple parts are a larger share
 
     def test_simple_fit_false_prints_no_read(self):
         for setup in (lambda: self.points(3), lambda: (self.points(1), (self.jd / "feature.md").write_text("Lane: fast\n"))):
@@ -15571,9 +15571,9 @@ class SimpleFitTest(unittest.TestCase):
         self.assertEqual(start.count("sed -n "), 2)
         res = subprocess.run(start, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
-        for want in ("2. **Base:**", "## Fast lane", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
+        for want in ("2. **Base:**", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
             self.assertIn(want, res.stdout)
-        for bad in ("1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
+        for bad in ("## Fast lane", "Applies only while the job's `lane` is `fast`", "1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         merge = board.pipeline_read("merge")
         self.assertEqual(merge.count("sed -n "), 2)
@@ -15972,6 +15972,53 @@ class SimpleFitTest(unittest.TestCase):
         self.assertIn("about 40 added lines", out["why"])
         (self.jd / "feature.md").write_text("Edit src/a.ts to read the jar\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_simple_estimate_bare_name_without_test(self):
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (2, 50))
+
+    def test_simple_estimate_bare_name_with_test(self):
+        for test in ("LineItemRow-Mobile.test.tsx", "LineItemRow-Mobile.viewBlank.test.tsx"):
+            with self.subTest(test):
+                self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n", "src/ui/" + test: "t\n"})
+                self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (1, 10))
+                subprocess.run(["git", "-C", str(self.root.parent), "rm", "-qf", "src/ui/" + test], check=True)
+
+    def test_simple_estimate_bare_name_sibling_test_is_not_its_own(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/RowDetails.test.tsx": "t\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (2, 50))
+
+    def test_simple_estimate_bare_and_full_path_count_once(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/Row.test.tsx": "t\n", "src/Zed.tsx": "x\n", "src/Zed.test.tsx": "t\n"})
+        repo = self.root.parent
+        for text in ("Fix src/Row.tsx and Row.tsx\n", "Fix Row.tsx and src/Row.tsx\n", "Fix Row.tsx and ./src/Row.tsx\n"):
+            with self.subTest(text):
+                self.assertEqual(board.simple_estimate(text, repo), (1, 10))
+        self.assertEqual(board.simple_estimate("Fix Zed.tsx, src/Row.tsx and Row.tsx, src/Zed.tsx\n", repo), (2, 20))
+
+    def test_simple_estimate_bare_name_ambiguous(self):
+        self.tracked({"a/Row.tsx": "x\n", "b/Row.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (0, 0))
+
+    def test_simple_estimate_bare_name_unknown_and_md(self):
+        self.tracked({"docs/guide/NOTES.md": "x\n"})
+        repo = self.root.parent
+        self.assertEqual(board.simple_estimate("Fix Missing.tsx\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("Fix NOTES.md\n", repo), (1, 10))
+
+    def test_simple_estimate_bare_name_without_git(self):
+        repo = self.root.parent
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "Row.tsx").write_text("x\n")
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", repo), (0, 0))
+
+    def test_simple_fit_bare_name_over_limit(self):
+        self.points(1)
+        (self.jd / "feature.md").write_text("Fix the spacing in LineItemRow-Mobile.tsx\n")
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        out = self.fit()
+        self.assertIs(out["fit"], False)
+        self.assertIn("about 50 added lines", out["why"])
 
     def test_simple_fit_refuses_critical_item(self):
         """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point simple fit."""
