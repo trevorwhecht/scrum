@@ -586,6 +586,53 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(spawn.call_args.args[2:], (job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(path.read_text(), before)
 
+    def test_backlog_add_now_records_approval(self):
+        """Job 2983: scrum_add's approved_by_trevor lands in jobs/<id>/approval.json, never in feature.md."""
+        self.keep_backlog()
+        with mock.patch.object(self.serve, "spawn") as spawn:
+            code, out = self.req("POST", "/api/p/repo/backlog", {
+                "op": "add", "text": "Text Nick that the order is ready", "urgency": "now",
+                "approved_by_trevor": {"recipient": " Nick Poma ", "message": "Your order is ready for pickup."}})
+        self.assertEqual(code, 202)
+        folder = self.root / "jobs" / out["id"]
+        self.assertEqual((folder / "feature.md").read_text(), "Text Nick that the order is ready\n")
+        saved = json.loads((folder / "approval.json").read_text())
+        self.assertEqual(set(saved), {"recipient", "message", "approved_by", "at"})
+        self.assertEqual((saved["recipient"], saved["message"], saved["approved_by"]),
+                         ("Nick Poma", "Your order is ready for pickup.", "trevor"))
+        self.assertLess(abs(datetime.fromisoformat(saved["at"]).timestamp() - time.time()), 120)
+        self.assertEqual(datetime.fromisoformat(saved["at"]).utcoffset(), timedelta(0))
+        spawn.assert_called_once()
+
+    def test_backlog_add_approval_refused(self):
+        self.keep_backlog()
+        path = self.root / "backlog.md"
+        before = path.read_text()
+        jobs = lambda: {j["id"] for j in self.serve.board.read_board(self.root)["jobs"]}
+        good = {"recipient": "Nick Poma", "message": "Your order is ready."}
+        approvals = lambda: sorted(self.root.glob("jobs/*/approval.json"))  # the class shares one root across tests
+        had_approvals = approvals()
+        with mock.patch.object(self.serve, "spawn") as spawn, mock.patch.object(self.serve, "estimate") as est:
+            for bad in ("Nick Poma", ["Nick Poma"], None, {}, {"recipient": "Nick Poma"}, {"message": "Hi"},
+                        {"recipient": "  ", "message": "Hi"}, {"recipient": "Nick Poma", "message": "\n "},
+                        {"recipient": 3, "message": "Hi"}):
+                with self.subTest(bad=bad):
+                    had = jobs()
+                    code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now",
+                                                                      "approved_by_trevor": bad})
+                    self.assertEqual(code, 400)
+                    self.assertIn("approved_by_trevor", out["error"])
+                    self.assertEqual(jobs(), had)
+            for urgency in ({"urgency": "later"}, {"urgency": "next"}, {}, {"urgency": "later", "async": True}):
+                with self.subTest(urgency=urgency):
+                    code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "Text Nick",
+                                                                      "approved_by_trevor": good, **urgency})
+                    self.assertEqual((code, out), (400, {"error": "approved_by_trevor needs urgency now"}))
+            spawn.assert_not_called()
+            est.assert_not_called()
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(approvals(), had_approvals)
+
     def test_add_with_points_skips_estimate(self):
         self.keep_backlog()
         with mock.patch.object(self.serve, "estimate") as est:
