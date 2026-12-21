@@ -1,0 +1,243 @@
+"""spotify.py with the HTTP layer (spotify._http) faked; env and token files point at temp dirs."""
+import json, os, stat, sys, tempfile, threading, time, unittest, unittest.mock, urllib.error, urllib.parse, urllib.request  # noqa: E401
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
+import mcp_bridge  # noqa: E402
+import spotify  # noqa: E402
+
+DEVICES = {"devices": [{"id": "d1", "name": "Living Room", "type": "Speaker", "is_active": True, "volume_percent": 30},
+                       {"id": "d2", "name": "Kitchen", "type": "Speaker", "is_active": False, "volume_percent": 10},
+                       {"id": "d3", "name": "Kitchen Island", "type": "Speaker", "is_active": False, "volume_percent": 5}]}
+PLAYER = {"item": {"id": "t1", "type": "track", "name": "Song", "artists": [{"name": "A"}, {"name": "B"}],
+                   "album": {"name": "Alb"}, "duration_ms": 200000}, "device": {"name": "Living Room"},
+          "progress_ms": 65000, "is_playing": True}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        (self.dir / "spotify.env").write_text("SPOTIFY_CLIENT_ID=cid\nSPOTIFY_CLIENT_SECRET=sek\n")
+        p = unittest.mock.patch.dict(os.environ, {"SPOTIFY_ENV_FILE": str(self.dir / "spotify.env"),
+                                                   "SPOTIFY_TOKEN_FILE": str(self.dir / "token.json")})
+        p.start()
+        self.addCleanup(p.stop)
+        spotify._cache.update(access=None, exp=0.0)
+        self.calls = []
+        self.replies = []  # (status, obj) popped in order; falls back to {}
+        self.routes = {}   # "METHOD path" -> (status, obj)
+        h = unittest.mock.patch.object(spotify, "_http", side_effect=self.fake_http)
+        h.start()
+        self.addCleanup(h.stop)
+
+    def logged_in(self):
+        (self.dir / "token.json").write_text(json.dumps({"refresh_token": "rt"}))
+
+    def fake_http(self, method, url, headers=None, data=None):
+        u = urllib.parse.urlparse(url)
+        self.calls.append((method, u.path, dict(urllib.parse.parse_qsl(u.query)), data, headers or {}, url))
+        if url == spotify.TOKEN_URL:
+            status, obj = self.routes.get("TOKEN", (200, {"access_token": "at", "expires_in": 3600}))
+        else:
+            key = f"{method} {u.path.replace('/v1', '', 1)}"
+            status, obj = self.routes.get(key, (200, {}))
+        return status, (json.dumps(obj).encode() if obj is not None else b"")
+
+    def api_calls(self):
+        return [c for c in self.calls if c[5] != spotify.TOKEN_URL]
+
+
+class LoginTest(Base):
+    def run_login(self, state_override=None):
+        out = {}
+        urls = []
+        ready = threading.Event()
+
+        def on_ready(url):
+            urls.append(url)
+            ready.set()
+        port = 0
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        def run():
+            try:
+                out["msg"] = spotify.login(port=port, ready=on_ready, timeout=30, open_browser=False)
+            except mcp_bridge.ToolError as e:
+                out["err"] = str(e)
+        t = threading.Thread(target=run)
+        t.start()
+        self.assertTrue(ready.wait(30))
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(urls[0]).query))
+        state = state_override or q["state"]
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/callback?code=CODE&state={state}", timeout=30)
+        except urllib.error.HTTPError:
+            pass
+        t.join(30)
+        return out, q, port
+
+    def test_login_exchanges_code_and_saves_token_mode_600(self):
+        self.routes["TOKEN"] = (200, {"access_token": "at", "refresh_token": "RT-NEW", "expires_in": 3600})
+        out, q, port = self.run_login()
+        self.assertNotIn("err", out)
+        self.assertEqual(q["redirect_uri"], f"http://127.0.0.1:{port}/callback")
+        self.assertEqual(q["client_id"], "cid")
+        tok = self.dir / "token.json"
+        self.assertEqual(json.loads(tok.read_text()), {"refresh_token": "RT-NEW"})
+        self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
+        form = dict(urllib.parse.parse_qsl(self.calls[0][3].decode()))
+        self.assertEqual((form["grant_type"], form["code"]), ("authorization_code", "CODE"))
+        self.assertNotIn("sek", out["msg"])
+        self.assertNotIn("RT-NEW", out["msg"])
+
+    def test_login_rejects_bad_state(self):
+        out, _, _ = self.run_login(state_override="WRONG")
+        self.assertIn("state does not match", out["err"])
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.dir / "token.json").exists())
+
+
+class TokenTest(Base):
+    def test_token_refreshed_when_expired(self):
+        self.logged_in()
+        spotify.devices()
+        spotify.devices()
+        self.assertEqual(len([c for c in self.calls if c[5] == spotify.TOKEN_URL]), 1)  # cached on the second call
+        self.assertEqual(self.api_calls()[0][4]["Authorization"], "Bearer at")
+        spotify._cache["exp"] = time.time() + 30  # within 60 s of expiry
+        spotify.devices()
+        self.assertEqual(len([c for c in self.calls if c[5] == spotify.TOKEN_URL]), 2)
+
+    def test_401_refreshes_once(self):
+        self.logged_in()
+        seq = iter([(401, {}), (200, DEVICES)])
+        real = self.fake_http
+
+        def http(method, url, headers=None, data=None):
+            if url.startswith(spotify.API):
+                real(method, url, headers, data)
+                s, o = next(seq)
+                return s, json.dumps(o).encode()
+            return real(method, url, headers, data)
+        with unittest.mock.patch.object(spotify, "_http", side_effect=http):
+            self.assertEqual(len(spotify.devices()), 3)
+        self.assertEqual(len([c for c in self.calls if c[5] == spotify.TOKEN_URL]), 2)
+
+    def test_refresh_failure_is_tool_error(self):
+        self.logged_in()
+        self.routes["TOKEN"] = (400, {"error": "invalid_grant"})
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.devices()
+        self.assertIn("log in again", str(cm.exception))
+        self.assertIn("spotify.py login", str(cm.exception))
+
+
+class ControlTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.logged_in()
+        self.routes["GET /me/player/devices"] = (200, DEVICES)
+
+    def play_call(self):
+        return [c for c in self.api_calls() if c[1].endswith("/me/player/play")][0]
+
+    def test_devices_lists_fields(self):
+        self.assertEqual(spotify.devices()[0], {"name": "Living Room", "type": "Speaker", "active": True, "volume": 30})
+
+    def test_play_search_track_and_context(self):
+        self.routes["GET /search"] = (200, {"tracks": {"items": [{"uri": "spotify:track:T1", "name": "Hit",
+                                                                  "artists": [{"name": "Band"}]}]}})
+        self.assertEqual(spotify.play("hit song", None, "living"), "Playing Hit by Band on living.")
+        s = [c for c in self.api_calls() if c[1].endswith("/search")][0]
+        self.assertEqual((s[2]["q"], s[2]["type"], s[2]["limit"]), ("hit song", "track", "1"))
+        c = self.play_call()
+        self.assertEqual(json.loads(c[3]), {"uris": ["spotify:track:T1"]})
+        self.assertEqual(c[2], {"device_id": "d1"})
+        self.calls.clear()
+        self.routes["GET /search"] = (200, {"albums": {"items": [{"uri": "spotify:album:A1", "name": "Alb"}]}})
+        spotify.play("alb", "album")
+        c = self.play_call()
+        self.assertEqual(json.loads(c[3]), {"context_uri": "spotify:album:A1"})
+        self.assertEqual(c[2], {})
+
+    def test_play_uri_direct(self):
+        spotify.play("spotify:playlist:P1")
+        self.assertEqual(json.loads(self.play_call()[3]), {"context_uri": "spotify:playlist:P1"})
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/search")])
+        self.calls.clear()
+        spotify.play("https://open.spotify.com/track/abc123?si=x")
+        self.assertEqual(json.loads(self.play_call()[3]), {"uris": ["spotify:track:abc123"]})
+
+    def test_play_no_hit(self):
+        self.routes["GET /search"] = (200, {"tracks": {"items": []}})
+        with self.assertRaises(mcp_bridge.ToolError):
+            spotify.play("zzzz")
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play")])
+
+    def test_device_ambiguous_lists_choices(self):
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.play("spotify:track:x", None, "ki")
+        self.assertIn("Kitchen, Kitchen Island", str(cm.exception))
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play")])
+        spotify.play("spotify:track:x", None, "KITCHEN")  # exact beats substring
+        self.assertEqual(self.play_call()[2], {"device_id": "d2"})
+
+    def test_transport_endpoints(self):
+        for action, method, path in [("pause", "PUT", "/me/player/pause"), ("resume", "PUT", "/me/player/play"),
+                                     ("next", "POST", "/me/player/next"), ("previous", "POST", "/me/player/previous")]:
+            self.calls.clear()
+            spotify.transport(action, "Living Room")
+            c = self.api_calls()[-1]
+            self.assertEqual((c[0], c[1], c[2]), (method, "/v1" + path, {"device_id": "d1"}), action)
+        self.calls.clear()
+        spotify.transfer("kitchen island")
+        c = self.api_calls()[-1]
+        self.assertEqual((c[0], c[1], json.loads(c[3])), ("PUT", "/v1/me/player", {"device_ids": ["d3"], "play": True}))
+        self.calls.clear()
+        spotify.set_volume(15)
+        c = self.api_calls()[-1]
+        self.assertEqual((c[0], c[1], c[2]), ("PUT", "/v1/me/player/volume", {"volume_percent": "15"}))
+
+    def test_no_active_device_message(self):
+        self.routes["PUT /me/player/pause"] = (404, {"error": {"message": "Player command failed: No active device found"}})
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.transport("pause")
+        self.assertIn("spotify_transfer", str(cm.exception))
+
+    def test_volume_range(self):
+        for bad in (-1, 101, 5.5, "5", True, None):
+            with self.assertRaises(mcp_bridge.ToolError, msg=repr(bad)):
+                spotify.set_volume(bad)
+        self.assertEqual(self.calls, [])
+        spotify.set_volume(0)
+        spotify.set_volume(100)
+
+    def test_now_playing(self):
+        self.routes["GET /me/player"] = (200, PLAYER)
+        self.assertEqual(spotify.now_playing(), {"track": "Song", "artists": "A, B", "album": "Alb", "device": "Living Room",
+                                                 "playing": True, "progress_seconds": 65, "duration_seconds": 200})
+
+    def test_now_playing_empty(self):
+        self.routes["GET /me/player"] = (204, None)
+        self.assertEqual(spotify.now_playing(), "Nothing is playing")
+
+    def test_save_current(self):
+        self.routes["GET /me/player"] = (200, PLAYER)
+        self.assertEqual(spotify.save_current(), "Saved Song to your library.")
+        c = self.api_calls()[-1]
+        self.assertEqual((c[0], c[1], json.loads(c[3])), ("PUT", "/v1/me/tracks", {"ids": ["t1"]}))
+
+    def test_save_current_nothing_playing(self):
+        self.routes["GET /me/player"] = (204, None)
+        with self.assertRaises(mcp_bridge.ToolError):
+            spotify.save_current()
+        self.assertFalse([c for c in self.api_calls() if c[0] == "PUT"])
+
+
+if __name__ == "__main__":
+    unittest.main()
