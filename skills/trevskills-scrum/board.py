@@ -10476,6 +10476,11 @@ def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
         note_current_gate(root, job_id, gate, reason, STALL_GATES)
 
 
+def untimed(_name, fn, *args, **kw):
+    """The default `timed`: runs fn(*args, **kw) with no timing (serve.py's step_timer is the timed one)."""
+    return fn(*args, **kw)
+
+
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
               specs_done=False, timed=None):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
@@ -10511,7 +10516,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
     .machine_ok, .finish_first and, per child, .heavy_job and .slot_conflict, so a slow-step line names the slow part.
     The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child)."""
-    timed = timed or (lambda _name, fn, *args, **kw: fn(*args, **kw))
+    timed = timed or untimed
     jobs_dir = Path(root) / "jobs"
     shop_first = not shop and shop_room(root)  # a worker has room: an `any` child goes there first
 
