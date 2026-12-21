@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import json, os, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,6 +23,10 @@ MACHINE = {"free_ram_pct": 40, "swap_pct": 5, "cpu_load_pct": 50, "cpu_busy_pct"
 STATUS_BOARDS = {"alpha": {"jobs": [{"id": "1", "title": "A", "stage": "build", "worker": "shopmac"},
                                     {"id": "2", "title": "B", "stage": "check"},
                                     {"id": "3", "title": "P", "stage": "build", "paused": True},
+                                    {"id": "5", "title": "L", "stage": "build", "worker": "shopmac",
+                                     "limitResetAt": time.time() + 3600},
+                                    {"id": "6", "title": "Q", "stage": "build", "worker": "shopmac", "queued_launch": {"at": 1}},
+                                    {"id": "7", "title": "E", "stage": "build", "limitResetAt": 1},
                                     {"id": "4", "title": "I", "stage": "backlog"}], "claimHold": "cooling down"},
                  "beta": {"jobs": [], "claimHold": None}}
 
@@ -518,7 +522,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual((shop["name"], shop["cpu_load_pct"], shop["free_ram_pct"], shop["swap_pct"], shop["sessions"],
                           shop["cooldown"], shop["cooldown_eta_at"]), ("shopmac", 71, 22, None, 1, True, 1700))
         self.assertEqual([(r["project"], r["id"], r["stage"], r["mac"]) for r in out["running"]],
-                         [("alpha", "1", "build", "shopmac"), ("alpha", "2", "check", "main")])
+                         [("alpha", "1", "build", "shopmac"), ("alpha", "2", "check", "main"), ("alpha", "7", "build", "main")])
         self.assertEqual(out["usage"]["accounts"], [{"name": "a", "seven_day_pct": 30, "resets_at": 99, "stale": False}])
         self.assertEqual((out["usage"]["allowance"], out["usage"]["hold_until"]), (50, 123))
 
@@ -578,7 +582,7 @@ class BridgeTest(unittest.TestCase):
         with unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
             out = self.status(("slow", "alpha"))
         self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
-        self.assertEqual(len(out["running"]), 2)
+        self.assertEqual(len(out["running"]), 3)
 
     def test_status_dashboard_down_is_a_tool_error(self):
         self.env(SCRUM_DASHBOARD_URL="http://127.0.0.1:1")

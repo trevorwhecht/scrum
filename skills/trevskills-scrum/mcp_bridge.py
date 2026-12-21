@@ -129,9 +129,13 @@ def project_names():
     return [x["name"] for x in ok_or_raise(*call_dashboard("GET", "/api/projects"))]
 
 
-def jobs_of(project):
+def board_of(project):
     board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
-    return board.get("jobs", []) if isinstance(board, dict) else []
+    return board if isinstance(board, dict) else {}
+
+
+def jobs_of(project):
+    return board_of(project).get("jobs", [])
 
 
 RUNNING_STAGES = ("spec", "build", "check", "review", "approve", "merging", "deploying", "cloud")
@@ -150,7 +154,10 @@ def has_mac(job):
 
 
 def is_running(job):
-    return job.get("stage") in RUNNING_STAGES and not job.get("paused") and not job.get("stalled")
+    if job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch"):
+        return False
+    reset = job.get("limitResetAt")
+    return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
 
 
 def brief(job, full=False):
@@ -493,7 +500,7 @@ def read_pulse_tail():
         return []
     lines = raw.splitlines()
     out = []
-    for i, line in enumerate(lines):
+    for line in lines:
         try:
             d = json.loads(line)
         except ValueError:
@@ -534,11 +541,6 @@ def pulse_gates(lines):
             oldest = l["t"]
         out.append({"gate": g, "held_for_min": int((last["t"] - oldest) // 60)})
     return out
-
-
-def board_of(project):
-    board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
-    return board if isinstance(board, dict) else {}
 
 
 def t_status(_a):
