@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # test_claude_map's make_home, under `-m unittest tests.x` too
 import mcp_bridge  # noqa: E402
 
 BOARD = {"jobs": [
