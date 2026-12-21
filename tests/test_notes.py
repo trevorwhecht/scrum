@@ -648,6 +648,12 @@ class NotesTest(unittest.TestCase):
                 "\"db_password\": \"it's-pass-7\",\nAUTH_SECRET = \"\"\"triple-value-8\"\"\"\n"
                 "vendor_key = \"\"\"lines-value-10\nnext-value-11\n\"\"\"\nrelay_secret=\"esc\\\"aped-value-12\"\n"
                 "mailer_token=\"wrap\\\nwrapped-value-13\"\ncipher_key = '''esc\\'''still-value-14'''\n"
+                "stripe " + "sk" + "_live_" + "Ab1" * 5 + " " + "rk" + "_test_" + "Cd2" * 5 + "\n"
+                "google " + "AI" + "za" + "A1b" * 11 + "xy\nshop shp" + "at_" + "ab12" * 6 + " shp" + "ss_" + "cd34" * 6 + "\n"
+                "mail SG" + "." + "Ab1" * 6 + "." + "Cd2" * 6 + "\n"
+                "db postgres://admin:pg-secret-17@db.example:5432/shop\nhttp://host:8080/a@b stays\n"
+                "DB_PASS=pass-value-18\nSMTP_PWD: pwd-value-19\nAPP_PWD = \"app-value-20\"\n"
+                "bypass: yes\ncompass = north\npass: the exam\n"
                 "api_key: \"unclosed-value-9\n")
         shown = ("# Setup\nTorque the wombat bolts to 25 ft-lb.\nAPI_KEY=[redacted]\nexport GITHUB_TOKEN=\"[redacted]\"\n"
                  "password: [redacted]\ndb_passwd = [redacted]\n\"client_secret\": \"[redacted]\",\n\"session_token\": \"[redacted]\",\n"
@@ -662,6 +668,10 @@ class NotesTest(unittest.TestCase):
                  "\"db_password\": \"[redacted]\",\nAUTH_SECRET = \"[redacted]\"\n"
                  "vendor_key = \"[redacted]\"\nrelay_secret=\"[redacted]\"\n"
                  "mailer_token=\"[redacted]\"\ncipher_key = '[redacted]'\n"
+                 "stripe [redacted] [redacted]\ngoogle [redacted]\nshop [redacted] [redacted]\nmail [redacted]\n"
+                 "db postgres://admin:[redacted]@db.example:5432/shop\nhttp://host:8080/a@b stays\n"
+                 "DB_PASS=[redacted]\nSMTP_PWD: [redacted]\nAPP_PWD = \"[redacted]\"\n"
+                 "bypass: yes\ncompass = north\npass: the exam\n"
                  "api_key: \"[redacted]\"\n")  # the other quote inside a quoted value, a triple-quoted value, one over
         # lines, an escaped quote, a backslash before a line break, an escaped quote in a triple and one never closed
         put(self.home / "Developer" / "shop" / "setup.md", body)
@@ -677,6 +687,9 @@ class NotesTest(unittest.TestCase):
         found = {r["path"]: r["lines"] for r in notes.search("wombat")}
         self.assertEqual(found, {"~/Developer/shop/setup.md": ["Torque the wombat bolts to 25 ft-lb.",
                                                                "Use [redacted] for the wombat tool."]})
+        for secret in ("pg-secret-17", "pass-value-18", "pwd-value-19", "app-value-20", "sk_live_" + "Ab1" * 5, "shpat_" + "ab12" * 6):
+            self.assertEqual(notes.search(secret), [], secret)  # a secret value never finds its file
+        self.assertEqual(notes.search("SMTP_PWD"), [{"path": "~/Developer/shop/setup.md", "lines": ["SMTP_PWD: [redacted]", "APP_PWD = \"[redacted]\""]}])
         self.assertEqual(notes.search("password"), [{"path": "~/Developer/shop/setup.md",
                                                      "lines": ["password: [redacted]", "\"db_password\": \"[redacted]\","]}])
         self.assertEqual(notes.search("slack"), [{"path": "~/Developer/shop/setup.md", "lines": ["slack [redacted]"]}])
