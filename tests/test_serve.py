@@ -27445,6 +27445,25 @@ class StuckTickTest(unittest.TestCase):
                 sp.assert_called_once_with("reg", self.root, jid, "unblock", f"/trevskills-scrum unblock {jid} 1")
                 self.assertTrue(self.job(jid)["stuck"])
 
+    def test_escalated_unblock_gets_no_second_pass(self):
+        """Job 3044: a newest unblock-<n>.md of `VERDICT: ESCALATE` with no newer run log gets no stuck pass; a newer run does."""
+        jid = self.ask(recommend=None)
+        jdir = self.root / "jobs" / jid
+        jdir.mkdir(parents=True, exist_ok=True)
+        note = jdir / "unblock-1.md"
+        note.write_text("VERDICT: ESCALATE\nneeds Trevor\n")
+        os.utime(note, (self.NOW, self.NOW))
+        (self.root / "runs").mkdir(exist_ok=True)
+        old = self.root / "runs" / f"19700101-000000-unblock-{jid}.log"
+        old.write_text("")
+        self.assertTrue(self.serve.unblock_escalated(self.root, self.job(jid)))
+        self.assertFalse(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg"))
+        self.tick().assert_not_called()
+        newer = self.root / "runs" / f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime(self.NOW + 3600))}-resume-{jid}.log"
+        newer.write_text("")
+        self.assertFalse(self.serve.unblock_escalated(self.root, self.job(jid)))
+        self.tick().assert_called_once()
+
     def test_ended_pass_with_no_verdict_escalates_once(self):
         """A pass that dies before its verdict (usage limit, restart) files the one --top item; later ticks file none,
         even once that item is claimed."""

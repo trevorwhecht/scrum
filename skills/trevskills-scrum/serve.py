@@ -6749,6 +6749,27 @@ def auto_answer_bg(answers) -> bool:
     return start_bg(AUTO_ANSWER_LOCK, AUTO_ANSWER_THREADS, "auto-answer", run)
 
 
+def unblock_escalated(root, job):
+    """True when the job's newest unblock-<n>.md starts `VERDICT: ESCALATE` and no runs/ log started after it was written:
+    the unblocker already gave its final word on this stop, so a stuck pass would only repeat it (billmeez job 1319)."""
+    jdir = Path(root) / "jobs" / str(job.get("id"))
+    files = []
+    for p in jdir.glob("unblock-*.md"):
+        m = re.fullmatch(r"unblock-(\d+)\.md", p.name)
+        if m:
+            files.append((int(m[1]), p))
+    if not files:
+        return False
+    newest = max(files)[1]
+    try:
+        text, at = newest.read_text(encoding="utf-8", errors="replace"), newest.stat().st_mtime
+    except OSError:
+        return False
+    if not text.lstrip().startswith("VERDICT: ESCALATE"):
+        return False
+    return not any(t > at for t in board._run_starts(root, str(job.get("id"))))
+
+
 def stuck_eligible(root, job, now, project=None, last_sweep=None):
     """True when needs-human `job` gets stuck_tick's `stuck` unblocker pass (job 2761): an open closed question (options)
     whose stopTitle is outside AUTO_ANSWER_HUMAN_TITLES, not yet `stuck`, lane not edit, not a `Digest <id>` DIGEST
@@ -6770,6 +6791,8 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
     if str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) and f"{project}/{job.get('id')}" not in BUILD_CHECK_RETRIED:
         return False
     if project is not None and running(project, job.get("id")):
+        return False
+    if unblock_escalated(root, job):
         return False
     if auto_answer_candidate(job, now, project) and not auto_answer_blocked(root, job):
         at = board._epoch(job.get("updatedAt"))
