@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -896,7 +896,8 @@ class BridgeTest(unittest.TestCase):
 
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
-                       "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing"}
+                       "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
+                       "sessions_read", "sessions_search"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
@@ -928,6 +929,302 @@ class BridgeTest(unittest.TestCase):
             os.environ["SCRUM_DASHBOARD_URL"] = old
         self.assertTrue(r["isError"])
         self.assertIn("serve.py running", r["content"][0]["text"])
+
+
+SESSIONS_NOW = 1797916307.0  # Mon Dec 21 2026, 9:11:47 PM Pacific (`TZ=America/Los_Angeles date -r 1797916307`)
+SESSION_SECRET = "Zq8sEcretConnectorToken0123456789abcdefXY"
+TAILNET = "mainmac.tail9f3e.ts.net"
+
+
+def dead_pid():
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+class SessionsTest(unittest.TestCase):
+    """Job 3056: sessions_list, sessions_read and sessions_search over a made-up home's ~/.claude, the clock pinned,
+    the tailnet name faked and the shop Mac's ssh faked (down unless a test brings it up)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        secret = self.root / "mcp-secret"
+        secret.write_text(SESSION_SECRET + "\n")
+        public = self.root / "mcp-public-url"
+        public.write_text("https://scrum-phone.example.app\n")
+        registry = self.root / "projects.json"
+        registry.write_text("[]")
+        import sessions
+        import shop
+        self.sessions, self.shop = sessions, shop
+        self.shop_calls = []
+        for p in (unittest.mock.patch.dict(os.environ, {"HOME": str(self.home), "SCRUM_MCP_SECRET_FILE": str(secret),
+                                                         "SCRUM_MCP_PUBLIC_URL_FILE": str(public),
+                                                         "SCRUM_REGISTRY": str(registry)}),
+                  unittest.mock.patch.object(mcp_bridge, "tailnet_name", return_value=TAILNET),
+                  unittest.mock.patch.object(sessions, "now", return_value=SESSIONS_NOW),
+                  unittest.mock.patch.object(shop, "run", side_effect=self.shop_down)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def shop_down(self, cmd, timeout, input=None, alias="shopmac"):
+        self.shop_calls.append(cmd)
+        return subprocess.CompletedProcess(["ssh"], 255, "", "ssh: connect to host shopmac: Operation timed out")
+
+    def shop_up(self, shop_home):
+        """shop.run that runs this same sessions.py --json in a child with HOME at `shop_home`, as ssh would there."""
+        def run(cmd, timeout, input=None, alias="shopmac"):
+            self.assertEqual(alias, "shopmac")
+            self.assertTrue(cmd.startswith(self.sessions.SHOP_CMD), cmd)
+            verb = cmd[len(self.sessions.SHOP_CMD):]
+            r = subprocess.run([sys.executable, str(Path(self.sessions.__file__)), "--json", verb], input=input or "",
+                               capture_output=True, text=True, timeout=60, env={**os.environ, "HOME": str(shop_home)})
+            return subprocess.CompletedProcess(["ssh"], r.returncode, r.stdout, r.stderr)
+        return run
+
+    @staticmethod
+    def rec(kind, cwd, content, ts=SESSIONS_NOW, entrypoint="cli"):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
+        return {"type": kind, "cwd": cwd, "entrypoint": entrypoint, "timestamp": stamp,
+                "message": {"role": kind, "content": content}}
+
+    def user(self, cwd, text, **k):
+        return self.rec("user", cwd, text, **k)
+
+    def said(self, cwd, text, *tools, **k):
+        return self.rec("assistant", cwd, [{"type": "text", "text": text}] +
+                        [{"type": "tool_use", "id": f"t{i}", "name": n, "input": inp} for i, (n, inp) in enumerate(tools)], **k)
+
+    def result(self, cwd, text):
+        return self.rec("user", cwd, [{"type": "tool_result", "tool_use_id": "t0", "content": text}])
+
+    def session(self, cwd, sid, recs, mtime=SESSIONS_NOW - 600, pid=None, home=None, **reg):
+        """A transcript under <home>/.claude/projects/<slug>/<sid>.jsonl, and a sessions/<pid>.json when pid is given."""
+        home = home or self.home
+        cwd = str(cwd)
+        t = home / ".claude" / "projects" / "".join(c if c.isalnum() else "-" for c in cwd) / f"{sid}.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text("".join(json.dumps(r) + "\n" for r in [{"type": "mode", "mode": "normal", "sessionId": sid}] + recs))
+        os.utime(t, (mtime, mtime))
+        if pid is not None:
+            s = home / ".claude" / "sessions"
+            s.mkdir(parents=True, exist_ok=True)
+            (s / f"{pid}-{sid[:4]}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "cwd": cwd, **reg}))
+        return t
+
+    def call(self, name, args=None):
+        r = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": name, "arguments": args or {}}})["result"]
+        return r, r["content"][0]["text"]
+
+    def line_of(self, text, sid):
+        hits = [ln for ln in text.splitlines() if ln.endswith(f"session {sid}")]
+        self.assertEqual(len(hits), 1, text)
+        return hits[0]
+
+    def test_sessions_list_shows_open_session(self):
+        cwd = self.home / "Developer" / "home"
+        self.session(cwd, "aaaa1111-0000", [self.user(str(cwd), "fix the allow prompt")], pid=os.getpid(),
+                     status="waiting", name="Allow prompt fix", updatedAt=int(SESSIONS_NOW * 1000))
+        self.session(cwd, "bbbb2222-0000", [self.user(str(cwd), "reorder ink")], pid=os.getpid(), status="busy",
+                     name="Ink reorder")
+        self.session(cwd, "cccc3333-0000", [self.user(str(cwd), "old tab")], mtime=SESSIONS_NOW - 3600, pid=dead_pid(),
+                     status="waiting", name="Old tab")
+        self.session(cwd, "dddd4444-0000", [self.user(str(cwd), "ancient")], mtime=SESSIONS_NOW - 25 * 3600,
+                     pid=dead_pid(), status="waiting", name="Ancient tab")
+        self.session(cwd, "eeee5555-0000", [self.user(str(cwd), "why does the label print twice")], mtime=SESSIONS_NOW - 120)
+        r, text = self.call("sessions_list")
+        self.assertFalse(r["isError"], text)
+        self.assertEqual(self.line_of(text, "aaaa1111-0000"), "main | ~/Developer/home | Allow prompt fix | waiting on you "
+                                                              "| last active Mon Dec 21, 9:11 PM | session aaaa1111-0000")
+        self.assertIn("| Ink reorder | working | last active Mon Dec 21, 9:01 PM |", self.line_of(text, "bbbb2222-0000"))
+        self.assertIn("| Old tab | idle | last active Mon Dec 21, 8:11 PM |", self.line_of(text, "cccc3333-0000"))
+        self.assertIn("main | ~/Developer/home | why does the label print twice | idle |", self.line_of(text, "eeee5555-0000"))
+        self.assertNotIn("dddd4444", text)
+        self.assertNotIn("Ancient", text)
+
+    def test_sessions_list_leaves_out_headless_runs(self):
+        cwd = str(self.home / "Developer" / "repos" / "x")
+        self.session(cwd, "ffff6666-0000", [self.user(cwd, "spec writer prompt", entrypoint="sdk-cli")])
+        self.session(cwd, "abab7777-0000", [self.user(cwd, "a terminal ask")])
+        text = self.call("sessions_list")[1]
+        self.assertNotIn("ffff6666", text)
+        self.assertIn("a terminal ask", text)
+
+    def test_sessions_list_reused_pid_is_idle(self):
+        cwd = str(self.home / "Developer" / "home")
+        self.session(cwd, "acac8888-0000", [self.user(cwd, "x")], pid=os.getpid(), status="busy", name="Reused pid",
+                     procStart="Mon Jan  1 00:00:00 2001")
+        self.assertIn("| Reused pid | idle |", self.call("sessions_list")[1])
+
+    def test_sessions_list_labels_scrum_job_session(self):
+        repo = self.home / "Developer" / "repos" / "trevskills-scrum"
+        for cwd, sid in ((repo / ".claude" / "worktrees" / "scrum-3053-x", "a0a0a0a0-1"),
+                         (repo / "scrum" / "jobs" / "3054-y", "b0b0b0b0-1"), (repo, "c0c0c0c0-1")):
+            self.session(cwd, sid, [self.user(str(cwd), "build it")])
+        text = self.call("sessions_list")[1]
+        self.assertIn("| scrum job 3053 | session a0a0a0a0-1", self.line_of(text, "a0a0a0a0-1"))
+        self.assertIn("| scrum job 3054 | session b0b0b0b0-1", self.line_of(text, "b0b0b0b0-1"))
+        self.assertNotIn("scrum job", self.line_of(text, "c0c0c0c0-1"))
+
+    def test_sessions_redact_secrets_and_connector_address(self):
+        cwd = str(self.home / "Developer" / "home")
+        key = "sk-ant-api03-" + "Q" * 30
+        url = f"https://scrum-phone.example.app/mcp/{SESSION_SECRET}"
+        leak = (f"use {key}\nAPI_KEY=abcd1234efgh5678\nthe db is postgres://bob:hunter2pass@db.example.com/x\nvia {url} "
+                f"or https://{TAILNET}:8443/mcp")
+        self.session(cwd, "dede9999-0000", [self.user(cwd, f"connector leak check {key}"),
+                                            self.said(cwd, f"connector leak check: {leak}")])
+        listed = self.call("sessions_list")[1]
+        read = self.call("sessions_read", {"session": "dede9999-0000"})[1]
+        found = self.call("sessions_search", {"query": "connector leak check"})[1]
+        for out in (listed, read, found):
+            self.assertIn("[redacted]", out)
+            for bad in (key, "abcd1234efgh5678", "hunter2pass", SESSION_SECRET, TAILNET, "tail9f3e"):
+                self.assertNotIn(bad, out)
+        self.assertIn("connector leak check [redacted]", self.line_of(listed, "dede9999-0000"))
+        self.assertIn("API_KEY=[redacted]", read)
+        self.assertIn("postgres://bob:[redacted]@db.example.com", read)
+
+    def test_sessions_list_says_shop_mac_asleep(self):
+        cwd = str(self.home / "Developer" / "home")
+        self.session(cwd, "f0f0f0f0-1", [self.user(cwd, "main mac ask")])
+        r, text = self.call("sessions_list")
+        self.assertFalse(r["isError"])
+        self.assertIn("main | ~/Developer/home | main mac ask | idle", text)
+        self.assertIn("shop Mac asleep or unreachable", text)
+        self.assertEqual(len(self.shop_calls), 1)
+
+    def test_sessions_list_includes_shop_sessions(self):
+        shop_home = self.root / "shop-home"
+        shop_cwd = str(shop_home / "scrum-work" / "onewitharts")
+        self.session(shop_cwd, "5a5a5a5a-1", [self.user(shop_cwd, "fix the shop printer queue")], mtime=time.time() - 60,
+                     home=shop_home)
+        cwd = str(self.home / "Developer" / "home")
+        self.session(cwd, "f1f1f1f1-1", [self.user(cwd, "main mac ask")])
+        self.shop.run.side_effect = self.shop_up(shop_home)
+        r, text = self.call("sessions_list")
+        self.assertFalse(r["isError"], text)
+        self.assertIn("shop | ~/scrum-work/onewitharts | fix the shop printer queue | idle |", self.line_of(text, "5a5a5a5a-1"))
+        self.assertIn("main | ~/Developer/home | main mac ask |", self.line_of(text, "f1f1f1f1-1"))
+        self.assertNotIn("asleep", text)
+        read = self.call("sessions_read", {"session": "5a5a5a5a-1"})[1]
+        self.assertIn("Asked: fix the shop printer queue", read)
+        self.assertIn("shop | ~/scrum-work/onewitharts", read)
+        found = self.call("sessions_search", {"query": "printer queue"})[1]
+        self.assertIn("shop | ~/scrum-work/onewitharts | fix the shop printer queue", found)
+
+    def long_session(self):
+        cwd = str(self.home / "Developer" / "repos" / "trevskills-scrum")
+        recs = [self.user(cwd, "Fix the allow prompt in the phone chat"),
+                self.said(cwd, "Looking at the connector.", ("Read", {"file_path": "/r/mcp_bridge.py"})),
+                self.result(cwd, "TOOLRESULT-PAYLOAD-7731"),
+                self.said(cwd, "Found it: the app asks once per new tool.", ("Edit", {"file_path": "/r/mcp_bridge.py"})),
+                self.result(cwd, "edited"),
+                self.user(cwd, "Now check the shop side too")]
+        recs += [self.said(cwd, f"filler {k} " + "x" * 5000) for k in range(5)]
+        recs += [self.said(cwd, "Changed the annotations; waiting on your yes."),
+                 self.said(cwd, "Checking the inbox.", ("mcp__claude_ai_Gmail__search_threads", {"q": "x"})),
+                 self.result(cwd, "CUSTOMER-INBOX-ROW"),
+                 self.said(cwd, "CUSTOMER-SAID-HELLO in the thread"),
+                 self.user(cwd, "thanks")]
+        self.session(cwd, "1234abcd-5678", recs, pid=os.getpid(), status="waiting", name="Allow prompt",
+                     updatedAt=int(SESSIONS_NOW * 1000))
+
+    def test_sessions_read_account_parts_and_leaves_out_tool_results(self):
+        self.long_session()
+        r, first = self.call("sessions_read", {"session": "1234abcd-5678"})
+        self.assertFalse(r["isError"], first)
+        self.assertTrue(first.startswith("[main | ~/Developer/repos/trevskills-scrum | Allow prompt | waiting on you | "
+                                         "last active Mon Dec 21, 9:11 PM | session 1234abcd-5678: part 1 of 3; call "
+                                         "sessions_read with part 2 for earlier messages]\n"), first[:300])
+        account, _, latest = first.partition("\n\nLatest messages:\n")
+        self.assertIn("Asked: Fix the allow prompt in the phone chat", account)
+        self.assertIn("Latest ask: Now check the shop side too", account)
+        self.assertIn("Changed: mcp_bridge.py", account)
+        self.assertIn("Stands: waiting on you, last active Mon Dec 21, 9:11 PM. Last said: Checking the inbox.", account)
+        self.assertTrue(latest.endswith("Claude: Checking the inbox.\n\n[customer messages left out]"), latest[-200:])
+        self.assertIn("Changed the annotations; waiting on your yes.", latest)
+        third = self.call("sessions_read", {"session": "1234abcd", "part": 3})[1]
+        self.assertIn("part 3 of 3]", third)
+        self.assertIn("Trevor: Fix the allow prompt in the phone chat", third)
+        self.assertIn("Claude: Found it: the app asks once per new tool.", third)
+        self.assertIn("part 2 of 3; call sessions_read with part 3", self.call("sessions_read", {"session": "1234abcd-5678", "part": 2})[1])
+        for p in (1, 2, 3):
+            out = self.call("sessions_read", {"session": "1234abcd-5678", "part": p})[1]
+            for bad in ("TOOLRESULT-PAYLOAD-7731", "CUSTOMER-INBOX-ROW", "CUSTOMER-SAID-HELLO", "Trevor: thanks"):
+                self.assertNotIn(bad, out)
+        r, text = self.call("sessions_read", {"session": "1234abcd-5678", "part": 4})
+        self.assertTrue(r["isError"])
+        self.assertIn("part is 1 to 3", text)
+        helper = str(self.home / "Developer" / "repos" / "python" / "messageManager")
+        self.session(helper, "4e4e4e4e-1", [self.user(helper, "draft a reply to Dana Smith"), self.said(helper, "Dana said yes")])
+        out = self.call("sessions_read", {"session": "4e4e4e4e-1"})[1]
+        self.assertIn("[customer messages left out]", out)
+        self.assertIn("| Message Helper session |", out)
+        self.assertNotIn("Dana", out)
+        self.assertNotIn("Dana", self.call("sessions_list")[1])
+
+    def test_sessions_read_unknown_session_is_tool_error(self):
+        self.long_session()
+        for bad in ("ffffffff-0000", "../../etc", "*", "", None, "12"):
+            r, text = self.call("sessions_read", {"session": bad})
+            self.assertTrue(r["isError"], bad)
+        r, text = self.call("sessions_read", {"session": "ffffffff-0000"})
+        self.assertEqual(text, "no session ffffffff-0000 on the main Mac; shop Mac asleep or unreachable, so it was not checked")
+
+    def test_sessions_search_finds_by_words(self):
+        self.long_session()
+        cwd = str(self.home / "Developer" / "home")
+        self.session(cwd, "9a9a9a9a-1", [self.user(cwd, "print the ink label")])
+        r, text = self.call("sessions_search", {"query": "allow prompt"})
+        self.assertFalse(r["isError"], text)
+        self.assertIn("main | ~/Developer/repos/trevskills-scrum | Allow prompt | waiting on you", text)
+        self.assertIn("  Fix the allow prompt in the phone chat", text)
+        self.assertNotIn("9a9a9a9a", text)
+        self.assertIn("shop Mac asleep or unreachable", text)
+        for q in ("TOOLRESULT-PAYLOAD-7731", "CUSTOMER-SAID-HELLO", "zebra quantum"):
+            r, text = self.call("sessions_search", {"query": q})
+            self.assertFalse(r["isError"], q)
+            self.assertTrue(text.startswith("No open or recent session mentions that."), (q, text))
+
+    def test_sessions_search_empty_query(self):
+        for args in ({"query": ""}, {"query": "   "}, {}):
+            r, text = self.call("sessions_search", args)
+            self.assertTrue(r["isError"], args)
+            self.assertEqual(text, "query is required")
+
+    def test_sessions_tools_listed_read_only(self):
+        tools = {t["name"]: t for t in mcp_bridge.rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
+        for name in ("sessions_list", "sessions_read", "sessions_search"):
+            self.assertIs(tools[name]["annotations"]["readOnlyHint"], True, name)
+            self.assertIn(name, mcp_bridge.__doc__)
+        self.assertEqual(tools["sessions_read"]["inputSchema"]["required"], ["session"])
+        self.assertEqual(tools["sessions_search"]["inputSchema"]["required"], ["query"])
+        init = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["instructions"]
+        self.assertIn("sessions_search for an agent already on it", init)
+
+    def test_sessions_source_never_writes_or_signals(self):
+        src = Path(self.sessions.__file__).read_text()
+        for bad in (r"write_text", r"write_bytes", r"\.write\(", r"os\.write", r"\bkill", r"\bsignal\b", r"SIGTERM",
+                    r"messagingSocketPath", r"socket", r"os\.open", r"unlink", r"os\.replace", r"shutil", r"mkdir"):
+            self.assertIsNone(re.search(bad, src), bad)
+        for m in re.finditer(r"\bopen\(([^)]*)\)", src):
+            self.assertRegex(m[1], r'^"rb?"$', m[0])
+
+    def test_phone_rules_check_open_agents_first(self):
+        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        rule = next((ln for ln in rules.splitlines() if "sessions_search" in ln), "")
+        self.assertRegex(rule, r"^\d+\. ")
+        self.assertIn("an agent open in his terminal", rule)
+        self.assertIn("instead of filing a second job", rule)
+        act = rules.split("## Act or ask", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(rule, act)
 
 
 if __name__ == "__main__":
