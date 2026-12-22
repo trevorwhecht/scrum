@@ -467,6 +467,25 @@ class OpenFlowTest(MacCase):
                          "Opened order #560 (Compa Coffee, Jane Doe) on the main Mac: Compa Coffee - Admin. Its tab "
                          "was already open, so no new tab was made.")
 
+    def test_answer_names_the_customer_else_the_nickname(self):
+        # Order.userId, companyId and nickname are all optional in onewitharts' schema ("No Account Yet" orders).
+        for row, who in ((order_row(560), "Jane Doe"), (order_row(560, first=" ", last="Doe"), "Doe"),
+                         (order_row(560, nickname=" Spring tees ", first=None), "Spring tees"),
+                         (order_row(560, first=None), "no name")):
+            with self.subTest(who):
+                self.rows([row])
+                self.assertEqual(open_order.open_order("560", "shop"),
+                                 f"Opened order #560 ({who}) on the shop Mac: Admin Dashboard - One With Arts")
+                self.wait_call("caffeinate")
+
+    def test_reading_tabs_never_starts_chrome(self):
+        # `tell application` starts an app that is not running, which a dry run must not do, so each read checks
+        # first; the fake osascript runs no AppleScript, so this is pinned as text.
+        self.assertEqual(open_order.TABS.splitlines()[:2],
+                         ['if application "Google Chrome" is running then', 'tell application "Google Chrome"'])
+        self.assertEqual(open_order.FRONT.splitlines()[1:3],
+                         ['if application "Google Chrome" is not running then return ""', 'tell application "Google Chrome"'])
+
     def test_front_check_stops_on_the_needle_as_given(self):
         # The fake osascript runs no AppleScript, so the exit test is pinned as text: it stops on the argument as
         # given ('orderId=560', '/order/560'), never a prefixed copy of it, and on '' (the dry run) once the tab has
