@@ -3,7 +3,11 @@
 // the app's ORDER_STEP in src/lib/orderStates.ts: not archived 0, not completed 6). The rows come from prod, read
 // only, through the onewitharts checkout's own @prisma/client, or from --rows (fixture rows for tests).
 //
-// node open-order-lookup.mjs --owa-dir DIR (--id N | --open) [--rows JSON]
+// node open-order-lookup.mjs --owa-dir DIR (--id N | --open | --digest) [--rows JSON]
+//
+// --digest is every open order for the "Open orders" block every chat starts with: id, stateId, stateName,
+// nickname, firstName, lastName, company, due, totalQty, items [{style, color, qty}], prints [{location, colorCount,
+// inkType}]. It selects no price, payment, address, phone or email field.
 //
 // Stdout is one JSON line, exit 0: {"orders": [{"id", "stateId", "nickname", "firstName", "lastName", "company",
 // "due"}]}, where due is the due date as the dashboard's order card shows it on Trevor's Macs ("Dec 30, 2026"), or
@@ -22,6 +26,23 @@ const SELECT = {
   user: { select: { firstName: true, lastName: true } },
   company: { select: { name: true } },
 };
+const DIGEST_SELECT = {
+  id: true, stateId: true, nickname: true, dueDate: true, totalQty: true,
+  state: { select: { name: true } },
+  user: { select: { firstName: true, lastName: true } },
+  company: { select: { name: true } },
+  orderLineItems: {
+    select: {
+      qty: true, disabledPrintLocations: true,
+      blankMaster: { select: { styleName: true } },
+      blankVariant: { select: { color: true } },
+      orderLineItemSizes: { select: { qty: true, blankVariant: { select: { color: true } } } },
+      embellishmentBridge: {
+        select: { embellishments: { select: { location: true, colorCount: true, inkType: true } } },
+      },
+    },
+  },
+};
 const DB_URL = /(?:prisma\+postgres|postgres(?:ql)?):\/\/\S+/g;
 
 const redact = (text) => String(text).replace(DB_URL, "[redacted]");
@@ -34,13 +55,16 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === "--open") args.open = true;
+    else if (flag === "--digest") args.digest = true;
     else if (valued.has(flag)) {
       if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`);
       args[flag.slice(2)] = argv[++i];
     } else throw new Error(`unknown argument ${flag}`);
   }
   if (!args["owa-dir"]) throw new Error("--owa-dir is required");
-  if (("id" in args) === Boolean(args.open)) throw new Error("give exactly one of --id or --open");
+  if (("id" in args) + Boolean(args.open) + Boolean(args.digest) !== 1) {
+    throw new Error("give exactly one of --id, --open or --digest");
+  }
   if ("id" in args && !/^\d+$/.test(args.id)) throw new Error("--id must be a whole number");
   return args;
 }
@@ -49,6 +73,7 @@ function fixtureDb(rows) {
   const orders = rows.orders ?? [];
   return {
     byId: async (id) => orders.find((o) => o.id === id) ?? null,
+    digest: async () => orders.filter((o) => OPEN_STATES.includes(o.stateId)).sort((a, b) => a.id - b.id),
     open: async () => orders.filter((o) => OPEN_STATES.includes(o.stateId)).sort((a, b) => a.id - b.id),
   };
 }
@@ -58,6 +83,8 @@ function prismaDb(tx) {
   return {
     byId: (id) => tx.order.findUnique({ where: { id }, select: SELECT }),
     open: () => tx.order.findMany({ where: { stateId: { in: OPEN_STATES } }, select: SELECT, orderBy: { id: "asc" } }),
+    digest: () =>
+      tx.order.findMany({ where: { stateId: { in: OPEN_STATES } }, select: DIGEST_SELECT, orderBy: { id: "asc" } }),
   };
 }
 
@@ -71,7 +98,35 @@ const row = (o) => ({
   due: o.dueDate ? DUE.format(new Date(o.dueDate)) : null,
 });
 
+// One order's garments (style, color, qty: each color's sizes added up, else the line's own qty) and its distinct
+// prints. Only the named fields are copied, so nothing else a row carries (prices, payment) can get out.
+const digestRow = (o) => {
+  const items = [];
+  const prints = [];
+  for (const li of o.orderLineItems ?? []) {
+    const style = li.blankMaster?.styleName ?? null;
+    const sizes = li.orderLineItemSizes ?? [];
+    const colors = new Map();
+    for (const s of sizes) {
+      const c = s.blankVariant?.color ?? li.blankVariant?.color ?? null;
+      colors.set(c, (colors.get(c) ?? 0) + (s.qty ?? 0));
+    }
+    if (!sizes.length) colors.set(li.blankVariant?.color ?? null, li.qty ?? 0);
+    for (const [color, qty] of colors) items.push({ style, color, qty });
+    const off = new Set(li.disabledPrintLocations ?? []);
+    for (const e of li.embellishmentBridge?.embellishments ?? []) {
+      if (off.has(e.location)) continue;
+      const p = { location: e.location ?? null, colorCount: e.colorCount ?? null, inkType: e.inkType ?? null };
+      if (!prints.some((q) => q.location === p.location && q.colorCount === p.colorCount && q.inkType === p.inkType)) {
+        prints.push(p);
+      }
+    }
+  }
+  return { ...row(o), stateName: o.state?.name ?? null, totalQty: o.totalQty ?? null, items, prints };
+};
+
 async function read(db, args) {
+  if (args.digest) return { orders: (await db.digest()).map(digestRow) };
   const found = "id" in args ? [await db.byId(Number(args.id))].filter(Boolean) : await db.open();
   return { orders: found.map(row) };
 }

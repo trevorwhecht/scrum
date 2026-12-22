@@ -23,7 +23,7 @@ internet. Every request must carry the secret, either as the last path segment
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
-follows (its key lines are also in the initialize instructions). scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+follows (its key lines are also in the initialize instructions; both end with the "Open orders" block of open_order.orders_digest_text, read from a cache file). scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
@@ -383,6 +383,15 @@ NOTE_NAME_MAX = 200  # a structure-map note name is at most 120 characters plus 
 STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
 
 
+def orders_block():
+    """The "Open orders" block (open_order.orders_digest_text): read from its cache file, never from prod."""
+    try:
+        import open_order  # beside this file, so on sys.path when the connector runs as a script
+        return open_order.orders_digest_text()
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        return f"Open orders: could not be loaded ({e.__class__.__name__}). Say so; never guess at an order."
+
+
 def map_note(note):
     """One note of the Claude structure map (claude_map.py), built from the current files; nothing is written."""
     if not isinstance(note, str) or len(note) > NOTE_NAME_MAX or any(c in note for c in "/\\\x00"):
@@ -390,7 +399,7 @@ def map_note(note):
                         "follow its [[links]] by name")
     if " ".join(note.lower().split()) in PHONE_RULES_NOTES:  # the phone chat's rule file, one home beside this file
         try:
-            return PHONE_RULES.read_text(errors="replace")
+            return PHONE_RULES.read_text(errors="replace") + "\n\n" + orders_block()
         except OSError as e:
             raise ToolError(f"could not read the phone chat rules at {PHONE_RULES} ({e.__class__.__name__})")
     try:
@@ -1087,7 +1096,7 @@ def rpc(msg):
                                   "notes_read reads any text file there. When he teaches a fact, save it with "
                                   "memory_save, or as a knowledge save job through scrum_add, never in claude.ai "
                                   "memory. Never save a password or key. The local files win over chat memory; the "
-                                  'full rule is scrum_map note "what lives where".'}
+                                  'full rule is scrum_map note "what lives where".\n\n' + orders_block()}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
