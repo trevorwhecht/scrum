@@ -1264,6 +1264,14 @@ class ContractTest(unittest.TestCase):
         self.assertNotIn("## Dev migrate (Check gate)", merge)
         self.assertIn("\n## Resuming the builder\n", merge)
 
+    def test_merge_md_phone_connector_restart(self):
+        merge = self.lane("merge")
+        para = merge.split("**Phone connector.**", 1)[1].split("\n", 1)[0]
+        for phrase in ("bridge_restart.py", "<old HEAD> --repo \"$REPO\"", "never blocks the merge", "job result (final report)"):
+            self.assertIn(phrase, para, phrase)
+        self.assertLess(len(para), 600)
+        self.assertLess(merge.index("**Restart.**"), merge.index("**Phone connector.**"))
+
     def test_prod_check_and_migrate_moved(self):
         prod, migrate = self.lane("prodcheck"), self.lane("migrate")
         for phrase in ("1. **Deploy.**", "2. **Prod runs.**", "3. **Smoke check**", "4. **prod.md.**",

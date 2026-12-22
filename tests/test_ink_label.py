@@ -598,6 +598,9 @@ class PdfCheckTest(unittest.TestCase):
         dots = [(30, 70, 255), (5, 100, 255), (30, 300, 255), (40, 70, 0)]
         self.assertEqual(ink_label._dark_counts(bmp(dark=dots)), (2, 1))
         self.assertEqual(ink_label._dark_counts(bmp(height=432, dark=dots)), (2, 1))  # bottom-up rows
+        # macOS 12 sips renders at 600x900: the label rows and text box scale with it.
+        big = [(63, 146, 255), (10, 208, 255), (63, 625, 255)]
+        self.assertEqual(ink_label._dark_counts(bmp(width=600, height=-900, dark=big)), (2, 1))
         bad = [
             (b"PK\x03\x04" + b"\0" * 60, "failed its render check: sips wrote no BMP"),
             (bmp(width=100), "failed its size check: it renders at 100x432, not 288x432"),
