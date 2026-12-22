@@ -248,8 +248,10 @@ def _on_printer_mac(printer, words, then, stdin=None):
         cmd = [_tool("ssh"), *SSH_OPTIONS, words if isinstance(words, str) else shlex.join(words)]
     else:
         cmd = [_tool(words[0]), *words[1:]]
+    # ssh forwards its stdin, so with no PDF to send it gets /dev/null, never the caller's stdin.
+    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     try:
-        proc = subprocess.run(cmd, input=stdin, capture_output=True, timeout=COMMAND_TIMEOUT)
+        proc = subprocess.run(cmd, **feed, capture_output=True, timeout=COMMAND_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise LabelError(f"{Path(cmd[0]).name} gave no answer in {COMMAND_TIMEOUT} s. {then}") from None
     out, err = proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace")

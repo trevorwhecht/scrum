@@ -350,6 +350,22 @@ class QueueTest(ShopCase):
                          "POLONO_PL60-43 is in neither lpstat -W completed -o POLONO_PL60 nor lpstat -o POLONO_PL60, "
                          "so it is not known if it printed.")
 
+    def test_ssh_never_waits_on_the_callers_stdin(self):
+        # The caller's stdin is a pipe that never closes; only the label PDF may reach ssh's stdin.
+        read, write = os.pipe()
+        saved = os.dup(0)
+        os.dup2(read, 0)
+        try:
+            with unittest.mock.patch.object(ink_label, "COMMAND_TIMEOUT", 10):
+                result = ink_label.print_ink_label(tub=121, printer="downstairs")
+        finally:
+            os.dup2(saved, 0)
+            for fd in (saved, read, write):
+                os.close(fd)
+        self.assertEqual((result["result"], result["job"]), ("printed", "Knaon_Printer_1-41"))
+        # lpstat -p, lp, lpstat -W completed -o, lpstat -o, lpstat -W completed -o
+        self.assertEqual([c["stdin_bytes"] for c in self.calls("ssh")], [0, len(make_pdf()), 0, 0, 0])
+
     def test_odd_queue_answers_are_told_as_they_are(self):
         self.shop(race=True)  # gone from lpstat -o one poll before lpstat -W completed lists it
         result = ink_label.print_ink_label(tub=121)
