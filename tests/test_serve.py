@@ -22156,7 +22156,19 @@ class StuckAlertTest(unittest.TestCase):
         state = json.loads((self.base / "stuck-alert.json").read_text())
         self.assertIn("stvsent:box", state)
         self.starved(2 * 3600 + 2 * step, claimable=0)  # idle: episode over
-        self.assertFalse([k for k in json.loads((self.base / "stuck-alert.json").read_text()) if k.startswith("stv")])
+        self.assertFalse([k for k in json.loads((self.base / "stuck-alert.json").read_text()) if k.startswith("stv") and not k.startswith("stvlast:")])  # job 3045: the last text time stays
+
+    def test_new_starved_episode_texts_only_after_the_repeat_window(self):
+        """Job 3045: a one pulse break and 2 more starved hours send no second text before 3 h after the first."""
+        for t in range(0, 2 * 3600 + 1, 600):
+            self.starved(t)
+        self.assertEqual(len(self.sent), 1)
+        self.starved(2 * 3600 + 600, claimable=0)  # one pulse break: the episode ends
+        for t in range(2 * 3600 + 1200, 5 * 3600, 600):  # a new episode is 2 h old at 4 h 20 min, 2 h 20 min after the text
+            self.assertEqual(self.starved(t), [], t)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.starved(5 * 3600)), 1, "3 h after the first text")
+        self.assertEqual(len(self.sent), 2)
 
     def test_three_due_projects_get_one_text_naming_all(self):
         def pulse(t):
