@@ -29,6 +29,7 @@ RENDER_TIMEOUT = 40
 DB_URL = re.compile(r"(?:prisma\+postgres|postgres(?:ql)?)://\S+")
 # The app's label: a 4x6 in page (points) with the 4x3.5 in frame drawn across its top 252 pt.
 PAGE = (288, 432)
+RENDER_SIZES = {PAGE: 1, (600, 900): 600 / 288}  # sips size -> scale; macOS 12 sips renders the label at 600x900
 FRAME_CM = (288, 0, 0, 252, 0, 180)
 LABEL_FONTS = ("WishfulWaves", "SuperFunky")
 LABEL_ROWS = 252
@@ -159,8 +160,9 @@ def _dark_counts(bmp):
     (offset,) = struct.unpack_from("<I", bmp, 10)
     header, width, height, _planes, bpp, compression = struct.unpack_from("<IiiHHI", bmp, 14)
     top_down, height = height < 0, abs(height)
-    if (width, height) != PAGE:
+    if (width, height) not in RENDER_SIZES:
         raise _pdf_refused("size", f"it renders at {width}x{height}, not {PAGE[0]}x{PAGE[1]}")
+    scale = RENDER_SIZES[(width, height)]
     if (bpp, compression) != (32, 3) or header < 56:  # sips writes 32-bit BITFIELDS with an alpha mask
         raise _pdf_refused("render", f"sips wrote a {bpp}-bit BMP with compression {compression}")
     masks = struct.unpack_from("<IIII", bmp, 54)
@@ -169,9 +171,9 @@ def _dark_counts(bmp):
         raise _pdf_refused("render", "sips wrote a short BMP")
     shifts = [(m & -m).bit_length() - 1 if m else 0 for m in masks]
     tops = [m >> s if m else 0 for m, s in zip(masks, shifts)]
-    x0, y0, x1, y1 = TEXT_BOX
+    x0, y0, x1, y1 = (round(n * scale) for n in TEXT_BOX)
     label = text = 0
-    for y in range(LABEL_ROWS):
+    for y in range(round(LABEL_ROWS * scale)):
         start = offset + (y if top_down else height - 1 - y) * stride
         for x, (p,) in enumerate(struct.iter_unpack("<I", bmp[start:start + stride])):
             r, g, b, a = (((p & m) >> s) * 255 // t if m else 255 for m, s, t in zip(masks, shifts, tops))
