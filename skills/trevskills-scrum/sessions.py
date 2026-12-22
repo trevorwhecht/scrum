@@ -113,12 +113,20 @@ def ps_starts(pids):
 
 
 def start_secs(text, utc):
-    """Epoch seconds of a `Mon Dec 21 21:25:32 2026` start, read as UTC or as this Mac's time; None when unreadable."""
+    """Every epoch second a `Mon Dec 21 21:25:32 2026` start can mean, read as UTC or as this Mac's time (two in the
+    hour a fall-back clock repeats, none in the hour a spring-forward clock skips); empty when unreadable."""
     try:
         t = time.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y")
     except ValueError:
-        return None
-    return calendar.timegm(t) if utc else time.mktime(t)
+        return set()
+    if utc:
+        return {calendar.timegm(t)}
+    out = set()
+    for dst in (0, 1):
+        secs = time.mktime(time.struct_time(t[:8] + (dst,)))
+        if time.localtime(secs)[:6] == t[:6]:
+            out.add(secs)
+    return out
 
 
 def is_live(s, starts):
@@ -130,7 +138,7 @@ def is_live(s, starts):
     if not isinstance(proc, str):
         return True
     ran = start_secs(starts[s["pid"]], utc=False)
-    return ran is not None and ran in (start_secs(proc, utc=True), start_secs(proc, utc=False))
+    return bool(ran & (start_secs(proc, utc=True) | start_secs(proc, utc=False)))
 
 
 def transcript(cfg, cwd, sid):

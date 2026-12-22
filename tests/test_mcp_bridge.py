@@ -1061,6 +1061,59 @@ class SessionsTest(unittest.TestCase):
                      procStart="Mon Jan  1 00:00:00 2001")
         self.assertIn("| Reused pid | idle |", self.call("sessions_list")[1])
 
+    def pacific_clock(self, tz="America/Los_Angeles"):
+        """This process's local zone set to `tz` for the test (ps prints local time), put back after."""
+        p = unittest.mock.patch.dict(os.environ, {"TZ": tz})
+        p.start()
+        self.addCleanup(time.tzset)
+        self.addCleanup(p.stop)
+        time.tzset()
+
+    def test_sessions_times_cross_daylight_saving(self):
+        self.pacific_clock("UTC")  # the Mac's own zone never moves the Pacific label
+        when = self.sessions.when
+        self.assertEqual(when(1772962200), "Sun Mar 8, 1:30 AM")   # 09:30 UTC, PST
+        self.assertEqual(when(1772965800), "Sun Mar 8, 3:30 AM")   # 10:30 UTC, PDT (2 AM skipped)
+        self.assertEqual(when(1793521800), "Sun Nov 1, 1:30 AM")   # 08:30 UTC, PDT
+        self.assertEqual(when(1793525400), "Sun Nov 1, 1:30 AM")   # 09:30 UTC, PST (1 AM repeats)
+        self.assertEqual(when(1793532600), "Sun Nov 1, 3:30 AM")   # 11:30 UTC, a 25 hour day
+
+    def test_sessions_live_across_daylight_saving(self):
+        self.pacific_clock()
+        live = self.sessions.is_live
+        for proc in ("Sun Nov  1 08:30:00 2026", "Sun Nov  1 09:30:00 2026"):  # both 1:30 AMs of the fall-back day
+            self.assertTrue(live({"pid": 7, "procStart": proc}, {7: "Sun Nov 1 01:30:00 2026"}), proc)
+        self.assertTrue(live({"pid": 7, "procStart": "Sun Mar  8 10:30:00 2026"}, {7: "Sun Mar 8 03:30:00 2026"}))
+        self.assertFalse(live({"pid": 7, "procStart": "Sun Mar  8 10:30:00 2026"}, {7: "Sun Mar 8 02:30:00 2026"}))
+        self.assertFalse(live({"pid": 7, "procStart": "Sun Nov  1 10:30:00 2026"}, {7: "Sun Nov 1 01:30:00 2026"}))
+
+    def test_sessions_recent_cut_counts_hours_across_daylight_saving(self):
+        noon = 1773000000.0  # Sun Mar 8 2026, 1:00 PM PDT; 24 h back is Sat 12:00 PM PST
+        cwd = str(self.home / "Developer" / "home")
+        self.session(cwd, "abcd0001-0000", [self.user(cwd, "inside the day")], mtime=noon - 24 * 3600 + 300)
+        self.session(cwd, "abcd0002-0000", [self.user(cwd, "outside the day")], mtime=noon - 24 * 3600 - 300)
+        with unittest.mock.patch.object(self.sessions, "now", return_value=noon):
+            text = self.call("sessions_list")[1]
+        self.assertIn("inside the day | idle | last active Sat Mar 7, 12:05 PM |", text)
+        self.assertNotIn("outside the day", text)
+
+    def test_sessions_list_skips_half_written_files(self):
+        cwd = str(self.home / "Developer" / "home")
+        reg = self.home / ".claude" / "sessions"
+        reg.mkdir(parents=True)
+        (reg / "4242.json").write_text("")  # a crash left it empty
+        (reg / "4343.json").write_text('{"pid": 4343, "sessionId": "abcd')
+        t = self.session(cwd, "abcd0003-0000", [self.user(cwd, "still listed")])
+        with t.open("a") as f:
+            f.write('{"type": "assistant", "message": {"content": [{"type": "te')  # cut mid-write
+        os.utime(t, (SESSIONS_NOW - 600, SESSIONS_NOW - 600))
+        r, text = self.call("sessions_list")
+        self.assertFalse(r["isError"], text)
+        self.assertIn("| still listed | idle |", text)
+        r, text = self.call("sessions_read", {"session": "abcd0003-0000"})
+        self.assertFalse(r["isError"], text)
+        self.assertIn("still listed", text)
+
     def test_sessions_list_labels_scrum_job_session(self):
         repo = self.home / "Developer" / "repos" / "trevskills-scrum"
         for cwd, sid in ((repo / ".claude" / "worktrees" / "scrum-3053-x", "a0a0a0a0-1"),
