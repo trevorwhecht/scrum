@@ -1,0 +1,9 @@
+The merge invocation compares commits in the wrong repository for other projects, and transient inflight-probe failures can cause active connector calls to be killed. Tests were inspected but not run.
+
+Full review comments:
+
+- [P2] Compare commits in the repository being merged — /Users/onewithartsonewitharts/scrum-work/trevskills-scrum/.claude/worktrees/scrum-3034-restart-the-phone-connector-by-itself-af/skills/trevskills-scrum/lanes/merge.md:56-56
+  When the merge lane runs for a project other than trevskills-scrum, `<old HEAD>` belongs to `$REPO`, but the helper defaults to its own installation checkout regardless of the working directory. The documented invocation therefore runs the diff against the wrong repository and reports `restart pending - git diff failed` for unrelated project merges. Pass `--repo "$REPO"` in the lane invocation or explicitly skip projects that cannot change the connector.
+
+- [P2] Treat failed inflight probes as unknown rather than idle — /Users/onewithartsonewitharts/scrum-work/trevskills-scrum/.claude/worktrees/scrum-3034-restart-the-phone-connector-by-itself-af/skills/trevskills-scrum/bridge_restart.py:86-87
+  If the bridge is running a tool but its inflight response times out or temporarily fails, this exception handler reports zero and `restart()` immediately executes `launchctl kickstart -k`, terminating the active call. A failed five-second HTTP probe does not establish that no bridge is listening. Distinguish an explicit method-not-found response or connection refusal from transient failures, and retry uncertain probes until the wait deadline before reporting a pending restart.

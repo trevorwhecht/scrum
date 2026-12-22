@@ -1,0 +1,9 @@
+Scrum lane: standard
+
+- New bridge_restart.py: when a merge changes mcp_bridge.py or a module it imports, it waits until no tool call is running, kickstarts com.trevskills.scrum-mcp once, then checks tools/list against mcp_bridge.TOOLS and prints one `bridge:` line
+- mcp_bridge.py counts running tools/call requests and answers a new `scrum/inflight` method, behind the same secret gate as every other request
+- Merge Clean up gets a Phone connector step that runs the script with `--repo "$REPO"` and copies its line into the final report. It never blocks the merge
+
+Approved by the scrum approver. Spec, reviews and decision: scrum/jobs/3034-restart-the-phone-connector-by-itself-af/
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
