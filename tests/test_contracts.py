@@ -1693,6 +1693,19 @@ class ContractTest(unittest.TestCase):
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
 
+    def test_task_lane_home_save_push_failure_finishes(self):
+        """Job 3049: a rejected push of a saved ~/Developer/home note keeps the commit local and finishes, never parks."""
+        task = self.lane("task")
+        rule = next((l for l in task.splitlines() if l.strip().startswith("- **Home repo save.**")), "")
+        for phrase in ("~/Developer/home", "git -C ~/Developer/home add -- <paths>", "only the files the task names",
+                       "pull --rebase --autostash", "once", "never stashes, resets, checks out or discards",
+                       "another session's files by hand", "the commit stays local", "asks nothing",
+                       "committed <sha>, not pushed: <reason>", "`stage=done`"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertNotIn("BUILDER_BLOCKED", rule)
+        self.assertLess(task.index("**Code changes.**"), task.index("**Home repo save.**"))
+        self.assertLess(task.index("**Home repo save.**"), task.index("**Mac permission.**"))
+
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
         task = self.lane("task")
