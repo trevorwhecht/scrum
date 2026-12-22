@@ -482,7 +482,7 @@ class BridgeTest(unittest.TestCase):
     def test_phone_rules_note_routing(self):
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
         self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
-        self.assertEqual(rules.count("is routed to a docs-only scrum job"), 1)
+        self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
         tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
 
