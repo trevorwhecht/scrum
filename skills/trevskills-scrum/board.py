@@ -7268,9 +7268,10 @@ def feature_text(text: str, points: int | None = None) -> str:
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
-    later = FOR_LATER_RE.search(text) is not None  # job 2987: `{for-later}` is a marker, written as `For later: yes`, never left in the title
-    if later:
-        text = FOR_LATER_RE.sub("", text)
+    marks = [m for m in FOR_LATER_RE.finditer(text) if not (text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()))]  # job 3017: a quoted or backticked `{for-later}` is task text, not the marker
+    later = bool(marks)  # job 2987: `{for-later}` is a marker, written as `For later: yes`, never left in the title
+    for m in reversed(marks):
+        text = text[:m.start()] + text[m.end():]
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()):  # inside a backtick span or quotes
             continue

@@ -10070,6 +10070,16 @@ class HoistHeadersTest(unittest.TestCase):
         self.assertNotIn("For later", plain)
         self.assertNotIn("for-later", plain)
 
+    def test_for_later_marker_in_quotes_or_backticks_is_kept(self):
+        """Job 3017: a `{for-later}` inside backticks or quotes is task text; only a standalone marker is stripped."""
+        for text in ("Lane: task. keep `{for-later}` in the text", 'Lane: task. keep "{for-later}" in the text'):
+            out = board.feature_text(text)
+            self.assertIn("{for-later}", out)
+            self.assertNotIn("For later", out)
+        out = board.feature_text("Lane: task. {for-later} quote `{for-later}` here")
+        self.assertIn("For later: yes", out)
+        self.assertIn("quote `{for-later}` here", out)
+
     def test_hoist_feature_idempotent(self):
         p = self.write("001-a/feature.md", self.BELOW)
         self.assertTrue(board.hoist_feature(p.parent))
