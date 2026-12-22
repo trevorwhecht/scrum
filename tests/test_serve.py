@@ -22516,11 +22516,11 @@ class StuckAlertTest(unittest.TestCase):
         with self.usage_hold():
             self.alert(0, why=None), self.alert(60, why=None)
             self.assertEqual(len(self.sent), 1)
-            clear = self.serve.STUCK_ALERT_CLEAR
-            for m in range(2, 2 + clear):
-                self.alert(m * 60, why=None)
-            self.assertNotIn("usent", json.loads(state.read_text()), "the episode ended")
-            self.assertTrue(json.loads(state.read_text()).get("lusent"), "its last text time stays")
+        for m in range(2, 2 + self.serve.STUCK_ALERT_CLEAR):  # the hold is gone
+            self.alert(m * 60, why=None)
+        self.assertNotIn("usent", json.loads(state.read_text()), "the episode ended")
+        self.assertTrue(json.loads(state.read_text()).get("lusent"), "its last text time stays")
+        with self.usage_hold():
             for m in range(36, 42):
                 self.alert(m * 60, why=None)
         self.assertEqual(len(self.sent), 1, "no second text 36 min later")
