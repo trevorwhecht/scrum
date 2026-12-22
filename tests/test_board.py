@@ -9714,10 +9714,12 @@ class BoardTest(unittest.TestCase):
         board.wake_waiting(self.root)
         self.assertEqual(self.jobs()[2]["depends_on"], ["004-new"])
 
-    def test_requeued_blocker_whose_item_is_gone_is_lost(self):
+    def test_requeued_blocker_whose_item_is_gone_is_dropped(self):
         self.requeued_board("- [ ] Add the ruined shirt section")
         (self.root / "backlog.md").write_text("")
-        self.assertEqual(board.wake_waiting(self.root)["lost"], ["003-third"])
+        self.assertEqual(board.wake_waiting(self.root)["lost"], [])
+        self.assertEqual(self.jobs()[2]["stage"], "spec")
+        self.assertEqual(self.jobs()[2]["depends_on"], [])
         with self.assertRaises(SystemExit):
             board.cmd_wait_on(self.root, "002-second", "001-first")
 
@@ -9772,11 +9774,10 @@ class BoardTest(unittest.TestCase):
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
                         {"id": "003-third", "stage": "aborted", "reason": "Aborted by Trevor, moved to billmeez backlog now"},
                         {"id": "004-fourth", "stage": "waiting", "depends_on": ["003-third"]})
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second", "004-fourth"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["004-fourth"], "lost": ["002-second"]})
         jobs = self.jobs()
         self.assertIn("001-first moved to the billmeez backlog", jobs[1]["question"])
-        self.assertEqual(jobs[3]["question"],
-                         "blocked: 003-third was aborted or removed, so this job has nothing to wait for.")
+        self.assertEqual((jobs[3]["stage"], jobs[3]["depends_on"]), ("spec", []))
         self.assertEqual(jobs[1]["options"][0]["command"], "abort 002-second --requeue")
 
     def test_moved_to_reads_the_folder_from_cloud_moved(self):
@@ -9840,8 +9841,12 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("002-second", path.read_text())
         return self.jobs()[2]
 
-    def test_wake_waiting_keeps_the_ask_when_another_blocker_was_aborted(self):
-        self.assertEqual(self.assert_ask_kept_with_blocker(stage="aborted")["stage"], "needs-human")
+    def test_wake_waiting_moves_the_job_when_its_other_blocker_was_only_aborted(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        self.set_dep_stage("003-gone", stage="aborted")
+        board.wake_waiting(self.root)
+        self.assertIn("(moved from 002-second) {needs #ab12}", path.read_text().splitlines()[0])
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
 
     def test_wake_waiting_keeps_the_ask_when_another_blocker_moved_elsewhere(self):
         job = self.assert_ask_kept_with_blocker("- [ ] Gone thing (moved from 003-gone) {#cd34}\n",
@@ -9889,28 +9894,59 @@ class BoardTest(unittest.TestCase):
         self.assertIn("001-first moved to the billmeez backlog", job["question"])
         self.assertNotIn("002-second", path.read_text())
 
-    def test_wake_waiting_asks_when_dependency_aborted(self):
-        self.wait_board({"id": "001-first", "stage": "aborted"},
-                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
-                        {"id": "003-third", "stage": "waiting", "depends_on": ["009-missing"]})
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second", "003-third"]})
-        second, third = self.jobs()[1], self.jobs()[2]
-        self.assertEqual(second["stage"], "needs-human")
-        self.assertEqual(second["question"],
-                         "blocked: 001-first was aborted or removed, so this job has nothing to wait for.")
-        self.assertEqual(second["options"], [
-            {"key": "a", "label": "Put back on the backlog", "command": "abort 002-second --requeue"},
-            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
-        self.assertEqual(third["question"],
-                         "blocked: 009-missing was aborted or removed, so this job has nothing to wait for.")
-        self.assertEqual((second["stopTitle"], third["stopTitle"]), ("DEPENDENCY", "DEPENDENCY"))
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
-
-    def test_wake_waiting_asks_when_dependency_aborted_while_held(self):
+    def test_wake_waiting_dropped_dependency_never_stops(self):
         self.wait_board({"id": "001-first", "stage": "aborted"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
-        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": ["002-second"]})
-        self.assertEqual(self.jobs()[1]["stage"], "needs-human")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["002-second"], "lost": []})
+        job = self.jobs()[1]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+        self.assertIn("001-first", job["reason"])
+        self.assertIn("001-first", (self.root / "jobs" / "002-second" / "dependency.log").read_text())
+        self.assertNotIn("stopTitle", job)
+
+    def test_wake_waiting_held_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["002-second"], "lost": []})
+        job = self.jobs()[1]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+
+    def test_wake_waiting_over_room_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, room=0), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root, room=1), {"ready": ["002-second"], "lost": []})
+
+    def test_wake_waiting_missing_dependency_never_stops(self):
+        self.wait_board({"id": "003-third", "stage": "waiting", "depends_on": ["009-missing"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["003-third"], "lost": []})
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+        self.assertIn("009-missing", job["reason"])
+
+    def test_wake_waiting_drops_only_the_gone_dependency(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"}, {"id": "004-busy", "stage": "build"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first", "004-busy"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["depends_on"]), ("waiting", ["004-busy"]))
+        self.assertIn("001-first", job["reason"])
+
+    def test_wake_waiting_wake_job_dropped_dependency_retries(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"], "worktree": "/w",
+                         "reason": "waiting on 001-first", "wake": "approve 002-second"})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["002-second"]})
+        job = self.jobs()[1]
+        q = "retry: 001-first was aborted or removed, so this job tries again."
+        self.assertEqual((job["stage"], job["question"]), ("needs-human", q))
+        self.assertEqual(job["options"], [
+            {"key": "a", "label": "Try again", "command": "approve 002-second"},
+            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
+        self.assertNotIn("wake", job)
 
     def test_wait_on_then_keeps_worktree_and_records_wake(self):
         self.wait_board({"id": "001-first", "stage": "review"},
@@ -9990,20 +10026,6 @@ class BoardTest(unittest.TestCase):
                 mock.patch.object(board, "ram_room", return_value=5):
             self.assertEqual(board.cmd_ready(self.root, "001-par")["ready"], [])
         self.assertEqual(self.jobs()[1]["stage"], "waiting")
-
-    def test_wake_waiting_wake_job_blocker_aborted_offers_retry(self):
-        self.wait_board({"id": "001-first", "stage": "aborted"},
-                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"], "worktree": "/w",
-                         "reason": "waiting on 001-first", "wake": "approve 002-second"})
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
-        job = self.jobs()[1]
-        q = "retry: 001-first was aborted or removed, so this job no longer waits on it."
-        self.assertEqual((job["stage"], job["question"], job["stopTitle"]), ("needs-human", q, "DEPENDENCY"))
-        self.assertNotIn("waiting on", job["reason"])
-        self.assertEqual(job["options"], [
-            {"key": "a", "label": "Try again", "command": "approve 002-second"},
-            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
-        self.assertNotIn("wake", job)
 
     def test_iso_timespec(self):
         self.assertEqual(board._iso(0), "1970-01-01T00:00:00+00:00")

@@ -342,7 +342,7 @@ STOP_TITLES = {
     "BIGBOY_OFF_TRACK": "the tracker says the remaining tickets no longer reach the goal",
     "BIGBOY_BLOCKED": "a multi-ticket job cannot start its next ticket, because the chain lock is held or its "
                       "children are blocked",
-    "DEPENDENCY": "a job this one waited on finished, was aborted or was removed",
+    "DEPENDENCY": "a job this one waited on moved to another repo's backlog and could not be filed there (a removed job no longer stops: it is dropped)",
     "MD_CONTRADICTION": "a knowledge-save job found a fact that contradicts the target .md or the code",
     "DIGEST": "a weekly digest proposal, or a digest edit that failed to apply",
     "TWO_SESSIONS": "two sessions were working the same job at once and the watchdog could not tell which one owns it",
@@ -11785,9 +11785,9 @@ def move_after(root, job_id, dep, folder, deps=None) -> bool:
 
 
 def wake_waiting(root, room=None, hold=None) -> dict:
-    """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; park one
-    whose dependency was aborted or is gone with cmd_ask (a job whose blocker moved to a registered repo's backlog is
-    filed there and aborted instead, move_after). A BigBoy/Run-all child is left to cmd_ready. A `wake` job
+    """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; drop a
+    dependency that was aborted or is gone (reason and jobs/<id>/dependency.log name it; the job goes on); a job whose blocker
+    moved to a registered repo's backlog is filed there and aborted instead (move_after), else asked. A BigBoy/Run-all child is left to cmd_ready. A `wake` job
     (cmd_wait_on then=, child or not) is never claimed into spec: it goes back to needs-human with Try again, counts
     against room and is listed under "retry" (only when any is). A job for which `hold(job)` is truthy (a sibling blocks
     the restart) is left as it is, waiting with its wake, outside room. Returns {"ready", "lost"[, "retry"]}."""
@@ -11807,14 +11807,36 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             pending = [d for d in deps if stage.get(d) == "aborted" and requeued_dep(root, by_id[d]) is not None]
             if pending:
                 continue  # its request is on the backlog again: wait for the job that runs it
+            dropped = [d for d in gone if not moved_to(by_id.get(d))]  # removed for good: nobody needs to answer for it
+            note = f"dropped {', '.join(dropped)} from depends_on: aborted or removed, so this job no longer waits on it"
+            deps = [d for d in deps if d not in dropped]
+            gone = [d for d in gone if d not in dropped]
+
+            def apply_drop(j=j, deps=deps, dropped=dropped, note=note):
+                j["depends_on"] = deps
+                j["reason"] = note
+                try:  # a line in the job's own folder so Trevor can undo it
+                    (Path(root) / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+                    with open(Path(root) / "jobs" / j["id"] / "dependency.log", "a") as f:
+                        f.write(f"{now()} {note}\n")
+                except OSError as e:
+                    print(f"wake_waiting: {j['id']}: dependency.log: {e}", file=sys.stderr)
+
+            # with nothing left to wait on, the drop waits for the claim: a held or over-room job keeps its depends_on so a later tick sees it
+            if dropped and (deps or j.get("wake_at") or gone):
+                apply_drop()
             if gone:
                 dep = next((d for d in gone if moved_to(by_id.get(d))), gone[0])  # any moved blocker, not only the first gone
                 lost[j["id"]] = (dep, j.pop("wake", None), moved_to(by_id.get(dep)), list(deps))
             elif all(dep_met(by_id.get(d)) for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
+                if dropped and j.get("depends_on") != deps:
+                    apply_drop()
                 if j.get("wake"):  # no sound: serve.py spawns the retry right away, the card only covers a dead session
-                    q = f"retry: {deps[0] if deps else 'the limit'} is {'done' if deps else 'reset'}, so this job tries again."
+                    q = (f"retry: {deps[0]} is done, so this job tries again." if deps else
+                         f"retry: {', '.join(dropped)} was aborted or removed, so this job tries again." if dropped else
+                         "retry: the limit is reset, so this job tries again.")
                     j.update(stage="needs-human", question=q, reason=q, stopTitle="DEPENDENCY", updatedAt=now(), options=[
                         {"key": "a", "label": "Try again", "command": f"approve {j['id']}"},
                         {"key": "b", "label": "Remove this job", "command": f"abort {j['id']} --cascade"}])
@@ -11823,7 +11845,7 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                     j.pop("recommend", None)
                     retry.append(j["id"])
                 else:
-                    j.update(stage="spec", reason=None, updatedAt=now())
+                    j.update(stage="spec", reason=j["reason"] if dropped else None, updatedAt=now())
                     ready.append(j["id"])
                 j["started_by"] = "wake"  # serve.py's cool-down refusal lets a woken start through
     for job_id, (dep, wake, folder, all_deps) in lost.items():
@@ -11833,13 +11855,6 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             if folder:  # newjob.md 3b moved the blocker to another repo's backlog: it never merges here
                 cmd_ask(root, job_id, f"blocked: {dep} moved to the {folder} backlog, so it will never merge here and this job "
                         f"has nothing to wait for. If this change belongs in {folder} too, move it there.",
-                        [f"Put back on the backlog=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
-                        title="DEPENDENCY")
-            elif wake:
-                cmd_ask(root, job_id, f"retry: {dep} was aborted or removed, so this job no longer waits on it.",
-                        [f"Try again=approve {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DEPENDENCY")
-            else:
-                cmd_ask(root, job_id, f"blocked: {dep} was aborted or removed, so this job has nothing to wait for.",
                         [f"Put back on the backlog=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
                         title="DEPENDENCY")
         except SystemExit as e:
