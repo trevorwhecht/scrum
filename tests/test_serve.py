@@ -26836,10 +26836,10 @@ class AutoAnswerTest(unittest.TestCase):
         (self.root / "jobs").mkdir()
         (self.root / "board.json").write_text('{"jobs": []}')
 
-    def ask(self, title="BUILDER_BLOCKED", command="resume {id}", age=None, lane=None, recommend="a"):
-        """A needs-human job whose option a runs `command`, backdated `age` seconds before NOW; returns its id."""
+    def ask(self, title="BUILDER_BLOCKED", command="resume {id}", age=None, lane=None, recommend="a", label="A", label_b="B"):
+        """A needs-human job whose option a (label `label`) runs `command`, backdated `age` seconds before NOW; returns its id."""
         jid = self.board.cmd_new(self.root, "x")
-        self.board.cmd_ask(self.root, jid, "Q?", [f"A={command.format(id=jid)}", f"B=abort {jid} --requeue"],
+        self.board.cmd_ask(self.root, jid, "Q?", [f"{label}={command.format(id=jid)}", f"{label_b}=abort {jid} --requeue"],
                            recommend=(recommend, "because") if recommend else None, title=title)
         path = self.root / "board.json"
         data = json.loads(path.read_text())
@@ -26871,6 +26871,19 @@ class AutoAnswerTest(unittest.TestCase):
             self.serve.auto_answer_tick("reg", self.root, self.jobs(), self.NOW if now is None else now)
         self.log = log
         return gate, ans
+
+    def test_first_person_label_is_not_a_candidate(self):
+        for label in ("Carry on after I clean dev", "I switched on Local Network for python3.14, carry on",
+                      "Carry on, I've cleaned dev"):
+            with self.subTest(label=label):
+                self.assertFalse(self.candidate(self.ask(label=label)))
+
+    def test_plain_label_is_still_a_candidate(self):
+        for label in ("Try again", "Retry in dev", "Continue Is fine"):
+            with self.subTest(label=label):
+                self.assertTrue(self.candidate(self.ask(label=label)))
+        with self.subTest(label="non-recommended option b"):
+            self.assertTrue(self.candidate(self.ask(label_b="I cleaned dev")))
 
     def test_main_checkout_guard_ask_is_not_a_candidate(self):
         """Job 2800: an aged guard ask recommending resume is left to the auto_resume guard retry (main_guard_clear), not picked while main is dirty."""

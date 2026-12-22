@@ -6548,9 +6548,11 @@ def prod_deployment_commit(repo, deployment) -> str | None:
 AUTO_ANSWER_EVERY = 300  # one auto-answer sweep per project every 5 minutes
 AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
+# An option whose label speaks as Trevor (AUTO_ANSWER_FIRST_PERSON: "I ...", "... I ...", "I've") claims a manual step too.
 AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
                             "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"}
 AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
+AUTO_ANSWER_FIRST_PERSON = re.compile(r"(?:^|\s)I(?:\s|'ve|\u2019ve)")  # a label in Trevor's voice, capital I as a whole word
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
 
@@ -6566,8 +6568,8 @@ def auto_answer_option(job):
 def auto_answer_candidate(job, now, project=None):
     """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
     updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
-    command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, and
-    (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
+    command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, a recommended label
+    that does not speak as Trevor (AUTO_ANSWER_FIRST_PERSON), and (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
     is never a candidate; one titled `Weekly digest ...` still is. A Main checkout guard ask (`board.is_guard_ask`) is never a candidate. shell:, datafix and simple commands are refused. A job with `play_queued` or
     `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
@@ -6583,6 +6585,8 @@ def auto_answer_candidate(job, now, project=None):
     at = board._epoch(job.get("updatedAt"))
     if at is None or now - at < AUTO_ANSWER_MIN_AGE:
         return False
+    if AUTO_ANSWER_FIRST_PERSON.search(str(opt.get("label") or "")):
+        return False  # only Trevor may pick an option that says he did a manual step (boisepartyco job 549)
     parsed = option_command(opt.get("command"))
     if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS):
         return False
