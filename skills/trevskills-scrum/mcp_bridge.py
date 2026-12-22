@@ -65,10 +65,12 @@ scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the g
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.modules.setdefault("mcp_bridge", sys.modules[__name__])  # run as a script, notes.py and claude_map.py share its ToolError
@@ -79,7 +81,7 @@ SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 1 << 20
 ALLOWED_ORIGINS = {"claude.ai", "claude.com", "www.claude.ai", "www.claude.com"}
 LABEL = "com.trevskills.scrum-mcp"
-ACTIONS = ("approve", "rework", "resume", "pause")
+ACTIONS = ("approve", "rework", "resume", "pause", "abort")
 
 
 def secret_path() -> Path:
@@ -177,8 +179,19 @@ def is_running(job):
     return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
 
 
+def pacific(iso):
+    """An ISO time as Pacific local time ('2026-12-21 2:08 pm PST'), or None when it is not a parseable time."""
+    try:
+        t = datetime.fromisoformat(iso).astimezone(ZoneInfo("America/Los_Angeles"))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    return f"{t:%Y-%m-%d} {t.hour % 12 or 12}:{t:%M} {'am' if t.hour < 12 else 'pm'} {t:%Z}"
+
+
 def brief(job, full=False):
     out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if (local := pacific(job.get("updatedAt"))):
+        out["updatedAtPacific"] = local
     if has_mac(job):
         out["mac"] = mac_of(job)
     if job.get("paused"):
@@ -263,6 +276,10 @@ def t_action(a):
         if not (a.get("feedback") or "").strip():
             raise ToolError("rework needs feedback for the builder")
         body["feedback"] = a["feedback"]
+    if action == "abort":  # removes the job for good: only a parked (needs-human) or paused job, no requeue, no cascade
+        job = next((j for j in jobs_of(a.get("project")) if str(j.get("id")) == str(a.get("job_id"))), None)
+        if not job or not (job.get("stage") == "needs-human" or job.get("paused")):
+            raise ToolError("abort only works on a needs-human or paused job")
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body))
 
 
@@ -271,6 +288,17 @@ def t_backlog(a):
     if isinstance(items, list) and not a.get("include_done"):
         items = [i for i in items if not (isinstance(i, dict) and i.get("done"))]
     return items
+
+
+def t_backlog_edit(a):
+    if not str(a.get("id") or "").strip():
+        raise ToolError("id is required: the item's 4-char id from scrum_backlog")
+    if not (a.get("text") or "").strip():
+        raise ToolError("text is required")
+    body = {"op": "edit", "id": a["id"], "text": a["text"]}
+    if a.get("points") is not None:
+        body["points"] = a["points"]
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
 
 
 def added_summary(reply, urgency):
@@ -288,6 +316,19 @@ def added_summary(reply, urgency):
         if item and item.get(key) is not None:
             out[key] = item[key]
     return {key: out[key] for key in ("added", "id", "text", "started") if key in out}
+
+
+NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)
+NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|(?-i:\bSKILL\b)|\b(skill file|rules file|docs?)\b", re.I)
+NOTE_HOME = re.compile(r"~/Developer/home|\bhome repo\b|\bmemory\b", re.I)
+
+
+def repo_note_edit(text):
+    """Job 3064: true when one sentence of a Lilguy text has an edit verb and a repo doc target (the task lane edits no
+    repo file), unless it names the home repo or memory, which the task lane and memory_save already handle."""
+    if NOTE_HOME.search(text or ""):
+        return False
+    return any(NOTE_VERB.search(s) and NOTE_TARGET.search(s) for s in re.split(r"[.!?]\s|\n", text or ""))
 
 
 def t_add(a):
@@ -314,12 +355,20 @@ def t_add(a):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
     marker = "{for-later} " if a.get("for_later") else ""
-    text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
+    routed = lane == "lilguy" and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
+    if routed:
+        import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
+        routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    if routed:
+        text = f"Lane: simple — knowledge save. {a['text']}"
+    else:
+        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                         {"op": "add", "text": text, "urgency": urgency,
                                          **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
                                             if approval is not None else {})}))
-    return added_summary(reply, urgency)
+    out = added_summary(reply, urgency)
+    return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
@@ -722,23 +771,31 @@ TOOLS = {
                      "workers with room.", {}, [], RO),
     "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
-                      "options. Omit project for every project.", {"project": PROJECT}, [], RO),
+                      "options. Omit project for every project."
+                      " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
-                    "unless include_done.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
-    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped.",
+                    "unless include_done."
+                    " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped."
+                  " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.",
                   {"project": PROJECT, "job_id": JOB}, ["project", "job_id"], RO),
     "scrum_answer": (t_answer, "Answer a stopped job's question by picking one of its option keys (a, b or c), exactly "
                      "like clicking it on the dashboard. note replaces a rework option's preset text. Confirm the pick "
                      "with Trevor first.", {"project": PROJECT, "job_id": JOB, "key": {"type": "string", "enum": ["a", "b", "c"]},
                                             "note": {"type": "string"}}, ["project", "job_id", "key"], RW),
     "scrum_job_action": (t_action, "Run a dashboard button on a job: approve (merge a needs-human job), rework (send "
-                         "it back to the builder with feedback), resume (Play a stalled or paused job) or pause. "
-                         "Approve merges a PR: confirm with Trevor first.",
+                         "it back to the builder with feedback), resume (Play a stalled or paused job), pause, or abort "
+                         "(only a needs-human or paused job). Approve merges a PR: confirm with Trevor first. "
+                         "Abort removes the job for good: confirm with Trevor first.",
                          {"project": PROJECT, "job_id": JOB, "action": {"type": "string", "enum": list(ACTIONS)},
                           "feedback": {"type": "string", "description": "Required for rework"}},
                          ["project", "job_id", "action"], RW),
     "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
                       {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_backlog_edit": (t_backlog_edit, "Replace the text (and optionally points) of one open backlog item, found by "
+                           "the 4-char id scrum_backlog lists. Use it to correct an item instead of filing another.",
+                           {"project": PROJECT, "id": {"type": "string"}, "text": {"type": "string"},
+                            "points": {"type": "integer"}}, ["project", "id", "text"], RW),
     "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
                   "handing work off, so the right project and folder are named. With note set, it returns one note of "
                   "the linked map of his whole Claude setup instead (instructions, rules, skills, agents, hooks, "
@@ -752,7 +809,8 @@ TOOLS = {
                   "starts a job for it at once. It refuses work that looks already queued or running and returns the "
                   "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
                   "one-off task that is not a code change (send a text or email, run a skill, check something) for "
-                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Reading his Messages "
+                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
+                  "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
                   "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
                   "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
                   "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "

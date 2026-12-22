@@ -15825,6 +15825,8 @@ class Handler(BaseHTTPRequestHandler):
             if op == "priority":  # by {#id}, so a list that changed since the client read it cannot hit the wrong item
                 kwargs = {"id": body.get("id"), "priority": body.get("priority")}
             if op == "edit":
+                if body.get("id") is not None:  # by {#id} (phone connector): the item the client saw, even after the list shifted
+                    kwargs = {"id": body["id"]}
                 kwargs.update(text=body.get("text"), **({"points": body["points"]} if "points" in body else {}))
             if op == "move":
                 kwargs["delta"] = body.get("delta")

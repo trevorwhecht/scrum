@@ -379,8 +379,43 @@ class BridgeTest(unittest.TestCase):
 
     def test_rework_needs_feedback_and_bad_action_refused(self):
         self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "rework"})["isError"])
-        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "abort"})["isError"])
+        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "delete"})["isError"])
         self.assertEqual(FakeDashboard.seen, [])
+
+    def test_abort_needs_human_job(self):
+        FakeDashboard.seen.clear()
+        r = self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "abort"})
+        self.assertFalse(r["isError"])
+        post = [x for x in FakeDashboard.seen if x[0] == "POST"]
+        self.assertEqual([(x[1], x[3]) for x in post], [("/api/p/vanguard/jobs/101/abort", {"manual": True})])
+        self.assertIn("ok", r["content"][0]["text"])
+
+    def test_abort_refused_unless_parked_or_paused(self):
+        board = {"jobs": [{"id": "201", "stage": "build", "paused": True}, {"id": "202", "stage": "build"},
+                          {"id": "203", "stage": "done"}]}
+        with unittest.mock.patch.object(mcp_bridge, "board_of", return_value=board):
+            FakeDashboard.seen.clear()
+            self.assertFalse(self.call("scrum_job_action", {"project": "vanguard", "job_id": "201", "action": "abort"})["isError"])
+            self.assertEqual([x[1] for x in FakeDashboard.seen], ["/api/p/vanguard/jobs/201/abort"])
+            FakeDashboard.seen.clear()
+            for jid in ("202", "203", "999"):
+                self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": jid, "action": "abort"})["isError"])
+            self.assertEqual(FakeDashboard.seen, [])
+
+    def test_backlog_edit_forwards_by_id(self):
+        FakeDashboard.seen.clear()
+        self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "new words"})["isError"])
+        self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "t", "points": 3})["isError"])
+        self.assertEqual([x[3] for x in FakeDashboard.seen],
+                         [{"op": "edit", "id": "x1", "text": "new words"}, {"op": "edit", "id": "x1", "text": "t", "points": 3}])
+        FakeDashboard.seen.clear()
+        for args in ({"id": "x1", "text": "  "}, {"text": "t"}, {"id": "", "text": "t"}):
+            self.assertTrue(self.call("scrum_backlog_edit", {"project": "vanguard", **args})["isError"])
+        self.assertEqual(FakeDashboard.seen, [])
+
+    def test_phone_rules_no_cannot_remove(self):
+        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
+        self.assertNotIn("cannot be removed", text)
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
@@ -418,6 +453,40 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
+    def test_add_lilguy_repo_note_routes_to_docs_job(self):
+        """Job 3064: a lilguy repo note edit is queued as a docs-only scrum job, keeping urgency, dupe check and the read refusal."""
+        text = "add a line to skills/trevskills-scrum/phone-chat-rules.md saying X"
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy"})["content"][0]["text"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: simple \u2014 knowledge save. {text}", "urgency": "now"})
+        self.assertEqual(out["routed"], "docs-only scrum job")
+        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        dupe = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle to the README", "lane": "lilguy"})
+                          ["content"][0]["text"])
+        self.assertFalse(dupe["added"])
+        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and save a summary to notes.md", "lane": "lilguy"})
+        self.assertTrue(r["isError"])
+
+    def test_add_lilguy_home_note_not_routed(self):
+        for text, extra in (("add a line to ~/Developer/home/CLAUDE.md saying X", {}),
+                            ("save a note to memory about the docs", {}),
+                            ("update the skill file in the home repo", {}),
+                            ("update me when it is done", {}),
+                            ("run the Spotify skill and save this playlist", {}),
+                            ("add a line to notes.md saying X", {"for_later": True})):
+            out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", **extra})["content"][0]["text"])
+            self.assertNotIn("routed", out, text)
+            self.assertTrue(FakeDashboard.seen[-1][3]["text"].startswith("Lane: task. "), text)
+        self.assertFalse(mcp_bridge.repo_note_edit("text Nick the docs are ready"))
+        self.assertTrue(mcp_bridge.repo_note_edit("Run it. Then write the rules file entry"))
+
+    def test_phone_rules_note_routing(self):
+        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
+        self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
+
     def add_with_reply(self, reply, **args):
         FakeDashboard.add_reply = reply
         try:
@@ -452,7 +521,8 @@ class BridgeTest(unittest.TestCase):
     def test_phone_rules_drop_whole_backlog_gap(self):
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("scrum_add returns the whole backlog", rules)
-        self.assertIn("A parked or paused job cannot be removed from here", rules)
+        self.assertNotIn("cannot be removed from here", rules)
+        self.assertIn("scrum_job_action abort removes a parked or paused job", rules)
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
@@ -879,6 +949,38 @@ class BridgeTest(unittest.TestCase):
         job = json.loads(self.call("scrum_job", {"project": "vanguard", "job_id": "102"})["content"][0]["text"])
         self.assertEqual(job["mac"], "main")
 
+    def test_job_times_carry_pacific_local(self):
+        job = {"id": "9", "title": "T", "stage": "needs-human", "updatedAt": "2026-12-21T22:08:00+00:00"}
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job]):
+            waiting = json.loads(self.call("scrum_waiting", {"project": "vanguard"})["content"][0]["text"])[0]
+            board = json.loads(self.call("scrum_board", {"project": "vanguard"})["content"][0]["text"])[0]
+            one = json.loads(self.call("scrum_job", {"project": "vanguard", "job_id": "9"})["content"][0]["text"])
+        for out in (waiting, board, one):
+            self.assertEqual(out["updatedAtPacific"], "2026-12-21 2:08 pm PST")
+            self.assertEqual(out["updatedAt"], "2026-12-21T22:08:00+00:00")
+
+    def test_pacific_time_across_dst(self):
+        for iso, want in [("2026-07-01T21:08:00+00:00", "2026-07-01 2:08 pm PDT"),
+                          ("2026-03-08T09:59:00+00:00", "2026-03-08 1:59 am PST"),
+                          ("2026-03-08T10:01:00+00:00", "2026-03-08 3:01 am PDT")]:
+            self.assertEqual(mcp_bridge.pacific(iso), want)
+
+    def test_pacific_date_rolls_back(self):
+        self.assertEqual(mcp_bridge.pacific("2026-12-21T03:00:00+00:00"), "2026-12-20 7:00 pm PST")
+
+    def test_pacific_time_missing_or_bad_is_skipped(self):
+        for job in ({"id": "1"}, {"id": "1", "updatedAt": "garbage"}, {"id": "1", "updatedAt": 5}):
+            self.assertNotIn("updatedAtPacific", mcp_bridge.brief(job))
+        self.assertIsNone(mcp_bridge.pacific("garbage"))
+
+    def test_time_tools_describe_pacific(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        for name in ("scrum_waiting", "scrum_board", "scrum_job"):
+            d = tools[name]["description"]
+            self.assertIn("UTC", d)
+            self.assertIn("updatedAtPacific", d)
+            self.assertIn("read aloud", d)
+
     def test_status_one_slow_board_is_named(self):
         FakeDashboard.hang.clear()
         self.addCleanup(FakeDashboard.hang.set)
@@ -898,7 +1000,7 @@ class BridgeTest(unittest.TestCase):
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search"}
-    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "memory_save", "send_me_text", "sonos_play",
+    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next"}

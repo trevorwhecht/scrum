@@ -447,6 +447,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "edit", "index": 0, "points": 4})[0], 400)
         self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "edit", "index": 0, "points": 8})[0], 200)
 
+    def test_backlog_edit_by_id(self):
+        path = self.root / "backlog.md"
+        orig = path.read_text()
+        self.addCleanup(path.write_text, orig)
+        path.write_text("# Backlog\n- [ ] first {#aaaa}\n- [ ] second {#bbbb}\n- [x] done one {#cccc}\n")
+        path.write_text(path.read_text().replace("- [ ] first {#aaaa}\n", ""))  # the list shifted since the client read it
+        code, _ = self.req("POST", "/api/p/repo/backlog", {"op": "edit", "id": "bbbb", "text": "second fixed"})
+        self.assertEqual(code, 200)
+        self.assertIn("- [ ] second fixed {#bbbb}\n", path.read_text())
+        before = path.read_text()
+        for bad in ("zzzz", "cccc"):
+            self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "edit", "id": bad, "text": "x"})[0], 400)
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(self.req("POST", "/api/p/repo/backlog", {"op": "edit", "index": 0, "text": "by index"})[0], 200)
+        self.assertIn("by index", path.read_text())
+
     # --- screenshots dropped on the Backlog add input, and points picked before adding ---
     def post_raw(self, path, body, headers=None):
         """(status, parsed JSON body) for error responses too; req() drops the body of a non-2xx."""
