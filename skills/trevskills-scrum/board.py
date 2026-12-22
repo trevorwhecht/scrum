@@ -8024,7 +8024,7 @@ def _grep_printed(line, wt):
 def cmd_build_criteria(root, job_id) -> dict:
     """{"missing": [{"n", "why"}]}: each numbered item of spec.md's `## Acceptance criteria` with no same-numbered line in
     build.md's `## Acceptance criteria` (why "no build.md line"), whose line says `partial` ("partial"), or says `NOT RUN`
-    with no backticked command ("NOT RUN without a command"), or whose spec line is a lone `grep` that `prints nothing`
+    with no double-quoted error, no `Test sign-in` and no `live` ("NOT RUN without a quoted error"), or whose spec line is a lone `grep` that `prints nothing`
     but prints in the job's worktree ("grep printed <k> lines"), plus {"n": "prompt growth", "why": <refusal text>} when
     prompt_growth_refusal says the branch grows a prompt .md file. SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
@@ -8045,8 +8045,8 @@ def cmd_build_criteria(root, job_id) -> dict:
             why = "no build.md line"
         elif re.search(r"\bpartial\b", line, re.I):
             why = "partial"
-        elif re.search(r"NOT RUN", line) and not re.search(r"`[^`]+`", line):
-            why = "NOT RUN without a command"
+        elif re.search(r"NOT RUN", line) and not re.search(r'"[^"]+"|Test sign-in|\blive\b', line):
+            why = "NOT RUN without a quoted error"
         else:
             continue
         missing.append({"n": n, "why": why})
