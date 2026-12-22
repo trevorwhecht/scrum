@@ -285,6 +285,69 @@ class LookupTest(MacCase):
         self.assertIn("where: { stateId: { in: OPEN_STATES } }", src)
 
 
+@unittest.skipUnless(NODE, "node is not installed")
+class MatchTest(MacCase):
+    """A customer name against the open orders' nickname, first and last name and company."""
+
+    def setUp(self):
+        super().setUp()
+        self.rows([order_row(560, company="Compa Coffee", due="2026-12-30T20:00:00.000Z"),
+                   order_row(31, nickname="Spring tees", first="Ann", last="Lee"),
+                   order_row(32, nickname="Spring hats", first="Anne", last="Lee", due="2027-01-05T20:00:00.000Z")])
+
+    def test_one_match_opens(self):
+        self.assertIn("order #560 (Compa Coffee, Jane Doe)", open_order.open_order("compa", "shop"))
+        self.assertEqual([c["args"] for c in self.calls("open-link")], [["owa", DASH + "560"]])
+        self.assertIn("orderId=560'", remote_script(self.calls("ssh")[0]))
+        # Words that match exactly win over the near ones: Ann is not Anne.
+        self.assertEqual(open_order.find("Ann Lee")["id"], 31)
+        self.assertEqual(open_order.find("the spring tees order")["id"], 31)
+        self.assertEqual(open_order.find("jane")["id"], 560)
+
+    def test_two_matches_return_choices_and_open_nothing(self):
+        self.assertEqual(open_order.open_order("lee", "shop"),
+                         "2 open orders match 'lee':\n"
+                         "- #32 Anne Lee \"Spring hats\", due Jan 5, 2027\n"
+                         "- #31 Ann Lee \"Spring tees\", no due date\n"
+                         "Say which order number to open. Nothing was opened.")
+        self.assertEqual(open_order.open_order("spring", "main"),
+                         "2 open orders match 'spring':\n"
+                         "- #32 Anne Lee \"Spring hats\", due Jan 5, 2027\n"
+                         "- #31 Ann Lee \"Spring tees\", no due date\n"
+                         "Say which order number to open. Nothing was opened.")
+        self.rows([order_row(100 + i, company="Compa Coffee") for i in range(12)])
+        self.assertEqual(open_order.open_order("compa coffee", "shop"),
+                         "12 open orders match 'compa coffee':\n"
+                         + "".join(f"- #{i} Compa Coffee, Jane Doe, no due date\n" for i in range(111, 101, -1))
+                         + "- and 2 more\nSay which order number to open. Nothing was opened.")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.mac_state()["opened"], [])
+
+    def test_no_match_says_so(self):
+        for text in ("Zebra", "  Zebra ", "Compa Zebra"):
+            with self.subTest(text):
+                self.assertEqual(open_order.open_order(text, "shop"),
+                                 f"No open order matches '{text.strip()}'. Nothing was opened.")
+        self.assertEqual(self.calls(), [])
+
+    def test_misspelled_name_still_matches(self):
+        for text in ("Compro", "compa cofee", "COMPA-COFFEE!", "Coffee, Compa"):
+            with self.subTest(text):
+                self.assertEqual(open_order.find(text)["id"], 560)
+        self.assertEqual(open_order.find("Zebra"), "No open order matches 'Zebra'. Nothing was opened.")
+
+    def test_literal_percent_and_underscore(self):
+        self.rows([order_row(40, nickname="100% cotton tees", first="Ray", last="Diaz"),
+                   order_row(41, nickname="shop_floor", first=None),
+                   order_row(42, company="Red Dog")])
+        self.assertEqual(open_order.find("100%")["id"], 40)
+        self.assertEqual(open_order.find("shop_floor")["id"], 41)
+        for text in ("%", "_", "%%", "r_d", "R%"):
+            with self.subTest(text):
+                self.assertEqual(open_order.find(text), f"No open order matches '{text}'. Nothing was opened.")
+        self.assertEqual(self.calls(), [])
+
+
 def remote_script(call):
     """The shell script an ssh call ran on the Mac: its one remote command is `/bin/sh -c <script>`."""
     words = shlex.split(call["args"][-1])

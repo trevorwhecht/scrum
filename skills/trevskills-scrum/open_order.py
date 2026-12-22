@@ -9,7 +9,7 @@ other text is matched here against open orders' nickname, customer name and comp
 Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_OPEN_ORDER_LOOKUP (a command run instead of
 `node open-order-lookup.mjs`), SCRUM_OPEN_ORDER_ROWS (fixture rows passed as --rows).
 """
-import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, time  # noqa: E401
+import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys, time  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +27,9 @@ ID_MAX = 2**31 - 1  # Order.id is a Postgres int
 OPEN_STATES = range(1, 6)  # ORDER_STEP in onewitharts src/lib/orderStates.ts: 0 archived, 6 completed
 CLOSED_STATES = {0: "archived", 6: "completed"}
 NOTHING = "Nothing was opened."
+FUZZY = 0.7  # difflib ratio for a misspelled word: Compro to Compa is 0.73, Zebra to any of them under 0.5
+FILLER = {"the", "order", "orders", "for"}  # "the Compa order" said aloud
+CHOICES_MAX = 10  # choices read back by voice
 DASHBOARD = "https://onewitharts.com/admin/dashboard?view=orders&orderId={id}"
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 MAC_TIMEOUT = 30
@@ -113,10 +116,45 @@ def find(text):
             state = CLOSED_STATES.get(o["stateId"], f"in state {o['stateId']}")
             return f"Order #{oid} ({customer(o)}) is {state}, so it is not open. {NOTHING}"
         return o
-    hits = [o for o in _lookup("--open") if text.casefold() in customer(o).casefold()]
+    hits = match(text, _lookup("--open"))
     if len(hits) == 1:
         return hits[0]
-    return f"No open order matches '{text}'. {NOTHING}"
+    if not hits:
+        return f"No open order matches '{text}'. {NOTHING}"
+    hits.sort(key=lambda o: -o["id"])
+    lines = [f"{len(hits)} open orders match '{text}':"] + [f"- {choice(o)}" for o in hits[:CHOICES_MAX]]
+    if len(hits) > CHOICES_MAX:
+        lines.append(f"- and {len(hits) - CHOICES_MAX} more")
+    return "\n".join(lines + [f"Say which order number to open. {NOTHING}"])
+
+
+def words(text):
+    """Lowercase words with punctuation gone: % and _ split words like any other mark, so they never act as
+    wildcards. An apostrophe joins its word (O'Brien is obrien)."""
+    return re.findall(r"[^\W_]+", (text or "").casefold().replace("'", "").replace("\u2019", ""))
+
+
+def match(text, orders):
+    """The orders whose nickname, first and last name and company hold every word of `text` (filler words like
+    "the" and "order" left out): those where every word is exact if any are, else those where every word is
+    within difflib's ratio FUZZY of one of theirs."""
+    wanted = [w for w in words(text) if w not in FILLER]
+    if not wanted:
+        return []
+    pools = [(o, set(words(" ".join(str(o.get(k) or "") for k in ("nickname", "firstName", "lastName", "company")))))
+             for o in orders]
+    exact = [o for o, pool in pools if all(w in pool for w in wanted)]
+    if exact:
+        return exact
+    return [o for o, pool in pools
+            if all(any(difflib.SequenceMatcher(None, w, p).ratio() >= FUZZY for p in pool) for w in wanted)]
+
+
+def choice(o):
+    """One line of a choices answer: order number, customer, nickname, due date."""
+    nick = (o.get("nickname") or "").strip()
+    name = customer(o) + (f' "{nick}"' if nick and nick != customer(o) else "")
+    return f"#{o['id']} {name}, " + (f"due {o['due']}" if o.get("due") else "no due date")
 
 
 def remote_script(oid, account):
