@@ -1844,7 +1844,10 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
         return f"{board.MACHINE_WAIT}{machine}. Fix: click Resume once memory or disk frees up."
     if not manual and (pick := timed("resume_refusal.pick_account", board.pick_account, time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
         return f"{board.MACHINE_WAIT}{pick[1].reason}. Fix: click Resume to start it now."
-    blocker = job.get("parent") and timed("resume_refusal.resume_blocker", board.resume_blocker, root, job["id"], live_ids(project))
+    memo = {} if memo is None else memo  # the board.json build's: "jobs" is its already-read board, "alive" one ps scan
+    alive_fn = lambda: memo["alive"] if "alive" in memo else memo.setdefault("alive", board.session_alive_fn())
+    blocker = job.get("parent") and timed("resume_refusal.resume_blocker", board.resume_blocker, root, job["id"], live_ids(project),
+                                          jobs=memo.get("jobs"), alive_fn=alive_fn)
     if not blocker:
         return None
     refusal = Refusal(f"can't resume yet: {blocker}. Fix: click Resume when {', '.join(blocker.ids)} finish.")
@@ -12944,7 +12947,7 @@ def board_with_activity(root, project):
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
     costs = timed("job_costs", job_costs, project)
-    gate_memo = {}  # one machine_ok reading per (manual, own_load) for this build's resume_refusal calls
+    gate_memo = {"jobs": cached.get("jobs", [])}  # one machine_ok reading per (manual, own_load), the board's jobs and one ps scan ("alive", set on first use) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable

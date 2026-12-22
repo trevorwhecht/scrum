@@ -10488,13 +10488,15 @@ def parked_bigboy(k, by_id, live, root) -> bool:
         and all(idle(c) and c["id"] not in live and not starts(c) for c in kids) and not chain_lock_live(root, k["id"])
 
 
-def resume_blocker(root, job_id, live=()):
+def resume_blocker(root, job_id, live=(), jobs=None, alive_fn=None):
     """Why a stalled child may not resume now (a Blocker), or None. Applies `ready`'s overlap rules
     (slot_conflict) against its in-progress siblings: the ids in `live` (serve.py's running sessions, which still
     read needs-human until they write the board) and the non-idle ones with a live session (see below); a sibling in
-    POST_BUILD never blocks, live or not. Reads the board without writing anything."""
+    POST_BUILD never blocks, live or not. Reads the board without writing anything. `jobs` (the caller's already-read
+    job list) skips the read_board, and `alive_fn` (default session_alive_fn) returns the one ps result: serve.py's
+    board.json build passes both through resume_refusal's memo, so its 36 calls per build read and scan once."""
     jobs_dir = Path(root) / "jobs"
-    jobs = {j["id"]: j for j in read_board(root)["jobs"]}
+    jobs = {j["id"]: j for j in (read_board(root)["jobs"] if jobs is None else jobs)}
     job = jobs.get(job_id)
     parent = jobs.get(job.get("parent")) if job else None
     if not parent:
@@ -10506,7 +10508,7 @@ def resume_blocker(root, job_id, live=()):
     # Needs-human, paused and limit-held (limitResetAt) siblings run nothing, so they never block each other.
     maybe = [k for k in kids if k["id"] not in live and k["id"] != job_id and not idle(k) and not k.get("limitResetAt")
              and not parked_bigboy(k, jobs, live, root)]
-    alive = session_alive_fn() if any(k.get("stage") in WATCHED for k in maybe) else None  # ps only when needed
+    alive = (alive_fn or session_alive_fn)() if any(k.get("stage") in WATCHED for k in maybe) else None  # ps only when needed
     busy = [k for k in kids if k["id"] != job_id and k.get("stage") not in POST_BUILD and (k["id"] in live or (
         k in maybe and (alive(k) if k.get("stage") in WATCHED else True)))]
     if not busy:
