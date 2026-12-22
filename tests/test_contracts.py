@@ -1675,6 +1675,20 @@ class ContractTest(unittest.TestCase):
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
 
+    def test_lilguy_for_later_rule(self):
+        """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
+        task = self.lane("task")
+        rule = next(l for l in task.splitlines() if "**For later.**" in l)
+        for phrase in ("When feature.md has `For later: yes`", "makes no send, post or write outside the job dir",
+                       "always ends at `needs-human` through `B ask $ID", "which lists what it made", "A job without that line skips this rule", "never ends `done` in its first run",
+                       "even when the prep went fine"):
+            self.assertIn(phrase, rule, phrase)
+        for phrase in ("Approve on such a job runs the held action once from the saved drafts",
+                       "under the skill's own send rules", "still never sends to someone Trevor did not name"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(task.index("**Do the task.**"), task.index("**For later.**"))
+        self.assertLess(task.index("**For later.**"), task.index("**Finish.**"))
+
     def test_skill_documents_simple_lane(self):
         text = skill_text()
         self.assertIn("simple", frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"])

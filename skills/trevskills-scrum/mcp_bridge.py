@@ -37,6 +37,8 @@ shown, and secret values come back as [redacted]; memory_save adds a short fact 
 folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
 truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
 (scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
+contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
+~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -46,6 +48,8 @@ spotify_devices, spotify_play (search text, a Spotify URI or link), spotify_tran
 spotify_next, spotify_previous, spotify_volume, spotify_now_playing and spotify_save_current run Trevor's Spotify
 Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
 return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
+scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
+running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
@@ -129,13 +133,41 @@ def project_names():
     return [x["name"] for x in ok_or_raise(*call_dashboard("GET", "/api/projects"))]
 
 
-def jobs_of(project):
+def board_of(project):
     board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
-    return board.get("jobs", []) if isinstance(board, dict) else []
+    return board if isinstance(board, dict) else {}
+
+
+def jobs_of(project):
+    return board_of(project).get("jobs", [])
+
+
+RUNNING_STAGES = ("spec", "build", "check", "review", "approve", "merging", "deploying", "cloud")
+
+
+def mac_of(job):
+    """Where a job runs: its worker alias, else "shop" when shop is set, else its runsOn/runs_on, else "main"."""
+    for v in (job.get("worker"), "shop" if job.get("shop") else None, job.get("runsOn"), job.get("runs_on")):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return "main"
+
+
+def has_mac(job):
+    return bool(job.get("worker") or job.get("shop") or job.get("runsOn") or job.get("runs_on") or is_running(job))
+
+
+def is_running(job):
+    if job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch"):
+        return False
+    reset = job.get("limitResetAt")
+    return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
 
 
 def brief(job, full=False):
     out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if has_mac(job):
+        out["mac"] = mac_of(job)
     if job.get("paused"):
         out["paused"] = True
     if job.get("stage") == "needs-human" or full:
@@ -232,6 +264,8 @@ def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
         raise ToolError("lane must be lilguy or scrum")
+    if a.get("for_later") and lane != "lilguy":  # job 2987: only a Lilguy task has a prep-now, finish-on-approval flow
+        raise ToolError("for_later needs lane=lilguy")
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
@@ -249,7 +283,8 @@ def t_add(a):
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
-    text = f"Lane: task. {a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
+    marker = "{for-later} " if a.get("for_later") else ""
+    text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                        {"op": "add", "text": text, "urgency": urgency,
                                         **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
@@ -457,9 +492,143 @@ PROJECT = {"type": "string", "description": "Project name, as scrum_projects lis
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
 DEVICE = {"type": "string", "description": "Spotify Connect device name, as spotify_devices lists it (optional)"}
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
+CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
+CONTACTS_QUERY_MAX = 200
+UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
+
+
+def _find_uv():
+    uv = shutil.which("uv", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
+    if not uv:
+        raise ToolError("could not run contacts_search: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
+    return uv
+
+
+def t_contacts_search(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        raise ToolError("query is required")
+    if len(q) > CONTACTS_QUERY_MAX:
+        raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.contacts_search", "--", q]  # --: a query starting with - is not an option
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run contacts_search: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run contacts_search ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError("contacts search failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "[]"
+
+
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+def state_dir() -> Path:
+    return Path(os.environ.get("SCRUM_REGISTRY") or Path.home() / ".claude" / "trevskills-scrum" / "projects.json").parent
+
+
+def read_pulse_tail():
+    """The parsed JSON lines in the last 64 KB of pulse.log, oldest first; [] when missing or unreadable."""
+    path = Path(os.environ.get("SCRUM_PULSE") or state_dir() / "pulse.log")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            raw = fh.read().decode(errors="replace")
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    out = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def read_shop_room():
+    """The workers shop-room.json lists when it is at most 180 s old, else []."""
+    try:
+        d = json.loads((state_dir() / "shop-room.json").read_text())
+        if isinstance(d, dict) and isinstance(d.get("at"), (int, float)) and 0 <= time.time() - d["at"] <= 180 \
+                and isinstance(d.get("workers"), list):
+            return d["workers"]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def pulse_gates(lines):
+    """[{gate, held_for_min}] for the newest line's gates: whole minutes the token is in every consecutive line back."""
+    lines = [l for l in lines if num(l.get("t")) is not None]
+    if not lines:
+        return []
+    last = lines[-1]
+    out = []
+    for g in last.get("gates") if isinstance(last.get("gates"), list) else []:
+        oldest = last["t"]
+        for l in reversed(lines):
+            if not (isinstance(l.get("gates"), list) and g in l["gates"]):
+                break
+            oldest = l["t"]
+        out.append({"gate": g, "held_for_min": int((last["t"] - oldest) // 60)})
+    return out
+
+
+def t_status(_a):
+    machine = ok_or_raise(*call_dashboard("GET", "/api/machine"))
+    machine = machine if isinstance(machine, dict) else {}
+    got, missed = each_board(project_names(), lambda n: (n, board_of(n)))
+    running = [{"project": n, "id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "mac": mac_of(j)}
+               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and is_running(j)]
+    holds = [{"gate": "claim_hold", "project": n, "text": b["claimHold"]} for n, b in got
+             if isinstance(b.get("claimHold"), str) and b["claimHold"].strip()]
+    main = {"name": "main", **{k: num(machine.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct", "cpu_busy_pct",
+                                                              "max_cpu_busy_pct", "max_cpu_load_pct")},
+            "sessions": machine.get("sessions"), "cooldown": bool(machine.get("cooldown")),
+            "cooldown_eta_at": machine.get("eta_at"), "verdict": machine.get("verdict") or None}
+    macs = [main]
+    for sh in machine.get("shop") if isinstance(machine.get("shop"), list) else []:
+        if isinstance(sh, dict) and sh.get("name"):
+            macs.append({"name": sh["name"], **{k: num(sh.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct")},
+                         "sessions": sum(1 for r in running if r["mac"] == sh["name"]),
+                         "cooldown": bool(sh.get("cooldown")), "cooldown_eta_at": sh.get("eta_at")})
+    lines = read_pulse_tail()
+    last = lines[-1] if lines else {}
+    gates = pulse_gates(lines)
+    if isinstance(last.get("guard"), str) and last["guard"]:
+        gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]
+    usage = {"u5h": num(last.get("u5h")), "u7d": num(last.get("u7d"))}
+    mu = machine.get("usage")
+    if isinstance(mu, dict):
+        usage["accounts"] = [{k: a.get(k) for k in ("name", "seven_day_pct", "resets_at", "stale")}
+                             for a in mu.get("accounts") or [] if isinstance(a, dict)]
+        for k in ("allowance", "hold_until"):
+            if mu.get(k) is not None:
+                usage[k] = mu[k]
+    elif isinstance(mu, str):
+        usage["machine"] = mu
+    out = {"macs": macs, "gates": gates + holds, "usage": usage, "running": running,
+           "shop_workers_with_room": read_shop_room()}
+    if missed:
+        out["not answered"] = missed
+    return out
+
+
 TOOLS = {
+    "scrum_status": (t_status, "What the dashboard's top bar shows: each Mac's load and cool-down, the gates holding new "
+                     "work and for how long, 5h/7d usage, the running jobs with the Mac each is on, and the shop "
+                     "workers with room.", {}, [], RO),
     "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
                       "options. Omit project for every project.", {"project": PROJECT}, [], RO),
@@ -500,6 +669,8 @@ TOOLS = {
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
+                   "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
+                                 "research), sends nothing, and waits for Trevor's approval on the dashboard"},
                    "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now",
                                           "properties": {"recipient": {"type": "string"}, "message": {"type": "string"}},
                                           "required": ["recipient", "message"], "additionalProperties": False}},
@@ -520,6 +691,11 @@ TOOLS = {
                    "exports, .git and build or package folders are never listed. A big folder comes in parts of 500.",
                    {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
                    ["path"], RO),
+    "contacts_search": (t_contacts_search, "Fuzzy-search Trevor's Contacts by name, nickname or company, read-only (no "
+                        "edits). Returns a JSON list of name, company, nickname, phones, emails and last_text_date "
+                        "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
+                        {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"}},
+                        ["query"], RO),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
@@ -598,7 +774,8 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
+                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. "
+                                  "scrum_status shows why work is held and which Mac runs what. Read scrum_map to find "
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
                                   "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '

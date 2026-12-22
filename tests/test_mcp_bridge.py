@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import json, os, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,6 +14,22 @@ BOARD = {"jobs": [
                                             {"key": "b", "label": "Rework", "command": "rework 101 \"x\""}]},
     {"id": "102", "title": "Footer", "stage": "build"},
     {"id": "100", "title": "Old", "stage": "done"}]}
+
+
+MACHINE = {"free_ram_pct": 40, "swap_pct": 5, "cpu_load_pct": 50, "cpu_busy_pct": 92, "max_cpu_busy_pct": 90,
+           "max_cpu_load_pct": 80, "verdict": "CPU busy 92% (> 90%)", "cooldown": False, "eta_at": None, "sessions": 2,
+           "usage": {"accounts": [{"name": "a", "seven_day_pct": 30, "resets_at": 99, "stale": False, "extra": 1}],
+                     "allowance": 50, "hold_until": 123},
+           "shop": [{"name": "shopmac", "free_ram_pct": 22, "cpu_load_pct": 71, "cooldown": True, "eta_at": 1700}]}
+STATUS_BOARDS = {"alpha": {"jobs": [{"id": "1", "title": "A", "stage": "build", "worker": "shopmac"},
+                                    {"id": "2", "title": "B", "stage": "check"},
+                                    {"id": "3", "title": "P", "stage": "build", "paused": True},
+                                    {"id": "5", "title": "L", "stage": "build", "worker": "shopmac",
+                                     "limitResetAt": time.time() + 3600},
+                                    {"id": "6", "title": "Q", "stage": "build", "worker": "shopmac", "queued_launch": {"at": 1}},
+                                    {"id": "7", "title": "E", "stage": "build", "limitResetAt": 1},
+                                    {"id": "4", "title": "I", "stage": "backlog"}], "claimHold": "cooling down"},
+                 "beta": {"jobs": [], "claimHold": None}}
 
 
 class FakeDashboard(BaseHTTPRequestHandler):
@@ -35,6 +51,10 @@ class FakeDashboard(BaseHTTPRequestHandler):
         FakeDashboard.seen.append(("GET", self.path, dict(self.headers), None))
         if self.path == "/api/projects":
             return self.send_json(200, [{"name": "vanguard"}, {"name": "owner/repo"}])
+        if self.path == "/api/machine":
+            return self.send_json(200, MACHINE)
+        if self.path in ("/p/alpha/board.json", "/p/beta/board.json"):
+            return self.send_json(200, STATUS_BOARDS[self.path.split("/")[2]])
         if self.path == "/p/slow/board.json":
             FakeDashboard.hang.wait(10)
         if self.path == "/p/nope/board.json":
@@ -264,6 +284,29 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
+    def test_add_for_later_marks_text(self):
+        """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
+        r = self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", "for_later": True})
+        self.assertFalse(r["isError"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a New Year note to Nick",
+                                                      "urgency": "now"})
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["for_later"]["type"], "boolean")
+
+    def test_add_without_for_later_has_no_marker(self):
+        for extra in ({}, {"for_later": False}):
+            self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", **extra})
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. draft a New Year note to Nick")
+
+    def test_add_for_later_needs_lilguy_lane(self):
+        posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        before = posts()
+        for args in ({}, {"lane": "scrum"}):
+            r = self.call("scrum_add", {"project": "vanguard", "text": "draft a note", "for_later": True, **args})
+            self.assertTrue(r["isError"])
+            self.assertIn("for_later needs lane=lilguy", r["content"][0]["text"])
+        self.assertEqual(posts(), before)
+
     def test_scrum_add_schema_has_approval(self):
         tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         schema = tools["scrum_add"]["inputSchema"]
@@ -485,6 +528,156 @@ class BridgeTest(unittest.TestCase):
         finally:
             mcp_bridge.subprocess.run = orig
             os.environ.pop("SCRUM_NOTIFY_TO", None)
+
+    def test_contacts_search_runs_module_read_only(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, '[{"name": "Ann"}]', ""
+        orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        mcp_bridge._find_uv = lambda: "/x/uv"
+        try:
+            r = self.call("contacts_search", {"query": "-ann"})
+            self.assertFalse(r["isError"])
+            self.assertEqual(r["content"][0]["text"], '[{"name": "Ann"}]')
+            argv, kw = calls[-1]
+            self.assertEqual(argv[0], "/x/uv")
+            self.assertEqual(argv[-2:], ["--", "-ann"])
+            self.assertIn("message_manager.core.contacts_search", argv)
+            self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
+            self.assertTrue(self.call("contacts_search", {"query": " "})["isError"])
+            self.assertTrue(self.call("contacts_search", {"query": "x" * 300})["isError"])
+            self.assertEqual(len(calls), 1)
+            R.returncode, R.stdout = 1, '{"error": "denied"}'
+            self.assertIn("denied", self.call("contacts_search", {"query": "ann"})["content"][0]["text"])
+        finally:
+            mcp_bridge.subprocess.run = orig
+            mcp_bridge._find_uv = orig_uv
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+
+    def test_contacts_search_finds_uv_off_the_launchagent_path(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, "[]", ""
+        orig, old_path, old_dirs = mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append(argv) or R()
+        with tempfile.TemporaryDirectory() as d:
+            uv = Path(d) / "uv"
+            uv.write_text("#!/bin/sh\n")
+            uv.chmod(0o755)
+            os.environ["PATH"] = "/usr/bin:/bin"
+            try:
+                mcp_bridge.UV_EXTRA_DIRS = [d]
+                self.assertFalse(self.call("contacts_search", {"query": "ann"})["isError"])
+                self.assertEqual(calls[-1][0], str(uv))
+                mcp_bridge.UV_EXTRA_DIRS = [d + "/missing"]
+                r = self.call("contacts_search", {"query": "ann"})
+                self.assertTrue(r["isError"])
+                self.assertIn("uv was not found", r["content"][0]["text"])
+                self.assertEqual(len(calls), 1)
+            finally:
+                mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS = orig, old_path, old_dirs
+
+    def status(self, names=("alpha", "beta")):
+        with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=list(names)):
+            res = self.call("scrum_status")
+        self.assertFalse(res.get("isError"))
+        return json.loads(res["content"][0]["text"])
+
+    def env(self, **kw):
+        patch = unittest.mock.patch.dict(os.environ, kw)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_status_tool_listed_read_only(self):
+        tools = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]
+        t = next(t for t in tools if t["name"] == "scrum_status")
+        self.assertTrue(t["annotations"]["readOnlyHint"])
+        self.assertEqual(t["inputSchema"].get("required", []), [])
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        self.status()
+        self.assertNotIn("POST", [m for m, *_ in FakeDashboard.seen])
+
+    def test_status_macs_and_running(self):
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        out = self.status()
+        main, shop = out["macs"]
+        self.assertEqual((main["name"], main["cpu_load_pct"], main["free_ram_pct"], main["sessions"], main["cooldown"]),
+                         ("main", 50, 40, 2, False))
+        self.assertEqual(main["verdict"], "CPU busy 92% (> 90%)")
+        self.assertEqual((shop["name"], shop["cpu_load_pct"], shop["free_ram_pct"], shop["swap_pct"], shop["sessions"],
+                          shop["cooldown"], shop["cooldown_eta_at"]), ("shopmac", 71, 22, None, 1, True, 1700))
+        self.assertEqual([(r["project"], r["id"], r["stage"], r["mac"]) for r in out["running"]],
+                         [("alpha", "1", "build", "shopmac"), ("alpha", "2", "check", "main"), ("alpha", "7", "build", "main")])
+        self.assertEqual(out["usage"]["accounts"], [{"name": "a", "seven_day_pct": 30, "resets_at": 99, "stale": False}])
+        self.assertEqual((out["usage"]["allowance"], out["usage"]["hold_until"]), (50, 123))
+
+    def test_status_machine_usage_unknown_string(self):
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        with unittest.mock.patch.dict(MACHINE, {"usage": "unknown"}):
+            out = self.status()
+        self.assertEqual(out["usage"]["machine"], "unknown")
+
+    def test_status_gates_and_usage_from_pulse(self):
+        pulse = Path(self.tmp.name) / "pulse1.log"
+        rows = [{"t": 1000, "gates": []}, {"t": 1100, "gates": ["cpu_busy"], "guard": "x"},
+                {"t": 1160, "gates": ["cpu_busy"], "guard": "y"},
+                {"t": 1400, "gates": ["cpu_busy"], "guard": "CPU busy 92% (> 90%)", "u5h": 61, "u7d": 22}]
+        pulse.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+        self.env(SCRUM_PULSE=str(pulse), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        out = self.status()
+        g = out["gates"][0]
+        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 5, "CPU busy 92% (> 90%)"))
+        self.assertEqual((out["usage"]["u5h"], out["usage"]["u7d"]), (61, 22))
+        self.assertIn({"gate": "claim_hold", "project": "alpha", "text": "cooling down"}, out["gates"])
+        self.assertEqual(len(out["gates"]), 2)
+
+    def test_status_survives_missing_files_and_stale_room(self):
+        d = Path(self.tmp.name) / "state"
+        d.mkdir(exist_ok=True)
+        self.env(SCRUM_PULSE=str(d / "pulse.log"), SCRUM_REGISTRY=str(d / "projects.json"))
+        out = self.status(("beta",))
+        self.assertEqual((out["gates"], out["usage"]["u5h"], out["usage"]["u7d"], out["shop_workers_with_room"]),
+                         ([], None, None, []))
+        (d / "pulse.log").write_text("{broken\n")
+        (d / "shop-room.json").write_text("{broken")
+        out = self.status(("beta",))
+        self.assertEqual((out["gates"], out["shop_workers_with_room"]), ([], []))
+        import time
+        (d / "shop-room.json").write_text(json.dumps({"at": time.time() - 400, "workers": ["shopmac"]}))
+        self.assertEqual(self.status(("beta",))["shop_workers_with_room"], [])
+        (d / "shop-room.json").write_text(json.dumps({"at": time.time() - 5, "workers": ["shopmac"]}))
+        self.assertEqual(self.status(("beta",))["shop_workers_with_room"], ["shopmac"])
+
+    def test_board_and_job_carry_mac(self):
+        for job, want in [({"worker": "w1", "shop": True, "runsOn": "any"}, "w1"), ({"shop": True, "runsOn": "any"}, "shop"),
+                          ({"runsOn": "any"}, "any"), ({"runs_on": "main"}, "main"),
+                          ({"stage": "build"}, "main"), ({"stage": "backlog"}, None)]:
+            job = {"id": "1", "stage": "backlog", **job}
+            self.assertEqual(mcp_bridge.brief(job).get("mac"), want, job)
+        self.assertNotIn("mac", mcp_bridge.brief({"id": "1", "stage": "needs-human"}))
+        out = json.loads(self.call("scrum_board", {"project": "vanguard"})["content"][0]["text"])
+        self.assertEqual([j.get("mac") for j in out], [None, "main"])
+        job = json.loads(self.call("scrum_job", {"project": "vanguard", "job_id": "102"})["content"][0]["text"])
+        self.assertEqual(job["mac"], "main")
+
+    def test_status_one_slow_board_is_named(self):
+        FakeDashboard.hang.clear()
+        self.addCleanup(FakeDashboard.hang.set)
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        with unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
+            out = self.status(("slow", "alpha"))
+        self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
+        self.assertEqual(len(out["running"]), 3)
+
+    def test_status_dashboard_down_is_a_tool_error(self):
+        self.env(SCRUM_DASHBOARD_URL="http://127.0.0.1:1")
+        r = self.call("scrum_status")
+        self.assertTrue(r["isError"])
+        self.assertIn("serve.py running", r["content"][0]["text"])
 
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]

@@ -485,6 +485,16 @@ class BacklogTest(unittest.TestCase):
                 self.assertEqual((self.root / "backlog.md").read_bytes(), before)
         self.assertEqual(board.cmd_backlog_add(self.root, ["Fix --priority parsing"]), ["Fix --priority parsing"])
 
+    def test_backlog_add_refuses_art_first_item_without_setup(self):
+        # job 3010: billmeez #g5lj said an edit board photo job makes the art, had no {setup:}, and was claimed into BUILDER_BLOCKED
+        text = "Point each type at stock art (an edit board photo job makes it, matching the Tshirt images)"
+        before = (self.root / "backlog.md").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "add --setup"):
+            board.cmd_backlog_add(self.root, [text])
+        self.assertEqual((self.root / "backlog.md").read_bytes(), before)
+        self.assertEqual(board.cmd_backlog_add(self.root, [text], setup="approve the art"), [text])
+        self.assertEqual(board.cmd_backlog_add(self.root, ["Fix the photo upload job queue"]), ["Fix the photo upload job queue"])
+
     def test_next_skips_open_flag_line(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] --priority 3 {p:5}\n- [ ] Dark mode\n")
         self.assertEqual(self.claim(), "Dark mode")
