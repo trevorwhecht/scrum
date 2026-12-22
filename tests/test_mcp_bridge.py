@@ -170,6 +170,24 @@ class BridgeTest(unittest.TestCase):
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("sonos_play", init)
 
+    def test_print_ink_label_listed_with_schema(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tool = tools["print_ink_label"]
+        self.assertEqual(tool["inputSchema"], {
+            "type": "object", "required": [], "additionalProperties": False,
+            "properties": {
+                "ink": {"type": "string", "description": tool["inputSchema"]["properties"]["ink"]["description"]},
+                "tub": {"type": "integer", "description": tool["inputSchema"]["properties"]["tub"]["description"]},
+                "copies": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                "printer": {"type": "string", "enum": ["upstairs", "downstairs"], "default": "upstairs",
+                            "description": tool["inputSchema"]["properties"]["printer"]["description"]},
+                "order_name": {"type": "string", "description": tool["inputSchema"]["properties"]["order_name"]["description"]}}})
+        self.assertEqual(tool["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False})
+        self.assertIn("Knaon_Printer_1", tool["inputSchema"]["properties"]["printer"]["description"])
+        self.assertIn("print_ink_label prints", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("Print an ink label with print_ink_label", init)
+
     def test_sonos_missing_soco_is_a_tool_error(self):
         with unittest.mock.patch.dict(sys.modules, {"soco": None}):
             for n, a in [("sonos_rooms", {}), ("sonos_play", {"room": "a", "kind": "favorite", "name": "b"}),
