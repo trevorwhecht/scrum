@@ -27894,6 +27894,13 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             def __enter__(self):
                 clock[0] += secs
 
+            def acquire(self, blocking=True):
+                clock[0] += secs
+                return True
+
+            def release(self):
+                pass
+
             def __exit__(self, *a):
                 return False
         return Lock()
