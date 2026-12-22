@@ -453,6 +453,40 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
+    def test_add_lilguy_repo_note_routes_to_docs_job(self):
+        """Job 3064: a lilguy repo note edit is queued as a docs-only scrum job, keeping urgency, dupe check and the read refusal."""
+        text = "add a line to skills/trevskills-scrum/phone-chat-rules.md saying X"
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy"})["content"][0]["text"])
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: simple \u2014 knowledge save. {text}", "urgency": "now"})
+        self.assertEqual(out["routed"], "docs-only scrum job")
+        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        dupe = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle to the README", "lane": "lilguy"})
+                          ["content"][0]["text"])
+        self.assertFalse(dupe["added"])
+        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and save a summary to notes.md", "lane": "lilguy"})
+        self.assertTrue(r["isError"])
+
+    def test_add_lilguy_home_note_not_routed(self):
+        for text, extra in (("add a line to ~/Developer/home/CLAUDE.md saying X", {}),
+                            ("save a note to memory about the docs", {}),
+                            ("update the skill file in the home repo", {}),
+                            ("update me when it is done", {}),
+                            ("run the Spotify skill and save this playlist", {}),
+                            ("add a line to notes.md saying X", {"for_later": True})):
+            out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", **extra})["content"][0]["text"])
+            self.assertNotIn("routed", out, text)
+            self.assertTrue(FakeDashboard.seen[-1][3]["text"].startswith("Lane: task. "), text)
+        self.assertFalse(mcp_bridge.repo_note_edit("text Nick the docs are ready"))
+        self.assertTrue(mcp_bridge.repo_note_edit("Run it. Then write the rules file entry"))
+
+    def test_phone_rules_note_routing(self):
+        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
+        self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
+
     def add_with_reply(self, reply, **args):
         FakeDashboard.add_reply = reply
         try:

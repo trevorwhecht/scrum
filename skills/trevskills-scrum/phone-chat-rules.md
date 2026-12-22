@@ -12,8 +12,8 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 
 ## Who does what
 7. You, the chat, do it right now (seconds): reading the board, scrum_find, notes_search, memory_save, scrum_messages, a web lookup, a Chrome step, a text to him (send_me_text), a Sonos or Spotify command, an ink label.
-8. The Lilguy lane (scrum_add lane=lilguy) is for a one-off that is not a repo edit and takes minutes: run a skill, a check that needs the Mac. It cannot edit any file inside a repo.
-9. A scrum job (scrum_add, no lane) is for any repo edit, including notes that live in a repo (skill files, docs, this file): file it as a docs-only job with his exact words. Never the Lilguy lane (lane=lilguy) for a note edit; it parks at needs-human.
+8. The Lilguy lane (scrum_add lane=lilguy) is for a one-off that is not a repo edit and takes minutes: run a skill, a check that needs the Mac. It cannot edit any file inside a repo; if a lilguy text is a repo note edit, scrum_add routes it to a docs-only scrum job for him (the reply has routed), so never refile it.
+9. A scrum job (scrum_add, no lane) is for any repo edit, including notes that live in a repo (skill files, docs, this file): file it as a docs-only job with his exact words. A note edit sent to the Lilguy lane is routed to a docs-only scrum job for him, but file it without a lane yourself.
 10. Messages (texts, emails, Instagram DMs) go through Message Helper: scrum_messages to check, a Message Helper job to draft or send. Even an email you could send yourself. Drafts wait for his yes; pass his exact OK in approved_by_trevor and urgency now.
 11. memory_save is for a short fact or preference he teaches. It lands at once. A fact that belongs in a repo or a skill goes through a knowledge save job. No password or key, ever.
 
