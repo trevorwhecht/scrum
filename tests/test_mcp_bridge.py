@@ -379,8 +379,43 @@ class BridgeTest(unittest.TestCase):
 
     def test_rework_needs_feedback_and_bad_action_refused(self):
         self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "rework"})["isError"])
-        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "abort"})["isError"])
+        self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "delete"})["isError"])
         self.assertEqual(FakeDashboard.seen, [])
+
+    def test_abort_needs_human_job(self):
+        FakeDashboard.seen.clear()
+        r = self.call("scrum_job_action", {"project": "vanguard", "job_id": "101", "action": "abort"})
+        self.assertFalse(r["isError"])
+        post = [x for x in FakeDashboard.seen if x[0] == "POST"]
+        self.assertEqual([(x[1], x[3]) for x in post], [("/api/p/vanguard/jobs/101/abort", {"manual": True})])
+        self.assertIn("ok", r["content"][0]["text"])
+
+    def test_abort_refused_unless_parked_or_paused(self):
+        board = {"jobs": [{"id": "201", "stage": "build", "paused": True}, {"id": "202", "stage": "build"},
+                          {"id": "203", "stage": "done"}]}
+        with unittest.mock.patch.object(mcp_bridge, "board_of", return_value=board):
+            FakeDashboard.seen.clear()
+            self.assertFalse(self.call("scrum_job_action", {"project": "vanguard", "job_id": "201", "action": "abort"})["isError"])
+            self.assertEqual([x[1] for x in FakeDashboard.seen], ["/api/p/vanguard/jobs/201/abort"])
+            FakeDashboard.seen.clear()
+            for jid in ("202", "203", "999"):
+                self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": jid, "action": "abort"})["isError"])
+            self.assertEqual(FakeDashboard.seen, [])
+
+    def test_backlog_edit_forwards_by_id(self):
+        FakeDashboard.seen.clear()
+        self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "new words"})["isError"])
+        self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "t", "points": 3})["isError"])
+        self.assertEqual([x[3] for x in FakeDashboard.seen],
+                         [{"op": "edit", "id": "x1", "text": "new words"}, {"op": "edit", "id": "x1", "text": "t", "points": 3}])
+        FakeDashboard.seen.clear()
+        for args in ({"id": "x1", "text": "  "}, {"text": "t"}, {"id": "", "text": "t"}):
+            self.assertTrue(self.call("scrum_backlog_edit", {"project": "vanguard", **args})["isError"])
+        self.assertEqual(FakeDashboard.seen, [])
+
+    def test_phone_rules_no_cannot_remove(self):
+        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
+        self.assertNotIn("cannot be removed", text)
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
@@ -452,7 +487,8 @@ class BridgeTest(unittest.TestCase):
     def test_phone_rules_drop_whole_backlog_gap(self):
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("scrum_add returns the whole backlog", rules)
-        self.assertIn("A parked or paused job cannot be removed from here", rules)
+        self.assertNotIn("cannot be removed from here", rules)
+        self.assertIn("scrum_job_action abort removes a parked or paused job", rules)
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
@@ -929,7 +965,7 @@ class BridgeTest(unittest.TestCase):
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing"}
-    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "memory_save", "send_me_text", "sonos_play",
+    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next"}

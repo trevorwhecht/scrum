@@ -76,7 +76,7 @@ SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 1 << 20
 ALLOWED_ORIGINS = {"claude.ai", "claude.com", "www.claude.ai", "www.claude.com"}
 LABEL = "com.trevskills.scrum-mcp"
-ACTIONS = ("approve", "rework", "resume", "pause")
+ACTIONS = ("approve", "rework", "resume", "pause", "abort")
 
 
 def secret_path() -> Path:
@@ -271,6 +271,10 @@ def t_action(a):
         if not (a.get("feedback") or "").strip():
             raise ToolError("rework needs feedback for the builder")
         body["feedback"] = a["feedback"]
+    if action == "abort":  # removes the job for good: only a parked (needs-human) or paused job, no requeue, no cascade
+        job = next((j for j in jobs_of(a.get("project")) if str(j.get("id")) == str(a.get("job_id"))), None)
+        if not job or not (job.get("stage") == "needs-human" or job.get("paused")):
+            raise ToolError("abort only works on a needs-human or paused job")
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body))
 
 
@@ -279,6 +283,17 @@ def t_backlog(a):
     if isinstance(items, list) and not a.get("include_done"):
         items = [i for i in items if not (isinstance(i, dict) and i.get("done"))]
     return items
+
+
+def t_backlog_edit(a):
+    if not str(a.get("id") or "").strip():
+        raise ToolError("id is required: the item's 4-char id from scrum_backlog")
+    if not (a.get("text") or "").strip():
+        raise ToolError("text is required")
+    body = {"op": "edit", "id": a["id"], "text": a["text"]}
+    if a.get("points") is not None:
+        body["points"] = a["points"]
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
 
 
 def added_summary(reply, urgency):
@@ -726,13 +741,18 @@ TOOLS = {
                      "with Trevor first.", {"project": PROJECT, "job_id": JOB, "key": {"type": "string", "enum": ["a", "b", "c"]},
                                             "note": {"type": "string"}}, ["project", "job_id", "key"], RW),
     "scrum_job_action": (t_action, "Run a dashboard button on a job: approve (merge a needs-human job), rework (send "
-                         "it back to the builder with feedback), resume (Play a stalled or paused job) or pause. "
-                         "Approve merges a PR: confirm with Trevor first.",
+                         "it back to the builder with feedback), resume (Play a stalled or paused job), pause, or abort "
+                         "(only a needs-human or paused job). Approve merges a PR: confirm with Trevor first. "
+                         "Abort removes the job for good: confirm with Trevor first.",
                          {"project": PROJECT, "job_id": JOB, "action": {"type": "string", "enum": list(ACTIONS)},
                           "feedback": {"type": "string", "description": "Required for rework"}},
                          ["project", "job_id", "action"], RW),
     "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
                       {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_backlog_edit": (t_backlog_edit, "Replace the text (and optionally points) of one open backlog item, found by "
+                           "the 4-char id scrum_backlog lists. Use it to correct an item instead of filing another.",
+                           {"project": PROJECT, "id": {"type": "string"}, "text": {"type": "string"},
+                            "points": {"type": "integer"}}, ["project", "id", "text"], RW),
     "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
                   "handing work off, so the right project and folder are named. With note set, it returns one note of "
                   "the linked map of his whole Claude setup instead (instructions, rules, skills, agents, hooks, "
