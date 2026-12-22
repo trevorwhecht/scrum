@@ -9,6 +9,7 @@ SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
 LOOKUP = SKILL / "open-order-lookup.mjs"
 sys.path.insert(0, str(SKILL))
 import mcp_bridge  # noqa: E402
+import ink_label  # noqa: E402
 import open_order  # noqa: E402
 
 NODE = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), *mcp_bridge.UV_EXTRA_DIRS]))
@@ -172,6 +173,12 @@ class MacCase(unittest.TestCase):
         with self.assertRaises(open_order.OrderError) as ctx:
             open_order.open_order(*args, **kw)
         return str(ctx.exception)
+
+
+class OwaDirTest(unittest.TestCase):
+    def test_owa_dir_is_ink_labels(self):
+        self.assertIs(open_order.owa_dir, ink_label.owa_dir)
+        self.assertFalse(hasattr(open_order, "OWA_DIR_DEFAULT"))
 
 
 class InputCheckTest(MacCase):

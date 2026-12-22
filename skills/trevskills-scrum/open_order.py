@@ -15,11 +15,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from mcp_bridge import UV_EXTRA_DIRS  # noqa: E402  node sits beside uv, off the LaunchAgent's PATH
+from ink_label import owa_dir  # noqa: E402  the one onewitharts checkout path and its SCRUM_OWA_DIR override
 
 # Mac name: (ssh alias, or None for this Mac; the account open-link opens the order in). Only Trevor's own Macs.
 MACS = {"main": (None, "owa"), "shop": ("shopmac", "owa")}
 LOOKUP = HERE / "open-order-lookup.mjs"
-OWA_DIR_DEFAULT = Path.home() / "Developer" / "repos" / "nextjs" / "onewitharts"
 LOOKUP_TIMEOUT = 20
 DB_URL = re.compile(r"(?:prisma\+postgres|postgres(?:ql)?)://\S+")
 ORDER_ID = re.compile(r"#?(\d+)")
@@ -90,10 +90,6 @@ end run"""
 
 class OrderError(Exception):
     """A refused call or a failed open. Its text says why."""
-
-
-def owa_dir():
-    return Path(os.environ.get("SCRUM_OWA_DIR") or OWA_DIR_DEFAULT).expanduser()
 
 
 def _checked(order, mac):
