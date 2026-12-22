@@ -513,6 +513,21 @@ class BridgeTest(unittest.TestCase):
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
 
+    def test_phone_rules_note_and_instruction_lines(self):
+        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        for name in ("phone rules", "Phone Rules", "phone-chat-rules"):  # no structure map is needed to serve it
+            with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):
+                self.assertEqual(self.call("scrum_map", {"note": name})["content"][0]["text"], rules)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        for phrase in ('scrum_map note "phone rules"', "at most one question", "queued, blocked or done",
+                       "never lane=lilguy", "need his spoken yes", "his corrections go into that file"):
+            self.assertIn(phrase, init)
+        for phrase in ("never loosened", "Sends, buys, merges", "under 100 words", "Message Helper", "UTC",
+                       "A new correction goes in here"):
+            self.assertIn(phrase, rules)
+        self.assertIn('scrum_map note "phone rules"', mcp_bridge.__doc__)
+
     def test_map_unknown_note_is_refused(self):
         import builtins
         root, home, _scrum_map = self.map_home()
