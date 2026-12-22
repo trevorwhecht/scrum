@@ -1267,7 +1267,7 @@ class ContractTest(unittest.TestCase):
     def test_merge_md_phone_connector_restart(self):
         merge = self.lane("merge")
         para = merge.split("**Phone connector.**", 1)[1].split("\n", 1)[0]
-        for phrase in ("bridge_restart.py", "<old HEAD>", "never blocks the merge", "job result (final report)"):
+        for phrase in ("bridge_restart.py", "<old HEAD> --repo \"$REPO\"", "never blocks the merge", "job result (final report)"):
             self.assertIn(phrase, para, phrase)
         self.assertLess(len(para), 600)
         self.assertLess(merge.index("**Restart.**"), merge.index("**Phone connector.**"))

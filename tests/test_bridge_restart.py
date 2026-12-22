@@ -80,7 +80,7 @@ class RestartTest(unittest.TestCase):
     def test_bridge_change_restarts(self):
         line, run = self.go(f"README.md\n{BRIDGE}\n")
         self.assertEqual(run.kicks(), [["launchctl", "kickstart", "-k", LABEL]])
-        self.assertEqual(run.cmds[0], ["git", "-C", str(self.repo), "diff", "--name-only", "abc123", "HEAD"])
+        self.assertEqual(run.cmds[0], ["git", "-C", str(self.repo), "diff", "--name-only", "--end-of-options", "abc123", "HEAD"])
         self.assertEqual(line, f"bridge: restarted, {len(mcp_bridge.TOOLS)} tools match")
 
     def test_imported_module_change_restarts(self):
@@ -96,6 +96,20 @@ class RestartTest(unittest.TestCase):
                                        sleep=self.clock.sleep, now=self.clock.now)
         self.assertEqual((code, out.getvalue()), (0, "bridge: unchanged\n"))
         self.assertEqual(run.kicks(), [])
+
+    def test_repo_without_scrum_skills_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as other:
+            run = Runner(diff="src/app.py\nREADME.md\n")
+            line = bridge_restart.restart("abc123", repo=other, call=bridge(), run=run, sleep=self.clock.sleep,
+                                          now=self.clock.now, uid=501)
+        self.assertEqual(line, "bridge: unchanged")
+        self.assertEqual(run.kicks(), [])
+        self.assertEqual(run.cmds[0][:3], ["git", "-C", other])
+
+    def test_old_head_cannot_become_a_git_option(self):
+        line, run = self.go(BRIDGE)
+        git = run.cmds[0]
+        self.assertEqual(git[-3:], ["--end-of-options", "abc123", "HEAD"])
 
     def test_waits_for_inflight_calls(self):
         seen = []

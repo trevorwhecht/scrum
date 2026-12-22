@@ -18,7 +18,8 @@ was on before that pull. It never blocks the merge: every outcome exits 0 and pr
      <names>`, or `bridge: restart pending - tools/list unreachable`.
   A failed git diff or launchctl prints `bridge: restart pending - <reason>`. The secret and URL are never printed.
 
---repo (the checkout, default the one this file is in), --port and SCRUM_MCP_SECRET_FILE exist for tests. Stdlib only.
+--repo (the checkout the merge ran in; Merge passes its $REPO, which may be another project that has no
+skills/trevskills-scrum/, so the result is `bridge: unchanged`; default the one this file is in), --port and SCRUM_MCP_SECRET_FILE exist for tests. Stdlib only.
 """
 import argparse, ast, json, os, subprocess, sys, time, urllib.request  # noqa: E401
 from pathlib import Path
@@ -101,7 +102,7 @@ def restart(old_head, wait=120.0, repo=None, call=None, run=run_cmd, sleep=time.
     """The one result line."""
     repo = Path(repo or HERE.parent.parent)
     try:
-        rc, out, err = run(["git", "-C", str(repo), "diff", "--name-only", old_head, "HEAD"])
+        rc, out, err = run(["git", "-C", str(repo), "diff", "--name-only", "--end-of-options", old_head, "HEAD"])
     except (OSError, subprocess.SubprocessError) as e:
         rc, out, err = 1, "", str(e)
     if rc != 0:
