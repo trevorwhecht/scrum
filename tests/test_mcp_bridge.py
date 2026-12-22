@@ -1,4 +1,3 @@
-import re
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
 import json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
@@ -934,6 +933,9 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["read", "act", "decide"])
         seen = [a for t in tools for a in t["inputSchema"]["properties"]["action"]["enum"]]
         self.assertEqual(sorted(seen), sorted(mcp_bridge.TOOLS))
+        kind = next(t for t in tools if t["name"] == "act")["inputSchema"]["properties"]["kind"]["description"]
+        self.assertIn("sonos_play: string (favorite, playlist, station)", kind)
+        self.assertIn("(track, album, playlist, artist)", kind)
 
     def test_grouped_calls_route_refuse_and_keep_old_names(self):
         r = self.call("read", {"action": "scrum_projects"})

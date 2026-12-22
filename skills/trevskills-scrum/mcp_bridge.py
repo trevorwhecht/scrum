@@ -975,7 +975,8 @@ def _pub(k):
 
 
 def _prop_text(prop):
-    return prop.get("description") or prop.get("type") or "any"
+    text = prop.get("description") or prop.get("type") or "any"
+    return f"{text} ({', '.join(map(str, prop['enum']))})" if prop.get("enum") else text
 
 
 def tool_list():
