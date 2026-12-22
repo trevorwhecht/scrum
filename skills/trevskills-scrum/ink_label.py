@@ -161,14 +161,10 @@ def _dark_counts(bmp):
     top_down, height = height < 0, abs(height)
     if (width, height) != PAGE:
         raise _pdf_refused("size", f"it renders at {width}x{height}, not {PAGE[0]}x{PAGE[1]}")
-    if bpp == 32 and compression == 3:
-        masks = struct.unpack_from("<IIII" if header >= 56 else "<III", bmp, 54)
-        masks = masks if len(masks) == 4 else (*masks, 0)
-    elif bpp in (24, 32) and compression == 0:
-        masks = (0xFF0000, 0xFF00, 0xFF, 0)
-    else:
+    if (bpp, compression) != (32, 3) or header < 56:  # sips writes 32-bit BITFIELDS with an alpha mask
         raise _pdf_refused("render", f"sips wrote a {bpp}-bit BMP with compression {compression}")
-    stride = (width * bpp + 31) // 32 * 4
+    masks = struct.unpack_from("<IIII", bmp, 54)
+    stride = width * 4
     if len(bmp) < offset + stride * height:
         raise _pdf_refused("render", "sips wrote a short BMP")
     shifts = [(m & -m).bit_length() - 1 if m else 0 for m in masks]
@@ -177,11 +173,7 @@ def _dark_counts(bmp):
     label = text = 0
     for y in range(LABEL_ROWS):
         start = offset + (y if top_down else height - 1 - y) * stride
-        if bpp == 32:
-            pixels = (p for (p,) in struct.iter_unpack("<I", bmp[start:start + width * 4]))
-        else:
-            pixels = (int.from_bytes(bmp[i:i + 3], "little") for i in range(start, start + width * 3, 3))
-        for x, p in enumerate(pixels):
+        for x, (p,) in enumerate(struct.iter_unpack("<I", bmp[start:start + stride])):
             r, g, b, a = (((p & m) >> s) * 255 // t if m else 255 for m, s, t in zip(masks, shifts, tops))
             if a > 0 and 0.299 * r + 0.587 * g + 0.114 * b < 128:
                 label += 1

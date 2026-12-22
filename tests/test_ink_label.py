@@ -1,7 +1,7 @@
 """ink_label.py and ink-label-render.mjs: print_ink_label's input checks, the read-only ink lookup, the app's label
 gates, the PDF check, and that only the named CUPS queue prints. lp, lpstat and ssh are fakes in a temp folder
 (SCRUM_INK_LABEL_BIN); nothing reaches a real printer or the shop Mac."""
-import json, os, re, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
+import json, os, re, shutil, struct, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -12,9 +12,11 @@ import ink_label  # noqa: E402
 DB_URL = "postgresql://owa:hunter2@db.example.com:5432/owa?sslmode=require"
 
 # One fake for lp, lpstat and ssh, picked by the name it runs as. It logs each call to calls.jsonl and acts on
-# shop.json: each queue's state, lp failing, how many `lpstat -o` polls a job stays queued, and ssh's exit code.
+# shop.json: each queue's state, lp failing or giving no request id, how many `lpstat -o` polls a job stays queued
+# ("race": a job leaves `lpstat -o` on the poll before it shows as completed), a job list failing, a tool that
+# never answers, and ssh's exit code.
 FAKE_TOOL = r'''
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 name, args = Path(sys.argv[0]).stem, sys.argv[1:]
@@ -33,6 +35,9 @@ def done(job):
     return shop["done_after"] is not None and job["polls"] >= shop["done_after"]
 
 
+if name == shop["hang"]:
+    log()
+    time.sleep(60)
 if name == "ssh":
     data = sys.stdin.buffer.read()
     log(stdin_bytes=len(data))
@@ -47,6 +52,8 @@ if name == "lp":
     if shop["lp_fail"]:
         print(shop["lp_fail"], file=sys.stderr)
         sys.exit(1)
+    if shop["lp_no_id"]:
+        sys.exit(0)
     queue = args[args.index("-d") + 1]
     job = f"{queue}-{41 + len(jobs)}"
     jobs[job] = {"queue": queue, "polls": 0}
@@ -55,6 +62,9 @@ if name == "lp":
     sys.exit(0)
 log()
 queue = args[-1]
+if args[0] != "-p" and shop["lpstat_fail"]:
+    print(shop["lpstat_fail"], file=sys.stderr)
+    sys.exit(1)
 if args[0] == "-p":
     state = shop["queues"].get(queue, "missing")
     if state == "missing":
@@ -70,7 +80,8 @@ elif "completed" in args:
             print(f"{job}                trevor         120425   Mon Dec 21 09:00:01 2026")
 else:
     for job, j in jobs.items():
-        if j["queue"] == queue and not done(j) and not shop["vanish"]:
+        last_poll = shop["race"] and j["polls"] + 1 == shop["done_after"]
+        if j["queue"] == queue and not done(j) and not shop["vanish"] and not last_poll:
             print(f"{job}                trevor         120425   Mon Dec 21 09:00:01 2026")
         j["polls"] += 1
     jobs_file.write_text(json.dumps(jobs))
@@ -87,6 +98,9 @@ args = sys.argv[1:]
 with open(HERE / "render-calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\n")
 reply = json.loads((HERE / "reply.json").read_text())
+if "say" in reply:  # a renderer whose stdout is not its JSON answer
+    print(reply["say"], end="")
+    sys.exit(0)
 if "crash" in reply:
     print(reply["crash"], file=sys.stderr)
     sys.exit(1)
@@ -185,7 +199,8 @@ class ShopCase(unittest.TestCase):
 
     def shop(self, **over):
         state = {"queues": {"POLONO_PL60": "idle", "Knaon_Printer_1": "idle", "FILM_AUTO": "idle"}, "lp_fail": "",
-                 "done_after": 1, "vanish": False, "ssh_exit": 0, **over}
+                 "lp_no_id": False, "done_after": 1, "vanish": False, "race": False, "lpstat_fail": "", "hang": "",
+                 "ssh_exit": 0, **over}
         (self.bin / "shop.json").write_text(json.dumps(state))
 
     def reply(self, reply):
@@ -221,6 +236,7 @@ class InputCheckTest(ShopCase):
         for kw in ({}, {"ink": "grey", "tub": 121}, {"ink": None, "tub": None}):
             self.assertIn("exactly one of ink or tub", self.refused(**kw), kw)
         self.assertIn("ink is blank", self.refused(ink="   "))
+        self.assertIn("ink must be text", self.refused(ink=139))
         for tub in ("121", True, 0, -4, 1.5):
             self.assertIn("tub must be a tub id", self.refused(tub=tub), tub)
         self.assertIn("order_name must be text", self.refused(tub=121, order_name=5))
@@ -334,6 +350,25 @@ class QueueTest(ShopCase):
                          "POLONO_PL60-43 is in neither lpstat -W completed -o POLONO_PL60 nor lpstat -o POLONO_PL60, "
                          "so it is not known if it printed.")
 
+    def test_odd_queue_answers_are_told_as_they_are(self):
+        self.shop(race=True)  # gone from lpstat -o one poll before lpstat -W completed lists it
+        result = ink_label.print_ink_label(tub=121)
+        self.assertEqual((result["result"], result["job"]), ("printed", "POLONO_PL60-41"))
+        self.shop(lp_no_id=True)
+        self.assertEqual(self.refused(tub=121),
+                         "lp on POLONO_PL60 gave no request id (), so it is not known if it printed.")
+        self.shop(lpstat_fail="lpstat: Bad file descriptor")
+        self.assertEqual(self.refused(tub=121, printer="downstairs"),
+                         "lpstat -W completed -o Knaon_Printer_1 failed (lpstat: Bad file descriptor). "
+                         "Knaon_Printer_1-42 was sent to Knaon_Printer_1, so it may still print.")
+        with unittest.mock.patch.object(ink_label, "COMMAND_TIMEOUT", 1):
+            for tool, printer in (("lpstat", "upstairs"), ("ssh", "downstairs")):
+                with self.subTest(tool):
+                    self.shop(hang=tool)
+                    self.assertEqual(self.refused(tub=121, printer=printer),
+                                     f"{tool} gave no answer in 1 s. Nothing printed.")
+        self.assertEqual([c["remote"] for c in self.calls("lp")], [False, False, True])  # no lp once a tool hangs
+
     def test_downstairs_unreachable_or_missing_queue_says_so(self):
         self.shop(ssh_exit=255)
         self.assertEqual(self.refused(tub=121, printer="downstairs"),
@@ -368,6 +403,10 @@ class FailureTest(ShopCase):
                               "[redacted] now. Nothing printed.")
         self.reply({"ok": False, "error": "Tub 121 lookup failed at postgres://owa:hunter2@db.example.com/owa"})
         self.assertEqual(self.refused(tub=121), "Tub 121 lookup failed at [redacted]")
+        for said in ({"say": "Debugger attached."}, {"say": ""}, {"ok": False}):
+            with self.subTest(said):
+                self.reply(said)
+                self.assertEqual(self.refused(tub=121), "The label renderer gave no answer. Nothing printed.")
         self.assertEqual(self.calls(), [])
 
     def test_node_or_onewitharts_missing_is_named(self):
@@ -417,8 +456,12 @@ class FailureTest(ShopCase):
         self.assertEqual(Path(kept).read_bytes(), make_pdf())
         (self.fake / "good.pdf").write_bytes(make_pdf(text=False))
         self.assertIn("failed its text box check", self.refused(tub=121, dry_run=True, out=str(out)))
+        (self.fake / "good.pdf").write_bytes(make_pdf())
+        nowhere = self.dir / "no-such-folder" / "label.pdf"
+        self.assertEqual(self.refused(tub=121, dry_run=True, out=str(nowhere)),
+                         f"The label could not be saved to {nowhere} (No such file or directory). Nothing printed.")
         self.assertEqual(self.calls(), [])
-        self.assertEqual(len(self.renders()), 3)
+        self.assertEqual(len(self.renders()), 4)
 
     @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
     def test_cli_prints_the_result_and_exits_1_on_error_or_when_slow(self):
@@ -480,9 +523,53 @@ class PdfCheckTest(unittest.TestCase):
         with self.assertRaises(ink_label.LabelError) as ctx:
             ink_label.check_pdf(self.dir / "gone.pdf")
         self.assertIn("failed its PDF check: it is missing", str(ctx.exception))
+        locked = self.dir / "locked.pdf"
+        locked.write_bytes(make_pdf())
+        locked.chmod(0)
+        with self.assertRaises(ink_label.LabelError) as ctx:
+            ink_label.check_pdf(locked)
+        self.assertEqual(str(ctx.exception),
+                         "The label PDF failed its PDF check: it cannot be read (Permission denied). Nothing printed.")
+
+    def test_bad_render_refused(self):
+        def bmp(width=288, height=-432, bpp=32, compression=3, header=124, dark=(), cut=0):
+            pixels = bytearray(b"\xff" * (width * 4 * abs(height)))
+            for x, y, alpha in dark:  # y counts from the top of the page
+                row = y if height < 0 else abs(height) - 1 - y
+                pixels[(row * width + x) * 4:(row * width + x + 1) * 4] = bytes([0, 0, 0, alpha])
+            info = struct.pack("<IiiHHI5I", header, width, height, 1, bpp, compression, 0, 0, 0, 0, 0)
+            info += struct.pack("<4I", 0xFF0000, 0xFF00, 0xFF, 0xFF000000)
+            info = info.ljust(header, b"\0")
+            data = b"BM" + struct.pack("<IHHI", 14 + len(info) + len(pixels), 0, 0, 14 + len(info)) + info + pixels
+            return data[:len(data) - cut]
+
+        self.assertEqual(ink_label._dark_counts(bmp()), (0, 0))
+        # (30, 70) is in the label and its text box, (5, 100) only in the label, (30, 300) below the label.
+        dots = [(30, 70, 255), (5, 100, 255), (30, 300, 255), (40, 70, 0)]
+        self.assertEqual(ink_label._dark_counts(bmp(dark=dots)), (2, 1))
+        self.assertEqual(ink_label._dark_counts(bmp(height=432, dark=dots)), (2, 1))  # bottom-up rows
+        bad = [
+            (b"PK\x03\x04" + b"\0" * 60, "failed its render check: sips wrote no BMP"),
+            (bmp(width=100), "failed its size check: it renders at 100x432, not 288x432"),
+            (bmp(bpp=24, compression=0), "failed its render check: sips wrote a 24-bit BMP with compression 0"),
+            (bmp(header=40), "failed its render check: sips wrote a 32-bit BMP with compression 3"),
+            (bmp(cut=1), "failed its render check: sips wrote a short BMP"),
+        ]
+        for data, phrase in bad:
+            with self.subTest(phrase):
+                with self.assertRaises(ink_label.LabelError) as ctx:
+                    ink_label._dark_counts(data)
+                self.assertEqual(str(ctx.exception), f"The label PDF {phrase}. Nothing printed.")
+        (self.dir / "label.pdf").write_bytes(make_pdf())
+        for sips, phrase in ((self.dir / "no-sips", "failed its render check: sips did not finish ([Errno 2] No such"),
+                             (Path("/usr/bin/false"), "failed its render check: sips could not render it. Nothing")):
+            with self.subTest(sips=str(sips)), unittest.mock.patch.object(ink_label, "SIPS", str(sips)):
+                with self.assertRaises(ink_label.LabelError) as ctx:
+                    ink_label.check_pdf(self.dir / "label.pdf")
+                self.assertIn(phrase, str(ctx.exception))
 
 
-NODE = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"]))
+NODE =shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"]))
 
 
 @unittest.skipUnless(NODE, "node is not installed")
