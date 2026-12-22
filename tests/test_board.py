@@ -5683,6 +5683,50 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "board.json").read_text(), once)
         self.assertEqual((self.root / "board.json").stat().st_mtime, 1)  # nothing migrated: not written
 
+    def counting_read_board(self):
+        calls = []
+        real = board.read_board
+
+        def counted(root):
+            calls.append(1)
+            return real(root)
+        return calls, mock.patch.object(board, "read_board", counted)
+
+    def test_migrate_paused_skips_read_on_unchanged_board(self):
+        self.legacy_board({"id": "001-a", "stage": "build"})
+        calls, patch = self.counting_read_board()
+        with patch:
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 1)
+
+    def test_migrate_paused_rereads_after_write(self):
+        self.legacy_board({"id": "001-a", "stage": "build"})
+        calls, patch = self.counting_read_board()
+        with patch:
+            board.cmd_migrate_paused(self.root)
+            self.legacy_board({"id": "001-a", "stage": "build"},
+                              {"id": "002-b", "stage": "needs-human",
+                               "reason": "stalled in build: paused by Trevor. Fix: click Play."})
+            self.assertEqual(board.cmd_migrate_paused(self.root), ["002-b"])
+            self.assertEqual(len(calls), 3)  # 1 first read, then the re-read and locked_board's own read
+
+    def test_migrate_paused_no_skip_after_work_done(self):
+        self.legacy_board({"id": "001-a", "stage": "needs-human",
+                           "reason": "stalled in check: paused by Trevor. Fix: click Play."})
+        calls, patch = self.counting_read_board()
+        with patch:
+            self.assertEqual(board.cmd_migrate_paused(self.root), ["001-a"])
+            self.assertEqual(len(calls), 2)  # the read plus locked_board's own read
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 3)  # no key stored after work: read again
+
+    def test_migrate_paused_missing_board(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(board.cmd_migrate_paused(self.root), [])
+        self.assertEqual(board.cmd_migrate_paused(self.root), [])
+
     def test_migrate_paused_skips_other_stalled_reasons(self):
         plan = {"id": "002-b", "stage": "needs-human", "reason": "stalled in plan: no board update for 30 min."}
         self.legacy_board({"id": "001-a", "stage": "needs-human",

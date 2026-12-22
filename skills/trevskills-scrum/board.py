@@ -13416,14 +13416,29 @@ def clear_heavy_wait(board: dict) -> list[str]:
     return out
 
 
+_MIGRATE_PAUSED_SEEN: dict = {}  # {str(root): (st_mtime_ns, st_size)} of a board.json cmd_migrate_paused found idle
+
+
 def cmd_migrate_paused(root) -> list[str]:
     """migrate_paused on board.json, written only when something migrated or a stale heavy-wait reason needs
     cleaning (locked_board does both on every write). Returns the migrated ids only."""
+    key = str(root)
+    try:
+        st = os.stat(Path(root) / "board.json")
+        stamp = (st.st_mtime_ns, st.st_size)  # taken before the read: a write during it changes the key
+    except OSError:
+        _MIGRATE_PAUSED_SEEN.pop(key, None)
+        stamp = None
+    if stamp is not None and _MIGRATE_PAUSED_SEEN.get(key) == stamp:
+        return []  # board.json unchanged since a read that found nothing
     b = read_board(root)  # a read first: most ticks find nothing and write nothing
     ids = migrate_paused(b)
     if ids or clear_heavy_wait(b):
+        _MIGRATE_PAUSED_SEEN.pop(key, None)
         with locked_board(root):
             pass
+    elif stamp is not None:
+        _MIGRATE_PAUSED_SEEN[key] = stamp
     return ids
 
 
