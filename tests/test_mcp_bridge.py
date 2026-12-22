@@ -699,12 +699,29 @@ class BridgeTest(unittest.TestCase):
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
 
+    def test_open_orders_block_ends_instructions_and_phone_rules_note(self):
+        import open_order
+        cache = Path(tempfile.mkdtemp()) / "digest.json"
+        cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": [
+            {"id": 12, "stateId": 3, "stateName": "In production", "nickname": "Necessity", "firstName": "Jane",
+             "lastName": "Doe", "company": None, "due": None, "totalQty": 50, "items": [], "prints": []}]}))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(cache)}):
+            block = open_order.orders_digest_text()
+            init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+            note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
+        self.assertIn("Necessity", block)
+        self.assertTrue(init.endswith(block), init[-300:])
+        self.assertTrue(note.endswith(block), note[-300:])
+        self.assertIn("50 pieces", note)
+
     def test_phone_rules_note_and_instruction_lines(self):
+        import open_order
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
         self.assertLess(len(rules.splitlines()), 150)
         for name in ("phone rules", "Phone Rules", "phone-chat-rules"):  # no structure map is needed to serve it
             with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):
-                self.assertEqual(self.call("scrum_map", {"note": name})["content"][0]["text"], rules)
+                self.assertEqual(self.call("scrum_map", {"note": name})["content"][0]["text"],
+                                 rules + "\n\n" + open_order.orders_digest_text())
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         for phrase in ('scrum_map note "phone rules"', "at most one question", "queued, blocked or done",
                        "never lane=lilguy", "need his spoken yes", "his corrections go into that file"):

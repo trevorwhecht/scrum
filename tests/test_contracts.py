@@ -113,6 +113,14 @@ class ContractTest(unittest.TestCase):
         self.assertIn("runs `/trevskills-migrate` at merge", builder)
         self.assertNotIn("after Trevor approves", builder)
 
+    def test_phone_rule_37_answers_orders_from_the_open_orders_block(self):
+        rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        rule = next((ln for ln in rules.splitlines() if ln.startswith("37. ")), "")
+        for phrase in ('"Open orders" block', "read time", "missing, failed or old", "never invent an order",
+                       "Completed and archived orders are not in it"):
+            self.assertIn(phrase, rule)
+
     def test_skill_references_every_agent_and_board_command(self):
         text = self.rules()
         for name in AGENTS:

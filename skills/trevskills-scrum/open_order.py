@@ -7,10 +7,13 @@ open-order-lookup.mjs reads the order, or every open order, from prod read-only.
 other text is matched here against open orders' nickname, customer name and company, misspellings included.
 
 Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_OPEN_ORDER_LOOKUP (a command run instead of
-`node open-order-lookup.mjs`), SCRUM_OPEN_ORDER_ROWS (fixture rows passed as --rows).
+`node open-order-lookup.mjs`), SCRUM_OPEN_ORDER_ROWS (fixture rows passed as --rows), SCRUM_ORDERS_DIGEST_CACHE (the
+digest cache file; a test run with none set reads and refreshes nothing).
 """
-import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys, time  # noqa: E401
+import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time  # noqa: E401
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -141,6 +144,93 @@ def _lookup(*args):
         return json.loads(out.strip().splitlines()[-1])["orders"]
     except (ValueError, IndexError, KeyError, TypeError):
         raise OrderError(f"The order lookup gave no answer. {NOTHING}") from None
+
+
+DIGEST_REFRESH = 300  # s: the cache is refilled in the background once it is older than this
+DIGEST_STALE = 900  # s: a cache older than this is labeled as possibly out of date
+PACIFIC = ZoneInfo("America/Los_Angeles")
+_refresh_lock = threading.Lock()
+
+
+def _digest_cache():
+    """The digest cache file, or None in a test run with no SCRUM_ORDERS_DIGEST_CACHE (so no test reads prod)."""
+    env = os.environ.get("SCRUM_ORDERS_DIGEST_CACHE")
+    if env:
+        return Path(env)
+    if "unittest" in sys.modules:
+        return None
+    return Path.home() / ".cache" / "trevskills-scrum" / "orders-digest.json"
+
+
+def _read_cache(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) and isinstance(data.get("at"), (int, float)) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _refresh_digest(path):
+    """Run the digest lookup and write its orders, or its failure with the time and first error line, to `path`."""
+    if not _refresh_lock.acquire(blocking=False):
+        return  # one lookup at a time
+    try:
+        try:
+            data = {"at": time.time(), "ok": True, "orders": _lookup("--digest")}
+        except OrderError as e:
+            said = DB_URL.sub("[redacted]", str(e).splitlines()[0]).replace(f" {NOTHING}", "")
+            data = {"at": time.time(), "ok": False, "error": said}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - a background refresh never takes the connector down
+        pass
+    finally:
+        _refresh_lock.release()
+
+
+def _pacific(at):
+    return datetime.fromtimestamp(at, PACIFIC).strftime("%b %-d, %Y %-I:%M %p %Z")
+
+
+def _digest_order(o):
+    nick = (o.get("nickname") or "").strip()
+    who = customer(o)
+    head = [f"#{o['id']}"] + ([f'"{nick}"'] if nick and nick != who else []) + [who]
+    state = o.get("stateName") or f"state {o.get('stateId')}"
+    lines = [" ".join(head) + f": {state}, " + (f"due {o['due']}" if o.get("due") else "no due date")
+             + f", {o.get('totalQty') if o.get('totalQty') is not None else '?'} pieces"]
+    items = [f"{i.get('qty')} {i.get('style') or 'garment'}" + (f" {i['color']}" if i.get("color") else "")
+             for i in o.get("items") or []]
+    if items:
+        lines.append("  Garments: " + "; ".join(items))
+    prints = [f"{p.get('location') or 'print'}, {p.get('colorCount')} color" + ("" if p.get("colorCount") == 1 else "s")
+              + (f", {p['inkType']}" if p.get("inkType") else "") for p in o.get("prints") or []]
+    if prints:
+        lines.append("  Prints: " + "; ".join(prints))
+    return "\n".join(lines)
+
+
+def orders_digest_text():
+    """The "Open orders" block every chat starts with: Trevor's open orders (states 1 to 5) as short plain text, from the
+    cache file only, so it returns at once. A cache missing or older than DIGEST_REFRESH s starts a background refresh."""
+    path = _digest_cache()
+    data = _read_cache(path) if path else None
+    if path and (data is None or time.time() - data["at"] > DIGEST_REFRESH):
+        threading.Thread(target=_refresh_digest, args=(path,), daemon=True).start()
+    if data is None:
+        return "Open orders: not loaded yet. Say so, and try again in a minute; never guess at an order."
+    when = _pacific(data["at"])
+    old = ", may be out of date" if time.time() - data["at"] > DIGEST_STALE else ""
+    head = f"Open orders, read at {when} (Pacific){old}"
+    if not data.get("ok"):
+        return f"{head}\nopen orders could not be read at {when}: {data.get('error') or 'unknown error'}"
+    orders = data.get("orders") or []
+    note = "Completed and archived orders are not listed; look one up when he asks."
+    if not orders:
+        return f"{head}\nNo open orders. {note}"
+    return "\n".join([f"{head}, states 1 to 5. {note}", *(_digest_order(o) for o in orders)])
 
 
 def customer(o):
