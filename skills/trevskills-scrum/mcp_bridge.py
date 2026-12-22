@@ -954,10 +954,53 @@ TOOLS = {
 }
 
 
+DECIDE_ACTIONS = ("scrum_answer", "scrum_job_action")
+TOOL_GROUPS = ("read", "act", "decide")
+
+
+def group_of(action):
+    """The public tool an action lives in: read (annotation RO), decide (answer/job action), else act."""
+    if action in DECIDE_ACTIONS:
+        return "decide"
+    return "read" if TOOLS[action][4] is RO else "act"
+
+
+def _actions_of(group):
+    return [a for a in TOOLS if group_of(a) == group]
+
+
+def _pub(k):
+    """A handler param named action is public as job_action, since the grouped tools use action to pick the handler."""
+    return "job_action" if k == "action" else k
+
+
+def _prop_text(prop):
+    text = prop.get("description") or prop.get("type") or "any"
+    return f"{text} ({', '.join(map(str, prop['enum']))})" if prop.get("enum") else text
+
+
 def tool_list():
-    return [{"name": n, "description": d, "annotations": ann,
-             "inputSchema": {"type": "object", "properties": props, "required": req, "additionalProperties": False}}
-            for n, (_, d, props, req, ann) in TOOLS.items()]
+    """Three tools (read, act, decide) built from TOOLS; a new TOOLS entry lands in one by its annotation."""
+    out = []
+    for group in TOOL_GROUPS:
+        actions = _actions_of(group)
+        props, owners = {}, {}
+        for a in actions:
+            for k, v in TOOLS[a][2].items():
+                k = _pub(k)
+                owners.setdefault(k, []).append((a, v))
+                props.setdefault(k, v)
+        for k, owned in owners.items():
+            if any(v != owned[0][1] for _, v in owned):
+                props[k] = {"description": "; ".join(f"{a}: {_prop_text(v)}" for a, v in owned)}
+        props = {"action": {"type": "string", "enum": actions, "description": "Which action to run"}, **props}
+        lines = [f"{a}({', '.join(_pub(k) for k in TOOLS[a][3])}): {TOOLS[a][1]}" for a in actions]
+        ann = RW if group != "read" else RO
+        out.append({"name": group, "description": f"{group} tool. Pass action plus that action's params.\n" + "\n".join(lines),
+                    "annotations": ann,
+                    "inputSchema": {"type": "object", "properties": props, "required": ["action"],
+                                    "additionalProperties": False}})
+    return out
 
 
 _INFLIGHT = 0
@@ -972,6 +1015,21 @@ def inflight_count() -> int:
 
 def call_tool(name, args):
     global _INFLIGHT
+    if name in TOOL_GROUPS:
+        args = dict(args) if isinstance(args, dict) else {}
+        action = args.pop("action", None)
+        if not isinstance(action, str) or action not in TOOLS:
+            return {"content": [{"type": "text", "text": f"action must be one of {', '.join(_actions_of(name))}"}],
+                    "isError": True}
+        if group_of(action) != name:
+            return {"content": [{"type": "text", "text": f"{action} is an action of the {group_of(action)} tool, not {name}"}],
+                    "isError": True}
+        if "job_action" in args:
+            args["action"] = args.pop("job_action")
+        missing = [_pub(k) for k in TOOLS[action][3] if args.get(k) in (None, "")]
+        if missing:
+            return {"content": [{"type": "text", "text": f"{action} needs {', '.join(missing)}"}], "isError": True}
+        name = action
     if name not in TOOLS:
         return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
     with _INFLIGHT_LOCK:
@@ -999,7 +1057,10 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "Trevor uses this chat by voice, away from the computer: answers are read aloud, so keep them "
+                  "instructions": "This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), "
+                                  "act (action scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer "
+                                  "or scrum_job_action); every name below is an action of one of them, passed as action. "
+                                  "Trevor uses this chat by voice, away from the computer: answers are read aloud, so keep them "
                                   "to a few sentences and ask at most one question. Say queued, blocked or done, "
                                   "never saved or sent before it is. Wait until he stops talking, then file once. "
                                   "Work out names and windows yourself. Sends, buys and merges need his spoken yes. "
