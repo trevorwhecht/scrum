@@ -27,6 +27,10 @@ ID_MAX = 2**31 - 1  # Order.id is a Postgres int
 OPEN_STATES = range(1, 6)  # ORDER_STEP in onewitharts src/lib/orderStates.ts: 0 archived, 6 completed
 CLOSED_STATES = {0: "archived", 6: "completed"}
 NOTHING = "Nothing was opened."
+DASHBOARD = "https://onewitharts.com/admin/dashboard?view=orders&orderId={id}"
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+MAC_TIMEOUT = 30
+ACTIVATE = 'tell application "Google Chrome" to activate'
 
 
 class OrderError(Exception):
@@ -115,6 +119,45 @@ def find(text):
     return f"No open order matches '{text}'. {NOTHING}"
 
 
+def remote_script(oid, account):
+    """The one shell script run on the Mac for order `oid` (an int from the lookup; no caller text reaches it):
+    wake the display, open the dashboard link through open-link, bring Chrome to the front. It prints STATE and
+    FAIL lines for open_order to read."""
+    dash = DASHBOARD.format(id=int(oid))
+    return "\n".join([
+        'PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH',
+        "caffeinate -u -t 5 </dev/null >/dev/null 2>&1 &",
+        f"said=$(~/.local/bin/open-link {account} '{dash}' 2>&1 </dev/null); rc=$?",
+        'if [ "$rc" != 0 ]; then echo "FAIL open-link exit $rc: $(printf %s "$said" | tail -n 1)"; exit 0; fi',
+        f"osascript -e '{ACTIVATE}' >/dev/null 2>&1",
+        "echo 'STATE opened'",
+    ]) + "\n"
+
+
+def _tool(name):
+    fake = os.environ.get("SCRUM_OPEN_ORDER_BIN")
+    return str(Path(fake) / name) if fake else {"ssh": "/usr/bin/ssh", "sh": "/bin/sh"}[name]
+
+
+def _on_mac(mac, script):
+    """The script's stdout, run in one shell on the Mac: over one ssh call, or in /bin/sh here for a local Mac."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_OPEN_ORDER_BIN"):
+        raise OrderError("A test may not reach a real Mac: set SCRUM_OPEN_ORDER_BIN to a folder of fake Mac commands.")
+    alias = MACS[mac][0]
+    if alias is None:
+        cmd = [_tool("sh"), "-c", script]
+    else:
+        cmd = [_tool("ssh"), *SSH_OPTIONS, alias, "/bin/sh -c " + shlex.quote(script)]
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAC_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise OrderError(f"The {mac} Mac gave no answer in {MAC_TIMEOUT} s.") from None
+    if proc.returncode != 0:
+        said = ((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+        raise OrderError(f"The {mac} Mac's shell failed ({said}).")
+    return proc.stdout
+
+
 def open_order(order, mac, dry_run=False):
     """The answer text for putting `order` (an order number or a customer name) on `mac`'s screen. Raises OrderError
     on a refused call or a failed open."""
@@ -122,7 +165,15 @@ def open_order(order, mac, dry_run=False):
     found = find(order)
     if isinstance(found, str):
         return found
-    raise OrderError("not built yet")
+    oid = int(found["id"])
+    out = _on_mac(mac, remote_script(oid, MACS[mac][1]))
+    states = [line[6:] for line in out.splitlines() if line.startswith("STATE ")]
+    failed = [line[5:] for line in out.splitlines() if line.startswith("FAIL ")]
+    if failed:
+        raise OrderError(f"On the {mac} Mac, {failed[-1]}. Order #{oid} is not on its screen.")
+    if states[-1:] != ["opened"]:
+        raise OrderError(f"The {mac} Mac gave no answer ({out.strip()[-200:] or 'no output'}).")
+    return f"Sent order #{oid} ({customer(found)}) to the {mac} Mac."
 
 
 def main(argv=None):

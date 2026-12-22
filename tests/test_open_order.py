@@ -2,7 +2,7 @@
 and the open flow on a Mac. ssh, sh, ioreg, osascript, caffeinate and open-link are fakes in a temp folder
 (SCRUM_OPEN_ORDER_BIN, plus a fake home for ~/.local/bin/open-link), and the lookup reads fixture rows
 (SCRUM_OPEN_ORDER_ROWS); nothing reaches a real Mac, Chrome or database."""
-import json, os, re, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
+import json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -283,6 +283,72 @@ class LookupTest(MacCase):
         self.assertEqual(re.findall(r"\bprisma\.(\$?\w+)", src), ["$transaction", "$disconnect"])
         self.assertIn("const OPEN_STATES = [1, 2, 3, 4, 5];", src)
         self.assertIn("where: { stateId: { in: OPEN_STATES } }", src)
+
+
+def remote_script(call):
+    """The shell script an ssh call ran on the Mac: its one remote command is `/bin/sh -c <script>`."""
+    words = shlex.split(call["args"][-1])
+    assert words[:2] == ["/bin/sh", "-c"] and len(words) == 3, words
+    return words[2]
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class OpenFlowTest(MacCase):
+    def wait_call(self, cmd):
+        """The fake's log of `cmd`, polled: caffeinate runs in the background, so its line can land after the answer."""
+        deadline = time.monotonic() + 30
+        while not self.calls(cmd) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return self.calls(cmd)
+
+    def test_open_runs_the_report_command_in_one_ssh_call(self):
+        open_order.open_order("560", "shop")
+        ssh = self.calls("ssh")
+        self.assertEqual(len(ssh), 1)
+        self.assertEqual(ssh[0]["args"][:5], SSH_OPTIONS)
+        self.assertEqual(len(ssh[0]["args"]), 6)
+        script = remote_script(ssh[0])
+        wake = script.index("caffeinate -u -t 5 ")
+        link = script.index("~/.local/bin/open-link owa 'https://onewitharts.com/admin/dashboard?view=orders&orderId=560'")
+        front = script.index("tell application \"Google Chrome\" to activate")
+        self.assertLess(wake, link)
+        self.assertLess(link, front)
+        self.assertEqual([(c["args"], c["remote"]) for c in self.wait_call("caffeinate")], [(["-u", "-t", "5"], True)])
+        self.assertEqual([(c["args"], c["remote"]) for c in self.calls("open-link")], [(["owa", DASH + "560"], True)])
+        ran = [c["cmd"] + (" activate" if c["cmd"] == "osascript" and "to activate" in c["args"][1] else "")
+               for c in self.calls()]
+        self.assertLess(ran.index("open-link"), ran.index("osascript activate"))
+        self.assertEqual(self.calls("sh"), [])
+
+    def test_order_id_comes_from_the_lookup_never_the_callers_text(self):
+        self.rows([order_row(560, company="Compa Coffee"), order_row(7, nickname="x'; touch pwned; '")])
+        for text in ("0560", "#560", "compa coffee"):
+            with self.subTest(text):
+                open_order.open_order(text, "shop")
+                script = remote_script(self.calls("ssh")[-1])
+                self.assertIn("orderId=560'", script)
+                self.assertNotIn(text, script.lower())
+        self.assertEqual([c["args"] for c in self.calls("open-link")], [["owa", DASH + "560"]] * 3)
+        self.assertFalse((self.dir / "home" / "pwned").exists())
+
+    def test_main_runs_locally_with_no_ssh(self):
+        open_order.open_order("560", "main")
+        self.assertEqual(self.calls("ssh"), [])
+        sh = self.calls("sh")
+        self.assertEqual(len(sh), 1)
+        self.assertEqual(sh[0]["args"][0], "-c")
+        self.assertIn("~/.local/bin/open-link owa 'https://onewitharts.com/admin/dashboard?view=orders&orderId=560'",
+                      sh[0]["args"][1])
+        self.assertEqual([(c["args"], c["remote"]) for c in self.calls("open-link")], [(["owa", DASH + "560"], False)])
+        self.assertEqual([c["remote"] for c in self.wait_call("caffeinate")], [False])
+
+    def test_a_test_never_reaches_a_real_mac(self):
+        os.environ.pop("SCRUM_OPEN_ORDER_BIN")
+        for mac in open_order.MACS:
+            with self.subTest(mac), unittest.mock.patch.object(subprocess, "run") as run:
+                self.assertEqual(self.refused("560", mac), "A test may not reach a real Mac: set SCRUM_OPEN_ORDER_BIN "
+                                                           "to a folder of fake Mac commands.")
+                run.assert_not_called()
 
 
 if __name__ == "__main__":
