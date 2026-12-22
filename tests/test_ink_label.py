@@ -348,10 +348,118 @@ class LookupTest(ShopCase):
         self.assertEqual(sorted({t for t, _ in tx_calls}), ["inkColor", "inkContainer", "universalSettings"])
         self.assertEqual(re.findall(r"\$\w+", re.sub(r"\$\{", "", src)), ["$transaction", "$executeRaw", "$disconnect"])
         self.assertRegex(src, r"\$transaction\(\s*async \(tx\) => \{\s*await tx\.\$executeRaw`SET TRANSACTION READ ONLY`;")
-        self.assertNotRegex(src, r"\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\(")
+        self.assertNotRegex(src, r"\b\w+\.\w+\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\(")
         self.assertNotRegex(src, r"executeRawUnsafe|queryRaw")
         self.assertEqual(re.findall(r"\bprisma\.(\$?\w+)", src), ["$transaction", "$disconnect"])
         self.assertIn('setting: { startsWith: "inkAdditives" }', src)
+
+
+REAL_OWA = ink_label.owa_dir()
+FIXTURE_ROWS = {"inks": [ink_row(7, "Test Blue", "2935 C")], "tubs": [tub_row(70, 7)], "settings": []}
+LABEL_FILES = ("ink-label-template.svg", "fonts/WishfulWaves.ttf", "fonts/SuperFunky.ttf")
+
+
+def real_render_missing():
+    """Why the real render cannot run here, or None: node, the OWA packages it loads, and Chromium."""
+    if not NODE:
+        return "node is not installed"
+    for pkg in ("playwright-core", "jspdf", "typescript"):
+        if not (REAL_OWA / "node_modules" / pkg / "package.json").exists():
+            return f"{REAL_OWA}/node_modules has no {pkg}"
+    r = subprocess.run([NODE, "-e", "process.stdout.write(require(process.argv[1]).chromium.executablePath())",
+                        str(REAL_OWA / "node_modules" / "playwright-core")], capture_output=True, text=True, timeout=60)
+    if r.returncode or not r.stdout or not Path(r.stdout).exists():
+        return "playwright-core's Chromium is not installed"
+    return None
+
+
+@unittest.skipIf(real_render_missing(), real_render_missing())
+class RealRenderTest(unittest.TestCase):
+    """The app's own label code in headless Chromium, from fixture rows (no database)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="ink-label-render-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def render(self, owa, *args, rows=FIXTURE_ROWS):
+        return subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--rows", json.dumps(rows),
+                               "--cache", str(self.dir / "cache"), *args], capture_output=True, text=True, timeout=120)
+
+    def bundle(self, owa, cache):
+        r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--cache", str(cache), "--bundle-only"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def owa_copy(self):
+        """A copy of the label's source graph and public files, with the real node_modules linked in."""
+        files = self.bundle(REAL_OWA, self.dir / "graph-cache")["files"]
+        self.assertIn("src/utils/generateInkLabel.ts", files)
+        owa = self.dir / "owa"
+        for rel in [*files, *(f"public/{f}" for f in LABEL_FILES)]:
+            (owa / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REAL_OWA / rel, owa / rel)
+        (owa / "node_modules").symlink_to(REAL_OWA / "node_modules")
+        return owa, files
+
+    def test_real_render_from_fixture_rows(self):
+        pdf = self.dir / "label.pdf"
+        r = self.render(REAL_OWA, "--tub", "70", "--out", str(pdf))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out, {"ok": True, "ink": {"id": 7, "name": "Test Blue"}, "tub": {"id": 70, "sizeGrams": 800},
+                               "grams": 800, "orderName": "Fixture Order", "pdf": str(pdf), "aborted": 0})
+        body = pdf.read_bytes()
+        for text in (b"(PRODUCT) Tj", b"(Royal Blue) Tj", b"(640.000 g) Tj", b"(160.000 g) Tj", b"(80 g) Tj"):
+            self.assertIn(text, body)
+        self.assertIn(b"/BaseFont /SuperFunky", body)
+
+    def test_missing_template_or_font_fails_with_its_path(self):
+        owa, _ = self.owa_copy()
+        for rel in LABEL_FILES:
+            with self.subTest(rel):
+                gone = owa / "public" / rel
+                saved = gone.read_bytes()
+                gone.unlink()
+                pdf = self.dir / "label.pdf"
+                r = self.render(owa, "--tub", "70", "--out", str(pdf))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(str(gone), r.stderr)
+                self.assertFalse(pdf.exists())
+                gone.write_bytes(saved)
+
+    def test_font_that_fails_to_load_never_falls_back_to_helvetica(self):
+        owa, _ = self.owa_copy()
+        font = owa / "public" / "fonts" / "SuperFunky.ttf"
+        font.unlink()
+        font.mkdir()  # there, but its fetch fails, so labelPdf.ts would fall back to helvetica
+        pdf = self.dir / "label.pdf"
+        r = self.render(owa, "--tub", "70", "--out", str(pdf))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Failed to load custom fonts", r.stderr)
+        self.assertFalse(pdf.exists())
+
+    def test_bundle_rebuilds_when_label_source_changes(self):
+        owa, files = self.owa_copy()
+        cache = self.dir / "cache"
+        first = self.bundle(owa, cache)
+        self.assertTrue(first["built"])
+        self.assertEqual(self.bundle(owa, cache), {**first, "built": False})
+        (owa / "src" / "lib" / "unrelated.ts").write_text("export const x = 1\n")
+        self.assertFalse(self.bundle(owa, cache)["built"])
+        self.assertIn("src/lib/inkSeries.ts", files)
+        with open(owa / "src" / "lib" / "inkSeries.ts", "a") as f:
+            f.write("\n")
+        second = self.bundle(owa, cache)
+        self.assertTrue(second["built"])
+        self.assertNotEqual(second["bundle"], first["bundle"])
+        self.assertFalse(self.bundle(owa, cache)["built"])
+        with open(owa / "src" / "lib" / "inkSeries.ts", "a") as f:
+            f.write("import 'left-pad'\n")
+        r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--cache", str(cache), "--bundle-only"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("src/lib/inkSeries.ts imports the package left-pad", r.stderr)
 
 
 if __name__ == "__main__":

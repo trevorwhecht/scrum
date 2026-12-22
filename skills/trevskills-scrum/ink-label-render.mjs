@@ -1,19 +1,43 @@
 #!/usr/bin/env node
 // Renders One With Arts' own ink label PDF for print_ink_label (ink_label.py), with no dev server.
 //
-// The ink and tub come from prod, read only, or from --rows (fixture rows for tests). The gates are the app's:
-// a label needs recipe rows, no library link, a tub and an order name.
+// It bundles the app's label sources (generateInkLabel.ts, inksViewHelpers.ts, inkAdditiveSettings.ts and what
+// they import) with the app's own TypeScript, opens one blank page in headless Chromium on a routed origin that
+// serves only that bundle, jsPDF and the 3 public files the label fetches, and calls the bundled inkLabelPdfBlob.
+// Every other request is aborted. The ink and tub come from prod, read only, or from --rows (fixture rows for
+// tests). The gates are the app's: a label needs recipe rows, no library link, a tub and an order name.
 //
 // node ink-label-render.mjs --owa-dir DIR (--ink TEXT | --tub ID) [--order-name TEXT] [--out PDF]
 //                           [--rows JSON] [--cache DIR] [--pick-only]
+// node ink-label-render.mjs --owa-dir DIR --cache DIR --bundle-only
 //
-// Stdout is one JSON line, exit 0: {"ok": true, "ink", "tub", "grams", "orderName", "pdf"},
-// {"ok": false, "choices": [...], "more", "message"} or {"ok": false, "error"}. A crash exits 1 with its text on
-// stderr. A database URL never reaches stdout or stderr.
+// Stdout is one JSON line, exit 0: {"ok": true, "ink", "tub", "grams", "orderName", "pdf", "aborted"},
+// {"ok": false, "choices": [...], "more", "message"} or {"ok": false, "error"}; --bundle-only prints
+// {"bundle", "built", "files"}. A crash exits 1 with its text on stderr. A database URL never reaches stdout or
+// stderr.
 import { createRequire } from "node:module";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+// Bump when the bundle's wrapper changes shape, so a cached bundle in the old shape is not reused.
+const BUNDLE_FORMAT = "1";
+const ENTRIES = {
+  label: "src/utils/generateInkLabel.ts",
+  helpers: "src/app/admin/dashboard/views/inks/inksViewHelpers.ts",
+  additives: "src/lib/inkAdditiveSettings.ts",
+};
+const RESOLVE_SUFFIXES = [".ts", ".tsx", ".js", "/index.ts", "/index.tsx"];
+// The files labelPdf.ts fetches, from the app's public/ folder.
+const PUBLIC_FILES = {
+  "/ink-label-template.svg": "image/svg+xml",
+  "/fonts/WishfulWaves.ttf": "font/ttf",
+  "/fonts/SuperFunky.ttf": "font/ttf",
+};
+const ORIGIN = "https://ink-label.invalid";
+const SELF = fileURLToPath(import.meta.url);
 const CHOICE_CAP = 10;
 const DB_URL = /(?:prisma\+postgres|postgres(?:ql)?):\/\/\S+/g;
 
@@ -23,7 +47,7 @@ const say = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 
 // Each flag's value is the next argument as it is, so ink text such as "--pick-only" stays ink text.
 function parseArgs(argv) {
-  const switches = new Set(["--pick-only"]);
+  const switches = new Set(["--pick-only", "--bundle-only"]);
   const valued = new Set(["--owa-dir", "--ink", "--tub", "--order-name", "--out", "--rows", "--cache"]);
   const args = {};
   for (let i = 0; i < argv.length; i++) {
@@ -35,8 +59,126 @@ function parseArgs(argv) {
     } else throw new Error(`unknown argument ${flag}`);
   }
   if (!args["owa-dir"]) throw new Error("--owa-dir is required");
-  if (("ink" in args) === ("tub" in args)) throw new Error("give exactly one of --ink or --tub");
+  if (args["bundle-only"]) {
+    if (!args.cache) throw new Error("--bundle-only needs --cache");
+  } else if (("ink" in args) === ("tub" in args)) throw new Error("give exactly one of --ink or --tub");
   return args;
+}
+
+// ---- bundle -------------------------------------------------------------------------------------
+
+function resolveImport(owa, from, spec) {
+  let base;
+  if (spec.startsWith("@/")) base = path.posix.join("src", spec.slice(2));
+  else if (spec.startsWith("./") || spec.startsWith("../")) base = path.posix.join(path.posix.dirname(from), spec);
+  else return null;
+  for (const candidate of [base, ...RESOLVE_SUFFIXES.map((s) => base + s)]) {
+    const full = path.join(owa, candidate);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) return candidate;
+  }
+  throw new Error(`label bundle: cannot find ${spec}, imported by ${from}`);
+}
+
+function transpile(ts, rel, source) {
+  return ts.transpileModule(source, {
+    fileName: rel,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+}
+
+// Every file the entries reach, transpiled, with each import mapped to a file. jspdf is window.jspdf in the page;
+// any other package fails the bundle by name.
+function buildGraph(owa, ts) {
+  const modules = new Map();
+  const todo = Object.values(ENTRIES);
+  while (todo.length) {
+    const rel = todo.shift();
+    if (modules.has(rel)) continue;
+    const code = transpile(ts, rel, fs.readFileSync(path.join(owa, rel), "utf8"));
+    const imports = {};
+    for (const [, spec] of code.matchAll(/\brequire\("([^"]+)"\)/g)) {
+      if (spec === "jspdf") continue;
+      const target = resolveImport(owa, rel, spec);
+      if (target === null) throw new Error(`label bundle: ${rel} imports the package ${spec}, which the bundle does not carry`);
+      imports[spec] = target;
+      todo.push(target);
+    }
+    modules.set(rel, { code, imports });
+  }
+  return modules;
+}
+
+function bundleText(modules) {
+  const defs = [...modules].map(
+    ([rel, m]) => `defs[${JSON.stringify(rel)}] = [${JSON.stringify(m.imports)}, function (require, module, exports) {\n${m.code}\n}];`,
+  );
+  const entries = Object.entries(ENTRIES).map(([key, rel]) => `${key}: load(${JSON.stringify(rel)})`).join(", ");
+  return `(function () {
+var defs = {};
+${defs.join("\n")}
+var cache = {};
+function load(rel) {
+  if (cache[rel]) return cache[rel].exports;
+  var module = { exports: {} };
+  cache[rel] = module;
+  var imports = defs[rel][0];
+  defs[rel][1](function (spec) {
+    if (spec === "jspdf") return window.jspdf;
+    if (!(spec in imports)) throw new Error("label bundle: " + rel + " needs " + spec);
+    return load(imports[spec]);
+  }, module, module.exports);
+  return module.exports;
+}
+window.__inkLabel = { ${entries} };
+})();
+`;
+}
+
+// A hash of the bundle format, this file, the TypeScript version and each source file's path and bytes.
+function bundleKey(owa, tsVersion, files) {
+  const hash = crypto.createHash("sha256");
+  hash.update(`${BUNDLE_FORMAT}\0${tsVersion}\0`);
+  hash.update(fs.readFileSync(SELF));
+  for (const rel of files) {
+    const body = fs.readFileSync(path.join(owa, rel));
+    hash.update(`\0${rel}\0${body.length}\0`);
+    hash.update(body);
+  }
+  return hash.digest("hex").slice(0, 24);
+}
+
+// Write to a tmp file, then rename: two runs at once each write whole files, so neither needs a lock.
+function writeWhole(file, text) {
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+
+function lastGraph(cache) {
+  try {
+    const files = JSON.parse(fs.readFileSync(path.join(cache, "manifest.json"), "utf8")).files;
+    return Array.isArray(files) && files.length ? files : null;
+  } catch {
+    return null;
+  }
+}
+
+// The cached bundle for these sources, else a new one. The key covers every file of the last graph, so a change to
+// any of them (an import included) builds again; a file outside the graph never does.
+function ensureBundle(owa, req, cache) {
+  fs.mkdirSync(cache, { recursive: true });
+  const tsVersion = JSON.parse(fs.readFileSync(req.resolve("typescript/package.json"), "utf8")).version;
+  const known = lastGraph(cache);
+  if (known && known.every((rel) => fs.existsSync(path.join(owa, rel)))) {
+    const file = path.join(cache, `bundle-${bundleKey(owa, tsVersion, known)}.js`);
+    if (fs.existsSync(file)) return { bundle: file, built: false, files: known };
+  }
+  const modules = buildGraph(owa, req("typescript"));
+  const files = [...modules.keys()].sort();
+  const file = path.join(cache, `bundle-${bundleKey(owa, tsVersion, files)}.js`);
+  writeWhole(file, bundleText(modules));
+  writeWhole(path.join(cache, "manifest.json"), JSON.stringify({ files }));
+  return { bundle: file, built: true, files };
 }
 
 // ---- lookup -------------------------------------------------------------------------------------
@@ -166,9 +308,95 @@ function lookup(owa, req, args) {
   return args.rows ? pickWithSettings(fixtureDb(JSON.parse(args.rows)), args) : lookupProd(owa, req, args);
 }
 
+// ---- render -------------------------------------------------------------------------------------
+
+// The only files the page can load; each public file must exist, or the render fails with its path.
+function pageFiles(owa, req, bundleFile) {
+  const files = {
+    "/": { type: "text/html", body: '<!doctype html><script src="/jspdf.umd.min.js"></script><script src="/bundle.js"></script>' },
+    "/jspdf.umd.min.js": { type: "text/javascript", path: req.resolve("jspdf/dist/jspdf.umd.min.js") },
+    "/bundle.js": { type: "text/javascript", path: bundleFile },
+  };
+  for (const [urlPath, type] of Object.entries(PUBLIC_FILES)) {
+    const full = path.join(owa, "public", urlPath);
+    if (!fs.existsSync(full)) throw new Error(`label file missing: ${full}`);
+    files[urlPath] = { type, path: full };
+  }
+  return files;
+}
+
+// The ink fields the app's label helpers read, as plain JSON for the page.
+function pageInk(ink) {
+  return {
+    id: ink.id,
+    name: ink.name ?? null,
+    pantoneCode: ink.pantoneCode ?? null,
+    inkType: ink.inkType,
+    brand: ink.brand ?? null,
+    librarySeries: ink.librarySeries ?? null,
+    libraryCode: ink.libraryCode ?? null,
+    ingredients: (ink.ingredients ?? []).map((i) => ({ name: i.name, percent: i.percent, sortOrder: i.sortOrder })),
+  };
+}
+
+// The label input, built the way InksViewStockLabel (InksView-Stock-Modal.tsx) builds it, through the bundled
+// helpers, then the bundled inkLabelPdfBlob's bytes as base64. Runs in the page.
+async function labelInPage({ ink, sizeGrams, orderName, settings }) {
+  const app = window.__inkLabel;
+  const byKey = Object.fromEntries(settings.map((r) => [r.setting, r.value]));
+  const input = {
+    seriesLabel: app.helpers.inkLabelHeader(ink),
+    pantoneCode: app.helpers.stockCardLabel(ink),
+    components: [...ink.ingredients].sort((a, b) => a.sortOrder - b.sortOrder).map((i) => ({ name: i.name, percentage: i.percent })),
+    batchGrams: sizeGrams,
+    orderName,
+    additives: app.additives.resolveInkAdditives(byKey)[ink.inkType] ?? [],
+  };
+  const bytes = new Uint8Array(await (await app.label.inkLabelPdfBlob(input)).arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+// The PDF bytes and how many requests were aborted. Any console error fails the render, so labelPdf.ts's
+// helvetica fallback (it logs "Failed to load custom fonts" first) never reaches a printer.
+async function render(browser, files, picked) {
+  const pageErrors = [];
+  let aborted = 0;
+  const page = await browser.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") pageErrors.push(msg.text());
+  });
+  page.on("pageerror", (e) => pageErrors.push(String((e && e.message) || e)));
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    const file = url.origin === ORIGIN ? files[url.pathname] : undefined;
+    let body;
+    try {
+      body = file && (file.body ?? fs.readFileSync(file.path));
+    } catch {
+      body = undefined; // a file that cannot be read is aborted like any other request
+    }
+    if (body === undefined) {
+      aborted += 1;
+      return route.abort();
+    }
+    return route.fulfill({ status: 200, contentType: file.type, body });
+  });
+  await page.goto(`${ORIGIN}/`);
+  const base64 = await page.evaluate(labelInPage, {
+    ink: pageInk(picked.ink),
+    sizeGrams: picked.tub.sizeGrams,
+    orderName: picked.orderName,
+    settings: picked.settings.map((s) => ({ setting: s.setting, value: s.value })),
+  });
+  if (pageErrors.length) throw new Error(`label page error: ${pageErrors.map((t) => t.split("\n")[0]).join(" | ")}`);
+  return { pdf: Buffer.from(base64, "base64"), aborted };
+}
+
 // ---- main ---------------------------------------------------------------------------------------
 
-function summary(picked, pdf) {
+function summary(picked, pdf, aborted) {
   return {
     ok: true,
     ink: { id: picked.ink.id, name: displayName(picked.ink) },
@@ -176,6 +404,7 @@ function summary(picked, pdf) {
     grams: picked.tub.sizeGrams,
     orderName: picked.orderName,
     pdf,
+    ...(aborted === undefined ? {} : { aborted }),
   };
 }
 
@@ -183,10 +412,29 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const owa = path.resolve(args["owa-dir"]);
   const req = createRequire(path.join(owa, "package.json"));
-  const picked = await lookup(owa, req, args);
-  if (!picked.ok) return say(picked);
-  if (args["pick-only"]) return say(summary(picked, null));
-  throw new Error("the label render is not built yet");
+  const cache = args.cache ?? path.join(os.tmpdir(), "ink-label-cache");
+  if (args["bundle-only"]) return say(ensureBundle(owa, req, cache));
+  if (args["pick-only"]) {
+    const picked = await lookup(owa, req, args);
+    return say(picked.ok ? summary(picked, null) : picked);
+  }
+  // Chromium starts while the rows are read. A pick that answers without a label never waits for it: exiting
+  // kills a browser playwright-core already started.
+  const launching = Promise.resolve().then(() => req("playwright-core").chromium.launch({ headless: true }));
+  launching.catch(() => {});
+  let browser;
+  try {
+    const picked = await lookup(owa, req, args);
+    if (!picked.ok) return say(picked);
+    const files = pageFiles(owa, req, ensureBundle(owa, req, cache).bundle);
+    browser = await launching;
+    const { pdf, aborted } = await render(browser, files, picked);
+    const out = path.resolve(args.out ?? path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ink-label-")), "label.pdf"));
+    fs.writeFileSync(out, pdf);
+    say(summary(picked, out, aborted));
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+  }
 }
 
 try {
