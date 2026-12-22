@@ -15208,13 +15208,17 @@ class BuildCriteriaTest(unittest.TestCase):
         return board.cmd_build_criteria(self.root, self.job)
 
     def test_all_answered(self):
-        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed")
+        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed with \"EADDRINUSE\"")
         self.assertEqual(r, {"missing": []})
 
     def test_missing_partial_and_not_run(self):
         r = self.build("1. a - PASS\n2. b - partial PASS\n4. d - NOT RUN, no time")
         self.assertEqual(r, {"missing": [{"n": 2, "why": "partial"}, {"n": 3, "why": "no build.md line"},
-                                          {"n": 4, "why": "NOT RUN without a command"}]})
+                                          {"n": 4, "why": "NOT RUN without a quoted error"}]})
+
+    def test_not_run_with_backticked_name_only_is_missing(self):
+        r = self.build("1. a - PASS\n2. b - PASS\n3. c - PASS\n4. d - NOT RUN in a browser; code only (column `status`)")
+        self.assertEqual(r, {"missing": [{"n": 4, "why": "NOT RUN without a quoted error"}]})
 
     def test_no_build_md_lists_every_criterion(self):
         r = board.cmd_build_criteria(self.root, self.job)
