@@ -112,13 +112,15 @@ class BotworkNeedsTest(unittest.TestCase):
             "Korbin: asleep or not reachable."]))
 
     def test_timeout_kills_ssh_and_says_asleep(self):
-        self.say("chang", "", sleep=30)
+        # The timeout is long enough that a slow Mac starting the fake ssh never times out Weslee or Korbin; only
+        # Chang's far longer sleep does, so the result no longer depends on how fast the machine starts Python.
+        self.say("chang", "", sleep=300)
         self.say("weslee", job("p", "a.md", NOW - 120))
         self.say("korbin")
-        with unittest.mock.patch.object(botwork_needs, "MAC_TIMEOUT", 1):
+        with unittest.mock.patch.object(botwork_needs, "MAC_TIMEOUT", 15):
             t0 = time.monotonic()
             out = botwork_needs.needs()
-        self.assertLess(time.monotonic() - t0, 20)
+        self.assertLess(time.monotonic() - t0, 120)
         self.assertEqual(out.splitlines()[0], "Chang: asleep or not reachable.")
         self.assertIn("Weslee: 1 waiting.", out)
 
