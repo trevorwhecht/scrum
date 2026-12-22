@@ -12108,17 +12108,19 @@ def last_commit(wt, branch):
 
 RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
 ACTIVITY_REUSE_SECS = 30
+RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, a job with a hit reuses it of any age, no file_key stat (job 3066: 3 to 4 s of a 633-job build)
 
 
-def cached_runs_on(root, job):
+def cached_runs_on(root, job, stale_ok=False):
     """board.stored_runs_on, re-reading feature.md only when its file_key changed (job 2681: the slowest call of a 63-job
     board.json build). A hit younger than ACTIVITY_REUSE_SECS is reused without the file_key stat too (job 2995: the
     stats alone were 3 to 6 s of a 636-job build). The board `runs_on` fallback is applied after the cache, so a board
-    edit shows at once."""
+    edit shows at once. `stale_ok` (board_with_activity's build has spent RUNS_ON_BUDGET_SECS) reuses a hit of any age
+    without the stat; a job with no hit still reads its header."""
     ck = (str(root), job.get("id"))
     hit = RUNS_ON_CACHE.get(ck)
     now = time.time()
-    if hit is None or now - hit[2] >= ACTIVITY_REUSE_SECS:
+    if hit is None or (not stale_ok and now - hit[2] >= ACTIVITY_REUSE_SECS):
         key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
         if hit is None or hit[0] != key:
             hit = (key, board.stored_runs_on(root, {"id": job.get("id")}), now)  # no `runs_on`: the header alone
@@ -12955,6 +12957,7 @@ def board_with_activity(root, project):
     costs = timed("job_costs", job_costs, project)
     gate_memo = {"jobs": cached.get("jobs", [])}  # one machine_ok reading per (manual, own_load), the board's jobs and one ps scan ("alive", set on first use) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
+    runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
         model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
@@ -12978,7 +12981,9 @@ def board_with_activity(root, project):
                 act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
             if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                 job["fable"] = True  # the card's Fable chip
-            job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job)  # the card's Runs on chip
+            began = time.monotonic()
+            job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)  # the card's Runs on chip
+            runs_on_secs += time.monotonic() - began
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
