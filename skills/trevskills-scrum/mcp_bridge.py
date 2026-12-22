@@ -268,6 +268,23 @@ def t_backlog(a):
     return items
 
 
+def added_summary(reply, urgency):
+    """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item."""
+    out = {"added": True, "started": False}
+    item = None
+    if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
+        item = reply[0] if urgency == "next" else reply[-1]
+        item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
+    elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job started
+        item, out["started"] = {"id": reply.get("id"), "text": reply.get("feature")}, True
+    elif isinstance(reply, dict) and reply.get("queued"):
+        item = {"id": reply.get("id")}
+    for key in ("id", "text"):
+        if item and item.get(key) is not None:
+            out[key] = item[key]
+    return {key: out[key] for key in ("added", "id", "text", "started") if key in out}
+
+
 def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
@@ -293,10 +310,11 @@ def t_add(a):
                                           "force=true only if he says it is different", "matches": dupes}
     marker = "{for-later} " if a.get("for_later") else ""
     text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
-    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                       {"op": "add", "text": text, "urgency": urgency,
-                                        **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
-                                           if approval is not None else {})}))
+    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
+                                        {"op": "add", "text": text, "urgency": urgency,
+                                         **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
+                                            if approval is not None else {})}))
+    return added_summary(reply, urgency)
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
