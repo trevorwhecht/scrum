@@ -1,7 +1,7 @@
 """ink_label.py and ink-label-render.mjs: print_ink_label's input checks, the read-only ink lookup, the app's label
 gates, the PDF check, and that only the named CUPS queue prints. lp, lpstat and ssh are fakes in a temp folder
 (SCRUM_INK_LABEL_BIN); nothing reaches a real printer or the shop Mac."""
-import json, os, shutil, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import json, os, re, shutil, subprocess, sys, tempfile, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -229,6 +229,103 @@ class InputCheckTest(ShopCase):
             msg = self.refused(tub=121, printer=printer)
             self.assertIn("printer must be upstairs or downstairs", msg, printer)
         self.assert_nothing_ran()
+
+
+NODE = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"]))
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class LookupTest(ShopCase):
+    """The real renderer's lookup over --rows fixture rows. The fake OWA folder has no playwright-core, so a call
+    that would render fails there; every case here answers before the render."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("SCRUM_INK_LABEL_RENDER")
+
+    def rows(self, inks, tubs=()):
+        os.environ["SCRUM_INK_LABEL_ROWS"] = json.dumps({"inks": inks, "tubs": list(tubs), "settings": []})
+
+    def pick(self, *args):
+        """The renderer's --pick-only answer for the rows set by rows()."""
+        r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(self.owa), "--rows", os.environ["SCRUM_INK_LABEL_ROWS"],
+                            "--pick-only", *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.splitlines()[-1])
+
+    def test_wrong_name_prints_nothing(self):
+        self.rows([ink_row(7, "Test Blue", "2935 C")], [tub_row(70, 7)])
+        self.assertEqual(self.refused(ink="Nope Purple"), "No active ink matches 'Nope Purple'")
+        self.assertEqual(self.refused(ink="--pick-only"), "No active ink matches '--pick-only'")
+        self.assertEqual(self.calls(), [])
+
+    def test_two_matches_return_choices(self):
+        self.rows([ink_row(7, "Test Blue", "2935 C"), ink_row(8, "Test Blue Light"), ink_row(9, "Red")],
+                  [tub_row(70, 7), tub_row(80, 8, grams=400), tub_row(81, 8, grams=1600)])
+        out = ink_label.print_ink_label(ink="blue")
+        self.assertEqual(out["result"], "choices")
+        self.assertEqual(out["choices"], [
+            {"ink_id": 7, "name": "Test Blue", "tubs": [{"tub_id": 70, "grams": 800}]},
+            {"ink_id": 8, "name": "Test Blue Light", "tubs": [{"tub_id": 80, "grams": 400}, {"tub_id": 81, "grams": 1600}]}])
+        self.assertIn("2 inks match 'blue'", out["detail"])
+        self.assertEqual(self.calls(), [])
+        # Exact beats substring, ignoring case and whitespace, on the name or the Pantone code.
+        for text in ("test blue", "  TEST   blue ", "TestBlue", "2935c", "2935 C"):
+            self.assertEqual(self.pick("--ink", text)["ink"], {"id": 7, "name": "Test Blue"}, text)
+
+    def test_choices_show_ten_then_and_n_more(self):
+        self.rows([ink_row(i, f"Grey {i}") for i in range(1, 13)], [tub_row(100 + i, i) for i in range(1, 13)])
+        out = ink_label.print_ink_label(ink="grey")
+        self.assertEqual([c["ink_id"] for c in out["choices"]], list(range(1, 11)))
+        self.assertIn("and 2 more", out["detail"])
+        self.assertIn("and 2 more", ink_label.answer_text(out))
+
+    def test_id_and_name_hits_return_choices(self):
+        self.rows([ink_row(12, "Navy"), ink_row(40, "Pantone 12 Navy"), ink_row(7, "Test Blue")],
+                  [tub_row(120, 12), tub_row(400, 40), tub_row(70, 7)])
+        out = ink_label.print_ink_label(ink="12")
+        self.assertEqual(out["result"], "choices")
+        self.assertEqual([c["ink_id"] for c in out["choices"]], [12, 40])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.pick("--ink", "7")["ink"], {"id": 7, "name": "Test Blue"})
+
+    def test_literal_percent_and_underscore(self):
+        self.rows([ink_row(1, "50% Grey"), ink_row(2, "500 Grey"), ink_row(3, "Red_2"), ink_row(4, "Red22")],
+                  [tub_row(10 + i, i) for i in range(1, 5)])
+        self.assertEqual(self.pick("--ink", "50%")["ink"]["id"], 1)
+        self.assertEqual(self.pick("--ink", "%")["ink"]["id"], 1)
+        self.assertEqual(self.pick("--ink", "red_")["ink"]["id"], 3)
+        self.assertEqual(self.refused(ink="r_d"), "No active ink matches 'r_d'")
+
+    def test_inactive_ink_skipped_by_name(self):
+        self.rows([ink_row(5, "Old Teal", active=False)], [tub_row(50, 5)])
+        self.assertEqual(self.refused(ink="old teal"), "No active ink matches 'old teal'")
+        self.assertEqual(self.pick("--ink", "5")["ink"], {"id": 5, "name": "Old Teal"})
+        self.assertEqual(self.pick("--tub", "50")["tub"], {"id": 50, "sizeGrams": 800})
+        self.assertEqual(self.calls(), [])
+
+    def test_ink_with_two_tubs_returns_tub_choices(self):
+        self.rows([ink_row(8, "Test Blue Light")], [tub_row(80, 8, grams=400, note="Compa"), tub_row(81, 8, grams=1600, note=None)])
+        out = ink_label.print_ink_label(ink="test blue light")
+        self.assertEqual(out["result"], "choices")
+        self.assertEqual(out["choices"], [
+            {"ink_id": 8, "name": "Test Blue Light", "tub_id": 80, "grams": 400, "note": "Compa"},
+            {"ink_id": 8, "name": "Test Blue Light", "tub_id": 81, "grams": 1600, "note": ""}])
+        self.assertIn("2 tubs", out["detail"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.pick("--tub", "81", "--order-name", "Ad hoc")["orderName"], "Ad hoc")
+
+    def test_renderer_reads_only(self):
+        src = RENDERER.read_text()
+        tx_calls = re.findall(r"\btx\.(\w+)\.(\w+)\(", src)
+        self.assertEqual(sorted({m for _, m in tx_calls}), ["findMany", "findUnique"])
+        self.assertEqual(sorted({t for t, _ in tx_calls}), ["inkColor", "inkContainer", "universalSettings"])
+        self.assertEqual(re.findall(r"\$\w+", re.sub(r"\$\{", "", src)), ["$transaction", "$executeRaw", "$disconnect"])
+        self.assertRegex(src, r"\$transaction\(\s*async \(tx\) => \{\s*await tx\.\$executeRaw`SET TRANSACTION READ ONLY`;")
+        self.assertNotRegex(src, r"\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\(")
+        self.assertNotRegex(src, r"executeRawUnsafe|queryRaw")
+        self.assertEqual(re.findall(r"\bprisma\.(\$?\w+)", src), ["$transaction", "$disconnect"])
+        self.assertIn('setting: { startsWith: "inkAdditives" }', src)
 
 
 if __name__ == "__main__":

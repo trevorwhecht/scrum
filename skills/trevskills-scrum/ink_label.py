@@ -13,17 +13,26 @@ Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_INK_LABEL_REND
 whose lp, lpstat and ssh replace /usr/bin's), SCRUM_INK_LABEL_WAIT (seconds to wait for the queue, default 10),
 SCRUM_INK_LABEL_CACHE (the bundle cache).
 """
-import sys
+import json, os, shlex, shutil, subprocess, sys, tempfile, time  # noqa: E401
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from mcp_bridge import UV_EXTRA_DIRS  # noqa: E402  node sits beside uv, off the LaunchAgent's PATH
 
 QUEUES = {"upstairs": "POLONO_PL60", "downstairs": "Knaon_Printer_1"}
 COPIES_MAX = 5
+RENDERER = HERE / "ink-label-render.mjs"
+OWA_DIR_DEFAULT = Path.home() / "Developer" / "repos" / "nextjs" / "onewitharts"
+CACHE_DIR_DEFAULT = Path.home() / ".claude" / "trevskills-scrum" / "ink-label-cache"
 
 
 class LabelError(Exception):
     """A refused call or a failed print. Its text says why, and nothing was printed unless it says so."""
+
+
+def owa_dir():
+    return Path(os.environ.get("SCRUM_OWA_DIR") or OWA_DIR_DEFAULT).expanduser()
 
 
 def _checked(ink, tub, copies, printer, order_name):
@@ -46,7 +55,79 @@ def _checked(ink, tub, copies, printer, order_name):
     return ink, tub, copies, printer, (order_name or "").strip() or None
 
 
+def _renderer_command(owa):
+    if not owa.is_dir():
+        raise LabelError(f"The onewitharts checkout {owa} is missing, so there is no label code to run. Nothing printed.")
+    if not (owa / "node_modules").is_dir():
+        raise LabelError(f"{owa / 'node_modules'} is missing; run npm install in {owa}. Nothing printed.")
+    custom = os.environ.get("SCRUM_INK_LABEL_RENDER")
+    if custom:
+        return shlex.split(custom)
+    node = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
+    if not node:
+        raise LabelError("node was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS) + ". Nothing printed.")
+    return [node, str(RENDERER)]
+
+
+def _render(ink, tub, order_name, pdf):
+    """The renderer's one-line JSON answer for this ink or tub, with the PDF written to `pdf` when it is ok."""
+    owa = owa_dir()
+    cache = Path(os.environ.get("SCRUM_INK_LABEL_CACHE") or CACHE_DIR_DEFAULT).expanduser()
+    cmd = _renderer_command(owa) + ["--owa-dir", str(owa), "--cache", str(cache), "--out", str(pdf)]
+    cmd += ["--ink", ink] if ink is not None else ["--tub", str(tub)]
+    if order_name:
+        cmd += ["--order-name", order_name]
+    if os.environ.get("SCRUM_INK_LABEL_ROWS"):
+        cmd += ["--rows", os.environ["SCRUM_INK_LABEL_ROWS"]]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        text = (proc.stderr or proc.stdout).strip()
+        raise LabelError(f"The label renderer failed: {text.splitlines()[-1] if text else f'exit {proc.returncode}'}. "
+                         "Nothing printed.")
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise LabelError("The label renderer gave no answer. Nothing printed.") from None
+
+
+def _choices_detail(answer):
+    detail = answer.get("message") or "More than one match."
+    if answer.get("more"):
+        detail += f" Listing {len(answer['choices'])}, and {answer['more']} more."
+    return detail
+
+
 def print_ink_label(ink=None, tub=None, copies=1, printer="upstairs", order_name=None, dry_run=False, out=None):
     """Render, check and print one ink label. Raises LabelError on every refusal or failure."""
+    started = time.monotonic()
     ink, tub, copies, printer, order_name = _checked(ink, tub, copies, printer, order_name)
-    raise LabelError("not built yet")
+    result = {"ink": None, "ink_id": None, "tub_id": tub, "grams": None, "order_name": order_name, "copies": copies,
+              "printer": printer, "queue": QUEUES[printer], "result": None, "job": None, "detail": "", "choices": [],
+              "pdf": None, "seconds": None}
+    work = Path(tempfile.mkdtemp(prefix="ink-label-"))
+    try:
+        answer = _render(ink, tub, order_name, work / "label.pdf")
+        if not answer.get("ok"):
+            if not answer.get("choices"):
+                raise LabelError(answer.get("error") or "The label renderer gave no answer. Nothing printed.")
+            result.update(result="choices", choices=answer["choices"], detail=_choices_detail(answer))
+        else:
+            raise LabelError("not built yet")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    result["seconds"] = round(time.monotonic() - started, 2)
+    return result
+
+
+def _choice_line(c):
+    if "tub_id" in c:
+        return f"- tub {c['tub_id']}: {c['name']}, {c['grams']} g" + (f", note {c['note']}" if c.get("note") else "")
+    tubs = ", ".join(f"{t['tub_id']} ({t['grams']} g)" for t in c.get("tubs", []))
+    return f"- ink {c['ink_id']} {c['name']}: " + (f"tubs {tubs}" if tubs else "no tub")
+
+
+def answer_text(result):
+    """What the connector says back: the queue's real result, or the choices."""
+    if result["result"] == "choices":
+        return "\n".join([result["detail"], *map(_choice_line, result["choices"]), "Nothing printed."])
+    return result["detail"]
