@@ -9484,7 +9484,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
         if isinstance(cur, dict) and (key == "isent" or own or key == "usent" or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
-            stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {})}, cur)
+            stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {}), **({"lusent": now} if key == "usent" else {})}, cur)
 
 
 def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent",
@@ -9701,7 +9701,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         usent = None if uclear >= STUCK_ALERT_CLEAR else num("usent")
         uclear = 0 if uclear >= STUCK_ALERT_CLEAR else uclear  # the episode is over: drop its keys
         usage_text = None
-        if uheld >= STUCK_ALERT_PULSES and usent is None and not why:
+        ulast = num("lusent")  # job 3075: the usage text's last send time outlives its episode: a new one texts only STUCK_ALERT_REPEAT_S after it
+        if uheld >= STUCK_ALERT_PULSES and usent is None and not why and (ulast is None or now - ulast >= STUCK_ALERT_REPEAT_S):
             try:
                 uclaim = stuck_idle_facts(now)[0]
             except (Exception, SystemExit):
@@ -9718,7 +9719,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent), ("uheld", uheld or None), ("uclear", uclear or None),
                                         ("usent", usent)) if v is not None})
-        state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind") if k in old})  # disk_alert_tick's keys
+        state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind", "lusent") if k in old})  # disk_alert_tick's keys
         state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
