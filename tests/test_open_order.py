@@ -687,6 +687,200 @@ class OpenFlowTest(MacCase):
             with self.subTest((out, dry_run)), unittest.mock.patch.object(open_order, "_on_mac", return_value=out):
                 self.assertEqual(self.refused("560", "shop", dry_run=dry_run), said)
 
+def digest_row(id, state=3, state_name="In production", nickname=None, qty=50, **kw):
+    """An order row as the digest select reads it, plus every field the digest must never carry out."""
+    row = order_row(id, state=state, nickname=nickname, **kw)
+    row.update({
+        "state": {"name": state_name}, "totalQty": qty, "totalPrintPrice": 1234.5, "paymentStatus": "paid",
+        "stripePaymentIntentId": "pi_SECRET", "shippingAddress": "12 Secret Lane", "email": "leak@example.com",
+        "phone": "208-555-0199",
+        "orderLineItems": [
+            {"qty": qty, "rate": 9.99, "amount": 499.5, "blankMaster": {"styleName": "Gildan 5000"},
+             "blankVariant": None,
+             "orderLineItemSizes": [{"qty": 30, "price": 3.5, "blankVariant": {"color": "Black"}},
+                                    {"qty": 12, "price": 3.5, "blankVariant": {"color": "Black"}},
+                                    {"qty": 8, "price": 3.5, "blankVariant": {"color": "Navy"}}],
+             "embellishmentBridge": {"embellishments": [
+                 {"location": "front", "colorCount": 2, "inkType": "plastisol", "price": 4.25},
+                 {"location": "back", "colorCount": 1, "inkType": None, "price": 5.5}]}},
+            {"qty": 7, "blankMaster": {"styleName": "Bella 3001"}, "blankVariant": {"color": "White"},
+             "orderLineItemSizes": [],
+             "embellishmentBridge": {"embellishments": [
+                 {"location": "front", "colorCount": 2, "inkType": "plastisol", "price": 4.25}]}},
+        ],
+    })
+    return row
+
+
+LEAKS = ("1234", "paid", "pi_SECRET", "Secret Lane", "leak@example.com", "208-555-0199", "9.99", "4.25", "price",
+         "email", "phone", "address", "payment")
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class DigestLookupTest(MacCase):
+    def run_digest(self):
+        return json.loads(subprocess.run([NODE, str(LOOKUP), "--owa-dir", str(self.owa), "--digest", "--rows",
+                                          os.environ["SCRUM_OPEN_ORDER_ROWS"]], capture_output=True, text=True,
+                                         check=True).stdout)["orders"]
+
+    def test_digest_lists_open_states_only_with_garments_and_prints(self):
+        self.rows([digest_row(10, state=0, nickname="Gone"), digest_row(11, state=1, state_name="Needs review"),
+                   digest_row(12, state=5, state_name="Picked Up", nickname="Necessity", company="Necessity Co",
+                              due="2026-12-30T20:00:00Z"), digest_row(13, state=6, nickname="Done")])
+        orders = self.run_digest()
+        self.assertEqual([o["id"] for o in orders], [11, 12])
+        self.assertEqual(orders[1], {
+            "id": 12, "stateId": 5, "stateName": "Picked Up", "nickname": "Necessity", "firstName": "Jane",
+            "lastName": "Doe", "company": "Necessity Co", "due": "Dec 30, 2026", "totalQty": 50,
+            "items": [{"style": "Gildan 5000", "color": "Black", "qty": 42}, {"style": "Gildan 5000", "color": "Navy", "qty": 8},
+                      {"style": "Bella 3001", "color": "White", "qty": 7}],
+            "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"},
+                       {"location": "back", "colorCount": 1, "inkType": None}]})
+
+    def test_disabled_print_locations_are_left_out_per_line_item(self):
+        row = digest_row(12, nickname="Necessity")
+        a, b = row["orderLineItems"]
+        a["disabledPrintLocations"] = ["back"]
+        b["disabledPrintLocations"] = ["front"]
+        b["embellishmentBridge"]["embellishments"].append(
+            {"location": "back", "colorCount": 3, "inkType": None})
+        self.rows([row])
+        prints = self.run_digest()[0]["prints"]
+        self.assertEqual(prints, [{"location": "front", "colorCount": 2, "inkType": "plastisol"},
+                                  {"location": "back", "colorCount": 3, "inkType": None}])
+
+    def test_digest_json_and_text_carry_no_price_payment_or_contact(self):
+        self.rows([digest_row(12, nickname="Necessity")])
+        raw = json.dumps(self.run_digest())
+        cache = self.dir / "cache.json"
+        cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": json.loads(raw)}))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(cache)}):
+            text = open_order.orders_digest_text()
+        for leak in LEAKS:
+            self.assertNotIn(leak.lower(), raw.lower())
+            self.assertNotIn(leak.lower(), text.lower())
+
+    def test_digest_selects_no_money_or_contact_field(self):
+        src = LOOKUP.read_text()
+        block = src[src.index("const DIGEST_SELECT"):src.index("const DB_URL")]
+        for field in ("price", "rate", "amount", "cost", "email", "phone", "address", "payment", "stripe", "total"):
+            self.assertNotRegex(block.replace("totalQty", ""), "(?i)" + field)
+
+
+class DigestTextTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="digest-test-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.cache = self.dir / "cache.json"
+        patcher = unittest.mock.patch.dict(os.environ, {
+            "SCRUM_ORDERS_DIGEST_CACHE": str(self.cache), "SCRUM_OWA_DIR": str(self.dir),
+            "SCRUM_OPEN_ORDER_LOOKUP": f"{sys.executable} -c 'import sys; sys.exit(3)'"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, age=0, **data):
+        self.cache.write_text(json.dumps({"at": time.time() - age, "ok": True, "orders": [], **data}))
+
+    def wait_cache(self, check):
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            data = json.loads(self.cache.read_text()) if self.cache.exists() else {}
+            if check(data):
+                return data
+            time.sleep(0.05)
+        self.fail("the background refresh never wrote the cache")
+
+    def necessity(self):
+        return {"id": 12, "stateId": 3, "stateName": "In production", "nickname": "Necessity", "firstName": "Jane",
+                "lastName": "Doe", "company": None, "due": "Dec 30, 2026", "totalQty": 50,
+                "items": [{"style": "Gildan 5000", "color": "Black", "qty": 50}],
+                "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"}]}
+
+    def test_cached_text_is_instant_with_the_pacific_read_time_first(self):
+        self.write(orders=[self.necessity()])
+        started = time.monotonic()
+        text = open_order.orders_digest_text()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertRegex(text.splitlines()[0], r"^Open orders, read at [A-Z][a-z]{2} \d+, \d{4} \d+:\d\d [AP]M P[SD]T \(Pacific\)")
+
+    def test_pacific_time_is_converted(self):
+        self.cache.write_text(json.dumps({"at": 1782000000, "ok": True, "orders": []}))  # 2026-06-21 00:00 UTC
+        self.assertIn("read at Jun 20, 2026 5:00 PM PDT", open_order.orders_digest_text())
+
+    def test_pacific_abbreviation_follows_daylight_saving(self):
+        rows = ((1766404800, "Dec 22, 2025 4:00 AM PST"), (1782129600, "Jun 22, 2026 5:00 AM PDT"),
+                (1772963999, "Mar 8, 2026 1:59 AM PST"), (1772964000, "Mar 8, 2026 3:00 AM PDT"),
+                (1793523599, "Nov 1, 2026 1:59 AM PDT"), (1793523600, "Nov 1, 2026 1:00 AM PST"))
+        for at, want in rows:
+            self.cache.write_text(json.dumps({"at": at, "ok": True, "orders": []}))
+            with unittest.mock.patch.object(open_order.threading, "Thread"):  # the old cache would start a refresh
+                self.assertIn("read at " + want, open_order.orders_digest_text())
+
+    def test_null_qty_line_reads_as_zero(self):
+        order = self.necessity()
+        order["items"] = [{"style": "Gildan 5000", "color": "Black", "qty": None}]
+        self.write(orders=[order])
+        self.assertIn("Garments: 0 Gildan 5000 Black", open_order.orders_digest_text())
+
+    def test_necessity_fixture_names_the_size_and_state(self):
+        self.write(orders=[self.necessity()])
+        text = open_order.orders_digest_text()
+        self.assertIn('#12 "Necessity" Jane Doe: In production, due Dec 30, 2026, 50 pieces', text)
+        self.assertIn("Garments: 50 Gildan 5000 Black", text)
+        self.assertIn("Prints: front, 2 colors, plastisol", text)
+        self.assertIn("Completed and archived orders are not listed", text)
+
+    def test_failure_names_time_and_reason_without_the_database_url(self):
+        self.cache.write_text(json.dumps({"at": time.time(), "ok": False, "error": "The order lookup failed: boom."}))
+        text = open_order.orders_digest_text()
+        self.assertRegex(text, r"open orders could not be read at .* P[SD]T: The order lookup failed: boom\.")
+        self.assertNotIn("postgres", text)
+
+    def test_refresh_writes_a_failure_with_the_url_redacted(self):
+        crash = self.dir / "crash.py"
+        crash.write_text(f"import sys; sys.stderr.write('open-order-lookup: bad {DB_URL} here'); sys.exit(1)")
+        os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = f"{sys.executable} {crash}"
+        (self.dir / "node_modules").mkdir()
+        open_order._refresh_digest(self.cache)
+        data = json.loads(self.cache.read_text())
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "The order lookup failed: bad [redacted] here.")
+        self.assertNotIn("hunter2", self.cache.read_text())
+
+    def test_old_cache_is_labeled_may_be_out_of_date(self):
+        self.write(age=16 * 60, orders=[self.necessity()])
+        self.assertRegex(open_order.orders_digest_text().splitlines()[0], r"\(Pacific\), may be out of date")
+        self.write(age=10 * 60, orders=[self.necessity()])
+        self.assertNotIn("out of date", open_order.orders_digest_text())
+
+    def test_missing_or_empty_cache_says_not_loaded_and_lists_nothing(self):
+        self.assertIn("not loaded yet", open_order.orders_digest_text())
+        self.cache.write_text("")
+        text = open_order.orders_digest_text()
+        self.assertIn("not loaded yet", text)
+        self.assertNotIn("#", text)
+
+    def test_missing_cache_starts_a_refresh_that_fills_it(self):
+        (self.dir / "node_modules").mkdir()
+        open_order.orders_digest_text()
+        data = self.wait_cache(lambda d: "at" in d)
+        self.assertFalse(data["ok"])  # the fake lookup exits 3
+
+    def test_fresh_cache_starts_no_refresh(self):
+        self.write(orders=[self.necessity()])
+        with unittest.mock.patch.object(open_order.threading, "Thread") as thread:
+            open_order.orders_digest_text()
+            thread.assert_not_called()
+            self.write(age=6 * 60)
+            open_order.orders_digest_text()
+            thread.assert_called_once()
+
+    def test_a_test_run_with_no_cache_path_reads_nothing(self):
+        del os.environ["SCRUM_ORDERS_DIGEST_CACHE"]
+        with unittest.mock.patch.object(open_order.threading, "Thread") as thread:
+            self.assertIn("not loaded yet", open_order.orders_digest_text())
+            thread.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
