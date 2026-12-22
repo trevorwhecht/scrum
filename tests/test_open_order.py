@@ -333,7 +333,7 @@ class MatchTest(MacCase):
         self.assertEqual(self.calls(), [])
 
     def test_misspelled_name_still_matches(self):
-        for text in ("Compro", "compa cofee", "COMPA-COFFEE!", "Coffee, Compa"):
+        for text in ("Compro", "compa cofee", "COMPA-COFFEE!", "Coffee, Compa", "Compa's", "Compa\u2019s"):
             with self.subTest(text):
                 self.assertEqual(open_order.find(text)["id"], 560)
         self.assertEqual(open_order.find("Zebra"), "No open order matches 'Zebra'. Nothing was opened.")
@@ -395,6 +395,8 @@ class OpenFlowTest(MacCase):
                 self.assertNotIn(text, script.lower())
         self.assertEqual([c["args"] for c in self.calls("open-link")], [["owa", DASH + "560"]] * 3)
         self.assertFalse((self.dir / "home" / "pwned").exists())
+        with self.assertRaises(AssertionError):  # an AppleScript with a ' would end the shell's quoting early
+            open_order._osa('tell application "Google Chrome" to get title of front window -- it\'s')
 
     def test_main_runs_locally_with_no_ssh(self):
         open_order.open_order("560", "main")
@@ -625,11 +627,27 @@ class OpenFlowTest(MacCase):
 
     def test_a_test_never_reaches_a_real_mac(self):
         os.environ.pop("SCRUM_OPEN_ORDER_BIN")
+        real_popen, reached = subprocess.Popen, []
+
+        def popen(cmd, **kw):  # the lookup runs; anything else would be the real Mac
+            if str(self.lookups_dir) in " ".join(cmd):
+                return real_popen(cmd, **kw)
+            reached.append(cmd)
+            raise AssertionError(f"reached a real Mac: {cmd[:3]}")
         for mac in open_order.MACS:
-            with self.subTest(mac), unittest.mock.patch.object(subprocess, "run") as run:
+            with self.subTest(mac), unittest.mock.patch.object(subprocess, "run") as run, \
+                    unittest.mock.patch.object(subprocess, "Popen", side_effect=popen):
                 self.assertEqual(self.refused("560", mac), "A test may not reach a real Mac: set SCRUM_OPEN_ORDER_BIN "
                                                            "to a folder of fake Mac commands.")
                 run.assert_not_called()
+        self.assertEqual(reached, [])
+
+    def test_mac_with_no_answer_is_an_error(self):
+        for out, dry_run, said in [("", False, "The shop Mac gave no answer (no output)."),
+                                   ("FRONT \n", False, "The shop Mac gave no answer (FRONT)."),
+                                   ("", True, "The shop Mac gave no answer to the dry run.")]:
+            with self.subTest((out, dry_run)), unittest.mock.patch.object(open_order, "_on_mac", return_value=out):
+                self.assertEqual(self.refused("560", "shop", dry_run=dry_run), said)
 
 
 if __name__ == "__main__":
