@@ -318,7 +318,9 @@ def _print(printer, pdf, copies, result):
         result.update(result="printed", job=job, detail=f"CUPS lists {job} as completed.")
         return
     code, out, err = _on_printer_mac(printer, ["lpstat", "-p", QUEUES[printer]], f"{job} is still queued.")
-    result.update(result="waiting", job=job, detail=" ".join(_lines(out) or _lines(err)) or ready)
+    said = " ".join(_lines(out) or _lines(err)) or ready
+    result.update(result="waiting", job=job,
+                  detail=f"the job is still in the queue after {_wait_seconds():g} s; lpstat -p says: {said}")
 
 
 def _choices_detail(answer):
@@ -367,4 +369,11 @@ def answer_text(result):
     """What the connector says back: the queue's real result, or the choices."""
     if result["result"] == "choices":
         return "\n".join([result["detail"], *map(_choice_line, result["choices"]), "Nothing printed."])
+    copies = f"{result['copies']} {'copy' if result['copies'] == 1 else 'copies'}"
+    label = f"the {result['ink']} label ({result['grams']} g, order {result['order_name']})"
+    where = f"{result['printer']} ({result['queue']})"
+    if result["result"] == "printed":
+        return f"Printed {copies} of {label} on {where}, CUPS job {result['job']}."
+    if result["result"] == "waiting":
+        return f"Sent {copies} of {label} to {where} as CUPS job {result['job']}, but it is not printed yet: {result['detail']}"
     return result["detail"]

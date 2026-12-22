@@ -296,6 +296,41 @@ class QueueTest(ShopCase):
                 self.assert_no_print()
                 self.assertEqual([c["args"] for c in self.calls("lpstat")], [["-p", ink_label.QUEUES[printer]]])
 
+    def test_printed_only_after_queue_completes(self):
+        self.shop(done_after=3)
+        result = ink_label.print_ink_label(tub=121, copies=2)
+        self.assertEqual({k: result[k] for k in ("ink", "ink_id", "tub_id", "grams", "order_name", "copies", "printer",
+                                                 "queue", "result", "job", "choices")},
+                         {"ink": "6218 C Grey", "ink_id": 139, "tub_id": 121, "grams": 800, "order_name": "Compa Coffee",
+                          "copies": 2, "printer": "upstairs", "queue": "POLONO_PL60", "result": "printed",
+                          "job": "POLONO_PL60-41", "choices": []})
+        polls = [c["args"] for c in self.calls("lpstat")]
+        self.assertEqual(polls.count(["-o", "POLONO_PL60"]), 3)
+        self.assertEqual(polls[-1], ["-W", "completed", "-o", "POLONO_PL60"])
+        self.assertGreaterEqual(result["seconds"], 1.5)  # three 0.5 s waits while the job sat in the queue
+        self.assertEqual(ink_label.answer_text(result),
+                         "Printed 2 copies of the 6218 C Grey label (800 g, order Compa Coffee) on upstairs "
+                         "(POLONO_PL60), CUPS job POLONO_PL60-41.")
+
+        os.environ["SCRUM_INK_LABEL_WAIT"] = "1"
+        self.shop(done_after=None)
+        result = ink_label.print_ink_label(tub=121)
+        self.assertEqual((result["result"], result["job"]), ("waiting", "POLONO_PL60-42"))
+        text = ink_label.answer_text(result)
+        self.assertEqual(text, "Sent 1 copy of the 6218 C Grey label (800 g, order Compa Coffee) to upstairs (POLONO_PL60) "
+                               "as CUPS job POLONO_PL60-42, but it is not printed yet: the job is still in the queue "
+                               "after 1 s; lpstat -p says: printer POLONO_PL60 is idle.  enabled since Mon Dec 21 "
+                               "09:00:00 2026")
+        self.assertNotIn("Printed", text)
+
+        self.shop(lp_fail="lp: Error - The printer or class does not exist.")
+        self.assertEqual(self.refused(tub=121),
+                         "lp on POLONO_PL60 failed (lp: Error - The printer or class does not exist.). Nothing printed.")
+        self.shop(done_after=None, vanish=True)
+        self.assertEqual(self.refused(tub=121),
+                         "POLONO_PL60-43 is in neither lpstat -W completed -o POLONO_PL60 nor lpstat -o POLONO_PL60, "
+                         "so it is not known if it printed.")
+
     def test_downstairs_unreachable_or_missing_queue_says_so(self):
         self.shop(ssh_exit=255)
         self.assertEqual(self.refused(tub=121, printer="downstairs"),
