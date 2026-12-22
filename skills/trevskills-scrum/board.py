@@ -13112,6 +13112,7 @@ def _load_ask(question, title) -> bool:
     return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and not NOT_LOAD_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
 
 
+MAC_PERMISSION = "blocked: macOS permission: "  # task lane: only a person at the Mac can clear it, so Carry on=resume is the right option
 MAIN_WAIT = "waiting on main:"  # the Check gate's Typecheck or Build fails on the base too; serve.py auto_resume waits for a new main commit
 QUIET_CHECK_WAIT = f"{QUIET_PREFIX}: the checks ran at load5"  # serve.py auto_resume re-runs them at cpu_load_pct <= 100
 HEAVY_CHECK_STEMS = ("check", "e2e")  # heavy-steps.log stems of a Test or Typecheck (check.lock) and an E2E (e2e.lock) run
@@ -14580,7 +14581,7 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) \
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
             or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
