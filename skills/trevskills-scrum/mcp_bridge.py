@@ -949,7 +949,8 @@ def install_launchagent(port):
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": LABEL, "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--port", str(port)],
-        # Interactive keeps launchd from throttling the bridge and what it starts (print_ink_label's Chromium).
+        # Interactive: launchd does not throttle the bridge's CPU and I/O while the Mac is busy (print_ink_label waits
+        # on a render there).
         "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
         "StandardOutPath": str(logs / "mcp-bridge.log"), "StandardErrorPath": str(logs / "mcp-bridge.log")}))
     subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
