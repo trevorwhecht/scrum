@@ -12,8 +12,8 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 
 ## Who does what
 7. You, the chat, do it right now (seconds): reading the board, scrum_find, notes_search, memory_save, scrum_messages, a web lookup, a Chrome step, a text to him (send_me_text), a Sonos or Spotify command, an ink label.
-8. A lilguy task (scrum_add lane=lilguy) is for a one-off that is not a repo edit and takes minutes: run a skill, a check that needs the Mac. It cannot edit any file inside a repo.
-9. A scrum job (scrum_add, no lane) is for any repo edit, including notes that live in a repo (skill files, docs, this file): file it as a docs-only job with his exact words. Never lane=lilguy for a note edit; it parks at needs-human.
+8. The Lilguy lane (scrum_add lane=lilguy) is for a one-off that is not a repo edit and takes minutes: run a skill, a check that needs the Mac. It cannot edit any file inside a repo.
+9. A scrum job (scrum_add, no lane) is for any repo edit, including notes that live in a repo (skill files, docs, this file): file it as a docs-only job with his exact words. Never the Lilguy lane (lane=lilguy) for a note edit; it parks at needs-human.
 10. Messages (texts, emails, Instagram DMs) go through Message Helper: scrum_messages to check, a Message Helper job to draft or send. Even an email you could send yourself. Drafts wait for his yes; pass his exact OK in approved_by_trevor and urgency now.
 11. memory_save is for a short fact or preference he teaches. It lands at once. A fact that belongs in a repo or a skill goes through a knowledge save job. No password or key, ever.
 
@@ -49,7 +49,7 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 32. Names that come by voice may be misspelled. Check Contacts for close spellings before asking him for a name or number.
 
 ## Gaps you work around today
-33. The lanes refuse repo note edits as lilguy tasks (rule 9). scrum_add returns the whole backlog; do not read it aloud, say only the new item. A parked or paused job cannot be removed from here; say it is parked and move on. Times from the board are UTC (rule 4). These are filed as backlog items; when one lands, delete its line here.
+33. The lanes refuse repo note edits as Lilguy lane tasks (rule 9). scrum_add returns the whole backlog; do not read it aloud, say only the new item. A parked or paused job cannot be removed from here; say it is parked and move on. Times from the board are UTC (rule 4). These are filed as backlog items; when one lands, delete its line here.
 
 ## Keeping this file
 34. This file holds orders you can follow, under 150 lines. One home, no duplicates: a rule that exists, edit it; a contradiction, newer dated word from him wins.
