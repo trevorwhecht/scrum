@@ -1143,6 +1143,20 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("API_KEY=[redacted]", read)
         self.assertIn("postgres://bob:[redacted]@db.example.com", read)
 
+    def test_sessions_title_redacted_before_it_is_cut(self):
+        cwd = str(self.home / "Developer" / "home")
+        pw_ask = "pw title check " + "w" * 42 + " https://bob:hunter2passwordlong@db.example.com/x"
+        url_ask = "url title check " + "u" * 16 + f" https://scrum-phone.example.app/mcp/{SESSION_SECRET}"
+        self.session(cwd, "abab7777-0000", [self.user(cwd, pw_ask)])
+        self.session(cwd, "acac8888-0000", [self.user(cwd, url_ask)])
+        listed = self.call("sessions_list")[1]
+        found = self.call("sessions_search", {"query": "title check"})[1]
+        for out in (listed, found):
+            self.assertIn("pw title check", self.line_of(out, "abab7777-0000"))
+            self.assertIn("url title check", self.line_of(out, "acac8888-0000"))
+            for bad in ("hunter2", SESSION_SECRET[:6]):
+                self.assertNotIn(bad, out)
+
     def test_sessions_list_says_shop_mac_asleep(self):
         cwd = str(self.home / "Developer" / "home")
         self.session(cwd, "f0f0f0f0-1", [self.user(cwd, "main mac ask")])

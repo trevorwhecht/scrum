@@ -393,7 +393,7 @@ def short(text, n):
 
 
 def label(e, scrub):
-    bits = [e["mac"], scrub(e["project"]), scrub(short(e["title"], TITLE_MAX)), e["state"], f"last active {when(e['last'])}"]
+    bits = [e["mac"], scrub(e["project"]), short(scrub(e["title"]), TITLE_MAX), e["state"], f"last active {when(e['last'])}"]
     if e.get("job"):
         bits.append(f"scrum job {e['job']}")
     return " | ".join(bits) + f" | session {e['id']}"
