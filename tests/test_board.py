@@ -9904,6 +9904,22 @@ class BoardTest(unittest.TestCase):
         self.assertIn("001-first", (self.root / "jobs" / "002-second" / "dependency.log").read_text())
         self.assertNotIn("stopTitle", job)
 
+    def test_wake_waiting_held_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["002-second"], "lost": []})
+        job = self.jobs()[1]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+
+    def test_wake_waiting_over_room_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, room=0), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root, room=1), {"ready": ["002-second"], "lost": []})
+
     def test_wake_waiting_missing_dependency_never_stops(self):
         self.wait_board({"id": "003-third", "stage": "waiting", "depends_on": ["009-missing"]})
         self.assertEqual(board.wake_waiting(self.root), {"ready": ["003-third"], "lost": []})
@@ -9931,12 +9947,6 @@ class BoardTest(unittest.TestCase):
             {"key": "a", "label": "Try again", "command": "approve 002-second"},
             {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
         self.assertNotIn("wake", job)
-
-    def test_wake_waiting_dropped_dependency_while_held_still_drops_it(self):
-        self.wait_board({"id": "001-first", "stage": "aborted"},
-                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
-        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": []})
-        self.assertEqual((self.jobs()[1]["stage"], self.jobs()[1]["depends_on"]), ("waiting", []))
 
     def test_wait_on_then_keeps_worktree_and_records_wake(self):
         self.wait_board({"id": "001-first", "stage": "review"},

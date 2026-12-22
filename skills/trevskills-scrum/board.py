@@ -11808,11 +11808,12 @@ def wake_waiting(root, room=None, hold=None) -> dict:
             if pending:
                 continue  # its request is on the backlog again: wait for the job that runs it
             dropped = [d for d in gone if not moved_to(by_id.get(d))]  # removed for good: nobody needs to answer for it
-            if dropped:
-                j["depends_on"] = [d for d in deps if d not in dropped]
-                deps = j["depends_on"]
-                gone = [d for d in gone if d not in dropped]
-                note = f"dropped {', '.join(dropped)} from depends_on: aborted or removed, so this job no longer waits on it"
+            note = f"dropped {', '.join(dropped)} from depends_on: aborted or removed, so this job no longer waits on it"
+            deps = [d for d in deps if d not in dropped]
+            gone = [d for d in gone if d not in dropped]
+
+            def apply_drop(j=j, deps=deps, dropped=dropped, note=note):
+                j["depends_on"] = deps
                 j["reason"] = note
                 try:  # a line in the job's own folder so Trevor can undo it
                     (Path(root) / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
@@ -11820,12 +11821,18 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                         f.write(f"{now()} {note}\n")
                 except OSError as e:
                     print(f"wake_waiting: {j['id']}: dependency.log: {e}", file=sys.stderr)
+
+            # with nothing left to wait on, the drop waits for the claim: a held or over-room job keeps its depends_on so a later tick sees it
+            if dropped and (deps or j.get("wake_at") or gone):
+                apply_drop()
             if gone:
                 dep = next((d for d in gone if moved_to(by_id.get(d))), gone[0])  # any moved blocker, not only the first gone
                 lost[j["id"]] = (dep, j.pop("wake", None), moved_to(by_id.get(dep)), list(deps))
             elif all(dep_met(by_id.get(d)) for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
+                if dropped and j.get("depends_on") != deps:
+                    apply_drop()
                 if j.get("wake"):  # no sound: serve.py spawns the retry right away, the card only covers a dead session
                     q = (f"retry: {deps[0]} is done, so this job tries again." if deps else
                          f"retry: {', '.join(dropped)} was aborted or removed, so this job tries again." if dropped else
