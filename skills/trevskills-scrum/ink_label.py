@@ -13,7 +13,7 @@ Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_INK_LABEL_REND
 whose lp, lpstat and ssh replace /usr/bin's), SCRUM_INK_LABEL_WAIT (seconds to wait for the queue, default 10),
 SCRUM_INK_LABEL_CACHE (the bundle cache).
 """
-import json, os, re, shlex, shutil, struct, subprocess, sys, tempfile, time  # noqa: E401
+import argparse, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, time  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +25,8 @@ COPIES_MAX = 5
 RENDERER = HERE / "ink-label-render.mjs"
 OWA_DIR_DEFAULT = Path.home() / "Developer" / "repos" / "nextjs" / "onewitharts"
 CACHE_DIR_DEFAULT = Path.home() / ".claude" / "trevskills-scrum" / "ink-label-cache"
+RENDER_TIMEOUT = 40
+DB_URL = re.compile(r"(?:prisma\+postgres|postgres(?:ql)?)://\S+")
 # The app's label: a 4x6 in page (points) with the 4x3.5 in frame drawn across its top 252 pt.
 PAGE = (288, 432)
 FRAME_CM = (288, 0, 0, 252, 0, 180)
@@ -97,15 +99,36 @@ def _render(ink, tub, order_name, pdf):
         cmd += ["--order-name", order_name]  # the renderer trims it and falls back to the tub's note when blank
     if os.environ.get("SCRUM_INK_LABEL_ROWS"):
         cmd += ["--rows", os.environ["SCRUM_INK_LABEL_ROWS"]]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # Its own session, so a renderer that runs too long is stopped with everything it started.
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=RENDER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _stop_group(proc)
+        raise LabelError(f"The label renderer was still running after {RENDER_TIMEOUT} s, so it and its Chromium were "
+                         "stopped. Nothing printed.") from None
     if proc.returncode != 0:
-        text = (proc.stderr or proc.stdout).strip()
+        text = (err or out).strip()
         raise LabelError(f"The label renderer failed: {text.splitlines()[-1] if text else f'exit {proc.returncode}'}. "
                          "Nothing printed.")
     try:
-        return json.loads(proc.stdout.strip().splitlines()[-1])
+        return json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise LabelError("The label renderer gave no answer. Nothing printed.") from None
+
+
+def _stop_group(proc):
+    """SIGTERM the renderer's process group (playwright-core closes its Chromium on SIGTERM), then SIGKILL whatever
+    is still running in it."""
+    for sig, grace in ((signal.SIGTERM, 3), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.communicate(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _pdf_refused(check, detail):
@@ -330,9 +353,27 @@ def _choices_detail(answer):
     return detail
 
 
+def _keep(pdf, dest, result):
+    try:
+        shutil.copyfile(pdf, dest)
+    except OSError as e:
+        raise LabelError(f"The label could not be saved to {dest} ({e.strerror}). Nothing printed.") from None
+    result["pdf"] = os.path.abspath(dest)
+
+
 def print_ink_label(ink=None, tub=None, copies=1, printer="upstairs", order_name=None, dry_run=False, out=None):
-    """Render, check and print one ink label. Raises LabelError on every refusal or failure."""
+    """Render, check and print one ink label (a dry run renders, checks and saves it only). Raises LabelError on
+    every refusal or failure, with any database URL in its text redacted."""
     started = time.monotonic()
+    try:
+        result = _label_job(ink, tub, copies, printer, order_name, dry_run, out)
+    except LabelError as e:
+        raise LabelError(DB_URL.sub("[redacted]", str(e))) from None
+    result["seconds"] = round(time.monotonic() - started, 2)
+    return result
+
+
+def _label_job(ink, tub, copies, printer, order_name, dry_run, out):
     ink, tub, copies, printer, order_name = _checked(ink, tub, copies, printer, order_name)
     result = {"ink": None, "ink_id": None, "tub_id": tub, "grams": None, "order_name": order_name, "copies": copies,
               "printer": printer, "queue": QUEUES[printer], "result": None, "job": None, "detail": "", "choices": [],
@@ -349,12 +390,18 @@ def print_ink_label(ink=None, tub=None, copies=1, printer="upstairs", order_name
             check_pdf(pdf)
             result.update(ink=answer["ink"]["name"], ink_id=answer["ink"]["id"], tub_id=answer["tub"]["id"],
                           grams=answer["grams"], order_name=answer["orderName"])
+            if out is not None:
+                _keep(pdf, Path(out).expanduser(), result)
             if dry_run:
-                raise LabelError("not built yet")
-            _print(printer, pdf, copies, result)
+                if out is None:
+                    fd, kept = tempfile.mkstemp(prefix="ink-label-", suffix=".pdf")
+                    os.close(fd)
+                    _keep(pdf, Path(kept), result)
+                result.update(result="dry run", detail="Nothing printed.")
+            else:
+                _print(printer, pdf, copies, result)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    result["seconds"] = round(time.monotonic() - started, 2)
     return result
 
 
@@ -376,4 +423,35 @@ def answer_text(result):
         return f"Printed {copies} of {label} on {where}, CUPS job {result['job']}."
     if result["result"] == "waiting":
         return f"Sent {copies} of {label} to {where} as CUPS job {result['job']}, but it is not printed yet: {result['detail']}"
+    if result["result"] == "dry run":
+        return f"Dry run: made {label} for {copies} on {where} and saved it to {result['pdf']}. Nothing printed."
     return result["detail"]
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Print One With Arts' ink label for a saved ink or tub.")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--ink", help="ink name, Pantone code or ink id")
+    which.add_argument("--tub", type=int, help="tub id, e.g. 121")
+    p.add_argument("--copies", type=int, default=1, help="1 to 5")
+    p.add_argument("--printer", default="upstairs", help="upstairs (POLONO_PL60) or downstairs (Knaon_Printer_1)")
+    p.add_argument("--order-name", help="order name on the label; default the tub's note")
+    p.add_argument("--dry-run", action="store_true", help="render and check the label, print nothing")
+    p.add_argument("--out", help="also save the label PDF here")
+    p.add_argument("--max-seconds", type=float, help="exit 1 when the call took longer")
+    a = p.parse_args(argv)
+    try:
+        result = print_ink_label(ink=a.ink, tub=a.tub, copies=a.copies, printer=a.printer, order_name=a.order_name,
+                                 dry_run=a.dry_run, out=a.out)
+    except LabelError as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+    print(json.dumps(result))
+    if a.max_seconds is not None and result["seconds"] > a.max_seconds:
+        print(f"slower than --max-seconds {a.max_seconds:g}: {result['seconds']} s", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

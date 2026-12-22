@@ -1,7 +1,7 @@
 """ink_label.py and ink-label-render.mjs: print_ink_label's input checks, the read-only ink lookup, the app's label
 gates, the PDF check, and that only the named CUPS queue prints. lp, lpstat and ssh are fakes in a temp folder
 (SCRUM_INK_LABEL_BIN); nothing reaches a real printer or the shop Mac."""
-import json, os, re, shutil, subprocess, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import json, os, re, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -346,6 +346,95 @@ class QueueTest(ShopCase):
         self.assert_no_print()
 
 
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+class FailureTest(ShopCase):
+    """Each failure is a tool error that names it, with any database URL redacted, and nothing printed."""
+
+    def test_renderer_failure_redacts_database_url(self):
+        accel = "prisma+postgres://accelerate.prisma-data.net/?api_key=eyJhbGciOi"
+        self.reply({"crash": f"PrismaClientInitializationError: cannot reach {DB_URL} or {accel} now"})
+        msg = self.refused(tub=121)
+        self.assertEqual(msg, "The label renderer failed: PrismaClientInitializationError: cannot reach [redacted] or "
+                              "[redacted] now. Nothing printed.")
+        self.reply({"ok": False, "error": "Tub 121 lookup failed at postgres://owa:hunter2@db.example.com/owa"})
+        self.assertEqual(self.refused(tub=121), "Tub 121 lookup failed at [redacted]")
+        self.assertEqual(self.calls(), [])
+
+    def test_node_or_onewitharts_missing_is_named(self):
+        os.environ.pop("SCRUM_INK_LABEL_RENDER")
+        nowhere = self.dir / "no-node"
+        nowhere.mkdir()
+        with unittest.mock.patch.dict(os.environ, {"PATH": str(nowhere)}), \
+                unittest.mock.patch.object(ink_label, "UV_EXTRA_DIRS", [str(nowhere / "uv")]):
+            self.assertEqual(self.refused(tub=121),
+                             f"node was not found on PATH or in {nowhere / 'uv'}. Nothing printed.")
+        shutil.rmtree(self.owa / "node_modules")
+        self.assertEqual(self.refused(tub=121),
+                         f"{self.owa / 'node_modules'} is missing; run npm install in {self.owa}. Nothing printed.")
+        os.environ["SCRUM_OWA_DIR"] = str(self.dir / "no-owa")
+        self.assertEqual(self.refused(tub=121), f"The onewitharts checkout {self.dir / 'no-owa'} is missing, so there "
+                                                "is no label code to run. Nothing printed.")
+        self.assert_nothing_ran()
+
+    def test_renderer_still_running_is_stopped_with_its_children(self):
+        self.reply({"hang": True})
+        with unittest.mock.patch.object(ink_label, "RENDER_TIMEOUT", 2):
+            self.assertEqual(self.refused(tub=121), "The label renderer was still running after 2 s, so it and its "
+                                                    "Chromium were stopped. Nothing printed.")
+        pids = json.loads((self.fake / "pids.json").read_text())
+        deadline = time.monotonic() + 30
+        while not all(map(gone, pids)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual([gone(p) for p in pids], [True, True])
+        self.assertEqual(self.calls(), [])
+
+    @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
+    def test_dry_run_prints_nothing(self):
+        out = self.dir / "saved" / "label.pdf"
+        out.parent.mkdir()
+        result = ink_label.print_ink_label(tub=121, copies=2, printer="downstairs", dry_run=True, out=str(out))
+        self.assertEqual((result["result"], result["job"], result["pdf"]), ("dry run", None, str(out)))
+        self.assertEqual(out.read_bytes(), make_pdf())
+        self.assertEqual(ink_label.answer_text(result),
+                         "Dry run: made the 6218 C Grey label (800 g, order Compa Coffee) for 2 copies on downstairs "
+                         f"(Knaon_Printer_1) and saved it to {out}. Nothing printed.")
+        kept = ink_label.print_ink_label(tub=121, dry_run=True)["pdf"]
+        self.addCleanup(os.unlink, kept)
+        self.assertEqual(Path(kept).read_bytes(), make_pdf())
+        (self.fake / "good.pdf").write_bytes(make_pdf(text=False))
+        self.assertIn("failed its text box check", self.refused(tub=121, dry_run=True, out=str(out)))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(self.renders()), 3)
+
+    @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
+    def test_cli_prints_the_result_and_exits_1_on_error_or_when_slow(self):
+        out = self.dir / "label.pdf"
+        cli = [sys.executable, str(SKILL / "ink_label.py")]
+        r = subprocess.run([*cli, "--dry-run", "--tub", "121", "--out", str(out)], capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        answer = json.loads(r.stdout)
+        self.assertEqual({k: answer[k] for k in ("result", "ink", "grams", "order_name", "pdf")},
+                         {"result": "dry run", "ink": "6218 C Grey", "grams": 800, "order_name": "Compa Coffee",
+                          "pdf": str(out)})
+        r = subprocess.run([*cli, "--dry-run", "--tub", "121", "--max-seconds", "0"], capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["result"], "dry run")
+        self.assertIn("slower than --max-seconds 0", r.stderr)
+        os.unlink(json.loads(r.stdout)["pdf"])
+        r = subprocess.run([*cli, "--tub", "121", "--copies", "9"], capture_output=True, text=True, timeout=120)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (1, {"error": "copies must be a whole number from 1 to 5."}))
+        self.assertEqual(self.calls(), [])
+
+
 @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
 class PdfCheckTest(unittest.TestCase):
     def setUp(self):
@@ -407,6 +496,12 @@ class LookupTest(ShopCase):
                             "--pick-only", *args], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.splitlines()[-1])
+
+    def test_renderer_redacts_database_url_in_its_own_errors(self):
+        # A crash quotes what it failed on; here the argument parser quotes a URL.
+        r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(self.owa), DB_URL], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "ink-label-render: unknown argument [redacted]\n"))
 
     def test_wrong_name_prints_nothing(self):
         self.rows([ink_row(7, "Test Blue", "2935 C")], [tub_row(70, 7)])
