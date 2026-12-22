@@ -60,7 +60,7 @@ scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the g
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -313,6 +313,19 @@ def added_summary(reply, urgency):
     return {key: out[key] for key in ("added", "id", "text", "started") if key in out}
 
 
+NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)
+NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|\bSKILL\b|\b(skill file|rules file|docs?)\b", re.I)
+NOTE_HOME = re.compile(r"~/Developer/home|\bhome repo\b|\bmemory\b", re.I)
+
+
+def repo_note_edit(text):
+    """Job 3064: true when one sentence of a Lilguy text has an edit verb and a repo doc target (the task lane edits no
+    repo file), unless it names the home repo or memory, which the task lane and memory_save already handle."""
+    if NOTE_HOME.search(text or ""):
+        return False
+    return any(NOTE_VERB.search(s) and NOTE_TARGET.search(s) for s in re.split(r"[.!?]\s|\n", text or ""))
+
+
 def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
@@ -337,12 +350,20 @@ def t_add(a):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
     marker = "{for-later} " if a.get("for_later") else ""
-    text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
+    routed = lane == "lilguy" and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
+    if routed:
+        import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
+        routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    if routed:
+        text = f"Lane: simple — knowledge save. {a['text']}"
+    else:
+        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
     reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                         {"op": "add", "text": text, "urgency": urgency,
                                          **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
                                             if approval is not None else {})}))
-    return added_summary(reply, urgency)
+    out = added_summary(reply, urgency)
+    return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
@@ -766,7 +787,8 @@ TOOLS = {
                   "starts a job for it at once. It refuses work that looks already queued or running and returns the "
                   "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
                   "one-off task that is not a code change (send a text or email, run a skill, check something) for "
-                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Reading his Messages "
+                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
+                  "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
                   "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
                   "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
                   "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "
