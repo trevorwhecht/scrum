@@ -3600,6 +3600,19 @@ class BoardTest(unittest.TestCase):
         board.cmd_set(self.root, first, ["stage=done"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [second])
 
+    def test_resume_blocker_given_jobs_and_alive_reads_nothing(self):
+        """Job 3023: `jobs` skips read_board, `alive` replaces this call's own ps scan."""
+        parent, (a, b2, c) = self.runall(3)
+        for k in (a, b2, c):
+            self.spec(k, "src/shared.py")
+        board.cmd_set(self.root, a, ["stage=build"])
+        board.cmd_set(self.root, b2, self.STALLED, internal=True)
+        jobs = board.read_board(self.root)["jobs"]
+        with mock.patch.object(board, "read_board", side_effect=AssertionError("read_board called")), \
+                mock.patch.object(board, "session_alive_fn", side_effect=AssertionError("ps scan")):
+            hit = board.resume_blocker(self.root, b2, jobs=jobs, alive=lambda: (lambda job: True))
+        self.assertEqual(hit, f"sibling {a} shares src/shared.py")
+
     def runall(self, n):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "backlog.md").write_text("".join(f"- [ ] item {chr(97 + i)}\n" for i in range(n)))
