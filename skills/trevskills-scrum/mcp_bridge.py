@@ -61,9 +61,11 @@ running jobs with the Mac each is on (it reads pulse.log and shop-room.json dire
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.modules.setdefault("mcp_bridge", sys.modules[__name__])  # run as a script, notes.py and claude_map.py share its ToolError
@@ -172,8 +174,19 @@ def is_running(job):
     return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
 
 
+def pacific(iso):
+    """An ISO time as Pacific local time ('2026-12-21 2:08 pm PST'), or None when it is not a parseable time."""
+    try:
+        t = datetime.fromisoformat(iso).astimezone(ZoneInfo("America/Los_Angeles"))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    return f"{t:%Y-%m-%d} {t.hour % 12 or 12}:{t:%M} {'am' if t.hour < 12 else 'pm'} {t:%Z}"
+
+
 def brief(job, full=False):
     out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if (local := pacific(job.get("updatedAt"))):
+        out["updatedAtPacific"] = local
     if has_mac(job):
         out["mac"] = mac_of(job)
     if job.get("paused"):
@@ -715,10 +728,13 @@ TOOLS = {
                      "workers with room.", {}, [], RO),
     "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
-                      "options. Omit project for every project.", {"project": PROJECT}, [], RO),
+                      "options. Omit project for every project."
+                      " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
-                    "unless include_done.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
-    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped.",
+                    "unless include_done."
+                    " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped."
+                  " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.",
                   {"project": PROJECT, "job_id": JOB}, ["project", "job_id"], RO),
     "scrum_answer": (t_answer, "Answer a stopped job's question by picking one of its option keys (a, b or c), exactly "
                      "like clicking it on the dashboard. note replaces a rework option's preset text. Confirm the pick "

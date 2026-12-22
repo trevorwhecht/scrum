@@ -915,6 +915,38 @@ class BridgeTest(unittest.TestCase):
         job = json.loads(self.call("scrum_job", {"project": "vanguard", "job_id": "102"})["content"][0]["text"])
         self.assertEqual(job["mac"], "main")
 
+    def test_job_times_carry_pacific_local(self):
+        job = {"id": "9", "title": "T", "stage": "needs-human", "updatedAt": "2026-12-21T22:08:00+00:00"}
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job]):
+            waiting = json.loads(self.call("scrum_waiting", {"project": "vanguard"})["content"][0]["text"])[0]
+            board = json.loads(self.call("scrum_board", {"project": "vanguard"})["content"][0]["text"])[0]
+            one = json.loads(self.call("scrum_job", {"project": "vanguard", "job_id": "9"})["content"][0]["text"])
+        for out in (waiting, board, one):
+            self.assertEqual(out["updatedAtPacific"], "2026-12-21 2:08 pm PST")
+            self.assertEqual(out["updatedAt"], "2026-12-21T22:08:00+00:00")
+
+    def test_pacific_time_across_dst(self):
+        for iso, want in [("2026-07-01T21:08:00+00:00", "2026-07-01 2:08 pm PDT"),
+                          ("2026-03-08T09:59:00+00:00", "2026-03-08 1:59 am PST"),
+                          ("2026-03-08T10:01:00+00:00", "2026-03-08 3:01 am PDT")]:
+            self.assertEqual(mcp_bridge.pacific(iso), want)
+
+    def test_pacific_date_rolls_back(self):
+        self.assertEqual(mcp_bridge.pacific("2026-12-21T03:00:00+00:00"), "2026-12-20 7:00 pm PST")
+
+    def test_pacific_time_missing_or_bad_is_skipped(self):
+        for job in ({"id": "1"}, {"id": "1", "updatedAt": "garbage"}, {"id": "1", "updatedAt": 5}):
+            self.assertNotIn("updatedAtPacific", mcp_bridge.brief(job))
+        self.assertIsNone(mcp_bridge.pacific("garbage"))
+
+    def test_time_tools_describe_pacific(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        for name in ("scrum_waiting", "scrum_board", "scrum_job"):
+            d = tools[name]["description"]
+            self.assertIn("UTC", d)
+            self.assertIn("updatedAtPacific", d)
+            self.assertIn("read aloud", d)
+
     def test_status_one_slow_board_is_named(self):
         FakeDashboard.hang.clear()
         self.addCleanup(FakeDashboard.hang.set)
