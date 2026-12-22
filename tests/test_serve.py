@@ -24612,6 +24612,24 @@ class BoardActivityCacheTest(_OwnServer, unittest.TestCase):
             self.assertEqual(self.serve.cached_board_with_activity(self.root, "repo"), {"n": 1})
         self.assertEqual(len(self.computes), 2)
 
+    def test_held_lock_returns_cached_board_at_once(self):
+        with mock.patch.object(self.serve, "board_with_activity", side_effect=self.stub):
+            self.assertEqual(self.serve.cached_board_with_activity(self.root, "repo"), {"n": 1})
+            key, at, data = self.serve.BOARD_ACTIVITY_CACHE[str(self.root)]
+            self.serve.BOARD_ACTIVITY_CACHE[str(self.root)] = (key, at - 61, data)  # expired, so a free lock would recompute
+            lock = self.serve.BOARD_ACTIVITY_LOCKS[str(self.root)]
+            lock.acquire()
+            self.addCleanup(lambda: lock.locked() and lock.release())
+            got = []
+            worker = threading.Thread(target=lambda: got.append(self.serve.cached_board_with_activity(self.root, "repo")))
+            started = time.monotonic()
+            worker.start()
+            worker.join(1)
+            self.assertFalse(worker.is_alive(), "waited on the held lock")
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual(got, [{"n": 1}])
+            self.assertEqual(len(self.computes), 1)
+
     def test_board_change_recomputes(self):
         with mock.patch.object(self.serve, "board_with_activity", side_effect=self.stub):
             self.assertEqual(self.serve.cached_board_with_activity(self.root, "repo"), {"n": 1})

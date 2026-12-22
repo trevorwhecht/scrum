@@ -13064,11 +13064,18 @@ def cached_board_with_activity(root, project):
     """GET /p/<project>/board.json: board_with_activity(root, project), reused while board.json keeps its file_key and
     the result is younger than BOARD_ACTIVITY_TTL. A per-root lock is held across the compute, so a burst of polls on an
     uncached board waits for one compute and shares it. A ValueError (malformed or mid-write) caches nothing and is raised.
-    Callers never mutate the result. The seconds spent waiting on the lock go to note_lock_wait (job 2477)."""
+    Callers never mutate the result. When the lock is already held (another poll is computing) and a cached board exists,
+    that cached board is returned at once, however old, never waiting for the compute (job 3016: board.json 36 s on a lock
+    wait); only an uncached board waits. The seconds spent waiting on the lock go to note_lock_wait (job 2477)."""
     with BOARD_ACTIVITY_GUARD:
         lock = BOARD_ACTIVITY_LOCKS.setdefault(str(root), threading.Lock())
     t0 = time.monotonic()
-    with lock:
+    if not lock.acquire(blocking=False):
+        stale = BOARD_ACTIVITY_CACHE.get(str(root))
+        if stale:
+            return stale[2]
+        lock.acquire()
+    try:
         note_lock_wait(time.monotonic() - t0)
         key = file_key(root / "board.json")
         hit = BOARD_ACTIVITY_CACHE.get(str(root))
@@ -13077,6 +13084,8 @@ def cached_board_with_activity(root, project):
         data = board_with_activity(root, project)
         BOARD_ACTIVITY_CACHE[str(root)] = (key, time.monotonic(), data)
         return data
+    finally:
+        lock.release()
 
 
 FINISHED = ("done", "aborted")
