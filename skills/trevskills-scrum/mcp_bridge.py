@@ -23,7 +23,7 @@ internet. Every request must carry the secret, either as the last path segment
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
-follows (its key lines are also in the initialize instructions). scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+follows (its key lines are also in the initialize instructions; both end with the "Open orders" block of open_order.orders_digest_text, read from a cache file). scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
