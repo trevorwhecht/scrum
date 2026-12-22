@@ -4412,6 +4412,38 @@ class ServeTest(unittest.TestCase):
         for i in ids:
             self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
 
+    def test_board_with_activity_reads_board_and_ps_once_for_every_stalled_child(self):
+        """job 3024: one board build with 3 stalled child jobs calls board.resume_blocker 3 times but reads board.json
+        (read_board) and scans ps (session_alive_fn) at most once for all of them, and each child still gets its refusal."""
+        b = self.serve.board
+        parent, busy, *kids = (b.cmd_new(self.root, t) for t in ("Memo parent", "Busy sibling", "Kid 1", "Kid 2", "Kid 3"))
+        self.edit_job(parent, lane="runall", stage="running", children=[busy, *kids])
+        self.edit_job(busy, parent=parent, parallel=True, stage="build")
+        for k in kids:
+            self.edit_job(k, parent=parent, parallel=True, stage="needs-human",
+                          reason="stalled in build: no board update for 30 min. Fix: click Resume.")
+        for k in (busy, *kids):
+            (self.root / "jobs" / k / "spec.md").write_text("# x\n## Likely files\n- `skills/x/SKILL.md`: why\n")
+        real_read = b.read_board
+        reads, scans = [], []
+
+        def read_board(root):
+            reads.append(sys._getframe(1).f_code.co_name)
+            return real_read(root)
+
+        def session_alive_fn(*a, **kw):
+            scans.append(1)
+            return lambda job: True  # the busy sibling has a live session
+
+        with mock.patch.object(b, "machine_ok", return_value=None), mock.patch.object(b, "read_board", read_board), \
+                mock.patch.object(b, "session_alive_fn", session_alive_fn):
+            data = self.serve.board_with_activity(self.root, "repo")
+        jobs = {j["id"]: j for j in data["jobs"]}
+        for k in kids:
+            self.assertIn(f"sibling {busy} shares skills/x/SKILL.md", jobs[k]["resumeRefusal"])
+        self.assertEqual(reads.count("resume_blocker"), 0, "resume_blocker takes the build's already-read jobs")
+        self.assertEqual(len(scans), 1, "one ps scan for the whole build")
+
     @mock.patch("board.session_alive_fn", new=lambda: (lambda job: True))  # the in-progress sibling has a live session
     def test_board_json_waiting_on_sibling(self):
         b = self.serve.board
