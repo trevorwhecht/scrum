@@ -1650,6 +1650,17 @@ class ContractTest(unittest.TestCase):
         self.assertIn("makes no job: tell Trevor to run it in a Claude chat", self.lane("task"))
         self.assertIn("not lane=lilguy", self.lane("commands"))
 
+    def test_task_lane_permission_block_resumes(self):
+        """Job 3038: a macOS permission block offers carry on (resume), never a rework note."""
+        task = self.lane("task")
+        bullet = next(l for l in task.splitlines() if "**Mac permission.**" in l)
+        for phrase in ("Local Network", '--a "I switched it on, carry on=resume $ID"',
+                       '--b "Remove this job=abort $ID --cascade"', "--title BUILDER_BLOCKED", "--recommend a",
+                       "is never a `rework` option", "report.md keeps the steps done so far"):
+            self.assertIn(phrase, bullet, phrase)
+        self.assertIn("Any other block is a `B ask` with `--title BUILDER_BLOCKED`, never a silent stop.", task)
+        self.assertLess(task.index("**Mac permission.**"), task.index("Any other block is a"))
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()
@@ -3878,7 +3889,7 @@ class ContractTest(unittest.TestCase):
         """`board.py ask` refuses an ask offering only resume/abort unless it is an automatic (exempt) ask."""
         import shlex
         exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
-                  "Before the spec: ", "PICK: ")  # job 2494: Answer carries the answer as its note
+                  "Before the spec: ", "PICK: ", "blocked: macOS permission: ")  # job 2494: Answer carries the answer as its note
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)
         seen_exempt = set()

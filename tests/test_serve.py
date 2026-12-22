@@ -26836,10 +26836,10 @@ class AutoAnswerTest(unittest.TestCase):
         (self.root / "jobs").mkdir()
         (self.root / "board.json").write_text('{"jobs": []}')
 
-    def ask(self, title="BUILDER_BLOCKED", command="resume {id}", age=None, lane=None, recommend="a"):
-        """A needs-human job whose option a runs `command`, backdated `age` seconds before NOW; returns its id."""
+    def ask(self, title="BUILDER_BLOCKED", command="resume {id}", age=None, lane=None, recommend="a", label="A", label_b="B"):
+        """A needs-human job whose option a (label `label`) runs `command`, backdated `age` seconds before NOW; returns its id."""
         jid = self.board.cmd_new(self.root, "x")
-        self.board.cmd_ask(self.root, jid, "Q?", [f"A={command.format(id=jid)}", f"B=abort {jid} --requeue"],
+        self.board.cmd_ask(self.root, jid, "Q?", [f"{label}={command.format(id=jid)}", f"{label_b}=abort {jid} --requeue"],
                            recommend=(recommend, "because") if recommend else None, title=title)
         path = self.root / "board.json"
         data = json.loads(path.read_text())
@@ -26871,6 +26871,19 @@ class AutoAnswerTest(unittest.TestCase):
             self.serve.auto_answer_tick("reg", self.root, self.jobs(), self.NOW if now is None else now)
         self.log = log
         return gate, ans
+
+    def test_first_person_label_is_not_a_candidate(self):
+        for label in ("Carry on after I clean dev", "I switched on Local Network for python3.14, carry on",
+                      "Carry on, I've cleaned dev"):
+            with self.subTest(label=label):
+                self.assertFalse(self.candidate(self.ask(label=label)))
+
+    def test_plain_label_is_still_a_candidate(self):
+        for label in ("Try again", "Retry in dev", "Continue Is fine"):
+            with self.subTest(label=label):
+                self.assertTrue(self.candidate(self.ask(label=label)))
+        with self.subTest(label="non-recommended option b"):
+            self.assertTrue(self.candidate(self.ask(label_b="I cleaned dev")))
 
     def test_main_checkout_guard_ask_is_not_a_candidate(self):
         """Job 2800: an aged guard ask recommending resume is left to the auto_resume guard retry (main_guard_clear), not picked while main is dirty."""
@@ -26948,11 +26961,48 @@ class AutoAnswerTest(unittest.TestCase):
         self.write_stop(plain, "# Stop\n\n3 tests failed\n")
         missing = self.ask()
         rework = self.ask(command="rework {id} \"fix it\"")
-        self.write_stop(rework, "# Stop\n\nRead denied by permission\n")
+        self.write_stop(rework, "# Stop\n\n3 tests failed\n")
         for jid in (plain, missing, rework):
             self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(jid)), jid)
         gate, ans = self.tick(yes={plain, missing, rework})
         self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {plain, missing, rework})
+
+    def set_question(self, jid, text):
+        path = self.root / "board.json"
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["question"] = text
+        path.write_text(json.dumps(data))
+
+    def test_denied_stop_blocks_rework_pick(self):
+        """Job 3042: a rework pick on a stop only a permission clears is held, as a resume pick is."""
+        for phrase in ("Read denied by permission", "authorization denied", "tools absent",
+                       "allow Local Network for python3.14", "macOS Privacy Settings"):
+            for command in ("rework {id} \"fix it\"", "resume {id}"):
+                with self.subTest(phrase=phrase, command=command):
+                    jid = self.ask(command=command)
+                    self.write_stop(jid, f"# Stop\n\n{phrase}\n")
+                    self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+                    gate, ans = self.tick(yes={jid})
+                    self.assertNotIn(jid, [c.args[2]["id"] for c in ans.call_args_list])
+
+    def test_denied_stop_reads_question(self):
+        """Job 3042: the ask text counts too, with stop.md missing or plain."""
+        text = "Please allow Local Network for python3.14 in macOS Privacy settings"
+        for command in ("rework {id} \"fix it\"", "resume {id}"):
+            with self.subTest(command=command, stop="missing"):
+                jid = self.ask(command=command)
+                self.set_question(jid, text.upper())
+                self.assertTrue(self.serve.denied_stop(self.root, self.job(jid)))
+                self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+                gate, ans = self.tick(yes={jid})
+                self.assertNotIn(jid, [c.args[2]["id"] for c in ans.call_args_list])
+            with self.subTest(command=command, stop="plain"):
+                jid = self.ask(command=command)
+                self.write_stop(jid, "# Stop\n\n3 tests failed\n")
+                self.set_question(jid, text)
+                self.assertTrue(self.serve.denied_stop(self.root, self.job(jid)))
+        plain = self.ask(command="rework {id} \"fix it\"")
+        self.assertFalse(self.serve.denied_stop(self.root, self.job(plain)))
 
     def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):

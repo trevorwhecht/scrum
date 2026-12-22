@@ -619,6 +619,7 @@ class BoardTest(unittest.TestCase):
         for stage, question in (("merging", "Unpushed commits in repo: x"),
                                 ("check", "waiting on the E2E queue"),
                                 ("check", "waiting on the Build queue"),
+                                ("build", "blocked: macOS permission: Local Network refused python3.14"),
                                 ("merging", "GitHub refused to start the checks because of failed account payments.")):
             with self.subTest(question=question):
                 job_id = board.cmd_new(self.root, "x")
