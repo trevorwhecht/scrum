@@ -540,6 +540,58 @@ class BridgeTest(unittest.TestCase):
             mcp_bridge.subprocess.run = orig
             os.environ.pop("SCRUM_NOTIFY_TO", None)
 
+    def test_contacts_search_runs_module_read_only(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, '[{"name": "Ann"}]', ""
+        orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        mcp_bridge._find_uv = lambda: "/x/uv"
+        try:
+            r = self.call("contacts_search", {"query": "-ann"})
+            self.assertFalse(r["isError"])
+            self.assertEqual(r["content"][0]["text"], '[{"name": "Ann"}]')
+            argv, kw = calls[-1]
+            self.assertEqual(argv[0], "/x/uv")
+            self.assertEqual(argv[-2:], ["--", "-ann"])
+            self.assertIn("message_manager.core.contacts_search", argv)
+            self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
+            self.assertTrue(self.call("contacts_search", {"query": " "})["isError"])
+            self.assertTrue(self.call("contacts_search", {"query": "x" * 300})["isError"])
+            self.assertEqual(len(calls), 1)
+            R.returncode, R.stdout = 1, '{"error": "denied"}'
+            self.assertIn("denied", self.call("contacts_search", {"query": "ann"})["content"][0]["text"])
+        finally:
+            mcp_bridge.subprocess.run = orig
+            mcp_bridge._find_uv = orig_uv
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+
+    def test_contacts_search_finds_uv_off_the_launchagent_path(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, "[]", ""
+        orig, old_path, old_dirs = mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append(argv) or R()
+        with tempfile.TemporaryDirectory() as d:
+            uv = Path(d) / "uv"
+            uv.write_text("#!/bin/sh\n")
+            uv.chmod(0o755)
+            os.environ["PATH"] = "/usr/bin:/bin"
+            try:
+                mcp_bridge.UV_EXTRA_DIRS = [d]
+                self.assertFalse(self.call("contacts_search", {"query": "ann"})["isError"])
+                self.assertEqual(calls[-1][0], str(uv))
+                mcp_bridge.UV_EXTRA_DIRS = [d + "/missing"]
+                r = self.call("contacts_search", {"query": "ann"})
+                self.assertTrue(r["isError"])
+                self.assertIn("uv was not found", r["content"][0]["text"])
+                self.assertEqual(len(calls), 1)
+            finally:
+                mcp_bridge.subprocess.run, os.environ["PATH"], mcp_bridge.UV_EXTRA_DIRS = orig, old_path, old_dirs
+
     def status(self, names=("alpha", "beta")):
         with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=list(names)):
             res = self.call("scrum_status")
