@@ -855,6 +855,31 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(r["isError"])
         self.assertIn("serve.py running", r["content"][0]["text"])
 
+    READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
+                       "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
+                       "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing"}
+    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "memory_save", "send_me_text", "sonos_play",
+                   "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
+                   "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
+                   "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next"}
+
+    def listed(self):
+        return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
+
+    def test_read_only_tool_set_pinned(self):
+        tools = self.listed()
+        names = [t["name"] for t in tools]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual({t["name"] for t in tools if t["annotations"].get("readOnlyHint") is True}, self.READ_ONLY_TOOLS)
+
+    def test_write_tool_set_pinned(self):
+        tools = self.listed()
+        self.assertEqual({t["name"] for t in tools if t["annotations"].get("readOnlyHint") is False}, self.WRITE_TOOLS)
+
+    def test_every_tool_is_in_exactly_one_pinned_set(self):
+        self.assertFalse(self.READ_ONLY_TOOLS & self.WRITE_TOOLS)
+        self.assertEqual({t["name"] for t in self.listed()}, self.READ_ONLY_TOOLS | self.WRITE_TOOLS)
+
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]
         os.environ["SCRUM_DASHBOARD_URL"] = "http://127.0.0.1:1"
