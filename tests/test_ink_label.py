@@ -315,6 +315,32 @@ class LookupTest(ShopCase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.pick("--tub", "81", "--order-name", "Ad hoc")["orderName"], "Ad hoc")
 
+    def test_refuses_no_tub_no_recipe_library_and_formula_tub(self):
+        self.rows([ink_row(1, "Lonely"), ink_row(2, "Empty", ingredients=0), ink_row(3, "Lib", series="hsa", code="123"),
+                   ink_row(4, "Half Lib", series="hsa")],
+                  [tub_row(20, 2), tub_row(30, 3), tub_row(40, 4), {"id": 90, "inkColorId": None, "sizeGrams": 800,
+                                                                   "note": "Formula", "formulaSeries": "hsa"}])
+        self.assertIn("Lonely has no tub", self.refused(ink="lonely"))
+        self.assertIn("Save its tub first", self.refused(ink="lonely"))
+        self.assertIn("Empty has no recipe rows", self.refused(ink="empty"))
+        self.assertIn("Empty has no recipe rows", self.refused(tub=20))
+        self.assertIn("Lib is linked to a library formula", self.refused(ink="lib"))
+        self.assertIn("Lib is linked to a library formula", self.refused(tub=30))
+        self.assertIn("Tub 90 is a formula tub", self.refused(tub=90))
+        self.assertEqual(self.refused(tub=91), "No tub 91")
+        self.assertEqual(self.pick("--ink", "half lib")["ink"], {"id": 4, "name": "Half Lib"})
+        self.assertEqual(self.calls(), [])
+
+    def test_blank_order_name_refused_unless_given(self):
+        self.rows([ink_row(1, "Grey A"), ink_row(2, "Grey B"), ink_row(3, "Grey C")],
+                  [tub_row(10, 1, note=None), tub_row(20, 2, note="   "), tub_row(30, 3, note="  Compa Coffee  ")])
+        for kw in ({"tub": 10}, {"tub": 20}, {"tub": 20, "order_name": "   "}, {"ink": "grey a"}):
+            self.assertIn("Call again with order_name", self.refused(**kw), kw)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.pick("--tub", "10", "--order-name", " Ad hoc ")["orderName"], "Ad hoc")
+        self.assertEqual(self.pick("--tub", "30")["orderName"], "Compa Coffee")
+        self.assertEqual(self.pick("--tub", "30", "--order-name", "Other")["orderName"], "Other")
+
     def test_renderer_reads_only(self):
         src = RENDERER.read_text()
         tx_calls = re.findall(r"\btx\.(\w+)\.(\w+)\(", src)
