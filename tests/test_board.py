@@ -16875,6 +16875,21 @@ class DigestTrevorTest(unittest.TestCase):
         _, text = self.run_trevor("003")
         self.assertEqual(self.section(text, "## Backlog"), ["None"])
 
+    def test_backlog_matched_job_in_other_project(self):
+        """Job 3072: a new backlog line whose words match a done job's feature.md in another registered project gets
+        a `  matched:` line, and the line is not counted as a second backlog entry."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        ask = "the same self-text was filed to the skills repo twice"
+        other = self.repo.parent / "other" / "scrum"
+        self.registry.write_text(json.dumps([str(self.repo), str(other.parent)]))
+        self.job(other, "411-a", "done", f"Trevor: {ask.upper()}, so drop one.\n")
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] {ask} (Trevor {today})\n- [ ] Unrelated (Trevor {today})\n")
+        self.digest("001")
+        got, text = self.run_trevor("001")
+        self.assertEqual(self.section(text, "## Backlog"), [f"- [ ] {ask} (Trevor {today})", "  matched: other/411-a (done)",
+                                                           f"- [ ] Unrelated (Trevor {today})"])
+        self.assertEqual(got["backlog"], 2)
+
     def test_answer_notes(self):
         self.digest("001")
         old = (self.day - timedelta(days=10)).isoformat(timespec="seconds")

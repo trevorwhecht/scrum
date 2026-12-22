@@ -3839,7 +3839,8 @@ def _trevor_tags(line):
 
 
 def _trevor_backlog(root, d, prev, since):
-    """The ## Backlog lines: backlog lines with a Trevor tag new since the previous digest. Writes trevor-backlog.txt."""
+    """The ## Backlog lines: backlog lines with a Trevor tag new since the previous digest, each followed by its
+    _trevor_matches lines. Writes trevor-backlog.txt."""
     path = Path(root) / "backlog.md"
     if not path.is_file():
         return []
@@ -3858,7 +3859,8 @@ def _trevor_backlog(root, d, prev, since):
         if new:
             out.append(f"- {line[2:]}")
     (d / "trevor-backlog.txt").write_text("".join(f"{t}\n" for t in dict.fromkeys(every)))
-    return out
+    matched = _trevor_matches(root, [l[2:] for l in out])
+    return [x for l in out for x in (l, *(f"  matched: {m}" for m in matched[l[2:]]))]
 
 
 def _trevor_quotes(root, d):
