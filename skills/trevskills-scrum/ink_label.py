@@ -52,7 +52,7 @@ def _checked(ink, tub, copies, printer, order_name):
         raise LabelError("printer must be upstairs or downstairs.")
     if order_name is not None and not isinstance(order_name, str):
         raise LabelError("order_name must be text.")
-    return ink, tub, copies, printer, (order_name or "").strip() or None
+    return ink, tub, copies, printer, order_name
 
 
 def _renderer_command(owa):
@@ -75,8 +75,8 @@ def _render(ink, tub, order_name, pdf):
     cache = Path(os.environ.get("SCRUM_INK_LABEL_CACHE") or CACHE_DIR_DEFAULT).expanduser()
     cmd = _renderer_command(owa) + ["--owa-dir", str(owa), "--cache", str(cache), "--out", str(pdf)]
     cmd += ["--ink", ink] if ink is not None else ["--tub", str(tub)]
-    if order_name:
-        cmd += ["--order-name", order_name]
+    if order_name is not None:
+        cmd += ["--order-name", order_name]  # the renderer trims it and falls back to the tub's note when blank
     if os.environ.get("SCRUM_INK_LABEL_ROWS"):
         cmd += ["--rows", os.environ["SCRUM_INK_LABEL_ROWS"]]
     proc = subprocess.run(cmd, capture_output=True, text=True)
