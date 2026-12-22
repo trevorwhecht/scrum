@@ -61,6 +61,9 @@ open_order puts a One With Arts order (an order number, or a customer name match
 read-only from prod) on the screen of a Mac in open_order.MACS through open_order.py (imported only when it is
 called): one shell on that Mac (ssh, or this Mac for main) wakes the display, brings an open tab of the order to the
 front or opens the staff dashboard link through open-link, and reads the front tab back before it says opened.
+botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
+botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
+that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
 scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answers {"inflight": n}, the tools/call
@@ -588,6 +591,14 @@ def t_open_order(a):
         raise ToolError(str(e)) from None
 
 
+def t_botwork_needs(a):
+    import botwork_needs  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return botwork_needs.needs(a.get("person"))
+    except botwork_needs.BotworkError as e:
+        raise ToolError(str(e)) from None
+
+
 def t_sonos_rooms(_a):
     return _sonos("rooms")
 
@@ -934,6 +945,10 @@ TOOLS = {
                     "mac": {"type": "string", "enum": ["main", "shop"],  # open_order.MACS, not imported until called
                             "description": "main is this Mac; shop is the shop Mac"}},
                    ["order", "mac"], RW),
+    "botwork_needs": (t_botwork_needs, "List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
+                      "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
+                      "a Mac that is asleep is said so. Say the names as given.",
+                      {"person": {"type": "string", "description": "One name (e.g. chang); omit for everyone"}}, [], RO),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
@@ -1005,6 +1020,7 @@ def rpc(msg):
                                   "downstairs) and tell him its answer: printed, waiting or the choices. "
                                   "Put an order on a Mac's screen with open_order (an order number or a customer "
                                   "name, on the main or shop Mac) and read him its answer as it is. "
+                                  "botwork_needs says what waits in Chang's, Weslee's or Korbin's Needs you lane. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
                                   "and read one with notes_read; notes_list lists a folder under ~/Developer, and "
                                   "notes_read reads any text file there. When he teaches a fact, save it with "

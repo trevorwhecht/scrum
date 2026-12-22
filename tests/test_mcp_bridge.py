@@ -1032,7 +1032,7 @@ class BridgeTest(unittest.TestCase):
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
-                       "sessions_read", "sessions_search"}
+                       "sessions_read", "sessions_search", "botwork_needs"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
@@ -1046,6 +1046,15 @@ class BridgeTest(unittest.TestCase):
         names = [t["name"] for t in tools]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({t["name"] for t in tools if t["annotations"].get("readOnlyHint") is True}, self.READ_ONLY_TOOLS)
+
+    def test_botwork_needs_listed_with_schema(self):
+        t = next(t for t in self.listed() if t["name"] == "botwork_needs")
+        self.assertIs(t["annotations"]["readOnlyHint"], True)
+        self.assertIs(t["annotations"].get("destructiveHint", False), False)
+        self.assertEqual(list(t["inputSchema"]["properties"]), ["person"])
+        self.assertEqual(t["inputSchema"]["properties"]["person"]["type"], "string")
+        self.assertEqual(t["inputSchema"]["required"], [])
+        self.assertIs(t["inputSchema"]["additionalProperties"], False)
 
     def test_write_tool_set_pinned(self):
         tools = self.listed()
