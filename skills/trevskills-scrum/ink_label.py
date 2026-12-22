@@ -298,7 +298,30 @@ def _jobs(printer, args, then):
     if code != 0:
         said = (_lines(err) or _lines(out) or [f"exit {code}"])[-1]
         raise LabelError(f"lpstat {' '.join(args)} failed ({said}). {then}")
-    return {line.split()[0] for line in _lines(out)}
+    return _blocks(out)
+
+
+def _blocks(text):
+    """{job id: its `Alerts:` value or ""} from lpstat output. A job's block is its unindented header line, then
+    the indented `Status:`, `Alerts:` and `queued for` lines of `lpstat -l`."""
+    jobs, current = {}, None
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        if not raw[0].isspace():
+            current = raw.split()[0]
+            jobs[current] = ""
+        elif current and raw.strip().startswith("Alerts:"):
+            jobs[current] = raw.strip()[len("Alerts:"):].strip()
+    return jobs
+
+
+def _finished(job, queue, alert):
+    """"printed" for a completed job, or a LabelError when CUPS completed it by canceling or aborting it."""
+    for stopped, word in (("job-canceled", "canceled"), ("job-aborted", "aborted")):
+        if alert.startswith(stopped):
+            raise LabelError(f"{job} on {queue} was {word}, so nothing printed.")
+    return "printed"
 
 
 def _wait_seconds():
@@ -312,15 +335,17 @@ def _outcome(printer, job):
     """"printed" once CUPS lists the job as completed, "waiting" while it is still queued after the wait."""
     queue = QUEUES[printer]
     then = f"{job} was sent to {queue}, so it may still print."
-    completed, queued = ["-W", "completed", "-o", queue], ["-o", queue]
+    completed, queued = ["-l", "-W", "completed", "-o", queue], ["-o", queue]
     deadline = time.monotonic() + _wait_seconds()
     while True:
-        if job in _jobs(printer, completed, then):
-            return "printed"
+        done = _jobs(printer, completed, then)
+        if job in done:
+            return _finished(job, queue, done[job])
         if job not in _jobs(printer, queued, then):
-            if job in _jobs(printer, completed, then):  # it finished between the two lists
-                return "printed"
-            raise LabelError(f"{job} is in neither lpstat -W completed -o {queue} nor lpstat -o {queue}, so it is not "
+            done = _jobs(printer, completed, then)
+            if job in done:  # it finished between the two lists
+                return _finished(job, queue, done[job])
+            raise LabelError(f"{job} is in neither lpstat -l -W completed -o {queue} nor lpstat -o {queue}, so it is not "
                              "known if it printed.")
         if time.monotonic() >= deadline:
             return "waiting"

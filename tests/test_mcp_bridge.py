@@ -36,6 +36,7 @@ STATUS_BOARDS = {"alpha": {"jobs": [{"id": "1", "title": "A", "stage": "build", 
 class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
     hang = threading.Event()
+    add_reply = None  # when set, the reply to a backlog add POST
 
     def log_message(self, *a):
         pass
@@ -74,6 +75,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": why})
         if self.path.endswith("/jobs/102/approve"):
             return self.send_json(409, {"error": "job isn't waiting on you, or is already running"})
+        if self.path.endswith("/backlog") and FakeDashboard.add_reply is not None:
+            return self.send_json(200, FakeDashboard.add_reply)
         self.send_json(202, {"ok": True})
 
 
@@ -449,6 +452,43 @@ class BridgeTest(unittest.TestCase):
         tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
+
+    def add_with_reply(self, reply, **args):
+        FakeDashboard.add_reply = reply
+        try:
+            r = self.call("scrum_add", {"project": "vanguard", "text": "brand new zebra task", **args})
+        finally:
+            FakeDashboard.add_reply = None
+        self.assertFalse(r["isError"])
+        return r["content"][0]["text"]
+
+    def test_add_returns_only_new_item(self):
+        items = [{"id": "i1", "text": "first old SECRET1"}, {"id": "i2", "text": "second old SECRET2"},
+                 {"id": "i3", "text": "brand new zebra task"}]
+        raw = self.add_with_reply(items)
+        self.assertEqual(json.loads(raw), {"added": True, "id": "i3", "text": "brand new zebra task", "started": False})
+        self.assertNotIn("SECRET", raw)
+
+    def test_add_next_returns_first_item(self):
+        items = [{"id": "i1", "text": "brand new zebra task"}, {"id": "i2", "text": "old SECRET2"}]
+        raw = self.add_with_reply(items, urgency="next")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "i1", "text": "brand new zebra task", "started": False})
+
+    def test_add_now_reports_started(self):
+        raw = self.add_with_reply({"id": "3060", "feature": "do the zebra thing"}, urgency="now")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "do the zebra thing", "started": True})
+
+    def test_add_unknown_reply_shape(self):
+        for reply in (None, [], {"weird": "SECRET"}):
+            raw = self.add_with_reply(reply)
+            self.assertEqual(json.loads(raw), {"added": True, "started": False})
+        self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})), {"added": True, "id": "q9", "started": False})
+
+    def test_phone_rules_drop_whole_backlog_gap(self):
+        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertNotIn("scrum_add returns the whole backlog", rules)
+        self.assertNotIn("cannot be removed from here", rules)
+        self.assertIn("scrum_job_action abort removes a parked or paused job", rules)
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""

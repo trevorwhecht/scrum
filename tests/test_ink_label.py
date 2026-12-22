@@ -78,6 +78,10 @@ elif "completed" in args:
     for job, j in jobs.items():
         if j["queue"] == queue and done(j):
             print(f"{job}                trevor         120425   Mon Dec 21 09:00:01 2026")
+            if "-l" in args:  # the long list: indented lines under the job's header line
+                print("\tStatus: Job completed successfully.")
+                print("\tAlerts: " + shop.get("alerts", {}).get(job, "processing-to-stop-point"))
+                print(f"\tqueued for {queue}")
 else:
     for job, j in jobs.items():
         last_poll = shop["race"] and j["polls"] + 1 == shop["done_after"]
@@ -200,7 +204,7 @@ class ShopCase(unittest.TestCase):
     def shop(self, **over):
         state = {"queues": {"POLONO_PL60": "idle", "Knaon_Printer_1": "idle", "FILM_AUTO": "idle"}, "lp_fail": "",
                  "lp_no_id": False, "done_after": 1, "vanish": False, "race": False, "lpstat_fail": "", "hang": "",
-                 "ssh_exit": 0, **over}
+                 "ssh_exit": 0, "alerts": {}, **over}
         (self.bin / "shop.json").write_text(json.dumps(state))
 
     def reply(self, reply):
@@ -325,7 +329,7 @@ class QueueTest(ShopCase):
                           "job": "POLONO_PL60-41", "choices": []})
         polls = [c["args"] for c in self.calls("lpstat")]
         self.assertEqual(polls.count(["-o", "POLONO_PL60"]), 3)
-        self.assertEqual(polls[-1], ["-W", "completed", "-o", "POLONO_PL60"])
+        self.assertEqual(polls[-1], ["-l", "-W", "completed", "-o", "POLONO_PL60"])
         self.assertGreaterEqual(result["seconds"], 1.5)  # three 0.5 s waits while the job sat in the queue
         self.assertEqual(ink_label.answer_text(result),
                          "Printed 2 copies of the 6218 C Grey label (800 g, order Compa Coffee) on upstairs "
@@ -347,8 +351,30 @@ class QueueTest(ShopCase):
                          "lp on POLONO_PL60 failed (lp: Error - The printer or class does not exist.). Nothing printed.")
         self.shop(done_after=None, vanish=True)
         self.assertEqual(self.refused(tub=121),
-                         "POLONO_PL60-43 is in neither lpstat -W completed -o POLONO_PL60 nor lpstat -o POLONO_PL60, "
+                         "POLONO_PL60-43 is in neither lpstat -l -W completed -o POLONO_PL60 nor lpstat -o POLONO_PL60, "
                          "so it is not known if it printed.")
+
+    def test_canceled_job_reported_failed(self):
+        for kw in ({}, {"done_after": 3}, {"race": True}):
+            for printer, queue in (("upstairs", "POLONO_PL60"), ("downstairs", "Knaon_Printer_1")):
+                with self.subTest(printer=printer, **kw):
+                    (self.bin / "jobs.json").unlink(missing_ok=True)
+                    self.shop(alerts={f"{queue}-41": "job-canceled-by-user"}, **kw)
+                    self.assertEqual(self.refused(tub=121, printer=printer),
+                                     f"{queue}-41 on {queue} was canceled, so nothing printed.")
+                    self.assertEqual(self.calls("lpstat")[-1]["args"], ["-l", "-W", "completed", "-o", queue])
+        # another job's canceled block in the same list does not fail this one
+        (self.bin / "jobs.json").write_text(json.dumps({"POLONO_PL60-40": {"queue": "POLONO_PL60", "polls": 9}}))
+        self.shop(alerts={"POLONO_PL60-40": "job-canceled-by-user"})
+        result = ink_label.print_ink_label(tub=121)
+        self.assertEqual((result["result"], result["job"]), ("printed", "POLONO_PL60-42"))
+        self.assertTrue(all(c["cmd"] != "cancel" for c in self.calls()))
+
+    def test_aborted_job_reported_failed(self):
+        self.shop(alerts={"POLONO_PL60-41": "job-aborted-by-system"})
+        msg = self.refused(tub=121)
+        self.assertEqual(msg, "POLONO_PL60-41 on POLONO_PL60 was aborted, so nothing printed.")
+        self.assertNotIn("Printed", msg)
 
     def test_ssh_never_waits_on_the_callers_stdin(self):
         # The caller's stdin is a pipe that never closes; only the label PDF may reach ssh's stdin.
@@ -375,7 +401,7 @@ class QueueTest(ShopCase):
                          "lp on POLONO_PL60 gave no request id (), so it is not known if it printed.")
         self.shop(lpstat_fail="lpstat: Bad file descriptor")
         self.assertEqual(self.refused(tub=121, printer="downstairs"),
-                         "lpstat -W completed -o Knaon_Printer_1 failed (lpstat: Bad file descriptor). "
+                         "lpstat -l -W completed -o Knaon_Printer_1 failed (lpstat: Bad file descriptor). "
                          "Knaon_Printer_1-42 was sent to Knaon_Printer_1, so it may still print.")
         with unittest.mock.patch.object(ink_label, "COMMAND_TIMEOUT", 1):
             for tool, printer in (("lpstat", "upstairs"), ("ssh", "downstairs")):
@@ -499,6 +525,14 @@ class FailureTest(ShopCase):
         r = subprocess.run([*cli, "--tub", "121", "--copies", "9"], capture_output=True, text=True, timeout=120)
         self.assertEqual((r.returncode, json.loads(r.stdout)), (1, {"error": "copies must be a whole number from 1 to 5."}))
         self.assertEqual(self.calls(), [])
+
+    @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
+    def test_cli_exits_1_for_a_canceled_job(self):
+        self.shop(alerts={"POLONO_PL60-41": "job-canceled-by-user"})
+        r = subprocess.run([sys.executable, str(SKILL / "ink_label.py"), "--tub", "121"], capture_output=True,
+                           text=True, timeout=120)
+        self.assertEqual((r.returncode, json.loads(r.stdout)),
+                         (1, {"error": "POLONO_PL60-41 on POLONO_PL60 was canceled, so nothing printed."}))
 
 
 @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
