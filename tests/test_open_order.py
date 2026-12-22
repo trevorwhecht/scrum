@@ -36,8 +36,10 @@ def log(**extra):
         f.write(json.dumps({"cmd": name, "args": args, "remote": bool(os.environ.get("FAKE_REMOTE")), **extra}) + "\n")
 
 
-def save():
-    state_file.write_text(json.dumps(mac))
+def save():  # whole, so a background caffeinate never reads half a file
+    tmp = BIN / f"mac.json.{os.getpid()}"
+    tmp.write_text(json.dumps(mac))
+    os.replace(tmp, state_file)
 
 
 log()
@@ -404,6 +406,48 @@ class OpenFlowTest(MacCase):
                       sh[0]["args"][1])
         self.assertEqual([(c["args"], c["remote"]) for c in self.calls("open-link")], [(["owa", DASH + "560"], False)])
         self.assertEqual([c["remote"] for c in self.wait_call("caffeinate")], [False])
+
+    def test_already_open_tab_brought_forward_not_reopened(self):
+        near = [[101, 1, DASH + "5600"], [101, 2, "https://example.com/?view=orders&orderId=560"],
+                [101, 3, "https://onewitharts.com/order/560"], [101, 4, DASH + "56"]]
+        self.mac(tabs=near)
+        open_order.open_order("560", "shop")
+        self.assertEqual(self.mac_state()["raised"], [])
+        self.assertEqual([c["args"] for c in self.calls("open-link")], [["owa", DASH + "560"]])
+        self.wait_call("caffeinate")
+        for url in (DASH_WWW + "560", "https://onewitharts.com/admin/dashboard?orderId=560&view=orders",
+                    DASH + "560#notes"):
+            with self.subTest(url):
+                (self.bin / "calls.jsonl").unlink()
+                self.mac(tabs=near + [[202, 1, "https://github.com/"], [202, 2, url], [303, 1, DASH + "560"]])
+                self.assertIn("order #560", open_order.open_order("560", "shop"))
+                self.assertEqual(self.mac_state()["raised"], [[202, 2]])
+                self.assertEqual(self.mac_state()["opened"], [])
+                self.assertEqual(self.calls("open-link"), [])
+                self.assertEqual(len(self.calls("ssh")), 1)
+                raise_call = [c for c in self.calls("osascript") if "set active tab index" in c["args"][1]]
+                self.assertEqual([c["args"][2:] for c in raise_call], [["202", "2"]])
+                self.assertIn("set index of w to 1", raise_call[0]["args"][1])
+                self.assertEqual([c["remote"] for c in self.wait_call("caffeinate")], [True])
+
+    def test_other_tabs_never_closed_or_changed(self):
+        scripts = []
+        for tabs in ([[101, 1, "https://mail.google.com/mail/u/0/"]],
+                     [[101, 1, "https://mail.google.com/mail/u/0/"], [202, 1, DASH + "560"]]):
+            self.mac(tabs=tabs)
+            open_order.open_order("560", "shop")
+            self.wait_call("caffeinate")
+            self.assertEqual(self.mac_state()["tabs"], tabs)
+            scripts.append(remote_script(self.calls("ssh")[-1]))
+            (self.bin / "calls.jsonl").rename(self.bin / f"calls-{len(scripts)}.jsonl")
+        scripts += [json.loads(line)["args"][1] for n in (1, 2) for line in (self.bin / f"calls-{n}.jsonl").read_text()
+                    .splitlines() if json.loads(line)["cmd"] == "osascript"]
+        self.assertEqual(self.mac_state()["raised"], [[202, 1]])
+        scripts += [c["args"][1] for c in self.calls("osascript")]
+        forbidden = re.compile(r"\b(close|set URL|reload|execute|delete|move|go back|go forward|quit)\b", re.I)
+        self.assertGreaterEqual(len(scripts), 4)
+        for script in scripts:
+            self.assertIsNone(forbidden.search(script), script)
 
     def test_a_test_never_reaches_a_real_mac(self):
         os.environ.pop("SCRUM_OPEN_ORDER_BIN")

@@ -34,6 +34,33 @@ DASHBOARD = "https://onewitharts.com/admin/dashboard?view=orders&orderId={id}"
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 MAC_TIMEOUT = 30
 ACTIVATE = 'tell application "Google Chrome" to activate'
+# A dashboard URL on order {id}: www or not, its query in any order, never orderId=5600 for 560. An ERE that
+# Python's re reads the same.
+DASHBOARD_URL = r"https://(www\.)?onewitharts\.com/admin/dashboard/?\?([^#]*&)?orderId={id}([&#]|$)"
+# Every Chrome tab as "<window id> <tab index> <URL>" lines, front window first; nothing when Chrome is not running.
+TABS = """if application "Google Chrome" is running then
+tell application "Google Chrome"
+set out to ""
+repeat with w in windows
+set urls to URL of every tab of w
+repeat with i from 1 to count of urls
+set out to out & ((id of w) as text) & " " & i & " " & (item i of urls) & linefeed
+end repeat
+end repeat
+return out
+end tell
+end if"""
+# Tab <index> of window <id> becomes its window's active tab and the window comes to the front, as open-link
+# raises a window (un-minimized, index 1, Chrome activated).
+RAISE = """on run argv
+tell application "Google Chrome"
+set w to window id ((item 1 of argv) as integer)
+if minimized of w then set minimized of w to false
+set active tab index of w to ((item 2 of argv) as integer)
+set index of w to 1
+activate
+end tell
+end run"""
 
 
 class OrderError(Exception):
@@ -157,18 +184,35 @@ def choice(o):
     return f"#{o['id']} {name}, " + (f"due {o['due']}" if o.get("due") else "no due date")
 
 
+def _osa(script):
+    """`osascript -e '<script>'` for a shell line; the AppleScript holds no single quote, so it needs no escaping."""
+    assert "'" not in script, script
+    return f"osascript -e '{script}'"
+
+
 def remote_script(oid, account):
     """The one shell script run on the Mac for order `oid` (an int from the lookup; no caller text reaches it):
-    wake the display, open the dashboard link through open-link, bring Chrome to the front. It prints STATE and
-    FAIL lines for open_order to read."""
-    dash = DASHBOARD.format(id=int(oid))
+    wake the display, then bring a Chrome tab already on the order to the front of its window and that window to
+    the front, else open the dashboard link through open-link; then bring Chrome to the front. It prints STATE and
+    FAIL lines for open_order to read. It never closes, moves or reloads a tab."""
+    oid = int(oid)
+    dash = DASHBOARD.format(id=oid)
+    tab = "^[0-9]+ [0-9]+ " + DASHBOARD_URL.format(id=oid)
     return "\n".join([
         'PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH',
         "caffeinate -u -t 5 </dev/null >/dev/null 2>&1 &",
-        f"said=$(~/.local/bin/open-link {account} '{dash}' 2>&1 </dev/null); rc=$?",
-        'if [ "$rc" != 0 ]; then echo "FAIL open-link exit $rc: $(printf %s "$said" | tail -n 1)"; exit 0; fi',
-        f"osascript -e '{ACTIVATE}' >/dev/null 2>&1",
-        "echo 'STATE opened'",
+        f"tabs=$({_osa(TABS)} 2>/dev/null </dev/null)",
+        f"""hit=$(printf '%s\\n' "$tabs" | grep -E '{tab}' | head -n 1)""",
+        'if [ -n "$hit" ]; then',
+        f"""  {_osa(RAISE)} "$(printf %s "$hit" | cut -d ' ' -f 1)" "$(printf %s "$hit" | cut -d ' ' -f 2)" \\""",
+        "    </dev/null >/dev/null 2>&1",
+        "  echo 'STATE reused'",
+        "else",
+        f"  said=$(~/.local/bin/open-link {account} '{dash}' 2>&1 </dev/null); rc=$?",
+        '  if [ "$rc" != 0 ]; then echo "FAIL open-link exit $rc: $(printf %s "$said" | tail -n 1)"; exit 0; fi',
+        f"  {_osa(ACTIVATE)} </dev/null >/dev/null 2>&1",
+        "  echo 'STATE opened'",
+        "fi",
     ]) + "\n"
 
 
@@ -209,7 +253,7 @@ def open_order(order, mac, dry_run=False):
     failed = [line[5:] for line in out.splitlines() if line.startswith("FAIL ")]
     if failed:
         raise OrderError(f"On the {mac} Mac, {failed[-1]}. Order #{oid} is not on its screen.")
-    if states[-1:] != ["opened"]:
+    if states[-1:] not in (["opened"], ["reused"]):
         raise OrderError(f"The {mac} Mac gave no answer ({out.strip()[-200:] or 'no output'}).")
     return f"Sent order #{oid} ({customer(found)}) to the {mac} Mac."
 
