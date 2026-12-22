@@ -1664,6 +1664,10 @@ class ContractTest(unittest.TestCase):
         recipients = next(l for l in task.splitlines() if "**Recipients.**" in l)
         self.assertIn("sends nothing and stops: `B ask $ID", recipients)
         self.assertIn("--title BUILDER_BLOCKED", recipients)
+        send = next(l for l in task.splitlines() if "**Send approval.**" in l)
+        for phrase in ("B approval-check $ID --to", "--message", '"approved": true', "sends nothing and stops",
+                       "--title BUILDER_BLOCKED"):
+            self.assertIn(phrase, send, phrase)
         code = next(l for l in task.splitlines() if "**Code changes.**" in l)
         self.assertIn("no commit", code)
         self.assertIn("`B ask $ID 'blocked: this needs a code change, so add it as Scrum", code)
