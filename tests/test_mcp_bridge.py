@@ -1478,6 +1478,40 @@ class SessionsTest(unittest.TestCase):
         act = rules.split("## Act or ask", 1)[1].split("\n## ", 1)[0]
         self.assertIn(rule, act)
 
+    def test_phone_rules_2026_12_21_corrections(self):
+        """Job 3080: nine voice corrections of 2026-12-21 live in phone-chat-rules.md."""
+        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
+        self.assertLess(len(lines), 150)
+
+        def rule(n):
+            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
+
+        def having(word):
+            return next((ln for ln in lines if word in ln and ln[:1].isdigit()), "")
+        for n in (9, 16):
+            self.assertIn("what he wants and why in his words", rule(n))
+            self.assertIn("never how to build it", rule(n))
+            self.assertIn("what already exists", rule(n))
+        r18 = rule(18)
+        for phrase in ("While he is printing", "finishes the run or says save", "28 note jobs"):
+            self.assertIn(phrase, r18)
+        names = having("little guy")
+        self.assertIn('"Scrum task" means only the full pipeline', names)
+        stop = having("ask nothing")
+        self.assertIn("says stop or that he is thinking, stop talking", stop)
+        self.assertIn("send_me_text", stop)
+        self.assertIn("Record only what he said", having("Record only"))
+        timing = having("three parts")
+        for phrase in ("start, stop and pause only on his words", "one embellishment at a time", "lining up, printing, finishing"):
+            self.assertIn(phrase, timing)
+        self.assertIn("one short sentence", having("unasked feedback"))
+        perm = having("Permissions page")
+        for phrase in ("no Always allow", "2026-12-21", "11:56 pm", "new or renamed tool"):
+            self.assertIn(phrase, perm)
+        sess = having("cannot type")
+        for phrase in ("sessions_list", "sessions_read"):
+            self.assertIn(phrase, sess)
+
 
 if __name__ == "__main__":
     unittest.main()
