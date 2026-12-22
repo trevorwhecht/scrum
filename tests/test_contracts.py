@@ -1700,7 +1700,9 @@ class ContractTest(unittest.TestCase):
         for phrase in ("~/Developer/home", "git -C ~/Developer/home add -- <paths>", "only the files the task names",
                        "pull --rebase --autostash", "once", "never stashes, resets, checks out or discards",
                        "another session's files by hand", "the commit stays local", "asks nothing",
-                       "committed <sha>, not pushed: <reason>", "`stage=done`"):
+                       "committed <sha>, not pushed: <reason>", "`stage=done`",
+                       "git -C ~/Developer/home rebase --abort", "if a rebase is in progress",
+                       "committed <sha>, not pushed: pull failed: <reason>"):
             self.assertIn(phrase, rule, phrase)
         self.assertNotIn("BUILDER_BLOCKED", rule)
         self.assertLess(task.index("**Code changes.**"), task.index("**Home repo save.**"))
