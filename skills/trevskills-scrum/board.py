@@ -7262,7 +7262,8 @@ CHAT_READ_RE = re.compile(r"\b(?:read|reads|check|scan|list|summari[sz]e|search|
 CHAT_SOURCE_RE = re.compile(r"\b(?:texts?|iMessages?|Messages|chat\.db|emails?|Gmail|inbox)\b", re.I)  # ... next to a Messages or Gmail source
 
 
-CHAT_SEND_RE = re.compile(r"\s*(?:text|email|send|message|tell|ask|imessage|reply|dm)\b", re.I)  # a sentence led by a send verb is a send, not a read
+CHAT_SEND_RE = re.compile(r"\s*(?:text|email|send|message|tell|ask|imessage|reply|dm)\b", re.I)  # a sentence led by a send verb is a send, not a read, unless it also reads a source (below)
+CHAT_READ_SOURCE_RE = re.compile(CHAT_READ_RE.pattern + r"(?:\W+\w+){0,3}\W+" + CHAT_SOURCE_RE.pattern, re.I)  # job 3019: a read verb, then a source within 4 words
 
 
 def chat_only_reason(text: str) -> str | None:
@@ -7272,7 +7273,8 @@ def chat_only_reason(text: str) -> str | None:
     if header_in(feature_text(text), "Lane", LANES) != "task":
         return None
     named = "trevskills-owa-message-check" in text
-    if not named and not any(CHAT_READ_RE.search(s) and CHAT_SOURCE_RE.search(s) for s in (x for x in re.split(r"(?<=[.!?])\s+|\n", text) if not CHAT_SEND_RE.match(x))):
+    if not named and not any(CHAT_READ_SOURCE_RE.search(s) if CHAT_SEND_RE.match(s) else CHAT_READ_RE.search(s) and CHAT_SOURCE_RE.search(s)
+                             for s in re.split(r"(?<=[.!?])\s+|\n", text)):
         return None
     return ("Reading Messages or Gmail cannot run as a background job: do this in a Claude chat (the phone connector's "
             "scrum_messages plus the chat's own Gmail connector), not as a background job.")

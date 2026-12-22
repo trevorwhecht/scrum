@@ -22564,6 +22564,12 @@ class ChatOnlyTest(unittest.TestCase):
             self.assertIn("Claude chat", why or "", text)
             self.assertIn("not as a background job", why)
 
+    def test_send_led_read_refused(self):
+        for text in ("Lane: task. email Dana a summary after you read my Gmail",
+                     "Lane: task. text Nick what is in my inbox after you check the inbox",
+                     "Lane: task. tell Dana the summary once you scan my Messages"):
+            self.assertIn("Claude chat", board.chat_only_reason(text) or "", text)
+
     def test_send_and_non_task_allowed(self):
         for text in ("Lane: task. text Nick Poma that the quote is ready",
                      "Lane: task. add a dark mode toggle",
