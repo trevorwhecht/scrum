@@ -150,6 +150,39 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.post(ping, "/mcp", {"Authorization": "Bearer nope"})[0], 404)
         self.assertEqual(self.post(ping, "/mcp", {"Authorization": f"Bearer {self.secret}"})[0], 200)
 
+    def test_inflight_counts_running_call(self):
+        started, release = threading.Event(), threading.Event()
+        def slow(_a):
+            started.set()
+            release.wait(30)
+            return "done"
+        self.assertEqual(mcp_bridge.inflight_count(), 0)
+        with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"slow_x": (slow, "d", {}, [], mcp_bridge.RO)}):
+            t = threading.Thread(target=self.call, args=("slow_x",))
+            t.start()
+            try:
+                self.assertTrue(started.wait(30))
+                self.assertEqual(mcp_bridge.inflight_count(), 1)
+                code, r = self.post({"jsonrpc": "2.0", "id": 2, "method": "scrum/inflight"})
+                self.assertEqual((code, r["result"]), (200, {"inflight": 1}))
+            finally:
+                release.set()
+                t.join(30)
+        self.assertEqual(mcp_bridge.inflight_count(), 0)
+
+    def test_inflight_released_on_error(self):
+        def boom(_a):
+            raise RuntimeError("x")
+        with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"boom_x": (boom, "d", {}, [], mcp_bridge.RO)}):
+            with self.assertRaises(RuntimeError):
+                mcp_bridge.call_tool("boom_x", {})
+        self.assertEqual(mcp_bridge.inflight_count(), 0)
+
+    def test_inflight_method_needs_secret(self):
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "scrum/inflight"}
+        self.assertEqual(self.post(msg, "/mcp/nope")[0], 404)
+        self.assertEqual(self.post(msg, "/mcp")[0], 404)
+
     def test_foreign_origin_is_refused(self):
         ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         self.assertEqual(self.post(ping, headers={"Origin": "https://evil.example"})[0], 403)
