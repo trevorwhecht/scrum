@@ -232,6 +232,50 @@ class BridgeTest(unittest.TestCase):
             {"ink": "grey", "tub": None, "copies": 1, "printer": "upstairs", "order_name": "Compa"},
             {"ink": None, "tub": 121, "copies": 1, "printer": "upstairs", "order_name": None}])
 
+    def test_open_order_listed_with_schema(self):
+        import open_order
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        names = list(tools)
+        self.assertEqual(names.index("open_order"), names.index("print_ink_label") + 1)
+        tool = tools["open_order"]
+        props = tool["inputSchema"]["properties"]
+        self.assertEqual(tool["inputSchema"], {
+            "type": "object", "required": ["order", "mac"], "additionalProperties": False,
+            "properties": {
+                "order": {"type": "string", "description": props["order"]["description"]},
+                "mac": {"type": "string", "enum": ["main", "shop"], "description": props["mac"]["description"]}}})
+        self.assertEqual(props["mac"]["enum"], list(open_order.MACS))
+        self.assertEqual(tool["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False})
+        self.assertIn("customer name", props["order"]["description"])
+        self.assertIn("open_order puts a One With Arts order", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("Put an order on a Mac's screen with open_order", init)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(l for l in readme.splitlines() if "Add custom connector" in l)
+        self.assertIn("`open_order` (puts a One With Arts order", line)
+        self.assertIn("`python3 skills/trevskills-scrum/open_order.py --dry-run --order 560 --mac shop`", line)
+
+    def test_open_order_relays_answer_and_errors(self):
+        import open_order
+        seen = []
+        cases = [
+            ("Opened order #560 (Compa Coffee, Jane Doe) on the shop Mac: Admin Dashboard - One With Arts",
+             {"order": "560", "mac": "shop"}, False),
+            (open_order.OrderError("The shop Mac is asleep or not reachable (ssh: Operation timed out)."),
+             {"order": "compa", "mac": "shop"}, True),
+        ]
+        for answer, args, is_error in cases:
+            with self.subTest(args):
+                def fake(order, mac):
+                    seen.append((order, mac))
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                with unittest.mock.patch.object(open_order, "open_order", fake):
+                    r = self.call("open_order", args)
+                self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, str(answer)))
+        self.assertEqual(seen, [("560", "shop"), ("compa", "shop")])
+
     def test_launchagent_runs_interactive(self):
         # An Interactive agent keeps the bridge (and the label renderer it starts) off macOS's background CPU cap.
         import plistlib
