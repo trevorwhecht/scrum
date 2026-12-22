@@ -442,5 +442,54 @@ class WatchdogProcessTest(unittest.TestCase):
         self.assertEqual(entry, [("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ())])
 
 
+class WatchdogInlineBlockingTest(unittest.TestCase):
+    """watchdog_tick runs on the watchdog thread: a subprocess call in a def it reaches in line stalls every tick
+    (jobs 2964, 2971, 2990). Defs handed to start_bg or named *_bg run on their own thread and are not walked."""
+    # Today's in-line callers (each already bounded by a timeout); a new one fails the suite until it moves to start_bg.
+    ALLOWED = {"proc_cwds", "process_scan", "proc_times", "prod_deployment_commit", "prod_errors_fetch",
+               "memory_holders", "job_window_live", "run_terminal", "stuck_deliver", "restart_notify", "git_run",
+               "port_listeners", "shop_tunnel_tick", "shop_tunnel_leftover", "e2e_lock_reap"}
+    BLOCKING = {"run", "check_output", "Popen"}
+
+    @staticmethod
+    def _body_nodes(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue  # a nested run() closure goes to start_bg
+            yield child
+            yield from WatchdogInlineBlockingTest._body_nodes(child)
+
+    def _reached_blockers(self):
+        tree = ast.parse((SKILL / "serve.py").read_text())
+        defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        seen, todo, blockers = set(), ["watchdog_tick"], set()
+        while todo:
+            name = todo.pop()
+            if name in seen or name.endswith("_bg"):
+                continue
+            seen.add(name)
+            for node in self._body_nodes(defs[name]):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in defs:
+                    todo.append(fn.id)
+                if (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "subprocess" and fn.attr in self.BLOCKING):
+                    blockers.add(name)
+        return seen, blockers
+
+    def test_no_new_blocking_call_reached_in_line(self):
+        seen, blockers = self._reached_blockers()
+        self.assertIn("watchdog_tick", seen)
+        self.assertGreater(len(seen), 50)  # the walk really followed the calls
+        self.assertEqual(sorted(blockers - self.ALLOWED), [],
+                         "in-line subprocess call reachable from watchdog_tick: run it on a start_bg thread")
+
+    def test_allowlist_has_no_stale_entry(self):
+        _, blockers = self._reached_blockers()
+        self.assertEqual(sorted(self.ALLOWED - blockers), [])
+
+
 if __name__ == "__main__":
     unittest.main()
