@@ -33,6 +33,25 @@ STATUS_BOARDS = {"alpha": {"jobs": [{"id": "1", "title": "A", "stage": "build", 
                  "beta": {"jobs": [], "claimHold": None}}
 
 
+
+def by_action(tools):
+    """Per-action view of the grouped tools/list: each action with its own description line, required params and its group's annotations."""
+    out = {}
+    for t in tools:
+        lines, cur = {}, None
+        for line in t["description"].splitlines():
+            m = re.match(r"(\w+)\((.*?)\): ", line)
+            if m and m.group(1) in t["inputSchema"]["properties"]["action"]["enum"]:
+                cur = m.group(1)
+                lines[cur] = [line[m.end():], [p.strip() for p in m.group(2).split(",") if p.strip()]]
+            elif cur:
+                lines[cur][0] += "\n" + line
+        for a, (desc, req) in lines.items():
+            props = {k: v for k, v in t["inputSchema"]["properties"].items() if k in {"job_action" if q == "action" else q for q in mcp_bridge.TOOLS[a][2]}}
+            out[a] = {"name": a, "description": desc, "annotations": t["annotations"],
+                      "inputSchema": {**t["inputSchema"], "properties": props, "required": req}}
+    return out
+
 class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
     hang = threading.Event()
@@ -194,10 +213,10 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
         self.assertIn("tools", r["result"]["capabilities"])
         self.assertEqual(self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
-        names = {t["name"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        names = set(by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]))
         self.assertEqual(names, set(mcp_bridge.TOOLS))
 
-        ann = {t["name"]: t["annotations"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        ann = {n: t["annotations"] for n, t in by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]).items()}
         self.assertTrue(ann["sonos_rooms"]["readOnlyHint"])
         for n in ("sonos_play", "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume"):
             self.assertFalse(ann[n]["readOnlyHint"])
@@ -207,7 +226,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("sonos_play", init)
 
     def test_print_ink_label_listed_with_schema(self):
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         tool = tools["print_ink_label"]
         self.assertEqual(tool["inputSchema"], {
             "type": "object", "required": [], "additionalProperties": False,
@@ -270,9 +289,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_open_order_listed_with_schema(self):
         import open_order
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
-        names = list(tools)
-        self.assertEqual(names.index("open_order"), names.index("print_ink_label") + 1)
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         tool = tools["open_order"]
         props = tool["inputSchema"]["properties"]
         self.assertEqual(tool["inputSchema"], {
@@ -337,7 +354,7 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(self.call("scrum_projects")["isError"])
 
     def test_spotify_tool_annotations(self):
-        ann = {t["name"]: t["annotations"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        ann = {n: t["annotations"] for n, t in by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]).items()}
         for n in ("spotify_devices", "spotify_now_playing"):
             self.assertTrue(ann[n]["readOnlyHint"], n)
         for n in ("spotify_play", "spotify_transfer", "spotify_pause", "spotify_resume", "spotify_next",
@@ -482,7 +499,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
         self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy", "force": True})
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. add a dark mode toggle", "urgency": "now"})
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
 
@@ -517,7 +534,7 @@ class BridgeTest(unittest.TestCase):
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
         self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
         self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
 
     def add_with_reply(self, reply, **args):
@@ -563,7 +580,7 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(r["isError"])
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a New Year note to Nick",
                                                       "urgency": "now"})
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["for_later"]["type"], "boolean")
 
     def test_add_without_for_later_has_no_marker(self):
@@ -581,7 +598,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(posts(), before)
 
     def test_scrum_add_schema_has_approval(self):
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         schema = tools["scrum_add"]["inputSchema"]
         field = schema["properties"]["approved_by_trevor"]
         self.assertEqual(field["type"], "object")
@@ -692,10 +709,9 @@ class BridgeTest(unittest.TestCase):
             r = self.call("scrum_map", {"note": "index"})
             self.assertTrue(r["isError"])
             self.assertIn("could not build the Claude structure map", r["content"][0]["text"])
-        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "scrum_map")
-        self.assertIn('note "index"', tool["description"])
-        self.assertEqual(tool["inputSchema"]["properties"]["note"]["type"], "string")
-        self.assertEqual(tool["inputSchema"]["required"], [])
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "read")
+        self.assertIn('note "index"', next(l for l in tool["description"].splitlines() if l.startswith("scrum_map(")))
+        self.assertEqual(tool["inputSchema"]["required"], ["action"])
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
 
@@ -753,7 +769,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
 
     def test_notes_tools_listed_and_instructions_give_the_rule(self):
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertTrue(tools["notes_search"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["notes_read"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["notes_list"]["annotations"]["readOnlyHint"])
@@ -859,7 +875,8 @@ class BridgeTest(unittest.TestCase):
         finally:
             mcp_bridge.subprocess.run = orig
             mcp_bridge._find_uv = orig_uv
-        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
+        tool = next(t for t in mcp_bridge.tool_list() if "contacts_search" in t["inputSchema"]["properties"]["action"]["enum"])
+        self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
     def test_scrum_messages_runs_recent_activity_read_only(self):
@@ -889,7 +906,8 @@ class BridgeTest(unittest.TestCase):
         finally:
             mcp_bridge.subprocess.run = orig
             mcp_bridge._find_uv = orig_uv
-        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "scrum_messages")
+        tool = next(t for t in mcp_bridge.tool_list() if "scrum_messages" in t["inputSchema"]["properties"]["action"]["enum"])
+        self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
     def test_contacts_search_finds_uv_off_the_launchagent_path(self):
@@ -927,11 +945,34 @@ class BridgeTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_tools_fold_into_read_act_decide(self):
+        tools = mcp_bridge.tool_list()
+        self.assertEqual([t["name"] for t in tools], ["read", "act", "decide"])
+        seen = [a for t in tools for a in t["inputSchema"]["properties"]["action"]["enum"]]
+        self.assertEqual(sorted(seen), sorted(mcp_bridge.TOOLS))
+        kind = next(t for t in tools if t["name"] == "act")["inputSchema"]["properties"]["kind"]["description"]
+        self.assertIn("sonos_play: string (favorite, playlist, station)", kind)
+        self.assertIn("(track, album, playlist, artist)", kind)
+
+    def test_grouped_calls_route_refuse_and_keep_old_names(self):
+        r = self.call("read", {"action": "scrum_projects"})
+        self.assertFalse(r["isError"])
+        r = self.call("decide", {"action": "scrum_job_action", "project": "vanguard", "job_id": "1", "job_action": "rework"})
+        self.assertEqual(r["content"][0]["text"], "rework needs feedback for the builder")
+        r = self.call("read", {"action": "scrum_add", "project": "vanguard", "text": "x", "urgency": "next"})
+        self.assertTrue(r["isError"])
+        self.assertIn("act tool", r["content"][0]["text"])
+        r = self.call("act", {"action": "scrum_add", "project": "vanguard"})
+        self.assertTrue(r["isError"])
+        self.assertEqual(r["content"][0]["text"], "scrum_add needs text")
+        self.assertFalse(self.call("scrum_projects")["isError"])
+
     def test_status_tool_listed_read_only(self):
         tools = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]
-        t = next(t for t in tools if t["name"] == "scrum_status")
+        t = next(t for t in tools if t["name"] == "read")
+        self.assertIn("scrum_status", t["inputSchema"]["properties"]["action"]["enum"])
         self.assertTrue(t["annotations"]["readOnlyHint"])
-        self.assertEqual(t["inputSchema"].get("required", []), [])
+        self.assertEqual(t["inputSchema"]["required"], ["action"])
         self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
         self.status()
         self.assertNotIn("POST", [m for m, *_ in FakeDashboard.seen])
@@ -1024,7 +1065,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIsNone(mcp_bridge.pacific("garbage"))
 
     def test_time_tools_describe_pacific(self):
-        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         for name in ("scrum_waiting", "scrum_board", "scrum_job"):
             d = tools[name]["description"]
             self.assertIn("UTC", d)
@@ -1059,13 +1100,11 @@ class BridgeTest(unittest.TestCase):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
 
     def test_read_only_tool_set_pinned(self):
-        tools = self.listed()
-        names = [t["name"] for t in tools]
-        self.assertEqual(len(names), len(set(names)))
-        self.assertEqual({t["name"] for t in tools if t["annotations"].get("readOnlyHint") is True}, self.READ_ONLY_TOOLS)
+        tools = by_action(self.listed())
+        self.assertEqual({n for n, t in tools.items() if t["annotations"].get("readOnlyHint") is True}, self.READ_ONLY_TOOLS)
 
     def test_botwork_needs_listed_with_schema(self):
-        t = next(t for t in self.listed() if t["name"] == "botwork_needs")
+        t = by_action(self.listed())["botwork_needs"]
         self.assertIs(t["annotations"]["readOnlyHint"], True)
         self.assertIs(t["annotations"].get("destructiveHint", False), False)
         self.assertEqual(list(t["inputSchema"]["properties"]), ["person"])
@@ -1074,12 +1113,12 @@ class BridgeTest(unittest.TestCase):
         self.assertIs(t["inputSchema"]["additionalProperties"], False)
 
     def test_write_tool_set_pinned(self):
-        tools = self.listed()
-        self.assertEqual({t["name"] for t in tools if t["annotations"].get("readOnlyHint") is False}, self.WRITE_TOOLS)
+        tools = by_action(self.listed())
+        self.assertEqual({n for n, t in tools.items() if t["annotations"].get("readOnlyHint") is False}, self.WRITE_TOOLS)
 
     def test_every_tool_is_in_exactly_one_pinned_set(self):
         self.assertFalse(self.READ_ONLY_TOOLS & self.WRITE_TOOLS)
-        self.assertEqual({t["name"] for t in self.listed()}, self.READ_ONLY_TOOLS | self.WRITE_TOOLS)
+        self.assertEqual(set(by_action(self.listed())), self.READ_ONLY_TOOLS | self.WRITE_TOOLS)
 
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]
@@ -1429,7 +1468,7 @@ class SessionsTest(unittest.TestCase):
             self.assertEqual(text, "query is required")
 
     def test_sessions_tools_listed_read_only(self):
-        tools = {t["name"]: t for t in mcp_bridge.rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
+        tools = by_action(mcp_bridge.rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"])
         for name in ("sessions_list", "sessions_read", "sessions_search"):
             self.assertIs(tools[name]["annotations"]["readOnlyHint"], True, name)
             self.assertIn(name, mcp_bridge.__doc__)

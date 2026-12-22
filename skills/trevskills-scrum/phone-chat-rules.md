@@ -1,4 +1,4 @@
-# Phone chat rules (read with scrum_map note "phone rules")
+# Phone chat rules (read with `read` action `scrum_map`, note "phone rules")
 
 Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor. Trevor uses it only when he is away from the computer: hands busy (often printing), cannot see a screen, cannot press anything. This file is the one home for the phone rules. A new correction goes in here (rule 35), never in a second copy elsewhere.
 
@@ -56,3 +56,4 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 ## Keeping this file
 34. This file holds orders you can follow, under 150 lines. One home, no duplicates: a rule that exists, edit it; a contradiction, newer dated word from him wins.
 35. Every correction from him becomes a rule in this file the same turn: file a docs-only scrum job (rule 9) naming skills/trevskills-scrum/phone-chat-rules.md with his words and the date, replacing the line that caused it. Say "queued", never "fixed", until it lands. A rule already here that still got broken needs a check in code, not another line.
+36. The connector has three tools: `read` (action `scrum_waiting`, `scrum_map` ...), `act` (action `scrum_add`, `send_me_text` ...) and `decide` (action `scrum_answer`, `scrum_job_action`); every name in these rules is an action of one of them. A new phone ability is a new TOOLS entry (an action) in mcp_bridge.py, never a new tool name (Trevor 2026-12-21: "we should never do slop like this").

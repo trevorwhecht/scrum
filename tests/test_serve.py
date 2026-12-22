@@ -22504,7 +22504,26 @@ class StuckAlertTest(unittest.TestCase):
         with self.usage_hold():
             for m in range(20, 24):
                 self.alert(m * 60, why=None)
-        self.assertEqual([t[2] for t in self.sent], [self.sent[0][2]] * 2, "the new hold texts again")
+            self.assertEqual(len(self.sent), 1, "job 3075: a new episode inside STUCK_ALERT_REPEAT_S of the last text stays silent")
+            later = self.serve.STUCK_ALERT_REPEAT_S + 120
+            for m in range(0, 4):
+                self.alert(later + m * 60, why=None)
+        self.assertEqual([t[2] for t in self.sent], [self.sent[0][2]] * 2, "a new hold STUCK_ALERT_REPEAT_S later texts again")
+
+    def test_usage_hold_returning_36_minutes_after_a_cleared_episode_texts_once(self):
+        """Job 3075: onewitharts digest 266 got the same usage text at 04:09 and 04:45."""
+        state = self.base / "stuck-alert.json"
+        with self.usage_hold():
+            self.alert(0, why=None), self.alert(60, why=None)
+            self.assertEqual(len(self.sent), 1)
+        for m in range(2, 2 + self.serve.STUCK_ALERT_CLEAR):  # the hold is gone
+            self.alert(m * 60, why=None)
+        self.assertNotIn("usent", json.loads(state.read_text()), "the episode ended")
+        self.assertTrue(json.loads(state.read_text()).get("lusent"), "its last text time stays")
+        with self.usage_hold():
+            for m in range(36, 42):
+                self.alert(m * 60, why=None)
+        self.assertEqual(len(self.sent), 1, "no second text 36 min later")
 
     def test_a_machine_gate_inside_a_usage_hold_sends_the_why_text_alone_then_the_usage_text_once(self):
         with self.usage_hold():
