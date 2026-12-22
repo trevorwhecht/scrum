@@ -9783,7 +9783,8 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
     and `began` (this interval's spawn starts, pulse_tick's PULSE_STARTS) has none for that project, whatever other projects run.
     State lives in stuck-alert.json under STUCK_LOCK: `stv:<project>` (the run's first pulse), `stvl:<project>` (its last; a gap past
     STARVED_GAP_S restarts the count) and `stvsent:<project>` (written by stuck_deliver only after a send exits 0, so a failed
-    text is retried). A project that stops being starved loses all three, so the next run is a new episode. The text names the
+    text is retried). A project that stops being starved loses all three, so the next run is a new episode; `stvlast:<project>`
+    (its last text time, job 3045) outlives that, and a new episode texts only STUCK_ALERT_REPEAT_S after it. The text names the
     project, its claimable count and its gates and never starts `<word>:`. Returns the texts sent inline (tests), else []."""
     path = board.pulse_path().parent / "stuck-alert.json"
     hits = {}
@@ -9793,6 +9794,12 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
     with STUCK_LOCK:
         old = board._health_file(path, dict)
         state = {k: v for k, v in old.items() if not k.startswith("stv")}
+        for k, v in old.items():  # job 3045: a project's last text time outlives its episode (stuck_alert's lsent), kept STUCK_ALERT_REPEAT_S
+            if k.startswith(("stvsent:", "stvlast:")) and board.is_num(v):
+                name = k.split(":", 1)[1]
+                v = max(v, old.get(f"stvlast:{name}") if board.is_num(old.get(f"stvlast:{name}")) else v)
+                if now - v < STUCK_ALERT_REPEAT_S:
+                    state[f"stvlast:{name}"] = v
         due = []
         for project in hits:
             since, last, sent = (old.get(f"{k}:{project}") for k in ("stv", "stvl", "stvsent"))
@@ -9801,7 +9808,7 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
             state[f"stv:{project}"], state[f"stvl:{project}"] = since, now
             if board.is_num(sent):
                 state[f"stvsent:{project}"] = sent
-            elif now - since >= STARVED_S:
+            elif now - since >= STARVED_S and now - state.get(f"stvlast:{project}", now - STUCK_ALERT_REPEAT_S) >= STUCK_ALERT_REPEAT_S:
                 due.append(project)
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
