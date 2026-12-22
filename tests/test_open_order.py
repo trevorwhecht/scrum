@@ -20,8 +20,8 @@ DASH_TITLE = "Admin Dashboard - One With Arts"
 
 # One fake for every command the open flow runs on a Mac, picked by the name its wrapper passes first. It logs each
 # call to calls.jsonl and acts on mac.json: the lock state ioreg reports ("absent", "false" or "true"), ssh's exit
-# code, Chrome's tabs ([window id, tab index, URL]), the front tab (front_now, or the queued `front` replies first),
-# where an opened URL lands (redirect) and its title (titles), and open-link failing.
+# code, a shell that hangs, Chrome's tabs ([window id, tab index, URL]), the front tab (front_now, or the queued
+# `front` replies first), where an opened URL lands (redirect) and its title (titles), and open-link failing.
 FAKE_MAC = r'''
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -47,7 +47,7 @@ if name in ("ssh", "sh"):
     if name == "ssh" and mac["ssh_exit"]:
         print("ssh: connect to host shopmac port 22: Operation timed out", file=sys.stderr)
         sys.exit(mac["ssh_exit"])
-    if name == "ssh" and mac["ssh_hang"]:
+    if mac["hang"]:
         time.sleep(60)
     env = {"PATH": f"{BIN}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(BIN.parent / "home")}
     if name == "ssh":
@@ -143,7 +143,7 @@ class MacCase(unittest.TestCase):
         self.rows([order_row(560, company="Compa Coffee", due="2026-12-30T20:00:00.000Z")])
 
     def mac(self, **over):
-        state = {"lock": "absent", "ssh_exit": 0, "ssh_hang": False, "open_link_exit": 0,
+        state = {"lock": "absent", "ssh_exit": 0, "hang": False, "open_link_exit": 0,
                  "tabs": [[101, 1, "https://mail.google.com/mail/u/0/"], [101, 2, "https://github.com/"]],
                  "front_now": ["https://github.com/", "GitHub"], "front": [], "redirect": {}, "titles": {},
                  "opened": [], "raised": [], **over}
@@ -455,7 +455,8 @@ class OpenFlowTest(MacCase):
         ran = [c["cmd"] + (" front" if c["cmd"] == "osascript" and "loading of" in c["args"][1] else "")
                for c in self.calls()]
         self.assertLess(ran.index("open-link"), ran.index("osascript front"))
-        self.assertEqual([c["args"][2:] for c in self.calls("osascript") if "loading of" in c["args"][1]], [["560"]])
+        self.assertEqual([c["args"][2:] for c in self.calls("osascript") if "loading of" in c["args"][1]],
+                         [["orderId=560"]])
         # The dashboard as Chrome shows it after the site's redirect to www (onewitharts job 3405).
         self.mac(redirect={DASH + "560": DASH_WWW + "560"})
         self.assertEqual(open_order.open_order("560", "shop"), opened)
@@ -477,6 +478,80 @@ class OpenFlowTest(MacCase):
                 self.assertEqual(answer, f"Could not confirm order #560 (Compa Coffee, Jane Doe) is on the shop Mac's "
                                          f"screen: {said}")
                 self.assertNotIn("opened", answer.lower())
+                self.assertEqual(self.mac_state()["opened"], [["owa", DASH + "560"]])
+
+    def test_not_signed_in_opens_public_page_and_says_so(self):
+        sign_in = "https://www.onewitharts.com/?callbackUrl=%2Fadmin%2Fdashboard%3Fview%3Dorders%26orderId%3D560"
+        public = "https://onewitharts.com/order/560"
+        self.mac(redirect={DASH + "560": sign_in}, titles={sign_in: "One With Arts", public: "Order 560 | One With Arts"})
+        self.assertEqual(open_order.open_order("560", "shop"),
+                         "Opened the public page of order #560 (Compa Coffee, Jane Doe) on the shop Mac: Order 560 | "
+                         "One With Arts. Its Chrome is not signed in to the dashboard.")
+        self.assertEqual(self.mac_state()["opened"], [["owa", DASH + "560"], ["owa", public]])
+        self.assertEqual(len(self.calls("ssh")), 1)
+        self.assertEqual([c["args"][2:] for c in self.calls("osascript") if "loading of" in c["args"][1]],
+                         [["orderId=560"], ["/order/560"]])
+        self.mac(redirect={DASH + "560": sign_in, public: "https://github.com/"})
+        self.assertEqual(open_order.open_order("560", "main"),
+                         "Could not confirm the public page of order #560 (Compa Coffee, Jane Doe) is on the main Mac's "
+                         "screen: its front Chrome tab is https://github.com/. Its Chrome is not signed in to the "
+                         "dashboard.")
+        self.mac(redirect={DASH + "560": DASH_WWW + "561"})  # signed in, another order in front
+        self.assertTrue(open_order.open_order("560", "shop").startswith("Could not confirm order #560"))
+        self.assertEqual(self.mac_state()["opened"], [["owa", DASH + "560"]])
+
+    def test_locked_mac_says_so_and_opens_nothing(self):
+        for mac in open_order.MACS:
+            with self.subTest(mac):
+                self.mac(lock="true", tabs=[[202, 1, DASH + "560"]])
+                self.assertEqual(open_order.open_order("560", mac),
+                                 f"The {mac} Mac is locked, so order #560 (Compa Coffee, Jane Doe) is not on its "
+                                 "screen. Unlock it and ask again.")
+                self.assertEqual([c["args"] for c in self.calls("ioreg")][-1:], [["-n", "Root", "-d1", "-a"]])
+                self.assertEqual((self.calls("osascript"), self.calls("caffeinate"), self.calls("open-link")), ([], [], []))
+                self.assertEqual((self.mac_state()["opened"], self.mac_state()["raised"]), ([], []))
+        self.mac(lock="false")
+        self.assertTrue(open_order.open_order("560", "shop").startswith("Opened order #560"))
+
+    def test_asleep_or_ssh_down_says_so(self):
+        self.mac(ssh_exit=255)
+        self.assertEqual(self.refused("560", "shop"), "The shop Mac is asleep or not reachable (ssh: connect to host "
+                                                      "shopmac port 22: Operation timed out). Nothing was opened.")
+        self.assertEqual([c["cmd"] for c in self.calls()], ["ssh"])
+        self.mac(hang=True)
+        started = time.monotonic()
+        with unittest.mock.patch.object(open_order, "MAC_TIMEOUT", 1):
+            self.assertEqual(self.refused("560", "shop"), "The shop Mac is asleep or not reachable: it gave no answer in "
+                                                          "1 s, so order #560 may not be on its screen.")
+            self.assertEqual(self.refused("560", "main"), "The main Mac gave no answer in 1 s, so order #560 may not be "
+                                                          "on its screen.")
+        self.assertLess(time.monotonic() - started, 20)
+        self.mac(ssh_exit=1)  # 255 is ssh's own failure; any other exit is the remote shell's
+        self.assertEqual(self.refused("560", "shop"), "The shop Mac's shell failed (ssh: connect to host shopmac port "
+                                                      "22: Operation timed out), so order #560 may not be on its screen.")
+        self.mac()  # nothing was left behind: the next call opens it
+        self.assertTrue(open_order.open_order("560", "shop").startswith("Opened order #560"))
+
+    def test_open_link_failure_is_named(self):
+        self.mac(open_link_exit=2)
+        self.assertEqual(self.refused("560", "shop"), "On the shop Mac, open-link exit 2: open-link: no Chrome profile "
+                                                      "for owa. Order #560 is not on its screen.")
+        self.assertEqual([c["args"][1] for c in self.calls("osascript") if "loading of" in c["args"][1]], [])
+
+    def test_no_password_or_keystroke_in_any_command(self):
+        self.mac(lock="true")
+        open_order.open_order("560", "shop")
+        self.mac(tabs=[[202, 1, DASH + "560"]])
+        open_order.open_order("560", "shop")
+        self.mac(redirect={DASH + "560": "https://onewitharts.com/"})
+        open_order.open_order("560", "main")
+        self.wait_call("caffeinate")
+        texts = [" ".join(c["args"]) for c in self.calls()] + [(SKILL / "open_order.py").read_text()]
+        forbidden = re.compile(r"passw|keystroke|key code|System Events|loginwindow|sudo|\bsecurity\b|keychain|"
+                               r"CGSession -suspend|pmset", re.I)
+        for text in texts:
+            self.assertIsNone(forbidden.search(text), text[:300])
+        self.assertEqual(len(self.calls("ssh")), 2)
 
     def test_a_test_never_reaches_a_real_mac(self):
         os.environ.pop("SCRUM_OPEN_ORDER_BIN")

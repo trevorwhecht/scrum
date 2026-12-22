@@ -31,6 +31,10 @@ FUZZY = 0.7  # difflib ratio for a misspelled word: Compro to Compa is 0.73, Zeb
 FILLER = {"the", "order", "orders", "for"}  # "the Compa order" said aloud
 CHOICES_MAX = 10  # choices read back by voice
 DASHBOARD = "https://onewitharts.com/admin/dashboard?view=orders&orderId={id}"
+# The order's public page, onewitharts src/app/(pages)/order/[id]/page.tsx: no sign-in (proxy.ts guards /admin).
+PUBLIC = "https://onewitharts.com/order/{id}"
+PUBLIC_URL = r"https://(www\.)?onewitharts\.com/order/{id}([/?#]|$)"
+LOCKED_KEY = "<key>CGSSessionScreenIsLocked</key>"  # `ioreg -n Root -d1 -a` has <true/> after it while locked
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 MAC_TIMEOUT = 30
 ACTIVATE = 'tell application "Google Chrome" to activate'
@@ -209,16 +213,29 @@ def _osa(script):
     return f"osascript -e '{script}'"
 
 
+def _open_link(account, url, indent):
+    """Shell lines that open `url` through open-link and bring Chrome to the front, or print FAIL and stop."""
+    return [indent + line for line in [
+        f"said=$(~/.local/bin/open-link {account} '{url}' 2>&1 </dev/null); rc=$?",
+        """if [ "$rc" != 0 ]; then printf 'FAIL open-link exit %s: %s\\n' "$rc" "$(printf %s "$said" | tail -n 1)"; exit 0; fi""",
+        f"{_osa(ACTIVATE)} </dev/null >/dev/null 2>&1",
+    ]]
+
+
 def remote_script(oid, account):
-    """The one shell script run on the Mac for order `oid` (an int from the lookup; no caller text reaches it):
-    wake the display, then bring a Chrome tab already on the order to the front of its window and that window to
-    the front, else open the dashboard link through open-link; then bring Chrome to the front. It prints STATE and
-    FAIL lines for open_order to read. It never closes, moves or reloads a tab."""
+    """The one shell script run on the Mac for order `oid` (an int from the lookup; no caller text reaches it).
+    A locked Mac stops it before anything changes. Otherwise it wakes the display, then brings a Chrome tab already
+    on the order to the front of its window and that window to the front, else opens the dashboard link through
+    open-link, and reads the front tab back. When that tab has left the dashboard for another onewitharts.com page
+    (the sign-in page), it opens the order's public page too and reads the front tab again. It prints STATE, FAIL
+    and FRONT lines for open_order to read, and never closes, moves or reloads a tab."""
     oid = int(oid)
-    dash = DASHBOARD.format(id=oid)
     tab = "^[0-9]+ [0-9]+ " + DASHBOARD_URL.format(id=oid)
     return "\n".join([
         'PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH',
+        f"if ioreg -n Root -d1 -a 2>/dev/null </dev/null | grep -A1 '{LOCKED_KEY}' | grep -q '<true/>'; then",
+        "  echo 'STATE locked'; exit 0",
+        "fi",
         "caffeinate -u -t 5 </dev/null >/dev/null 2>&1 &",
         f"tabs=$({_osa(TABS)} 2>/dev/null </dev/null)",
         f"""hit=$(printf '%s\\n' "$tabs" | grep -E '{tab}' | head -n 1)""",
@@ -227,12 +244,19 @@ def remote_script(oid, account):
         "    </dev/null >/dev/null 2>&1",
         "  echo 'STATE reused'",
         "else",
-        f"  said=$(~/.local/bin/open-link {account} '{dash}' 2>&1 </dev/null); rc=$?",
-        """  if [ "$rc" != 0 ]; then printf 'FAIL open-link exit %s: %s\\n' "$rc" "$(printf %s "$said" | tail -n 1)"; exit 0; fi""",
-        f"  {_osa(ACTIVATE)} </dev/null >/dev/null 2>&1",
+        *_open_link(account, DASHBOARD.format(id=oid), "  "),
         "  echo 'STATE opened'",
         "fi",
-        f"""printf 'FRONT %s\\n' "$({_osa(FRONT)} {oid} 2>/dev/null </dev/null)\"""",
+        f"front=$({_osa(FRONT)} 'orderId={oid}' 2>/dev/null </dev/null)",
+        """printf 'FRONT %s\\n' "$front\"""",
+        'case "$front" in',
+        "  https://onewitharts.com/admin/dashboard*|https://www.onewitharts.com/admin/dashboard*) ;;",
+        "  https://onewitharts.com/*|https://www.onewitharts.com/*)",
+        *_open_link(account, PUBLIC.format(id=oid), "    "),
+        "    echo 'STATE public'",
+        f"""    printf 'FRONT %s\\n' "$({_osa(FRONT)} '/order/{oid}' 2>/dev/null </dev/null)\"""",
+        "    ;;",
+        "esac",
     ]) + "\n"
 
 
@@ -241,8 +265,9 @@ def _tool(name):
     return str(Path(fake) / name) if fake else {"ssh": "/usr/bin/ssh", "sh": "/bin/sh"}[name]
 
 
-def _on_mac(mac, script):
-    """The script's stdout, run in one shell on the Mac: over one ssh call, or in /bin/sh here for a local Mac."""
+def _on_mac(mac, script, oid):
+    """The script's stdout, run in one shell on the Mac: over one ssh call, or in /bin/sh here for a local Mac.
+    The shell and all it started are stopped after MAC_TIMEOUT seconds; nothing is left behind for a retry."""
     if "unittest" in sys.modules and not os.environ.get("SCRUM_OPEN_ORDER_BIN"):
         raise OrderError("A test may not reach a real Mac: set SCRUM_OPEN_ORDER_BIN to a folder of fake Mac commands.")
     alias = MACS[mac][0]
@@ -250,14 +275,22 @@ def _on_mac(mac, script):
         cmd = [_tool("sh"), "-c", script]
     else:
         cmd = [_tool("ssh"), *SSH_OPTIONS, alias, "/bin/sh -c " + shlex.quote(script)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAC_TIMEOUT)
+        out, err = proc.communicate(timeout=MAC_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise OrderError(f"The {mac} Mac gave no answer in {MAC_TIMEOUT} s.") from None
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        away = " is asleep or not reachable: it" if alias else ""
+        raise OrderError(f"The {mac} Mac{away} gave no answer in {MAC_TIMEOUT} s, so order #{oid} may not be on its "
+                         "screen.") from None
     if proc.returncode != 0:
-        said = ((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1]
-        raise OrderError(f"The {mac} Mac's shell failed ({said}).")
-    return proc.stdout
+        said = ((err or out).strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+        if alias and proc.returncode == 255:  # ssh's own failure: no connection, so nothing ran there
+            raise OrderError(f"The {mac} Mac is asleep or not reachable ({said}). {NOTHING}")
+        raise OrderError(f"The {mac} Mac's shell failed ({said}), so order #{oid} may not be on its screen.")
+    return out
 
 
 def open_order(order, mac, dry_run=False):
@@ -268,18 +301,25 @@ def open_order(order, mac, dry_run=False):
     if isinstance(found, str):
         return found
     oid = int(found["id"])
-    out = _on_mac(mac, remote_script(oid, MACS[mac][1]))
+    out = _on_mac(mac, remote_script(oid, MACS[mac][1]), oid)
     states = [line[6:] for line in out.splitlines() if line.startswith("STATE ")]
     failed = [line[5:] for line in out.splitlines() if line.startswith("FAIL ")]
+    who = f"order #{oid} ({customer(found)})"
     if failed:
         raise OrderError(f"On the {mac} Mac, {failed[-1]}. Order #{oid} is not on its screen.")
-    if states[-1:] not in (["opened"], ["reused"]):
+    if states[-1:] == ["locked"]:
+        return f"The {mac} Mac is locked, so {who} is not on its screen. Unlock it and ask again."
+    if states[-1:] not in (["opened"], ["reused"], ["public"]):
         raise OrderError(f"The {mac} Mac gave no answer ({out.strip()[-200:] or 'no output'}).")
     fronts = [line[6:] for line in out.splitlines() if line.startswith("FRONT")]
     url, _, title = (fronts[-1] if fronts else "").partition("\t")
-    who = f"order #{oid} ({customer(found)})"
+    seen = f"its front Chrome tab is {url}." if url else "its front Chrome tab could not be read."
+    if states[-1] == "public":
+        signed_out = "Its Chrome is not signed in to the dashboard."
+        if not re.match(PUBLIC_URL.format(id=oid), url):
+            return f"Could not confirm the public page of {who} is on the {mac} Mac's screen: {seen} {signed_out}"
+        return f"Opened the public page of {who} on the {mac} Mac: {title}. {signed_out}"
     if not re.match(DASHBOARD_URL.format(id=oid), url):
-        seen = f"its front Chrome tab is {url}." if url else "its front Chrome tab could not be read."
         return f"Could not confirm {who} is on the {mac} Mac's screen: {seen}"
     reused = " Its tab was already open, so no new tab was made." if states[-1] == "reused" else ""
     return f"Opened {who} on the {mac} Mac: {title}{'.' if reused else ''}{reused}"
