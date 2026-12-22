@@ -6589,17 +6589,19 @@ def auto_answer_candidate(job, now, project=None):
     return not (project is not None and running(project, job.get("id")))
 
 
-AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent")
+AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent", "allow local network",
+                              "privacy settings")
 
 
 def denied_stop(root, job):
-    """True when jobs/<id>/stop.md names a refused permission or a missing tool (AUTO_ANSWER_DENIED_PHRASES, any
-    letter case; job 3003). A missing or unreadable stop.md is not denied."""
+    """True when jobs/<id>/stop.md or the job's `question` names a refused permission, a macOS permission or a missing
+    tool (AUTO_ANSWER_DENIED_PHRASES, any letter case; jobs 3003, 3042). A missing or unreadable stop.md adds nothing."""
     try:
         stop = (Path(root) / "jobs" / str(job.get("id")) / "stop.md").read_text(errors="replace").lower()
     except OSError:
-        return False
-    return any(p in stop for p in AUTO_ANSWER_DENIED_PHRASES)
+        stop = ""
+    text = stop + "\n" + str(job.get("question") or "").lower()
+    return any(p in text for p in AUTO_ANSWER_DENIED_PHRASES)
 
 
 def auto_answer_blocked(root, job):
@@ -6607,10 +6609,10 @@ def auto_answer_blocked(root, job):
     the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
     `by: auto-answer` picks in questions.log followed the job's current `stopTitle` (billmeez job 806: 5 picks on a
     reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`. Also True (job 2994, messageManager job 421) when the
-    recommended option is `resume` and the job's stop.md names a refused permission or a missing tool
+    recommended option is `resume` or (job 3042) `rework` and `denied_stop` matches the job's stop.md or question
     (AUTO_ANSWER_DENIED_PHRASES, any letter case): no retry passes it, so the unblocker gets it."""
     parsed = option_command((auto_answer_option(job) or {}).get("command"))
-    if parsed and parsed[0] == "resume":
+    if parsed and parsed[0] in ("resume", "rework"):
         if denied_stop(root, job):
             return True
     decision = Path(root) / "jobs" / str(job.get("id")) / "decision.md"
