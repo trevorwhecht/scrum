@@ -22557,6 +22557,9 @@ class ChatOnlyTest(unittest.TestCase):
     def test_send_and_non_task_allowed(self):
         for text in ("Lane: task. text Nick Poma that the quote is ready",
                      "Lane: task. add a dark mode toggle",
+                     "Lane: task. text Nick to check the quote",
+                     "Lane: task. email Dana to confirm and show the invoice",
+                     "Lane: task. text Nick to find me at 5",
                      "Lane: task. read the docs. text Nick that it is done",
                      "Lane: fast. summarize the Gmail threads the sync code reads",
                      "summarize the Gmail threads the sync code reads", ""):
