@@ -117,17 +117,16 @@ def make_pdf(media="0 0 288. 432.", frame="ring", cm="288. 0 0 252. 0. 180. cm",
                     pix[y * w + x] = 0
     content = "q\n" + (f"{cm}\n/Im1 Do\n" if frame else "") + "Q\n" + ("0 g\n40 250 100 20 re\nf\n" if text else "")
     content = content.encode()
-    font_res = b"/Font << /F1 6 0 R /F2 7 0 R >>" if fonts else b""
+    font_names = (b"WishfulWaves", b"SuperFunky") if fonts else (b"Helvetica", b"Helvetica-Bold")
     objs = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [" + media.encode() + b"] /Resources << " + font_res
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [" + media.encode() + b"] /Resources << /Font << /F1 6 0 R /F2 7 0 R >>"
         + b" /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
         b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
         b"<< /Type /XObject /Subtype /Image /Width 72 /Height 63 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length "
         + str(len(pix)).encode() + b" >>\nstream\n" + bytes(pix) + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /WishfulWaves >>",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /SuperFunky >>",
+        *(b"<< /Type /Font /Subtype /Type1 /BaseFont /" + name + b" >>" for name in font_names),
     ]
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -229,6 +228,46 @@ class InputCheckTest(ShopCase):
             msg = self.refused(tub=121, printer=printer)
             self.assertIn("printer must be upstairs or downstairs", msg, printer)
         self.assert_nothing_ran()
+
+
+@unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
+class PdfCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="ink-label-pdf-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def check(self, data):
+        path = self.dir / "label.pdf"
+        path.write_bytes(data)
+        return ink_label.check_pdf(path)
+
+    def test_bad_pdf_refused(self):
+        # The ring is the 288x252 frame less its 272x236 inside (8,384 px); the box is 100x20 pt (2,000 px).
+        self.assertEqual(self.check(make_pdf()), {"dark_label": 10384, "dark_text": 2000})
+        self.assertEqual(self.check(make_pdf(media="0 0 288 432", cm="288 0 0 252 0 180 cm")),
+                         {"dark_label": 10384, "dark_text": 2000})
+        two_pages = make_pdf().replace(b"4 0 obj\n", b"8 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n4 0 obj\n", 1)
+        bad = [
+            (b"%!PS-Adobe-3.0\nnot a pdf\n", "failed its PDF check: it is not a PDF"),
+            (two_pages, "failed its page count check: 2 pages, not 1"),
+            (make_pdf(media="0 0 288. 252."), "failed its page size check: MediaBox 0 0 288 252, not 0 0 288 432"),
+            (make_pdf(media="0 0 432 288"), "failed its page size check: MediaBox 0 0 432 288, not 0 0 288 432"),
+            (make_pdf(frame=None), "failed its frame check: no 288 0 0 252 0 180 cm"),
+            (make_pdf(cm="288 0 0 432 0 0 cm"), "failed its frame check: no 288 0 0 252 0 180 cm"),
+            (make_pdf(fonts=False), "failed its fonts check: no WishfulWaves, SuperFunky"),
+            (make_pdf(frame="blank", text=False), "failed its label area check: 0 dark pixels, under 5000"),
+            (make_pdf(frame="blank"), "failed its label area check: 2000 dark pixels, under 5000"),
+            (make_pdf(text=False), "failed its text box check: 0 dark pixels, under 1000"),
+        ]
+        for data, phrase in bad:
+            with self.subTest(phrase):
+                with self.assertRaises(ink_label.LabelError) as ctx:
+                    self.check(data)
+                self.assertIn(phrase, str(ctx.exception))
+                self.assertIn("Nothing printed.", str(ctx.exception))
+        with self.assertRaises(ink_label.LabelError) as ctx:
+            ink_label.check_pdf(self.dir / "gone.pdf")
+        self.assertIn("failed its PDF check: it is missing", str(ctx.exception))
 
 
 NODE = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"]))
@@ -413,6 +452,8 @@ class RealRenderTest(unittest.TestCase):
         for text in (b"(PRODUCT) Tj", b"(Royal Blue) Tj", b"(640.000 g) Tj", b"(160.000 g) Tj", b"(80 g) Tj"):
             self.assertIn(text, body)
         self.assertIn(b"/BaseFont /SuperFunky", body)
+        if Path(ink_label.SIPS).exists():
+            ink_label.check_pdf(pdf)  # the app's real label passes the check every print goes through
 
     def test_missing_template_or_font_fails_with_its_path(self):
         owa, _ = self.owa_copy()

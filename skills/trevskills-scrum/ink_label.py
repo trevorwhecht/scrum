@@ -13,7 +13,7 @@ Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_INK_LABEL_REND
 whose lp, lpstat and ssh replace /usr/bin's), SCRUM_INK_LABEL_WAIT (seconds to wait for the queue, default 10),
 SCRUM_INK_LABEL_CACHE (the bundle cache).
 """
-import json, os, shlex, shutil, subprocess, sys, tempfile, time  # noqa: E401
+import json, os, re, shlex, shutil, struct, subprocess, sys, tempfile, time  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +25,16 @@ COPIES_MAX = 5
 RENDERER = HERE / "ink-label-render.mjs"
 OWA_DIR_DEFAULT = Path.home() / "Developer" / "repos" / "nextjs" / "onewitharts"
 CACHE_DIR_DEFAULT = Path.home() / ".claude" / "trevskills-scrum" / "ink-label-cache"
+# The app's label: a 4x6 in page (points) with the 4x3.5 in frame drawn across its top 252 pt.
+PAGE = (288, 432)
+FRAME_CM = (288, 0, 0, 252, 0, 180)
+LABEL_FONTS = ("WishfulWaves", "SuperFunky")
+LABEL_ROWS = 252
+TEXT_BOX = (20, 60, 268, 232)  # x0, y0, x1, y1 from the top left, x0 <= x < x1 and y0 <= y < y1
+DARK_LABEL_MIN = 5000
+DARK_TEXT_MIN = 1000
+SIPS = "/usr/bin/sips"
+_NUM = rb"[-+]?(?:\d+\.?\d*|\.\d+)"
 
 
 class LabelError(Exception):
@@ -88,6 +98,111 @@ def _render(ink, tub, order_name, pdf):
         return json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise LabelError("The label renderer gave no answer. Nothing printed.") from None
+
+
+def _pdf_refused(check, detail):
+    return LabelError(f"The label PDF failed its {check} check: {detail}. Nothing printed.")
+
+
+def _floats(parts):
+    try:
+        return tuple(float(p) for p in parts)
+    except ValueError:
+        return None
+
+
+def _same(parts, wanted):
+    found = _floats(parts)
+    return found is not None and len(found) == len(wanted) and all(abs(a - b) < 0.01 for a, b in zip(found, wanted))
+
+
+def _shown(parts):
+    found = _floats(parts)
+    return " ".join(f"{n:g}" for n in found) if found else b" ".join(parts).decode("latin-1")
+
+
+def _dark_counts(bmp):
+    """Dark pixels (luminance under 128, alpha above 0) in the label's rows and in its text box, from sips's BMP."""
+    if bmp[:2] != b"BM" or len(bmp) < 54:
+        raise _pdf_refused("render", "sips wrote no BMP")
+    (offset,) = struct.unpack_from("<I", bmp, 10)
+    header, width, height, _planes, bpp, compression = struct.unpack_from("<IiiHHI", bmp, 14)
+    top_down, height = height < 0, abs(height)
+    if (width, height) != PAGE:
+        raise _pdf_refused("size", f"it renders at {width}x{height}, not {PAGE[0]}x{PAGE[1]}")
+    if bpp == 32 and compression == 3:
+        masks = struct.unpack_from("<IIII" if header >= 56 else "<III", bmp, 54)
+        masks = masks if len(masks) == 4 else (*masks, 0)
+    elif bpp in (24, 32) and compression == 0:
+        masks = (0xFF0000, 0xFF00, 0xFF, 0)
+    else:
+        raise _pdf_refused("render", f"sips wrote a {bpp}-bit BMP with compression {compression}")
+    stride = (width * bpp + 31) // 32 * 4
+    if len(bmp) < offset + stride * height:
+        raise _pdf_refused("render", "sips wrote a short BMP")
+    shifts = [(m & -m).bit_length() - 1 if m else 0 for m in masks]
+    tops = [m >> s if m else 0 for m, s in zip(masks, shifts)]
+    x0, y0, x1, y1 = TEXT_BOX
+    label = text = 0
+    for y in range(LABEL_ROWS):
+        start = offset + (y if top_down else height - 1 - y) * stride
+        if bpp == 32:
+            pixels = (p for (p,) in struct.iter_unpack("<I", bmp[start:start + width * 4]))
+        else:
+            pixels = (int.from_bytes(bmp[i:i + 3], "little") for i in range(start, start + width * 3, 3))
+        for x, p in enumerate(pixels):
+            r, g, b, a = (((p & m) >> s) * 255 // t if m else 255 for m, s, t in zip(masks, shifts, tops))
+            if a > 0 and 0.299 * r + 0.587 * g + 0.114 * b < 128:
+                label += 1
+                if x0 <= x < x1 and y0 <= y < y1:
+                    text += 1
+    return label, text
+
+
+def check_pdf(path):
+    """Refuse a PDF that is not the app's label: one 4x6 in page, the 4x3.5 in frame drawn across its top, both
+    label fonts named, and real ink in the label and in its text box when sips renders it. Each refusal names the
+    check that failed. Returns the dark pixel counts."""
+    try:
+        data = Path(path).read_bytes()
+    except FileNotFoundError:
+        raise _pdf_refused("PDF", "it is missing") from None
+    except OSError as e:
+        raise _pdf_refused("PDF", f"it cannot be read ({e.strerror})") from None
+    if not data.startswith(b"%PDF-"):
+        raise _pdf_refused("PDF", "it is not a PDF")
+    pages = len(re.findall(rb"/Type\s*/Page(?![A-Za-z])", data))
+    if pages != 1:
+        raise _pdf_refused("page count", f"{pages} pages, not 1")
+    page = (0, 0, *PAGE)
+    boxes = [b.split() for b in re.findall(rb"/MediaBox\s*\[([^\]]*)\]", data)]
+    wrong = [b for b in boxes if not _same(b, page)]
+    if not boxes or wrong:
+        found = _shown(wrong[0]) if wrong else "missing"
+        raise _pdf_refused("page size", f"MediaBox {found}, not {' '.join(map(str, page))}")
+    frames = re.findall(rb"(?<![\w.])((?:" + _NUM + rb"\s+){6})cm(?![A-Za-z])", data)
+    if not any(_same(f.split(), FRAME_CM) for f in frames):
+        raise _pdf_refused("frame", f"no {' '.join(map(str, FRAME_CM))} cm, so the 4x3.5 in label is not across the top")
+    missing = [f for f in LABEL_FONTS
+               if not re.search(rb"/(?:BaseFont|FontName)\s*/(?:[A-Z]{6}\+)?" + f.encode() + rb"(?![\w-])", data)]
+    if missing:
+        raise _pdf_refused("fonts", "no " + ", ".join(missing))
+    with tempfile.TemporaryDirectory(prefix="ink-label-check-") as tmp:
+        bmp = Path(tmp) / "label.bmp"
+        try:
+            proc = subprocess.run([SIPS, "-s", "format", "bmp", str(path), "--out", str(bmp)],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise _pdf_refused("render", f"sips did not finish ({e})") from None
+        if proc.returncode or not bmp.exists():
+            said = (proc.stderr or proc.stdout).strip().splitlines()
+            raise _pdf_refused("render", "sips could not render it" + (f" ({said[-1]})" if said else ""))
+        label, text = _dark_counts(bmp.read_bytes())
+    if label < DARK_LABEL_MIN:
+        raise _pdf_refused("label area", f"{label} dark pixels, under {DARK_LABEL_MIN}")
+    if text < DARK_TEXT_MIN:
+        raise _pdf_refused("text box", f"{text} dark pixels, under {DARK_TEXT_MIN}")
+    return {"dark_label": label, "dark_text": text}
 
 
 def _choices_detail(answer):
