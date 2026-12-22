@@ -2,7 +2,7 @@
 and the open flow on a Mac. ssh, sh, ioreg, osascript, caffeinate and open-link are fakes in a temp folder
 (SCRUM_OPEN_ORDER_BIN, plus a fake home for ~/.local/bin/open-link), and the lookup reads fixture rows
 (SCRUM_OPEN_ORDER_ROWS); nothing reaches a real Mac, Chrome or database."""
-import json, os, shutil, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import json, os, re, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -191,6 +191,98 @@ class InputCheckTest(MacCase):
                 self.assertEqual(self.refused(args.get("order"), args.get("mac")), text)
         self.assert_nothing_ran()
         self.assertEqual(self.mac_state()["opened"], [])
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class LookupTest(MacCase):
+    """The real open-order-lookup.mjs over --rows fixture rows, through the logging wrapper."""
+
+    def test_digits_are_an_order_id(self):
+        self.rows([order_row(56, nickname="560 shirts"), order_row(560, company="Compa Coffee", due="2026-12-30T20:00:00Z"),
+                   order_row(5600, nickname="Order 560")])
+        for text in ("560", " 560 ", "#560", "0560"):
+            with self.subTest(text):
+                self.assertEqual(open_order.find(text), {"id": 560, "stateId": 3, "nickname": None, "firstName": "Jane",
+                                                         "lastName": "Doe", "company": "Compa Coffee", "due": "Dec 30, 2026"})
+        self.assertEqual([a[a.index("--owa-dir") + 2:a.index("--rows")] for a in self.lookups()], [["--id", "560"]] * 4)
+        self.assertEqual(open_order.open_order("999", "shop"), "No order #999. Nothing was opened.")
+        self.assertEqual(open_order.open_order("99999999999", "shop"), "No order #99999999999. Nothing was opened.")
+        self.assertEqual(len(self.lookups()), 5)  # an id past Postgres' int range is never looked up
+        self.assertEqual(self.calls(), [])
+
+    def test_archived_and_completed_orders_skipped(self):
+        self.rows([order_row(10 + state, state=state, company="Compa Coffee") for state in range(7)])
+        self.assertEqual([o["id"] for o in open_order._lookup("--open")], [11, 12, 13, 14, 15])
+        self.assertEqual(open_order.open_order("10", "shop"),
+                         "Order #10 (Compa Coffee, Jane Doe) is archived, so it is not open. Nothing was opened.")
+        self.assertEqual(open_order.open_order("16", "shop"),
+                         "Order #16 (Compa Coffee, Jane Doe) is completed, so it is not open. Nothing was opened.")
+        self.rows([order_row(10, state=0, company="Compa Coffee"), order_row(16, state=6, company="Compa Coffee"),
+                   order_row(13, state=3, nickname="Spring tees", first="Ann", last="Lee")])
+        self.assertEqual(open_order.find("compa"), "No open order matches 'compa'. Nothing was opened.")
+        self.assertEqual(self.calls(), [])
+
+    def test_due_date_is_the_pacific_day_across_daylight_saving(self):
+        # The dashboard's order card shows formatDate(dueDate) in the Mac's zone (America/Los_Angeles); node runs
+        # here in Tokyo, so a lookup that used its own zone would show the next day.
+        os.environ["TZ"] = "Asia/Tokyo"
+        dues = {1: "2026-03-08T07:30:00.000Z", 2: "2026-03-09T07:30:00.000Z", 3: "2026-11-01T07:30:00.000Z",
+                4: "2026-11-02T07:30:00.000Z", 5: None}
+        self.rows([order_row(i, nickname=f"Due {i}", due=d) for i, d in dues.items()])
+        self.assertEqual({o["id"]: o["due"] for o in open_order._lookup("--open")},
+                         {1: "Mar 7, 2026", 2: "Mar 9, 2026", 3: "Nov 1, 2026", 4: "Nov 1, 2026", 5: None})
+
+    def test_lookup_failure_is_named_and_redacted(self):
+        r = subprocess.run([NODE, str(LOOKUP), "--owa-dir", str(self.owa), DB_URL], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "open-order-lookup: unknown argument [redacted]\n"))
+        r = subprocess.run([NODE, str(LOOKUP), "--owa-dir", str(self.owa), "--id", "56x"], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (1, "open-order-lookup: --id must be a whole number\n"))
+        crash = self.dir / "crash.py"
+        crash.write_text(f"import sys\nprint('PrismaClientInitializationError: cannot reach {DB_URL}', file=sys.stderr)\n"
+                         "sys.exit(1)\n")
+        os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = f"{sys.executable} {crash}"
+        self.assertEqual(self.refused("560", "shop"), "The order lookup failed: PrismaClientInitializationError: "
+                                                      "cannot reach [redacted]. Nothing was opened.")
+        crash.write_text("print('not json')\n")
+        self.assertEqual(self.refused("560", "shop"), "The order lookup gave no answer. Nothing was opened.")
+        hang = self.dir / "hang.py"
+        hang.write_text("import time\ntime.sleep(60)\n")
+        os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = f"{sys.executable} {hang}"
+        started = time.monotonic()
+        with unittest.mock.patch.object(open_order, "LOOKUP_TIMEOUT", 1):
+            self.assertEqual(self.refused("560", "shop"), "The order lookup gave no answer in 1 s. Nothing was opened.")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(self.calls(), [])
+
+    def test_node_or_onewitharts_missing_is_named(self):
+        os.environ.pop("SCRUM_OPEN_ORDER_LOOKUP")
+        empty = self.dir / "no-node"
+        empty.mkdir()
+        with unittest.mock.patch.dict(os.environ, {"PATH": str(empty)}), \
+                unittest.mock.patch.object(open_order, "UV_EXTRA_DIRS", [str(empty)]):
+            self.assertIn("node was not found on PATH", self.refused("560", "shop"))
+        shutil.rmtree(self.owa / "node_modules")
+        self.assertEqual(self.refused("560", "shop"),
+                         f"{self.owa / 'node_modules'} is missing; run npm install in {self.owa}. Nothing was opened.")
+        shutil.rmtree(self.owa)
+        self.assertEqual(self.refused("560", "shop"),
+                         f"The onewitharts checkout {self.owa} is missing, so there is no order lookup. Nothing was opened.")
+        self.assertEqual(self.calls(), [])
+
+    def test_lookup_reads_only(self):
+        src = LOOKUP.read_text()
+        tx_calls = re.findall(r"\btx\.(\w+)\.(\w+)\(", src)
+        self.assertEqual(sorted({m for _, m in tx_calls}), ["findMany", "findUnique"])
+        self.assertEqual(sorted({t for t, _ in tx_calls}), ["order"])
+        self.assertEqual(re.findall(r"\$\w+", re.sub(r"\$\{", "", src)), ["$transaction", "$executeRaw", "$disconnect"])
+        self.assertRegex(src, r"\$transaction\(\s*async \(tx\) => \{\s*await tx\.\$executeRaw`SET TRANSACTION READ ONLY`;")
+        self.assertNotRegex(src, r"\b\w+\.\w+\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\(")
+        self.assertNotRegex(src, r"executeRawUnsafe|queryRaw|include:")
+        self.assertEqual(re.findall(r"\bprisma\.(\$?\w+)", src), ["$transaction", "$disconnect"])
+        self.assertIn("const OPEN_STATES = [1, 2, 3, 4, 5];", src)
+        self.assertIn("where: { stateId: { in: OPEN_STATES } }", src)
 
 
 if __name__ == "__main__":
