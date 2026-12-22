@@ -21,7 +21,7 @@ class SimpleWorktreeOnlyEdits(unittest.TestCase):
     def test_runs_on_main_is_the_machine_not_the_checkout(self):
         self.assertIn("`Runs on: main` names the machine, never the checkout", self.text)
         self.assertIn("still runs step 1", self.text)
-        self.assertIn('git -C "$REPO" diff -- <named paths> | git -C "$WT" apply', self.text)
+        self.assertIn('git -C "$REPO" diff HEAD -- <named paths> | git -C "$WT" apply', self.text)
         self.assertIn("commits on `scrum/$ID`", self.text)
         self.assertIn("never commits or pushes on `$DEFAULT`", self.text)
         self.assertIn("never runs or offers a script or `shell:` option that does", self.text)
