@@ -38,6 +38,11 @@ shown, and secret values come back as [redacted]; memory_save adds a short fact 
 folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
 truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
 (scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
+sessions_list, sessions_read and sessions_search (sessions.py, imported on first use) list, read and search the Claude
+Code sessions open in Trevor's terminals, or active in the last 24 hours, on this Mac and the shop Mac (the same file
+over shop.run; an unreachable shop Mac is a line in the reply, never a tool error), so a chat sees an agent already on
+a problem before it files a second job. Only user and assistant text comes back, redacted, with the connector's own
+address as [redacted]; tool results and customer messages never do. They never type into, answer or stop a session.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
@@ -459,6 +464,23 @@ def t_notes_list(a):
     return notes_mod().list_dir(a.get("path"), 1 if a.get("part") is None else a["part"])
 
 
+def sessions_mod():
+    import sessions  # beside this file, imported on first use (it imports this module)
+    return sessions
+
+
+def t_sessions_list(_a):
+    return sessions_mod().list_sessions()
+
+
+def t_sessions_read(a):
+    return sessions_mod().read_session(a.get("session"), 1 if a.get("part") is None else a["part"])
+
+
+def t_sessions_search(a):
+    return sessions_mod().search(a.get("query"))
+
+
 def t_memory_save(a):
     return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
                             a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
@@ -819,6 +841,22 @@ TOOLS = {
                    "exports, .git and build or package folders are never listed. A big folder comes in parts of 500.",
                    {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
                    ["path"], RO),
+    "sessions_list": (t_sessions_list, "List the Claude Code sessions open in Trevor's terminals now, or active in the "
+                      "last 24 hours, on the main and shop Macs, newest first: Mac, project folder, title, state "
+                      "(working, waiting on you or idle), last activity (Pacific), `scrum job <id>` for a job's agent, "
+                      "and the session id. Read-only; it never types into, answers or stops one.", {}, [], RO),
+    "sessions_read": (t_sessions_read, "Read one Claude Code session by the id sessions_list or sessions_search showed "
+                      "(or its first 8 characters): a short account (what he asked, what it found, what it changed, "
+                      "where it stands), then the latest messages. Only his and Claude's words, never tool output; "
+                      "customer messages are left out and secrets come back as [redacted]. A long session comes in "
+                      "parts: the reply says how many, part 1 is the newest and part picks one.",
+                      {"session": {"type": "string", "description": "Session id"},
+                       "part": {"type": "integer", "minimum": 1, "description": "From 1, the newest"}},
+                      ["session"], RO),
+    "sessions_search": (t_sessions_search, "Search the last 24 hours of Claude Code sessions on the main and shop Macs "
+                        "for words, before starting a job or explaining a problem, to find an agent already on it. "
+                        "Returns at most 10, newest first, each with its Mac, project, title and a matching line.",
+                        {"query": {"type": "string"}}, ["query"], RO),
     "contacts_search": (t_contacts_search, "Fuzzy-search Trevor's Contacts by name, nickname or company, read-only (no "
                         "edits). Returns a JSON list of name, company, nickname, phones, emails and last_text_date "
                         "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
@@ -937,7 +975,10 @@ def rpc(msg):
                                   "that file. Trevor's scrum pipeline. scrum_waiting shows what needs him. "
                                   "scrum_status shows why work is held and which Mac runs what. Read scrum_map to find "
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
-                                  "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
+                                  "twice. Before starting a job or explaining a problem, check "
+                                  "sessions_search for an agent already on it in his terminals (sessions_list and "
+                                  "sessions_read show them), and say so instead of filing it again. To find where a "
+                                  "Claude instruction, rule, skill, agent, hook or memory "
                                   'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
                                   "question and options to him and confirm before scrum_answer, approve or run. "
                                   "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
