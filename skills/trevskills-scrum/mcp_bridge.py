@@ -51,6 +51,10 @@ return a tool error naming the setup step), on any Spotify Connect device such a
 print_ink_label prints One With Arts' ink label for a saved ink or tub through ink_label.py (imported only when it is
 called): the app's own label code renders it in headless Chromium from prod rows read read-only, and it goes only to
 POLONO_PL60 (upstairs, this Mac) or Knaon_Printer_1 (downstairs, over ssh shopmac), 1 to 5 copies.
+open_order puts a One With Arts order (an order number, or a customer name matched against open orders read
+read-only from prod) on the screen of a Mac in open_order.MACS through open_order.py (imported only when it is
+called): one shell on that Mac (ssh, or this Mac for main) wakes the display, brings an open tab of the order to the
+front or opens the staff dashboard link through open-link, and reads the front tab back before it says opened.
 scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
@@ -477,6 +481,14 @@ def t_print_ink_label(a):
     return ink_label.answer_text(result)
 
 
+def t_open_order(a):
+    import open_order  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return open_order.open_order(a.get("order"), a.get("mac"))
+    except open_order.OrderError as e:
+        raise ToolError(str(e)) from None
+
+
 def t_sonos_rooms(_a):
     return _sonos("rooms")
 
@@ -790,6 +802,14 @@ TOOLS = {
                                                     "on the shop Mac"},
                          "order_name": {"type": "string", "description": "Order name on the label; default the tub's note"}},
                         [], RW),
+    "open_order": (t_open_order, "Put a One With Arts order on a Mac's screen: its staff dashboard page in Chrome, "
+                   "or its open tab brought to the front. A customer name matches open orders only, misspellings "
+                   "included; 2+ matches return the choices and open nothing. The answer says opened only after "
+                   "the Mac's front tab shows the order; a locked, asleep or signed-out Mac is said as such.",
+                   {"order": {"type": "string", "description": "Order number (e.g. 560) or a customer name"},
+                    "mac": {"type": "string", "enum": ["main", "shop"],  # open_order.MACS, not imported until called
+                            "description": "main is this Mac; shop is the shop Mac"}},
+                   ["order", "mac"], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
@@ -834,6 +854,8 @@ def rpc(msg):
                                   "Play a song, album or artist with spotify_play, optionally on a Connect device. "
                                   "Print an ink label with print_ink_label (an ink or a tub id, upstairs or "
                                   "downstairs) and tell him its answer: printed, waiting or the choices. "
+                                  "Put an order on a Mac's screen with open_order (an order number or a customer "
+                                  "name, on the main or shop Mac) and read him its answer as it is. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
                                   "and read one with notes_read; notes_list lists a folder under ~/Developer, and "
                                   "notes_read reads any text file there. When he teaches a fact, save it with "
