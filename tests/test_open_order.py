@@ -737,6 +737,18 @@ class DigestLookupTest(MacCase):
             "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"},
                        {"location": "back", "colorCount": 1, "inkType": None}]})
 
+    def test_disabled_print_locations_are_left_out_per_line_item(self):
+        row = digest_row(12, nickname="Necessity")
+        a, b = row["orderLineItems"]
+        a["disabledPrintLocations"] = ["back"]
+        b["disabledPrintLocations"] = ["front"]
+        b["embellishmentBridge"]["embellishments"].append(
+            {"location": "back", "colorCount": 3, "inkType": None})
+        self.rows([row])
+        prints = self.run_digest()[0]["prints"]
+        self.assertEqual(prints, [{"location": "front", "colorCount": 2, "inkType": "plastisol"},
+                                  {"location": "back", "colorCount": 3, "inkType": None}])
+
     def test_digest_json_and_text_carry_no_price_payment_or_contact(self):
         self.rows([digest_row(12, nickname="Necessity")])
         raw = json.dumps(self.run_digest())
@@ -794,6 +806,21 @@ class DigestTextTest(unittest.TestCase):
     def test_pacific_time_is_converted(self):
         self.cache.write_text(json.dumps({"at": 1782000000, "ok": True, "orders": []}))  # 2026-06-21 00:00 UTC
         self.assertIn("read at Jun 20, 2026 5:00 PM PDT", open_order.orders_digest_text())
+
+    def test_pacific_abbreviation_follows_daylight_saving(self):
+        rows = ((1766404800, "Dec 22, 2025 4:00 AM PST"), (1782129600, "Jun 22, 2026 5:00 AM PDT"),
+                (1772963999, "Mar 8, 2026 1:59 AM PST"), (1772964000, "Mar 8, 2026 3:00 AM PDT"),
+                (1793523599, "Nov 1, 2026 1:59 AM PDT"), (1793523600, "Nov 1, 2026 1:00 AM PST"))
+        for at, want in rows:
+            self.cache.write_text(json.dumps({"at": at, "ok": True, "orders": []}))
+            with unittest.mock.patch.object(open_order.threading, "Thread"):  # the old cache would start a refresh
+                self.assertIn("read at " + want, open_order.orders_digest_text())
+
+    def test_null_qty_line_reads_as_zero(self):
+        order = self.necessity()
+        order["items"] = [{"style": "Gildan 5000", "color": "Black", "qty": None}]
+        self.write(orders=[order])
+        self.assertIn("Garments: 0 Gildan 5000 Black", open_order.orders_digest_text())
 
     def test_necessity_fixture_names_the_size_and_state(self):
         self.write(orders=[self.necessity()])

@@ -201,7 +201,7 @@ def _digest_order(o):
     state = o.get("stateName") or f"state {o.get('stateId')}"
     lines = [" ".join(head) + f": {state}, " + (f"due {o['due']}" if o.get("due") else "no due date")
              + f", {o.get('totalQty') if o.get('totalQty') is not None else '?'} pieces"]
-    items = [f"{i.get('qty')} {i.get('style') or 'garment'}" + (f" {i['color']}" if i.get("color") else "")
+    items = [f"{i.get('qty') or 0} {i.get('style') or 'garment'}" + (f" {i['color']}" if i.get("color") else "")
              for i in o.get("items") or []]
     if items:
         lines.append("  Garments: " + "; ".join(items))

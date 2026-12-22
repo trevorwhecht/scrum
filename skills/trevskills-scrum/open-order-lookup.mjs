@@ -33,7 +33,7 @@ const DIGEST_SELECT = {
   company: { select: { name: true } },
   orderLineItems: {
     select: {
-      qty: true,
+      qty: true, disabledPrintLocations: true,
       blankMaster: { select: { styleName: true } },
       blankVariant: { select: { color: true } },
       orderLineItemSizes: { select: { qty: true, blankVariant: { select: { color: true } } } },
@@ -113,7 +113,9 @@ const digestRow = (o) => {
     }
     if (!sizes.length) colors.set(li.blankVariant?.color ?? null, li.qty ?? 0);
     for (const [color, qty] of colors) items.push({ style, color, qty });
+    const off = new Set(li.disabledPrintLocations ?? []);
     for (const e of li.embellishmentBridge?.embellishments ?? []) {
+      if (off.has(e.location)) continue;
       const p = { location: e.location ?? null, colorCount: e.colorCount ?? null, inkType: e.inkType ?? null };
       if (!prints.some((q) => q.location === p.location && q.colorCount === p.colorCount && q.inkType === p.inkType)) {
         prints.push(p);
