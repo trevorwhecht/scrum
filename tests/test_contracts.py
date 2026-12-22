@@ -1643,6 +1643,13 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertIn("legacy lilguy = simple", (SKILL_DIR / "board.py").read_text())  # the check above saw real hits
 
+    def test_task_lane_routes_reads_to_chat(self):
+        """Job 3014: a Messages or Gmail read is refused for a task and goes to a Claude chat."""
+        for name in ("task", "commands"):
+            self.assertIn("chat_only_reason", self.lane(name))
+        self.assertIn("makes no job: tell Trevor to run it in a Claude chat", self.lane("task"))
+        self.assertIn("not lane=lilguy", self.lane("commands"))
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()

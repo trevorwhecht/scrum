@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # test_claude_map's make_home, under `-m unittest tests.x` too
+import board  # noqa: E402
 import mcp_bridge  # noqa: E402
 
 BOARD = {"jobs": [
@@ -69,6 +70,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         FakeDashboard.seen.append(("POST", self.path, dict(self.headers), body))
+        if self.path.endswith("/backlog") and (why := board.chat_only_reason(body.get("text") or "")):  # serve.py's own refusal
+            return self.send_json(400, {"error": why})
         if self.path.endswith("/jobs/102/approve"):
             return self.send_json(409, {"error": "job isn't waiting on you, or is already running"})
         self.send_json(202, {"ok": True})
@@ -262,6 +265,14 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
+
+    def test_add_lilguy_refuses_read(self):
+        """Job 3014: a Gmail-reading lilguy task comes back as a tool error naming a Claude chat; a send-only one is sent."""
+        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and summarize it", "lane": "lilguy"})
+        self.assertTrue(r["isError"])
+        self.assertIn("Claude chat", r["content"][0]["text"])
+        r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready", "lane": "lilguy"})
+        self.assertFalse(r["isError"])
 
     def test_add_lilguy_lane(self):
         """Job 2976: lane=lilguy queues a Lilguy lane task (`Lane: task. `), started now unless an urgency is passed."""

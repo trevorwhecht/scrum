@@ -27928,3 +27928,26 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             "live_sessions", "cpu_busy_pct", "restart_blockers_cached", "shop_stats", "memory_holders_cached", "ttd_status",
             "credit_status"]))
 
+
+
+class ChatOnlyAddTest(_OwnServer, unittest.TestCase):
+    """Job 3014: /backlog op=add refuses a Lane: task text that reads Messages or Gmail, at every urgency, and makes nothing."""
+
+    def setUp(self):
+        self.start_server()
+
+    def test_refused_make_nothing(self):
+        before = (self.root / "backlog.md").read_text()
+        with mock.patch.object(self.serve, "spawn") as spawn:
+            for urgency in ("now", "next", "later"):
+                code, out = self.call_json("POST", "/api/p/repo/backlog",
+                                           {"op": "add", "text": "Lane: task. read my unread Gmail and summarize it", "urgency": urgency})
+                self.assertEqual(code, 400, urgency)
+                self.assertIn("Claude chat", out["error"])
+            spawn.assert_not_called()
+            self.assertEqual(list((self.root / "jobs").iterdir()), [])
+            self.assertEqual((self.root / "backlog.md").read_text(), before)
+            code, out = self.call_json("POST", "/api/p/repo/backlog",
+                                       {"op": "add", "text": "Lane: task. text Nick that the order is ready", "urgency": "now"})
+            self.assertEqual(code, 202)
+            spawn.assert_called_once()

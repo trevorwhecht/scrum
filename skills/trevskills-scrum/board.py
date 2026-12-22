@@ -7258,6 +7258,23 @@ def in_quote(text: str, pos: int) -> bool:
 FOR_LATER_RE = re.compile(r"[ \t]*\{for-later\}", re.I)  # job 2987: backlog text marker for a task-lane task that preps now and finishes on approval
 
 
+CHAT_READ_RE = re.compile(r"\b(?:read|reads|check|scan|list|summari[sz]e|search|find|report|show|top)\b", re.I)  # job 3014: a read verb ...
+CHAT_SOURCE_RE = re.compile(r"\b(?:texts?|iMessages?|Messages|chat\.db|emails?|Gmail|inbox)\b", re.I)  # ... next to a Messages or Gmail source
+
+
+def chat_only_reason(text: str) -> str | None:
+    """Job 3014: for a `Lane: task` text that must READ Trevor's Messages or Gmail, the one-sentence refusal (a background
+    job has no Gmail connector and no Messages access); None for any other text, a send-only task included."""
+    text = text or ""
+    if header_in(feature_text(text), "Lane", LANES) != "task":
+        return None
+    named = "trevskills-owa-message-check" in text
+    if not named and not any(CHAT_READ_RE.search(s) and CHAT_SOURCE_RE.search(s) for s in re.split(r"(?<=[.!?])\s+|\n", text)):
+        return None
+    return ("Reading Messages or Gmail cannot run as a background job: do this in a Claude chat (the phone connector's "
+            "scrum_messages plus the chat's own Gmail connector), not as a background job.")
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause

@@ -22541,3 +22541,23 @@ class ApprovalCheckTest(unittest.TestCase):
         self.assertIs(board.cmd_approval_check(self.root, self.job, *args)["approved"], False)
         (self.root / "approval.json").write_text(json.dumps({"recipient": args[0], "message": args[1]}))  # outside any job folder
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
+
+
+class ChatOnlyTest(unittest.TestCase):
+    """Job 3014: a `Lane: task` text that reads Messages or Gmail goes to a Claude chat."""
+
+    def test_read_tasks_refused(self):
+        for text in ("Lane: task. run the skill /trevskills-owa-message-check urgent, send nothing, report the top messages",
+                     "Lane: task. read my unread Gmail and summarize it",
+                     "Lane: task. scan the inbox\nthen text Nick that it is done"):
+            why = board.chat_only_reason(text)
+            self.assertIn("Claude chat", why or "", text)
+            self.assertIn("not as a background job", why)
+
+    def test_send_and_non_task_allowed(self):
+        for text in ("Lane: task. text Nick Poma that the quote is ready",
+                     "Lane: task. add a dark mode toggle",
+                     "Lane: task. read the docs. text Nick that it is done",
+                     "Lane: fast. summarize the Gmail threads the sync code reads",
+                     "summarize the Gmail threads the sync code reads", ""):
+            self.assertIsNone(board.chat_only_reason(text), text)

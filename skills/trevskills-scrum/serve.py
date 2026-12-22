@@ -15762,6 +15762,8 @@ class Handler(BaseHTTPRequestHandler):
         if rest == "/backlog":
             op = body.get("op")
             if op == "add":  # points picked by hand skip the paid estimate
+                if why := board.chat_only_reason(body.get("text") or ""):  # job 3014: a Messages or Gmail read goes to a chat, at any urgency
+                    raise SystemExit(why)
                 urgency = "later" if body.get("urgency") is None else body["urgency"]
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")

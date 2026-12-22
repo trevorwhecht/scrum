@@ -628,7 +628,8 @@ TOOLS = {
                   "starts a job for it at once. It refuses work that looks already queued or running and returns the "
                   "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
                   "one-off task that is not a code change (send a text or email, run a skill, check something) for "
-                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Leave lane "
+                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". Reading his Messages "
+                  "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
                   "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
                   "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "
                   "a draft he has not seen), with urgency now; the job's send step sends only that, else it asks him.",
