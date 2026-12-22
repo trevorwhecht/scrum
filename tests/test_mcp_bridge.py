@@ -1198,6 +1198,8 @@ class SessionsTest(unittest.TestCase):
 
     def pacific_clock(self, tz="America/Los_Angeles"):
         """This process's local zone set to `tz` for the test (ps prints local time), put back after."""
+        if not hasattr(time, "tzset"):
+            self.skipTest("time.tzset is missing on this Python")
         p = unittest.mock.patch.dict(os.environ, {"TZ": tz})
         p.start()
         self.addCleanup(time.tzset)
