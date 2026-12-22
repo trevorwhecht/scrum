@@ -48,6 +48,9 @@ spotify_devices, spotify_play (search text, a Spotify URI or link), spotify_tran
 spotify_next, spotify_previous, spotify_volume, spotify_now_playing and spotify_save_current run Trevor's Spotify
 Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
 return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
+print_ink_label prints One With Arts' ink label for a saved ink or tub through ink_label.py (imported only when it is
+called): the app's own label code renders it in headless Chromium from prod rows read read-only, and it goes only to
+POLONO_PL60 (upstairs, this Mac) or Knaon_Printer_1 (downstairs, over ssh shopmac), 1 to 5 copies.
 scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
@@ -464,6 +467,16 @@ def _sonos(fn, *a):
     return getattr(sonos, fn)(*a)
 
 
+def t_print_ink_label(a):
+    import ink_label  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        result = ink_label.print_ink_label(ink=a.get("ink"), tub=a.get("tub"), copies=a.get("copies", 1),
+                                           printer=a.get("printer", "upstairs"), order_name=a.get("order_name"))
+    except ink_label.LabelError as e:
+        raise ToolError(str(e)) from None
+    return ink_label.answer_text(result)
+
+
 def t_sonos_rooms(_a):
     return _sonos("rooms")
 
@@ -765,6 +778,18 @@ TOOLS = {
     "spotify_now_playing": (t_spotify_now_playing, "What Spotify is playing: track, artists, album, device and progress.",
                             {}, [], RO),
     "spotify_save_current": (t_spotify_save_current, "Save the song Spotify is playing to Trevor's library.", {}, [], RW),
+    "print_ink_label": (t_print_ink_label, "Print One With Arts' ink label (the app's Print label) for a saved ink or "
+                        "one tub, on the named shop printer. Give exactly one of ink or tub. A wrong name is an error; "
+                        "an ambiguous name, or an ink with 2+ tubs, returns the choices and prints nothing. The answer "
+                        "says if the queue finished the job or it is still waiting.",
+                        {"ink": {"type": "string", "description": "Ink name, Pantone code or ink id"},
+                         "tub": {"type": "integer", "description": "Tub id, e.g. 121"},
+                         "copies": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                         "printer": {"type": "string", "enum": ["upstairs", "downstairs"], "default": "upstairs",
+                                     "description": "upstairs is POLONO_PL60 on this Mac; downstairs is Knaon_Printer_1 "
+                                                    "on the shop Mac"},
+                         "order_name": {"type": "string", "description": "Order name on the label; default the tub's note"}},
+                        [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
@@ -807,6 +832,8 @@ def rpc(msg):
                                   "question and options to him and confirm before scrum_answer, approve or run. "
                                   "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
                                   "Play a song, album or artist with spotify_play, optionally on a Connect device. "
+                                  "Print an ink label with print_ink_label (an ink or a tub id, upstairs or "
+                                  "downstairs) and tell him its answer: printed, waiting or the choices. "
                                   "Search the local notes with notes_search before answering about Trevor's work, "
                                   "and read one with notes_read; notes_list lists a folder under ~/Developer, and "
                                   "notes_read reads any text file there. When he teaches a fact, save it with "
@@ -922,7 +949,9 @@ def install_launchagent(port):
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": LABEL, "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--port", str(port)],
-        "RunAtLoad": True, "KeepAlive": True,
+        # Interactive: launchd does not throttle the bridge's CPU and I/O while the Mac is busy (print_ink_label waits
+        # on a render there).
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
         "StandardOutPath": str(logs / "mcp-bridge.log"), "StandardErrorPath": str(logs / "mcp-bridge.log")}))
     subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
     subprocess.run(["launchctl", "load", str(plist)], check=True)

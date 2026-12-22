@@ -170,6 +170,82 @@ class BridgeTest(unittest.TestCase):
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("sonos_play", init)
 
+    def test_print_ink_label_listed_with_schema(self):
+        tools = {t["name"]: t for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]}
+        tool = tools["print_ink_label"]
+        self.assertEqual(tool["inputSchema"], {
+            "type": "object", "required": [], "additionalProperties": False,
+            "properties": {
+                "ink": {"type": "string", "description": tool["inputSchema"]["properties"]["ink"]["description"]},
+                "tub": {"type": "integer", "description": tool["inputSchema"]["properties"]["tub"]["description"]},
+                "copies": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                "printer": {"type": "string", "enum": ["upstairs", "downstairs"], "default": "upstairs",
+                            "description": tool["inputSchema"]["properties"]["printer"]["description"]},
+                "order_name": {"type": "string", "description": tool["inputSchema"]["properties"]["order_name"]["description"]}}})
+        self.assertEqual(tool["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False})
+        self.assertIn("Knaon_Printer_1", tool["inputSchema"]["properties"]["printer"]["description"])
+        self.assertIn("print_ink_label prints", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("Print an ink label with print_ink_label", init)
+
+    def test_print_ink_label_relays_result_and_errors(self):
+        import ink_label
+        base = {"ink": "6218 C Grey", "ink_id": 139, "tub_id": 121, "grams": 800, "order_name": "Compa Coffee",
+                "copies": 1, "printer": "downstairs", "queue": "Knaon_Printer_1", "result": "printed",
+                "job": "Knaon_Printer_1-7", "detail": "CUPS lists Knaon_Printer_1-7 as completed.", "choices": [],
+                "pdf": None, "seconds": 3.2}
+        waiting = {**base, "copies": 2, "result": "waiting", "detail": "the job is still in the queue after 10 s; "
+                   "lpstat -p says: printer Knaon_Printer_1 is idle.  enabled since Mon Dec 21 09:00:00 2026"}
+        choices = {**base, "ink": None, "ink_id": None, "tub_id": None, "grams": None, "order_name": None,
+                   "result": "choices", "job": None, "detail": "2 inks match 'grey'. Call again with one ink id or tub id.",
+                   "choices": [{"ink_id": 139, "name": "6218 C Grey", "tubs": [{"tub_id": 121, "grams": 800}]},
+                               {"ink_id": 140, "name": "Cool Grey 9", "tubs": []}]}
+        seen = []
+        cases = [
+            (base, {"tub": 121, "printer": "downstairs"}, False,
+             "Printed 1 copy of the 6218 C Grey label (800 g, order Compa Coffee) on downstairs (Knaon_Printer_1), "
+             "CUPS job Knaon_Printer_1-7."),
+            (waiting, {"tub": 121, "copies": 2, "printer": "downstairs"}, False,
+             "Sent 2 copies of the 6218 C Grey label (800 g, order Compa Coffee) to downstairs (Knaon_Printer_1) as "
+             "CUPS job Knaon_Printer_1-7, but it is not printed yet: the job is still in the queue after 10 s; "
+             "lpstat -p says: printer Knaon_Printer_1 is idle.  enabled since Mon Dec 21 09:00:00 2026"),
+            (choices, {"ink": "grey", "order_name": "Compa"}, False,
+             "2 inks match 'grey'. Call again with one ink id or tub id.\n- ink 139 6218 C Grey: tubs 121 (800 g)\n"
+             "- ink 140 Cool Grey 9: no tub\nNothing printed."),
+            (ink_label.LabelError("POLONO_PL60 is disabled (printer POLONO_PL60 disabled since Mon). Nothing printed."),
+             {"tub": 121}, True, "POLONO_PL60 is disabled (printer POLONO_PL60 disabled since Mon). Nothing printed."),
+        ]
+        for answer, args, is_error, text in cases:
+            with self.subTest(args):
+                def fake(**kw):
+                    seen.append(kw)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                with unittest.mock.patch.object(ink_label, "print_ink_label", fake):
+                    r = self.call("print_ink_label", args)
+                self.assertEqual(r["isError"], is_error)
+                self.assertEqual(r["content"][0]["text"], text)
+        self.assertEqual(seen, [
+            {"ink": None, "tub": 121, "copies": 1, "printer": "downstairs", "order_name": None},
+            {"ink": None, "tub": 121, "copies": 2, "printer": "downstairs", "order_name": None},
+            {"ink": "grey", "tub": None, "copies": 1, "printer": "upstairs", "order_name": "Compa"},
+            {"ink": None, "tub": 121, "copies": 1, "printer": "upstairs", "order_name": None}])
+
+    def test_launchagent_runs_interactive(self):
+        # An Interactive agent keeps the bridge (and the label renderer it starts) off macOS's background CPU cap.
+        import plistlib
+        import shutil
+        home = Path(tempfile.mkdtemp(prefix="bridge-home-"))
+        self.addCleanup(shutil.rmtree, home, True)
+        with unittest.mock.patch.object(mcp_bridge.Path, "home", return_value=home), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "run"), \
+                unittest.mock.patch("builtins.print"):
+            mcp_bridge.install_launchagent(8787)
+        plist = plistlib.loads((home / "Library" / "LaunchAgents" / "com.trevskills.scrum-mcp.plist").read_bytes())
+        self.assertEqual(plist["ProcessType"], "Interactive")
+        self.assertEqual((plist["RunAtLoad"], plist["KeepAlive"], plist["ProgramArguments"][-2:]), (True, True, ["--port", "8787"]))
+
     def test_sonos_missing_soco_is_a_tool_error(self):
         with unittest.mock.patch.dict(sys.modules, {"soco": None}):
             for n, a in [("sonos_rooms", {}), ("sonos_play", {"room": "a", "kind": "favorite", "name": "b"}),
