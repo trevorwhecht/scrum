@@ -17,7 +17,7 @@ FAKE_TOOL = r'''
 import json, os, subprocess, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-name, args = Path(sys.argv[0]).name, sys.argv[1:]
+name, args = Path(sys.argv[0]).stem, sys.argv[1:]
 shop = json.loads((HERE / "shop.json").read_text())
 jobs_file = HERE / "jobs.json"
 jobs = json.loads(jobs_file.read_text()) if jobs_file.exists() else {}
@@ -230,6 +230,87 @@ class InputCheckTest(ShopCase):
         self.assert_nothing_ran()
 
 
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "shopmac"]
+
+
+@unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
+class QueueTest(ShopCase):
+    """Only the named queue gets the label; the fake renderer hands over a PDF that passes check_pdf."""
+
+    def assert_no_print(self):
+        self.assertEqual(self.calls("lp"), [])
+
+    def test_upstairs_prints_to_polono_only(self):
+        result = ink_label.print_ink_label(tub=121, copies=2)
+        self.assertEqual((result["result"], result["queue"], result["job"]), ("printed", "POLONO_PL60", "POLONO_PL60-41"))
+        [lp] = self.calls("lp")
+        self.assertEqual(lp["args"][:-1], ["-d", "POLONO_PL60", "-n", "2", "-o", "media=Custom.4x6in"])
+        self.assertEqual((lp["remote"], lp["is_pdf"], lp["file_bytes"]), (False, True, len(make_pdf())))
+        self.assertFalse(Path(lp["file"]).exists())  # the per-call temp folder is gone
+        lpstat = self.calls("lpstat")
+        self.assertEqual(lpstat[0]["args"], ["-p", "POLONO_PL60"])
+        self.assertTrue(all(c["args"][-1] == "POLONO_PL60" and not c["remote"] for c in lpstat), lpstat)
+        self.assertEqual(self.calls("ssh"), [])
+        self.assertNotIn("FILM_AUTO", json.dumps(self.calls()))
+        self.assertNotIn("Knaon_Printer_1", json.dumps(self.calls()))
+
+    def test_downstairs_prints_over_ssh_to_knaon_only(self):
+        result = ink_label.print_ink_label(tub=121, copies=3, printer="downstairs")
+        self.assertEqual((result["result"], result["queue"], result["job"]),
+                         ("printed", "Knaon_Printer_1", "Knaon_Printer_1-41"))
+        ssh = self.calls("ssh")
+        self.assertTrue(ssh)
+        self.assertTrue(all(c["args"][:5] == SSH_OPTIONS and len(c["args"]) == 6 for c in ssh), ssh)
+        self.assertEqual(ssh[0]["args"][5], "lpstat -p Knaon_Printer_1")
+        [sent] = [c for c in ssh if c["stdin_bytes"]]
+        self.assertEqual(sent["stdin_bytes"], len(make_pdf()))
+        self.assertIn("lp -d Knaon_Printer_1 -n 3 -o media=w288h432", sent["args"][5])
+        [lp] = self.calls("lp")
+        self.assertEqual(lp["args"][:-1], ["-d", "Knaon_Printer_1", "-n", "3", "-o", "media=w288h432"])
+        self.assertEqual((lp["remote"], lp["is_pdf"], lp["file_bytes"]), (True, True, len(make_pdf())))
+        self.assertTrue(lp["file"].startswith("/tmp/ink-label."), lp["file"])
+        self.assertFalse(Path(lp["file"]).exists())  # the remote script removed its mktemp file
+        self.assertTrue(all(c["remote"] for c in self.calls() if c["cmd"] != "ssh"), self.calls())
+        self.assertTrue(all(c["args"][-1] == "Knaon_Printer_1" for c in self.calls("lpstat")))
+        self.assertNotIn("FILM_AUTO", json.dumps(self.calls()))
+        self.assertNotIn("POLONO_PL60", json.dumps(self.calls()))
+
+    def test_printer_offline_or_disabled_prints_nothing(self):
+        queues = {"POLONO_PL60": "idle", "Knaon_Printer_1": "idle", "FILM_AUTO": "idle"}
+        cases = [
+            ("upstairs", {"POLONO_PL60": "missing"},
+             'POLONO_PL60 is not set up on this Mac (lpstat: Invalid destination name in list "POLONO_PL60".). '
+             "Nothing printed."),
+            ("upstairs", {"POLONO_PL60": "disabled"},
+             "POLONO_PL60 is disabled (printer POLONO_PL60 disabled since Mon Dec 21 09:00:00 2026 - Paused). "
+             "Nothing printed."),
+            ("downstairs", {"Knaon_Printer_1": "disabled"},
+             "Knaon_Printer_1 is disabled (printer Knaon_Printer_1 disabled since Mon Dec 21 09:00:00 2026 - Paused). "
+             "Nothing printed."),
+        ]
+        for printer, state, message in cases:
+            with self.subTest(printer=printer, state=state):
+                (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                self.shop(queues={**queues, **state})
+                self.assertEqual(self.refused(tub=121, printer=printer), message)
+                self.assert_no_print()
+                self.assertEqual([c["args"] for c in self.calls("lpstat")], [["-p", ink_label.QUEUES[printer]]])
+
+    def test_downstairs_unreachable_or_missing_queue_says_so(self):
+        self.shop(ssh_exit=255)
+        self.assertEqual(self.refused(tub=121, printer="downstairs"),
+                         "the shop Mac is not reachable (ssh: connect to host shopmac port 22: Operation timed out). "
+                         "Nothing printed.")
+        self.assertEqual(len(self.calls("ssh")), 1)
+        self.assert_no_print()
+        (self.bin / "calls.jsonl").unlink()
+        self.shop(queues={"POLONO_PL60": "idle", "FILM_AUTO": "idle"})
+        self.assertEqual(self.refused(tub=121, printer="downstairs"),
+                         "the downstairs printer is not set up: the shop Mac has no Knaon_Printer_1 queue "
+                         '(lpstat: Invalid destination name in list "Knaon_Printer_1".). Nothing printed.')
+        self.assert_no_print()
+
+
 @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
 class PdfCheckTest(unittest.TestCase):
     def setUp(self):
@@ -243,9 +324,9 @@ class PdfCheckTest(unittest.TestCase):
 
     def test_bad_pdf_refused(self):
         # The ring is the 288x252 frame less its 272x236 inside (8,384 px); the box is 100x20 pt (2,000 px).
-        self.assertEqual(self.check(make_pdf()), {"dark_label": 10384, "dark_text": 2000})
-        self.assertEqual(self.check(make_pdf(media="0 0 288 432", cm="288 0 0 252 0 180 cm")),
-                         {"dark_label": 10384, "dark_text": 2000})
+        self.assertIsNone(self.check(make_pdf()))
+        self.assertEqual(ink_label._dark_in_render(self.dir / "label.pdf"), (10384, 2000))
+        self.assertIsNone(self.check(make_pdf(media="0 0 288 432", cm="288 0 0 252 0 180 cm")))
         two_pages = make_pdf().replace(b"4 0 obj\n", b"8 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n4 0 obj\n", 1)
         bad = [
             (b"%!PS-Adobe-3.0\nnot a pdf\n", "failed its PDF check: it is not a PDF"),

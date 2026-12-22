@@ -35,6 +35,14 @@ DARK_LABEL_MIN = 5000
 DARK_TEXT_MIN = 1000
 SIPS = "/usr/bin/sips"
 _NUM = rb"[-+]?(?:\d+\.?\d*|\.\d+)"
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "shopmac"]
+MEDIA = {"upstairs": "media=Custom.4x6in", "downstairs": "media=w288h432"}
+# Run on the shop Mac with the PDF on stdin. Only the checked copies integer is filled in.
+REMOTE_LP = ('f=$(mktemp /tmp/ink-label.XXXXXX) || exit 1; cat > "$f" && lp -d ' + QUEUES["downstairs"]
+             + ' -n {copies} -o ' + MEDIA["downstairs"] + ' "$f"; s=$?; rm -f "$f"; exit $s')
+COMMAND_TIMEOUT = 30
+POLL_SECONDS = 0.5
+WAIT_SECONDS = 10
 
 
 class LabelError(Exception):
@@ -159,10 +167,25 @@ def _dark_counts(bmp):
     return label, text
 
 
+def _dark_in_render(path):
+    """(label, text box) dark pixel counts of the PDF as sips renders it."""
+    with tempfile.TemporaryDirectory(prefix="ink-label-check-") as tmp:
+        bmp = Path(tmp) / "label.bmp"
+        try:
+            proc = subprocess.run([SIPS, "-s", "format", "bmp", str(path), "--out", str(bmp)],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise _pdf_refused("render", f"sips did not finish ({e})") from None
+        if proc.returncode or not bmp.exists():
+            said = (proc.stderr or proc.stdout).strip().splitlines()
+            raise _pdf_refused("render", "sips could not render it" + (f" ({said[-1]})" if said else ""))
+        return _dark_counts(bmp.read_bytes())
+
+
 def check_pdf(path):
     """Refuse a PDF that is not the app's label: one 4x6 in page, the 4x3.5 in frame drawn across its top, both
     label fonts named, and real ink in the label and in its text box when sips renders it. Each refusal names the
-    check that failed. Returns the dark pixel counts."""
+    check that failed."""
     try:
         data = Path(path).read_bytes()
     except FileNotFoundError:
@@ -187,22 +210,115 @@ def check_pdf(path):
                if not re.search(rb"/(?:BaseFont|FontName)\s*/(?:[A-Z]{6}\+)?" + f.encode() + rb"(?![\w-])", data)]
     if missing:
         raise _pdf_refused("fonts", "no " + ", ".join(missing))
-    with tempfile.TemporaryDirectory(prefix="ink-label-check-") as tmp:
-        bmp = Path(tmp) / "label.bmp"
-        try:
-            proc = subprocess.run([SIPS, "-s", "format", "bmp", str(path), "--out", str(bmp)],
-                                  capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise _pdf_refused("render", f"sips did not finish ({e})") from None
-        if proc.returncode or not bmp.exists():
-            said = (proc.stderr or proc.stdout).strip().splitlines()
-            raise _pdf_refused("render", "sips could not render it" + (f" ({said[-1]})" if said else ""))
-        label, text = _dark_counts(bmp.read_bytes())
+    label, text = _dark_in_render(path)
     if label < DARK_LABEL_MIN:
         raise _pdf_refused("label area", f"{label} dark pixels, under {DARK_LABEL_MIN}")
     if text < DARK_TEXT_MIN:
         raise _pdf_refused("text box", f"{text} dark pixels, under {DARK_TEXT_MIN}")
-    return {"dark_label": label, "dark_text": text}
+
+
+def _tool(name):
+    return str(Path(os.environ.get("SCRUM_INK_LABEL_BIN") or "/usr/bin") / name)
+
+
+def _lines(text):
+    return [line.strip() for line in text.strip().splitlines() if line.strip()]
+
+
+def _on_printer_mac(printer, words, then, stdin=None):
+    """(exit code, stdout, stderr) of a command on the printer's Mac: this Mac for upstairs, the shop Mac over ssh
+    for downstairs. `words` is an argv, or a remote command line for ssh. `then` ends a failure's text: whether
+    anything can have printed by this point."""
+    if printer == "downstairs":
+        cmd = [_tool("ssh"), *SSH_OPTIONS, words if isinstance(words, str) else shlex.join(words)]
+    else:
+        cmd = [_tool(words[0]), *words[1:]]
+    try:
+        proc = subprocess.run(cmd, input=stdin, capture_output=True, timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise LabelError(f"{Path(cmd[0]).name} gave no answer in {COMMAND_TIMEOUT} s. {then}") from None
+    out, err = proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace")
+    if printer == "downstairs" and proc.returncode == 255:
+        said = (_lines(err) or _lines(out) or ["ssh exit 255"])[-1]
+        raise LabelError(f"the shop Mac is not reachable ({said}). {then}")
+    return proc.returncode, out, err
+
+
+def _queue_ready(printer):
+    """The queue's `lpstat -p` text, once it shows the queue exists and is not disabled."""
+    queue, then = QUEUES[printer], "Nothing printed."
+    code, out, err = _on_printer_mac(printer, ["lpstat", "-p", queue], then)
+    if code != 0 or not out.startswith(f"printer {queue} "):
+        said = " ".join(_lines(err) or _lines(out)) or f"lpstat exit {code}"
+        if printer == "downstairs":
+            raise LabelError(f"the downstairs printer is not set up: the shop Mac has no {queue} queue ({said}). {then}")
+        raise LabelError(f"{queue} is not set up on this Mac ({said}). {then}")
+    if out.startswith(f"printer {queue} disabled"):
+        raise LabelError(f"{queue} is disabled ({' '.join(_lines(out))}). {then}")
+    return " ".join(_lines(out))
+
+
+def _send(printer, pdf, copies):
+    """The CUPS request id lp gives the label. Only the checked copies integer reaches a command line."""
+    queue = QUEUES[printer]
+    then = f"The label may not have reached {queue}."
+    if printer == "downstairs":
+        code, out, err = _on_printer_mac(printer, REMOTE_LP.format(copies=copies), then, stdin=pdf.read_bytes())
+    else:
+        code, out, err = _on_printer_mac(printer, ["lp", "-d", queue, "-n", str(copies), "-o", MEDIA[printer], str(pdf)],
+                                         then)
+    if code != 0:
+        said = (_lines(err) or _lines(out) or [f"exit {code}"])[-1]
+        raise LabelError(f"lp on {queue} failed ({said}). Nothing printed.")
+    found = re.search(r"request id is (\S+)", out)
+    if not found:
+        raise LabelError(f"lp on {queue} gave no request id ({' '.join(_lines(out))}), so it is not known if it printed.")
+    return found.group(1)
+
+
+def _jobs(printer, args, then):
+    code, out, err = _on_printer_mac(printer, ["lpstat", *args], then)
+    if code != 0:
+        said = (_lines(err) or _lines(out) or [f"exit {code}"])[-1]
+        raise LabelError(f"lpstat {' '.join(args)} failed ({said}). {then}")
+    return {line.split()[0] for line in _lines(out)}
+
+
+def _wait_seconds():
+    try:
+        return max(0.0, float(os.environ.get("SCRUM_INK_LABEL_WAIT") or WAIT_SECONDS))
+    except ValueError:
+        return float(WAIT_SECONDS)
+
+
+def _outcome(printer, job):
+    """"printed" once CUPS lists the job as completed, "waiting" while it is still queued after the wait."""
+    queue = QUEUES[printer]
+    then = f"{job} was sent to {queue}, so it may still print."
+    completed, queued = ["-W", "completed", "-o", queue], ["-o", queue]
+    deadline = time.monotonic() + _wait_seconds()
+    while True:
+        if job in _jobs(printer, completed, then):
+            return "printed"
+        if job not in _jobs(printer, queued, then):
+            if job in _jobs(printer, completed, then):  # it finished between the two lists
+                return "printed"
+            raise LabelError(f"{job} is in neither lpstat -W completed -o {queue} nor lpstat -o {queue}, so it is not "
+                             "known if it printed.")
+        if time.monotonic() >= deadline:
+            return "waiting"
+        time.sleep(POLL_SECONDS)
+
+
+def _print(printer, pdf, copies, result):
+    ready = _queue_ready(printer)
+    job = _send(printer, pdf, copies)
+    state = _outcome(printer, job)
+    if state == "printed":
+        result.update(result="printed", job=job, detail=f"CUPS lists {job} as completed.")
+        return
+    code, out, err = _on_printer_mac(printer, ["lpstat", "-p", QUEUES[printer]], f"{job} is still queued.")
+    result.update(result="waiting", job=job, detail=" ".join(_lines(out) or _lines(err)) or ready)
 
 
 def _choices_detail(answer):
@@ -221,13 +337,19 @@ def print_ink_label(ink=None, tub=None, copies=1, printer="upstairs", order_name
               "pdf": None, "seconds": None}
     work = Path(tempfile.mkdtemp(prefix="ink-label-"))
     try:
-        answer = _render(ink, tub, order_name, work / "label.pdf")
+        pdf = work / "label.pdf"
+        answer = _render(ink, tub, order_name, pdf)
         if not answer.get("ok"):
             if not answer.get("choices"):
                 raise LabelError(answer.get("error") or "The label renderer gave no answer. Nothing printed.")
             result.update(result="choices", choices=answer["choices"], detail=_choices_detail(answer))
         else:
-            raise LabelError("not built yet")
+            check_pdf(pdf)
+            result.update(ink=answer["ink"]["name"], ink_id=answer["ink"]["id"], tub_id=answer["tub"]["id"],
+                          grams=answer["grams"], order_name=answer["orderName"])
+            if dry_run:
+                raise LabelError("not built yet")
+            _print(printer, pdf, copies, result)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     result["seconds"] = round(time.monotonic() - started, 2)
