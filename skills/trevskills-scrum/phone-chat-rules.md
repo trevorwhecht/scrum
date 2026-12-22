@@ -49,7 +49,7 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 32. Names that come by voice may be misspelled. Check Contacts for close spellings before asking him for a name or number.
 
 ## Gaps you work around today
-33. The lanes refuse repo note edits as Lilguy lane tasks (rule 9). scrum_add returns the whole backlog; do not read it aloud, say only the new item. A parked or paused job cannot be removed from here; say it is parked and move on. Times from the board are UTC (rule 4). These are filed as backlog items; when one lands, delete its line here.
+33. The lanes refuse repo note edits as Lilguy lane tasks (rule 9). scrum_add returns the whole backlog; do not read it aloud, say only the new item. scrum_job_action abort removes a parked or paused job for good, only after Trevor confirms; scrum_backlog_edit corrects an open item by its id. Times from the board are UTC (rule 4). These are filed as backlog items; when one lands, delete its line here.
 
 ## Keeping this file
 34. This file holds orders you can follow, under 150 lines. One home, no duplicates: a rule that exists, edit it; a contradiction, newer dated word from him wins.
