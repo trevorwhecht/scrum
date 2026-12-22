@@ -467,6 +467,14 @@ class OpenFlowTest(MacCase):
                          "Opened order #560 (Compa Coffee, Jane Doe) on the main Mac: Compa Coffee - Admin. Its tab "
                          "was already open, so no new tab was made.")
 
+    def test_front_check_stops_on_the_needle_as_given(self):
+        # The fake osascript runs no AppleScript, so the exit test is pinned as text: it stops on the argument as
+        # given ('orderId=560', '/order/560'), never a prefixed copy of it, and on '' (the dry run) once the tab has
+        # loaded, since in AppleScript "abc" contains "" is false.
+        exit_test = [line for line in open_order.FRONT.splitlines() if "exit repeat" in line]
+        self.assertEqual(exit_test, ['if not (loading of t) and ((item 1 of argv) is "" or (URL of t) contains '
+                                     '(item 1 of argv)) then exit repeat'])
+
     def test_front_tab_different_says_not_confirmed(self):
         cases = [(["https://github.com/", "GitHub"], "its front Chrome tab is https://github.com/."),
                  ([DASH + "5600", DASH_TITLE], f"its front Chrome tab is {DASH}5600."),
@@ -575,9 +583,12 @@ class OpenFlowTest(MacCase):
                 if mac == "shop":
                     self.assertEqual(self.calls("ssh")[0]["args"][:4], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
         self.assertEqual(open_order.LOOKUP_TIMEOUT, 20)
-        self.assertEqual(open_order.FRONT_TRIES * open_order.FRONT_DELAY, 3)
+        # The front check ends within 3 s when the tab never shows the order: 8 polls 0.25 s apart, each poll up to
+        # 0.08 s of AppleScript besides its delay (12 polls took 3.68 s and 9 took 2.84 to 3.01 s on the main Mac,
+        # 2026-12-21).
+        self.assertEqual((open_order.FRONT_TRIES, open_order.FRONT_DELAY), (8, 0.25))
         script = open_order.remote_script(560, "owa")
-        self.assertEqual(script.count("repeat 12 times"), 2)
+        self.assertEqual(script.count("repeat 8 times"), 2)
         self.assertEqual(script.count("delay 0.25"), 2)
 
     def test_cli_prints_the_answer_and_seconds(self):

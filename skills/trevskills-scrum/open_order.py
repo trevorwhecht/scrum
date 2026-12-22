@@ -65,17 +65,19 @@ set index of w to 1
 activate
 end tell
 end run"""
-# The front window's active tab as "<URL><tab><title>", read once it has loaded and is on order <id>, or after
-# FRONT_TRIES tries FRONT_DELAY s apart (3 s) whatever it is; nothing when Chrome has no window. `character id 9`,
-# since inside the tell, `tab` is Chrome's tab class.
-FRONT_TRIES, FRONT_DELAY = 12, 0.25
+# The front window's active tab as "<URL><tab><title>", read once it has loaded and its URL holds the argument as
+# given (`orderId=560`, `/order/560`; '' is any URL, since in AppleScript "abc" contains "" is false), or after
+# FRONT_TRIES tries FRONT_DELAY s apart whatever it is: within 3 s, as each try costs up to 0.08 s besides its delay
+# (12 tries took 3.68 s and 9 took 2.84 to 3.01 s on the main Mac, 2026-12-21); nothing when Chrome has no window.
+# `character id 9`, since inside the tell, `tab` is Chrome's tab class.
+FRONT_TRIES, FRONT_DELAY = 8, 0.25
 FRONT = f"""on run argv
 if application "Google Chrome" is not running then return ""
 tell application "Google Chrome"
 repeat {FRONT_TRIES} times
 if (count of windows) > 0 then
 set t to active tab of front window
-if not (loading of t) and (URL of t) contains ("orderId=" & (item 1 of argv)) then exit repeat
+if not (loading of t) and ((item 1 of argv) is "" or (URL of t) contains (item 1 of argv)) then exit repeat
 end if
 delay {FRONT_DELAY}
 end repeat
