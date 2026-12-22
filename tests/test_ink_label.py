@@ -77,9 +77,10 @@ else:
 '''
 
 # Stands in for `node ink-label-render.mjs`: logs its argv, then answers from reply.json. An ok reply writes
-# good.pdf to --out; "crash" prints its text to stderr and exits 1; "hang" starts a child in its own group and waits.
+# good.pdf to --out; "crash" prints its text to stderr and exits 1; "hang" starts a child in its process group, as
+# the renderer starts Chromium, and waits ("ignore_term" makes both ignore SIGTERM).
 FAKE_RENDER = r'''
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 args = sys.argv[1:]
@@ -90,6 +91,8 @@ if "crash" in reply:
     print(reply["crash"], file=sys.stderr)
     sys.exit(1)
 if "hang" in reply:
+    if reply.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child = subprocess.Popen(["/bin/sleep", "120"])
     (HERE / "pids.json").write_text(json.dumps([os.getpid(), child.pid]))
     time.sleep(120)
@@ -384,15 +387,19 @@ class FailureTest(ShopCase):
         self.assert_nothing_ran()
 
     def test_renderer_still_running_is_stopped_with_its_children(self):
-        self.reply({"hang": True})
-        with unittest.mock.patch.object(ink_label, "RENDER_TIMEOUT", 2):
-            self.assertEqual(self.refused(tub=121), "The label renderer was still running after 2 s, so it and its "
-                                                    "Chromium were stopped. Nothing printed.")
-        pids = json.loads((self.fake / "pids.json").read_text())
-        deadline = time.monotonic() + 30
-        while not all(map(gone, pids)) and time.monotonic() < deadline:
-            time.sleep(0.2)
-        self.assertEqual([gone(p) for p in pids], [True, True])
+        for ignore_term in (False, True):
+            with self.subTest(ignore_term=ignore_term):
+                self.reply({"hang": True, "ignore_term": ignore_term})
+                (self.fake / "pids.json").unlink(missing_ok=True)
+                # 4 s leaves the fake time to start its child and write pids.json on a loaded machine.
+                with unittest.mock.patch.object(ink_label, "RENDER_TIMEOUT", 4):
+                    self.assertEqual(self.refused(tub=121), "The label renderer was still running after 4 s, so it "
+                                                            "and its Chromium were stopped. Nothing printed.")
+                pids = json.loads((self.fake / "pids.json").read_text())
+                deadline = time.monotonic() + 30
+                while not all(map(gone, pids)) and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                self.assertEqual([gone(p) for p in pids], [True, True])
         self.assertEqual(self.calls(), [])
 
     @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
