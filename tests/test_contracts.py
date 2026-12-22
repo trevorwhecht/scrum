@@ -4165,7 +4165,7 @@ class ContractTest(unittest.TestCase):
 
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 17)  # +Spec question bullet, job 2494; +Pick bullet
+        self.assertLessEqual(len(stops.splitlines()), 18)  # +Spec question bullet, job 2494; +Pick bullet; +Gate bullet, job 3035
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",
@@ -5312,6 +5312,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for text in (line, bullet):
             for phrase in ("`over_budget` true", "`failed` 0", "`passed` at least 1", "`lanes/newjob.md`", "whatever the load"):
                 self.assertIn(phrase, text, phrase)
+
+    def test_stops_md_has_trevor_only_gate(self):
+        stops = (SKILL_DIR / "lanes" / "stops.md").read_text()
+        line = next(l for l in stops.splitlines() if l.startswith("- **Gate (before any `B ask`):**"))
+        for phrase in ("Can only Trevor answer this?", "a fact only he has", "his taste", "his money, login, permission or signature",
+                       "a message or promise to a customer", "cannot be undone", "a removed dependency", "a failed check with a known fix",
+                       "`CHECKS_FAILING` after its allowed tries"):
+            self.assertIn(phrase, line, phrase)
+        key = next(l for l in stops.splitlines() if "`DEPENDENCY`:" in l)
+        self.assertNotIn("was aborted or was removed", key)
+        self.assertIn("never stops this job", key)
+        src = next(l for l in (SKILL_DIR / "board.py").read_text().splitlines() if l.lstrip().startswith('"DEPENDENCY": "'))
+        self.assertIn("moved to another repo's backlog", src)
+        self.assertNotIn("finished, was aborted", src)
 
     def test_stops_wrong_project_is_automatic(self):
         stops = (SKILL_DIR / "lanes" / "stops.md").read_text()
