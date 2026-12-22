@@ -9714,10 +9714,12 @@ class BoardTest(unittest.TestCase):
         board.wake_waiting(self.root)
         self.assertEqual(self.jobs()[2]["depends_on"], ["004-new"])
 
-    def test_requeued_blocker_whose_item_is_gone_is_lost(self):
+    def test_requeued_blocker_whose_item_is_gone_is_dropped(self):
         self.requeued_board("- [ ] Add the ruined shirt section")
         (self.root / "backlog.md").write_text("")
-        self.assertEqual(board.wake_waiting(self.root)["lost"], ["003-third"])
+        self.assertEqual(board.wake_waiting(self.root)["lost"], [])
+        self.assertEqual(self.jobs()[2]["stage"], "spec")
+        self.assertEqual(self.jobs()[2]["depends_on"], [])
         with self.assertRaises(SystemExit):
             board.cmd_wait_on(self.root, "002-second", "001-first")
 
