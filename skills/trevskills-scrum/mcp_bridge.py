@@ -679,7 +679,7 @@ def t_scrum_messages(a):
 
 
 def _message_helper(name, args):
-    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", name, *args]
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
     try:
         r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     except FileNotFoundError:

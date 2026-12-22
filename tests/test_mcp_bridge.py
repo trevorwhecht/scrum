@@ -905,11 +905,11 @@ class BridgeTest(unittest.TestCase):
             r = self.call("scrum_message_find", {"query": "ann"})
             self.assertEqual(r["content"][0]["text"], '{"matches": []}')
             argv, kw = calls[-1]
-            self.assertIn("message_manager.core.message_helper", argv)
-            self.assertEqual(argv[-5:], ["find", "--limit", "10", "--", "ann"])
+            self.assertEqual(argv[:5], ["/x/uv", "run", "python", "-m", "message_manager.core.message_helper"])
+            self.assertEqual(argv[5:], ["find", "--limit", "10", "--", "ann"])
             self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
             self.call("scrum_message_read", {"query": "-x", "days": 5})
-            self.assertEqual(calls[-1][0][-5:], ["read", "--days", "5", "--", "-x"])
+            self.assertEqual(calls[-1][0][5:], ["read", "--days", "5", "--", "-x"])
             for name, bad in (("scrum_message_find", {}), ("scrum_message_find", {"query": "a", "limit": 0}),
                               ("scrum_message_read", {"query": "a", "days": True}), ("scrum_message_read", {"query": "a" * 201})):
                 self.assertTrue(self.call(name, bad)["isError"])
