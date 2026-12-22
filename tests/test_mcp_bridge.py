@@ -250,6 +250,10 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("open_order puts a One With Arts order", mcp_bridge.__doc__)
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("Put an order on a Mac's screen with open_order", init)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(l for l in readme.splitlines() if "Add custom connector" in l)
+        self.assertIn("`open_order` (puts a One With Arts order", line)
+        self.assertIn("`python3 skills/trevskills-scrum/open_order.py --dry-run --order 560 --mac shop`", line)
 
     def test_open_order_relays_answer_and_errors(self):
         import open_order
