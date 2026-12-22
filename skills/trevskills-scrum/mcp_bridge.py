@@ -314,7 +314,7 @@ def added_summary(reply, urgency):
 
 
 NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)
-NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|\bSKILL\b|\b(skill file|rules file|docs?)\b", re.I)
+NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|(?-i:\bSKILL\b)|\b(skill file|rules file|docs?)\b", re.I)
 NOTE_HOME = re.compile(r"~/Developer/home|\bhome repo\b|\bmemory\b", re.I)
 
 

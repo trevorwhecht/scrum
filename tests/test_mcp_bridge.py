@@ -472,6 +472,7 @@ class BridgeTest(unittest.TestCase):
                             ("save a note to memory about the docs", {}),
                             ("update the skill file in the home repo", {}),
                             ("update me when it is done", {}),
+                            ("run the Spotify skill and save this playlist", {}),
                             ("add a line to notes.md saying X", {"for_later": True})):
             out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", **extra})["content"][0]["text"])
             self.assertNotIn("routed", out, text)
