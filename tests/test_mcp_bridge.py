@@ -232,6 +232,20 @@ class BridgeTest(unittest.TestCase):
             {"ink": "grey", "tub": None, "copies": 1, "printer": "upstairs", "order_name": "Compa"},
             {"ink": None, "tub": 121, "copies": 1, "printer": "upstairs", "order_name": None}])
 
+    def test_launchagent_runs_interactive(self):
+        # An Interactive agent keeps the bridge (and the label renderer it starts) off macOS's background CPU cap.
+        import plistlib
+        import shutil
+        home = Path(tempfile.mkdtemp(prefix="bridge-home-"))
+        self.addCleanup(shutil.rmtree, home, True)
+        with unittest.mock.patch.object(mcp_bridge.Path, "home", return_value=home), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "run"), \
+                unittest.mock.patch("builtins.print"):
+            mcp_bridge.install_launchagent(8787)
+        plist = plistlib.loads((home / "Library" / "LaunchAgents" / "com.trevskills.scrum-mcp.plist").read_bytes())
+        self.assertEqual(plist["ProcessType"], "Interactive")
+        self.assertEqual((plist["RunAtLoad"], plist["KeepAlive"], plist["ProgramArguments"][-2:]), (True, True, ["--port", "8787"]))
+
     def test_sonos_missing_soco_is_a_tool_error(self):
         with unittest.mock.patch.dict(sys.modules, {"soco": None}):
             for n, a in [("sonos_rooms", {}), ("sonos_play", {"room": "a", "kind": "favorite", "name": "b"}),
