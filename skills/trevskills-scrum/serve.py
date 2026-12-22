@@ -7048,6 +7048,8 @@ def reply_alerts(root) -> list[str]:
     """`<domain> replied: <subject> (<item>)` for each root/reply-hits.json entry whose item is still an open backlog
     line (claimed or done drops it); [] with no or a bad file (job 1922)."""
     hits = board._health_file(Path(root) / "reply-hits.json", list)
+    if not hits:
+        return []  # no replies to show: skip reading the whole backlog (job 3046: seconds per board.json)
     open_texts = {i["text"] for i in board.read_backlog(root)[1] if not i["done"]}
     return [f"{h.get('domain')} replied: {h.get('subject')} ({h.get('item')})" for h in hits
             if isinstance(h, dict) and h.get("item") in open_texts]

@@ -26572,6 +26572,13 @@ class ReplyTickTest(unittest.TestCase):
             self.serve.BOARD_CACHE.pop(str(self.root), None)
             self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
 
+    def test_no_hits_skips_backlog_read(self):
+        for setup in (lambda: None, lambda: (self.root / "reply-hits.json").write_text("[]")):
+            setup()
+            with mock.patch.object(self.serve.board, "read_backlog") as read:
+                self.assertEqual(self.serve.reply_alerts(self.root), [])
+            read.assert_not_called()
+
 
 class ApiMergeTickTest(unittest.TestCase):
     """Job 1957: api_merge_tick starts `approve --model sonnet` once for a needs-human API_READY job with a pr."""
