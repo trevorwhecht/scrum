@@ -910,6 +910,33 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def test_scrum_message_find_and_read_run_message_helper(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, '{"matches": []}', ""
+        orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        mcp_bridge._find_uv = lambda: "/x/uv"
+        try:
+            r = self.call("scrum_message_find", {"query": "ann"})
+            self.assertEqual(r["content"][0]["text"], '{"matches": []}')
+            argv, kw = calls[-1]
+            self.assertEqual(argv[:5], ["/x/uv", "run", "python", "-m", "message_manager.core.message_helper"])
+            self.assertEqual(argv[5:], ["find", "--limit", "10", "--", "ann"])
+            self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
+            self.call("scrum_message_read", {"query": "-x", "days": 5})
+            self.assertEqual(calls[-1][0][5:], ["read", "--days", "5", "--", "-x"])
+            for name, bad in (("scrum_message_find", {}), ("scrum_message_find", {"query": "a", "limit": 0}),
+                              ("scrum_message_read", {"query": "a", "days": True}), ("scrum_message_read", {"query": "a" * 201})):
+                self.assertTrue(self.call(name, bad)["isError"])
+            self.assertEqual(len(calls), 2)
+            R.returncode, R.stdout = 1, '{"error": "denied"}'
+            self.assertIn("denied", self.call("scrum_message_read", {"query": "ann"})["content"][0]["text"])
+        finally:
+            mcp_bridge.subprocess.run = orig
+            mcp_bridge._find_uv = orig_uv
+
     def test_contacts_search_finds_uv_off_the_launchagent_path(self):
         calls = []
 
@@ -1089,7 +1116,7 @@ class BridgeTest(unittest.TestCase):
 
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
-                       "scrum_messages", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
+                       "scrum_messages", "scrum_message_find", "scrum_message_read", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",

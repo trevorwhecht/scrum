@@ -639,6 +639,8 @@ ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists 
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
 MESSAGES_DAYS_MAX = 30
+MESSAGE_FIND_LIMIT_MAX = 50
+MESSAGES_READ_DAYS_MAX = 365
 UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
 
 
@@ -683,6 +685,46 @@ def t_scrum_messages(a):
     if r.returncode != 0:
         raise ToolError("message digest failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
     return out or "{}"
+
+
+def _message_helper(name, args):
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run {name} ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError(f"{name} failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "{}"
+
+
+def _message_query(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        raise ToolError("query is required")
+    if len(q) > CONTACTS_QUERY_MAX:
+        raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
+    return q
+
+
+def _whole(a, key, default, hi):
+    v = a.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= hi:
+        raise ToolError(f"{key} must be a whole number from 1 to {hi}")
+    return v
+
+
+def t_message_find(a):
+    q, limit = _message_query(a), _whole(a, "limit", 10, MESSAGE_FIND_LIMIT_MAX)
+    return _message_helper("scrum_message_find", ["find", "--limit", str(limit), "--", q])
+
+
+def t_message_read(a):
+    q, days = _message_query(a), _whole(a, "days", 30, MESSAGES_READ_DAYS_MAX)
+    return _message_helper("scrum_message_read", ["read", "--days", str(days), "--", q])
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -890,6 +932,18 @@ TOOLS = {
                        {"days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_DAYS_MAX,
                                  "description": "How many days back, default 7"}},
                        [], RO),
+    "scrum_message_find": (t_message_find, "Find who Trevor means across his texts, WhatsApp, OWA Instagram DMs and Gmail "
+                           "(the message_helper find command, run on his Mac), read-only, as JSON. Sends nothing.",
+                           {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": MESSAGE_FIND_LIMIT_MAX,
+                                      "description": "Most matches to return, default 10"}},
+                           ["query"], RO),
+    "scrum_message_read": (t_message_read, "Read one person's recent conversation across his channels (the "
+                           "message_helper read command, run on his Mac), read-only, as JSON. Sends and marks nothing.",
+                           {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                            "days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_READ_DAYS_MAX,
+                                     "description": "How many days back, default 30"}},
+                           ["query"], RO),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
