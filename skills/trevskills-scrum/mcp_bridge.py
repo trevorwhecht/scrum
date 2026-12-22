@@ -63,9 +63,11 @@ called): one shell on that Mac (ssh, or this Mac for main) wakes the display, br
 front or opens the staff dashboard link through open-link, and reads the front tab back before it says opened.
 scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
+scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answers {"inflight": n}, the tools/call
+requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -943,13 +945,29 @@ def tool_list():
             for n, (_, d, props, req, ann) in TOOLS.items()]
 
 
+_INFLIGHT = 0
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def inflight_count() -> int:
+    """tools/call requests running right now."""
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT
+
+
 def call_tool(name, args):
+    global _INFLIGHT
     if name not in TOOLS:
         return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
+    with _INFLIGHT_LOCK:
+        _INFLIGHT += 1
     try:
         result = TOOLS[name][0](args if isinstance(args, dict) else {})
     except ToolError as e:
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT -= 1
     text = result if isinstance(result, str) else json.dumps(result, indent=1)
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
@@ -997,6 +1015,8 @@ def rpc(msg):
         result = {}
     elif method == "tools/list":
         result = {"tools": tool_list()}
+    elif method == "scrum/inflight":
+        result = {"inflight": inflight_count()}
     elif method == "tools/call":
         result = call_tool(params.get("name"), params.get("arguments"))
     else:
