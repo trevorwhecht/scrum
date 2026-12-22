@@ -61,6 +61,25 @@ set index of w to 1
 activate
 end tell
 end run"""
+# The front window's active tab as "<URL><tab><title>", read once it has loaded and is on order <id>, or after
+# FRONT_TRIES tries FRONT_DELAY s apart (3 s) whatever it is; nothing when Chrome has no window. `character id 9`,
+# since inside the tell, `tab` is Chrome's tab class.
+FRONT_TRIES, FRONT_DELAY = 12, 0.25
+FRONT = f"""on run argv
+if application "Google Chrome" is not running then return ""
+tell application "Google Chrome"
+repeat {FRONT_TRIES} times
+if (count of windows) > 0 then
+set t to active tab of front window
+if not (loading of t) and (URL of t) contains ("orderId=" & (item 1 of argv)) then exit repeat
+end if
+delay {FRONT_DELAY}
+end repeat
+if (count of windows) is 0 then return ""
+set t to active tab of front window
+return (URL of t) & (character id 9) & (title of t)
+end tell
+end run"""
 
 
 class OrderError(Exception):
@@ -209,10 +228,11 @@ def remote_script(oid, account):
         "  echo 'STATE reused'",
         "else",
         f"  said=$(~/.local/bin/open-link {account} '{dash}' 2>&1 </dev/null); rc=$?",
-        '  if [ "$rc" != 0 ]; then echo "FAIL open-link exit $rc: $(printf %s "$said" | tail -n 1)"; exit 0; fi',
+        """  if [ "$rc" != 0 ]; then printf 'FAIL open-link exit %s: %s\\n' "$rc" "$(printf %s "$said" | tail -n 1)"; exit 0; fi""",
         f"  {_osa(ACTIVATE)} </dev/null >/dev/null 2>&1",
         "  echo 'STATE opened'",
         "fi",
+        f"""printf 'FRONT %s\\n' "$({_osa(FRONT)} {oid} 2>/dev/null </dev/null)\"""",
     ]) + "\n"
 
 
@@ -255,7 +275,14 @@ def open_order(order, mac, dry_run=False):
         raise OrderError(f"On the {mac} Mac, {failed[-1]}. Order #{oid} is not on its screen.")
     if states[-1:] not in (["opened"], ["reused"]):
         raise OrderError(f"The {mac} Mac gave no answer ({out.strip()[-200:] or 'no output'}).")
-    return f"Sent order #{oid} ({customer(found)}) to the {mac} Mac."
+    fronts = [line[6:] for line in out.splitlines() if line.startswith("FRONT")]
+    url, _, title = (fronts[-1] if fronts else "").partition("\t")
+    who = f"order #{oid} ({customer(found)})"
+    if not re.match(DASHBOARD_URL.format(id=oid), url):
+        seen = f"its front Chrome tab is {url}." if url else "its front Chrome tab could not be read."
+        return f"Could not confirm {who} is on the {mac} Mac's screen: {seen}"
+    reused = " Its tab was already open, so no new tab was made." if states[-1] == "reused" else ""
+    return f"Opened {who} on the {mac} Mac: {title}{'.' if reused else ''}{reused}"
 
 
 def main(argv=None):

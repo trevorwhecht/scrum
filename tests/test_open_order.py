@@ -449,6 +449,35 @@ class OpenFlowTest(MacCase):
         for script in scripts:
             self.assertIsNone(forbidden.search(script), script)
 
+    def test_answers_only_after_front_tab_matches(self):
+        opened = "Opened order #560 (Compa Coffee, Jane Doe) on the shop Mac: Admin Dashboard - One With Arts"
+        self.assertEqual(open_order.open_order("560", "shop"), opened)
+        ran = [c["cmd"] + (" front" if c["cmd"] == "osascript" and "loading of" in c["args"][1] else "")
+               for c in self.calls()]
+        self.assertLess(ran.index("open-link"), ran.index("osascript front"))
+        self.assertEqual([c["args"][2:] for c in self.calls("osascript") if "loading of" in c["args"][1]], [["560"]])
+        # The dashboard as Chrome shows it after the site's redirect to www (onewitharts job 3405).
+        self.mac(redirect={DASH + "560": DASH_WWW + "560"})
+        self.assertEqual(open_order.open_order("560", "shop"), opened)
+        self.mac(tabs=[[202, 4, DASH_WWW + "560&tab=art"]], titles={DASH_WWW + "560&tab=art": "Compa Coffee - Admin"})
+        self.assertEqual(open_order.open_order("compa", "main"),
+                         "Opened order #560 (Compa Coffee, Jane Doe) on the main Mac: Compa Coffee - Admin. Its tab "
+                         "was already open, so no new tab was made.")
+
+    def test_front_tab_different_says_not_confirmed(self):
+        cases = [(["https://github.com/", "GitHub"], "its front Chrome tab is https://github.com/."),
+                 ([DASH + "5600", DASH_TITLE], f"its front Chrome tab is {DASH}5600."),
+                 (["https://example.com/admin/dashboard?orderId=560", "Example"],
+                  "its front Chrome tab is https://example.com/admin/dashboard?orderId=560."),
+                 (None, "its front Chrome tab could not be read.")]
+        for front, said in cases:
+            with self.subTest(front):
+                self.mac(front=[front])
+                answer = open_order.open_order("560", "shop")
+                self.assertEqual(answer, f"Could not confirm order #560 (Compa Coffee, Jane Doe) is on the shop Mac's "
+                                         f"screen: {said}")
+                self.assertNotIn("opened", answer.lower())
+
     def test_a_test_never_reaches_a_real_mac(self):
         os.environ.pop("SCRUM_OPEN_ORDER_BIN")
         for mac in open_order.MACS:
