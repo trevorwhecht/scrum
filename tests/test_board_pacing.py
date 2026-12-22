@@ -360,7 +360,7 @@ class AccountEnv(unittest.TestCase):
 
 class AccountsTest(AccountEnv):
     def test_accounts_order_env_override_and_missing_dir(self):
-        self.assertEqual(board.ACCOUNTS, (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 97))))
+        self.assertEqual(board.ACCOUNTS, (("main", "~/.claude", (None, 97)), ("owa", "~/.claude-owa", (None, 97))))
         self.assertEqual(board.accounts(), [("main", self.main, None), ("owa", self.owa, (80, 90))])
         self.assertEqual(board.accounts()[1].reserve, (80, 90))
         gone = Path(self.tmp.name) / "gone"
@@ -370,9 +370,9 @@ class AccountsTest(AccountEnv):
         home = Path(self.tmp.name)
         (home / ".claude-owa").mkdir()
         with mock.patch.dict(os.environ, HOME=str(home)):
-            self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 90)), ("owa", home / ".claude-owa", (None, 97))])
+            self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 97)), ("owa", home / ".claude-owa", (None, 97))])
             with mock.patch.dict(os.environ, SCRUM_USAGE="/x/usage.json"):
-                self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 90))])
+                self.assertEqual(board.accounts(), [("main", home / ".claude", (None, 97))])
 
     def test_usage_path_per_account(self):
         self.assertEqual(board.usage_path(), self.main / "usage.json")
@@ -484,7 +484,7 @@ class PickAccountTest(AccountEnv):
             self.assertEqual(board.pick_account(NOW)[0], "main")
 
     def test_default_reserve_holds_the_backup_seven_day_only(self):
-        """Job 1139: a backup's 5h never holds it; main as backup keeps 90 % 7d, owa 97 % (Trevor 2026-12-19)."""
+        """Job 1139: a backup's 5h never holds it; main and owa as backup keep 97 % 7d (Trevor 2026-12-19, 2026-12-21)."""
         os.environ["SCRUM_ACCOUNTS"] = json.dumps([[n, str(d), r] for (n, _, r), d in zip(board.ACCOUNTS, (self.main, self.owa))])
         main, owa = board.accounts()
         self.write(self.main, seven=(10, 50000))  # main resets first: owa is the backup
@@ -497,9 +497,11 @@ class PickAccountTest(AccountEnv):
         self.write(self.owa, seven=(100, board.FINAL_HOUR_SECS))
         self.assertEqual(board.reserve_hit(owa, board.read_usage("owa"), NOW), "7d used up")
         self.write(self.owa, seven=(90, 90000))
-        self.write(self.main, seven=(95, 95000))  # owa now resets first: primary, so main is the one held
+        self.write(self.main, seven=(92, 95000))  # owa now resets first: primary, so main is the one held
         self.assertIsNone(board.reserve_hit(owa, board.read_usage("owa"), NOW))
-        self.assertEqual(board.reserve_hit(main, board.read_usage("main"), NOW), "reserve 7d 95% used (keeps 90%)")
+        self.assertIsNone(board.reserve_hit(main, board.read_usage("main"), NOW))  # Trevor 2026-12-21: 92% limps on
+        self.write(self.main, seven=(97, 95000))
+        self.assertEqual(board.reserve_hit(main, board.read_usage("main"), NOW), "reserve 7d 97% used (keeps 97%)")
 
     def test_owa_below_reserve_with_main_full_gives_owa(self):
         self.write(self.main, five=self.FULL)
