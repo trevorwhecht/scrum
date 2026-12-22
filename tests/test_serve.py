@@ -4368,6 +4368,46 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([(e["name"], e["cooldown"]) for e in m["shop"]], [("shopmac", True)])
         self.assertEqual(m["free_ram_pct"], 50.0, "the cached reading is reused, not read again")
 
+    def test_board_json_build_shares_one_read_and_one_ps_across_resumable_children(self):
+        """Job 3023: one board_with_activity build over 3 resumable children of one parent reads board.json and runs ps
+        at most once from resume_blocker, not once per stalled child."""
+        s, b = self.serve, self.serve.board
+        parent, sib, *kids = (b.cmd_new(self.root, t) for t in ("Share parent", "Share sib", "Share a", "Share b", "Share c"))
+        self.edit_job(parent, lane="runall", stage="running", children=[sib, *kids])
+        self.edit_job(sib, parent=parent, parallel=True, stage="build")
+        for k in kids:
+            self.edit_job(k, parent=parent, parallel=True, stage="build", paused=True)
+            self.addCleanup(self.edit_job, k, stage="aborted", paused=None)
+        for k in (sib, *kids):
+            (self.root / "jobs" / k / "spec.md").write_text("# x\n## Likely files\n- `src/shared.py`: why\n")
+        self.addCleanup(self.edit_job, sib, stage="aborted")
+        self.addCleanup(self.edit_job, parent, stage="aborted")
+        calls = {"read": 0, "alive": 0}
+        inside = []
+        real_blocker, real_read = b.resume_blocker, b.read_board
+
+        def blocker(*a, **kw):
+            inside.append(1)
+            try:
+                return real_blocker(*a, **kw)
+            finally:
+                inside.pop()
+
+        def read(*a, **kw):
+            calls["read"] += bool(inside)
+            return real_read(*a, **kw)
+
+        def alive_fn(*a, **kw):
+            calls["alive"] += bool(inside)
+            return lambda job: True
+
+        with mock.patch.dict(os.environ, self.CALM), mock.patch.object(b, "resume_blocker", blocker), \
+                mock.patch.object(b, "read_board", read), mock.patch.object(b, "session_alive_fn", alive_fn):
+            data = s.board_with_activity(self.root, "repo")
+        refused = [j for j in data["jobs"] if j["id"] in kids and j.get("resumeRefusal")]
+        self.assertEqual(len(refused), 3)  # each child still waits on the running sibling
+        self.assertEqual(calls, {"read": 0, "alive": 1})
+
     def test_board_json_refusal_only_for_resumable_jobs(self):
         b = self.serve.board
         paused, stalled, plain, busy = (b.cmd_new(self.root, t) for t in ("Paused one", "Stalled one", "Plain one", "Busy one"))
@@ -4377,7 +4417,7 @@ class ServeTest(unittest.TestCase):
         self.edit_job(busy, stage="build", paused=True)
         seen = []
         real_running = self.serve.running
-        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None, timed=None: seen.append(j["id"]) or "nope"), \
+        with mock.patch.object(self.serve, "resume_refusal", side_effect=lambda p, r, j, manual=False, memo=None, timed=None, jobs=None: seen.append(j["id"]) or "nope"), \
                 mock.patch.object(self.serve, "running", side_effect=lambda p, i: i == busy or real_running(p, i)):
             def attempt():
                 nonlocal jobs
