@@ -553,6 +553,76 @@ class OpenFlowTest(MacCase):
             self.assertIsNone(forbidden.search(text), text[:300])
         self.assertEqual(len(self.calls("ssh")), 2)
 
+    def test_one_node_and_one_ssh_per_call(self):
+        sign_in = "https://onewitharts.com/?callbackUrl=%2Fadmin%2Fdashboard"
+        for text, mac, over, lookup, shells in [("560", "shop", {}, ["--id", "560"], ["ssh"]),
+                                                ("compa", "shop", {}, ["--open"], ["ssh"]),
+                                                ("560", "shop", {"redirect": {DASH + "560": sign_in}}, ["--id", "560"],
+                                                 ["ssh"]),
+                                                ("560", "shop", {"tabs": [[202, 1, DASH + "560"]]}, ["--id", "560"],
+                                                 ["ssh"]),
+                                                ("560", "main", {}, ["--id", "560"], ["sh"])]:
+            with self.subTest((text, mac, over)):
+                self.mac(**over)
+                for f in (self.bin / "calls.jsonl", self.lookups_dir / "lookups.jsonl"):
+                    f.unlink(missing_ok=True)
+                open_order.open_order(text, mac)
+                self.wait_call("caffeinate")
+                self.assertEqual([a[a.index("--owa-dir") + 2:a.index("--rows")] for a in self.lookups()], [lookup])
+                self.assertEqual([c["cmd"] for c in self.calls() if c["cmd"] in ("ssh", "sh")], shells)
+                if mac == "shop":
+                    self.assertEqual(self.calls("ssh")[0]["args"][:4], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+        self.assertEqual(open_order.LOOKUP_TIMEOUT, 20)
+        self.assertEqual(open_order.FRONT_TRIES * open_order.FRONT_DELAY, 3)
+        script = open_order.remote_script(560, "owa")
+        self.assertEqual(script.count("repeat 12 times"), 2)
+        self.assertEqual(script.count("delay 0.25"), 2)
+
+    def test_cli_prints_the_answer_and_seconds(self):
+        def cli(*args):
+            r = subprocess.run([sys.executable, str(SKILL / "open_order.py"), *args], capture_output=True, text=True,
+                               timeout=120)
+            out = json.loads(r.stdout)
+            self.assertIsInstance(out.pop("seconds"), float)
+            return r.returncode, out
+        self.assertEqual(cli("--order", "560", "--mac", "shop"), (0, {
+            "answer": "Opened order #560 (Compa Coffee, Jane Doe) on the shop Mac: Admin Dashboard - One With Arts"}))
+        self.assertEqual(cli("--order", "560", "--mac", "kitchen"), (1, {"error": "mac must be main or shop, not 'kitchen'."}))
+        self.mac(ssh_exit=255)
+        self.assertEqual(cli("--order", "560", "--mac", "shop"), (1, {
+            "error": "The shop Mac is asleep or not reachable (ssh: connect to host shopmac port 22: Operation timed "
+                     "out). Nothing was opened."}))
+        self.mac()
+        code, out = cli("--dry-run", "--order", "560", "--mac", "main")
+        self.assertEqual((code, out["answer"][:9]), (0, "Dry run: "))
+        self.assertEqual(self.mac_state()["opened"], [])
+
+    def test_dry_run_reads_tabs_and_changes_nothing(self):
+        self.assertEqual(open_order.open_order("560", "shop", dry_run=True),
+                         "Dry run: would open order #560 (Compa Coffee, Jane Doe) on the shop Mac; no tab of it is open "
+                         "there. Its front Chrome tab is https://github.com/. Nothing changed.")
+        self.mac(tabs=[[202, 1, DASH + "560"]], front_now=[DASH + "12", DASH_TITLE])
+        self.assertEqual(open_order.open_order("compa", "main", dry_run=True),
+                         "Dry run: would bring the open tab of order #560 (Compa Coffee, Jane Doe) to the front on the "
+                         f"main Mac. Its front Chrome tab is {DASH}12. Nothing changed.")
+        self.mac(lock="true")
+        self.assertEqual(open_order.open_order("560", "shop", dry_run=True),
+                         "Dry run: the shop Mac is locked, so order #560 (Compa Coffee, Jane Doe) would not open. Nothing "
+                         "changed.")
+        self.mac(front_now=None)
+        self.assertEqual(open_order.open_order("560", "shop", dry_run=True),
+                         "Dry run: would open order #560 (Compa Coffee, Jane Doe) on the shop Mac; no tab of it is open "
+                         "there. Its front Chrome tab could not be read. Nothing changed.")
+        self.assertEqual(open_order.open_order("Zebra", "shop", dry_run=True),
+                         "No open order matches 'Zebra'. Nothing was opened.")
+        self.assertEqual(sorted({c["cmd"] for c in self.calls()}), ["ioreg", "osascript", "sh", "ssh"])
+        osa = [c["args"] for c in self.calls("osascript")]
+        self.assertEqual(sorted({"tabs" if "URL of every tab" in a[1] else "front" if "loading of" in a[1] else a[1]
+                                 for a in osa}), ["front", "tabs"])
+        self.assertEqual([a[2:] for a in osa if "loading of" in a[1]], [[""]] * 3)
+        self.assertEqual((self.mac_state()["opened"], self.mac_state()["raised"]), ([], []))
+        self.assertEqual(self.calls("caffeinate"), [])  # a dry run's script has no caffeinate to land late
+
     def test_a_test_never_reaches_a_real_mac(self):
         os.environ.pop("SCRUM_OPEN_ORDER_BIN")
         for mac in open_order.MACS:

@@ -260,6 +260,22 @@ def remote_script(oid, account):
     ]) + "\n"
 
 
+def dry_run_script(oid):
+    """The read-only script a dry run runs on the Mac: the lock check, the tab read and the front tab, as
+    remote_script reads them. No wake, no open-link, no raise."""
+    oid = int(oid)
+    tab = "^[0-9]+ [0-9]+ " + DASHBOARD_URL.format(id=oid)
+    return "\n".join([
+        'PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"; export PATH',
+        f"if ioreg -n Root -d1 -a 2>/dev/null </dev/null | grep -A1 '{LOCKED_KEY}' | grep -q '<true/>'; then",
+        "  echo 'STATE locked'; exit 0",
+        "fi",
+        f"tabs=$({_osa(TABS)} 2>/dev/null </dev/null)",
+        f"""if printf '%s\\n' "$tabs" | grep -Eq '{tab}'; then echo 'STATE would-reuse'; else echo 'STATE would-open'; fi""",
+        f"""printf 'FRONT %s\\n' "$({_osa(FRONT)} '' 2>/dev/null </dev/null)\"""",
+    ]) + "\n"
+
+
 def _tool(name):
     fake = os.environ.get("SCRUM_OPEN_ORDER_BIN")
     return str(Path(fake) / name) if fake else {"ssh": "/usr/bin/ssh", "sh": "/bin/sh"}[name]
@@ -293,6 +309,18 @@ def _on_mac(mac, script, oid):
     return out
 
 
+def _dry_run_answer(state, who, mac, seen):
+    if state == ["locked"]:
+        return f"Dry run: the {mac} Mac is locked, so {who} would not open. Nothing changed."
+    if state == ["would-reuse"]:
+        return f"Dry run: would bring the open tab of {who} to the front on the {mac} Mac. {seen[0].upper()}{seen[1:]} " \
+               "Nothing changed."
+    if state == ["would-open"]:
+        return f"Dry run: would open {who} on the {mac} Mac; no tab of it is open there. {seen[0].upper()}{seen[1:]} " \
+               "Nothing changed."
+    raise OrderError(f"The {mac} Mac gave no answer to the dry run.")
+
+
 def open_order(order, mac, dry_run=False):
     """The answer text for putting `order` (an order number or a customer name) on `mac`'s screen. Raises OrderError
     on a refused call or a failed open."""
@@ -301,19 +329,21 @@ def open_order(order, mac, dry_run=False):
     if isinstance(found, str):
         return found
     oid = int(found["id"])
-    out = _on_mac(mac, remote_script(oid, MACS[mac][1]), oid)
+    out = _on_mac(mac, dry_run_script(oid) if dry_run else remote_script(oid, MACS[mac][1]), oid)
     states = [line[6:] for line in out.splitlines() if line.startswith("STATE ")]
     failed = [line[5:] for line in out.splitlines() if line.startswith("FAIL ")]
+    fronts = [line[6:] for line in out.splitlines() if line.startswith("FRONT")]
+    url, _, title = (fronts[-1] if fronts else "").partition("\t")
+    seen = f"its front Chrome tab is {url}." if url else "its front Chrome tab could not be read."
     who = f"order #{oid} ({customer(found)})"
+    if dry_run:
+        return _dry_run_answer(states[-1:], who, mac, seen)
     if failed:
         raise OrderError(f"On the {mac} Mac, {failed[-1]}. Order #{oid} is not on its screen.")
     if states[-1:] == ["locked"]:
         return f"The {mac} Mac is locked, so {who} is not on its screen. Unlock it and ask again."
     if states[-1:] not in (["opened"], ["reused"], ["public"]):
         raise OrderError(f"The {mac} Mac gave no answer ({out.strip()[-200:] or 'no output'}).")
-    fronts = [line[6:] for line in out.splitlines() if line.startswith("FRONT")]
-    url, _, title = (fronts[-1] if fronts else "").partition("\t")
-    seen = f"its front Chrome tab is {url}." if url else "its front Chrome tab could not be read."
     if states[-1] == "public":
         signed_out = "Its Chrome is not signed in to the dashboard."
         if not re.match(PUBLIC_URL.format(id=oid), url):
