@@ -557,6 +557,36 @@ class BridgeTest(unittest.TestCase):
         tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "contacts_search")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def test_scrum_messages_runs_recent_activity_read_only(self):
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, '{"people": []}', ""
+        orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
+        mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
+        mcp_bridge._find_uv = lambda: "/x/uv"
+        try:
+            r = self.call("scrum_messages", {})
+            self.assertFalse(r["isError"])
+            self.assertEqual(r["content"][0]["text"], '{"people": []}')
+            argv, kw = calls[-1]
+            self.assertEqual(argv[0], "/x/uv")
+            self.assertIn("message_manager.core.recent_activity", argv)
+            self.assertEqual(argv[-2:], ["--days", "7"])
+            self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
+            self.call("scrum_messages", {"days": 2})
+            self.assertEqual(calls[-1][0][-2:], ["--days", "2"])
+            for bad in (0, 31, "3", True, 1.5):
+                self.assertTrue(self.call("scrum_messages", {"days": bad})["isError"])
+            self.assertEqual(len(calls), 2)
+            R.returncode, R.stdout = 1, '{"error": "denied"}'
+            self.assertIn("denied", self.call("scrum_messages", {})["content"][0]["text"])
+        finally:
+            mcp_bridge.subprocess.run = orig
+            mcp_bridge._find_uv = orig_uv
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "scrum_messages")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+
     def test_contacts_search_finds_uv_off_the_launchagent_path(self):
         calls = []
 

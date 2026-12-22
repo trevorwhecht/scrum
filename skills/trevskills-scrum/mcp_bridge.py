@@ -494,6 +494,7 @@ DEVICE = {"type": "string", "description": "Spotify Connect device name, as spot
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
+MESSAGES_DAYS_MAX = 30
 UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
 
 
@@ -521,6 +522,23 @@ def t_contacts_search(a):
     if r.returncode != 0:
         raise ToolError("contacts search failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
     return out or "[]"
+
+
+def t_scrum_messages(a):
+    days = a.get("days", 7)
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MESSAGES_DAYS_MAX:
+        raise ToolError(f"days must be a whole number from 1 to {MESSAGES_DAYS_MAX}")
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.recent_activity", "--days", str(days)]
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run scrum_messages: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run scrum_messages ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError("message digest failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "{}"
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -696,6 +714,12 @@ TOOLS = {
                         "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
                         {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"}},
                         ["query"], RO),
+    "scrum_messages": (t_scrum_messages, "Read-only digest of Trevor's recent texts, WhatsApp, OWA Instagram DMs and calls, "
+                       "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). Sends and "
+                       "marks nothing. Use it to run the urgent message check with your own Gmail connector.",
+                       {"days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_DAYS_MAX,
+                                 "description": "How many days back, default 7"}},
+                       [], RO),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
