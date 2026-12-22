@@ -149,7 +149,7 @@ def _lookup(*args):
 
 def customer(o):
     """The company and the customer's name, else the order nickname."""
-    person = " ".join(p for p in (o.get("firstName"), o.get("lastName")) if p and p.strip())
+    person = " ".join(p.strip() for p in (o.get("firstName"), o.get("lastName")) if p)
     return ", ".join(p.strip() for p in (o.get("company"), person) if p and p.strip()) or (o.get("nickname") or "").strip() \
         or "no name"
 

@@ -469,7 +469,8 @@ class OpenFlowTest(MacCase):
 
     def test_answer_names_the_customer_else_the_nickname(self):
         # Order.userId, companyId and nickname are all optional in onewitharts' schema ("No Account Yet" orders).
-        for row, who in ((order_row(560), "Jane Doe"), (order_row(560, first=" ", last="Doe"), "Doe"),
+        for row, who in ((order_row(560), "Jane Doe"), (order_row(560, first="Jane ", last=" Doe"), "Jane Doe"),
+                         (order_row(560, first=" ", last="Doe"), "Doe"),
                          (order_row(560, nickname=" Spring tees ", first=None), "Spring tees"),
                          (order_row(560, first=None), "no name")):
             with self.subTest(who):
