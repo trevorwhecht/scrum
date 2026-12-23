@@ -328,12 +328,39 @@ NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|(?-i:\bSKILL\b)|\b(skill
 NOTE_HOME = re.compile(r"~/Developer/home|\bhome repo\b|\bmemory\b", re.I)
 
 
+LANE_GLOSSARY = (
+    "Scrum words (job 3084; each is a lane in lanes/*.md): "
+    "little guy (lilguy, board lane task) = one agent does a one-off that is not a code change, no PR. "
+    "simple = a tiny edit, one agent, its own PR. "
+    "fast = Trevor's \"quick scrum task\": one builder and one code review, no approver. "
+    "standard = the full pipeline: spec, builder, reviewers and approver. "
+    "debug = find the cause first, then fix. "
+    "bigboy = split into several jobs. "
+    "roadmap = bigboy and standard jobs chained in ordered phases. "
+    "cloud = a job run in a cloud session or on the shop Mac. "
+    "A scrum task is never a little guy, and only fast is called quick. "
+)
+
+
 def repo_note_edit(text):
     """Job 3064: true when one sentence of a Lilguy text has an edit verb and a repo doc target (the task lane edits no
     repo file), unless it names the home repo or memory, which the task lane and memory_save already handle."""
     if NOTE_HOME.search(text or ""):
         return False
     return any(NOTE_VERB.search(s) and NOTE_TARGET.search(s) for s in re.split(r"[.!?]\s|\n", text or ""))
+
+
+PHONE_TAG = " (via phone chat)"
+KNOWLEDGE_SAVE = "Lane: simple — knowledge save."
+
+
+def open_note_item(project):
+    """Job 3084: the project's backlog item that is a note edit and has not started, or None."""
+    status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
+    for i in items if status < 400 and isinstance(items, list) else []:
+        if isinstance(i, dict) and not i.get("done") and i.get("id") and (i.get("text") or "").startswith(KNOWLEDGE_SAVE):
+            return i
+    return None
 
 
 def t_add(a):
@@ -365,9 +392,15 @@ def t_add(a):
         import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
     if routed:
-        text = f"Lane: simple — knowledge save. {a['text']}"
+        text = f"{KNOWLEDGE_SAVE} {a['text']}"
     else:
-        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else a["text"]  # the Lilguy lane's board value is task
+        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
+    if routed and (open_note := open_note_item(a.get("project"))):  # job 3084: one note job per project until it starts
+        merged = f"{open_note['text']} Also: {a['text']}"
+        ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
+                                    {"op": "edit", "id": open_note["id"], "text": merged}))
+        return {"added": True, "id": open_note["id"], "merged": "into the open note job, not started yet",
+                "routed": "docs-only scrum job"}
     reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                         {"op": "add", "text": text, "urgency": urgency,
                                          **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
@@ -1129,7 +1162,7 @@ def rpc(msg):
                                   "Work out names and windows yourself. Sends, buys and merges need his spoken yes. "
                                   "A repo note edit is a docs-only scrum job, never lane=lilguy. Read scrum_map note "
                                   '"phone rules" at the start of every chat and follow it; his corrections go into '
-                                  "that file. Trevor's scrum pipeline. scrum_waiting shows what needs him. "
+                                  "that file. " + LANE_GLOSSARY + "Trevor's scrum pipeline. scrum_waiting shows what needs him. "
                                   "scrum_status shows why work is held and which Mac runs what. Read scrum_map to find "
                                   "the right project or folder, and scrum_find before adding work, so nothing runs "
                                   "twice. Before starting a job or explaining a problem, check "
