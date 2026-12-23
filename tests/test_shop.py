@@ -218,9 +218,12 @@ class WorkersTest(unittest.TestCase):
             return shop.workers()
 
     def test_missing_file_is_shopmac_default(self):
+        """Job 3098: no workers.txt means no number was set by hand, so shopmac's max is the ceiling
+        shop.AUTO_CEILING (8); shoplimit.py's own limit starts at 2 under it."""
+        self.assertEqual(shop.AUTO_CEILING, 8)
         got = self.workers()
-        self.assertEqual(got, [("shopmac", 2, ("owa", "main"))])
-        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 2, ("owa", "main")))
+        self.assertEqual(got, [("shopmac", 8, ("owa", "main"))])
+        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 8, ("owa", "main")))
 
     def test_lines_parsed_and_bad_lines_skipped(self):
         text = ("# alias max accounts\n"

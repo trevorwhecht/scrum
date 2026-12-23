@@ -211,6 +211,7 @@ print("changed" if changed else "same")
 READY_TTL = 600
 PROJECT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # also every ssh alias: never `-`-led, never user@host
 MAX_RE = re.compile(r"[1-9][0-9]*")  # a workers.txt max jobs; fullmatch
+AUTO_CEILING = 8  # job 3098: shopmac's max with no workers.txt (no number set by hand); shoplimit.py finds the limit under it
 Worker = namedtuple("Worker", "alias max accounts")  # a workers.txt line; accounts: SHOP_ACCOUNTS names, dispatch order
 ENV_COPY = ("umask 077 && mkdir -p ~/scrum-work/{p} && cat > ~/scrum-work/{p}/.env.local.tmp"
             " && mv -f ~/scrum-work/{p}/.env.local.tmp ~/scrum-work/{p}/.env.local")
@@ -837,11 +838,12 @@ def workers() -> list[Worker]:
     """One Worker(alias, max, accounts) per valid line of workers.txt beside projects.json, in file order. A line is
     `<alias> <max jobs> <account>[,<account>...]`; `#` starts a comment. A line without 3 fields, an alias off
     PROJECT_RE (never an ssh option) or already listed, a max off MAX_RE, or an empty, repeated or unknown
-    (SHOP_ACCOUNTS) account is skipped. No file: today's one shop Mac; an unreadable file or no valid line: []."""
+    (SHOP_ACCOUNTS) account is skipped. No file: today's one shop Mac with AUTO_CEILING as its max (job 3098: its
+    shoplimit.py limit starts at 2 and moves under it); an unreadable file or no valid line: []."""
     try:
         text = (_registry().parent / "workers.txt").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return [Worker(ALIAS, 2, ("owa", "main"))]
+        return [Worker(ALIAS, AUTO_CEILING, ("owa", "main"))]
     except (OSError, ValueError):
         return []
     out = []
