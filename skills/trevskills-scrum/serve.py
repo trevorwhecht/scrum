@@ -2171,11 +2171,19 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
     cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
     (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded.
-    by: who picked for Trevor (auto_answer_tick passes "auto-answer"); the pick line carries "by": by."""
+    by: who picked for Trevor (auto_answer_tick passes "auto-answer"); the pick line carries "by": by.
+    A CONFIRM card (job 3087) starts no session: board.cmd_confirm_answer writes his typed note, else the picked
+    option's text, into every tagged place and closes the card; the typed-answer option with no note is a 400."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
         return 409, {"error": "job isn't waiting on that answer, or is already running"}
+    if job.get("stopTitle") == "CONFIRM" and job.get("confirm"):
+        try:
+            out = board.cmd_confirm_answer(root, job["id"], note if board.clean(note or "") else key)
+        except SystemExit as e:
+            return 400, {"error": str(e)}
+        return 200, {"id": job["id"], "action": "answer", "command": "confirm", "stage": "done", "answer": out["answer"]}
     if not option_command(opt.get("command")):
         return 409, {"error": f"unknown option command: {opt.get('command')}"}
     job_id = job["id"]
@@ -6667,7 +6675,7 @@ AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
 # An option whose label speaks as Trevor (AUTO_ANSWER_FIRST_PERSON: "I ...", "... I ...", "I've") claims a manual step too.
 AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
-                            "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"}
+                            "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"}
 AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
 AUTO_ANSWER_FIRST_PERSON = re.compile(r"(?:^|\s)I(?:\s|'ve|\u2019ve)")  # a label in Trevor's voice, capital I as a whole word
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
@@ -16126,6 +16134,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise SystemExit("backlog item text is empty")
                     job_id = board.cmd_new(root, board.short_title(text))
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
+                    if board.CONFIRM_RE.search(text):  # job 3087: its {confirm:} tag raises its card now
+                        board.confirm_scan_quiet(root)
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:

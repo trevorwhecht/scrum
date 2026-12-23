@@ -1010,6 +1010,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
         else:
             raise SystemExit(f"unknown backlog op {op!r}")
         write_backlog(root, lines)
+    if op in ("add", "edit") and CONFIRM_RE.search(text or ""):  # job 3087: a new {confirm:} tag raises its card now
+        confirm_scan_quiet(root)
     return backlog_items(root)
 
 
@@ -12408,6 +12410,16 @@ def cmd_confirm_scan(root):
     if new:
         play(sound("needs-human"))
     return {"new": new, "updated": updated}
+
+
+def confirm_scan_quiet(root):
+    """cmd_confirm_scan for a write path (a backlog add or edit, the dashboard's add Now): a failed scan is printed to
+    stderr and never fails the write that carried the tag; the next scan raises the card."""
+    try:
+        return cmd_confirm_scan(root)
+    except (Exception, SystemExit) as e:
+        print(f"confirm-scan: {e}", file=sys.stderr, flush=True)
+        return None
 
 
 def _confirm_fill(text, key, answer):
