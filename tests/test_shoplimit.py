@@ -167,6 +167,17 @@ class ShopLimitTest(unittest.TestCase):
                 self.assertEqual(moves, [])
                 self.assertEqual(state, self.FOUR)
 
+    def test_garbled_fields_still_step(self):
+        """A record with a good limit but garbled times and blocks (a hand edit) never stops the controller: each bad
+        field reads as unset, so room raises one step after a full settle window and two tight readings lower one."""
+        garbled = {"limit": 2, "since": "x", "healthy_since": "x", "bad_since": "x", "lowered_at": "x", "raised_at": "x",
+                   "peak": "x", "blocked": "x", "why": "raised to 2"}
+        state, moves = feed(garbled, ROOM, T0, T0 + 630)
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 600, 3)])
+        self.assertEqual((state["healthy_since"], state["peak"]), (T0, 3))
+        state, moves = feed(garbled, TIGHT, T0, T0 + 60)
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 1)])
+
 
 # A fresh process: loads shop-limit.json at argv[1], feeds one room reading at argv[2], prints [limit, moves].
 CONTINUE = ("import json, sys; sys.path.insert(0, sys.argv[3]); import shoplimit; now = float(sys.argv[2]); "

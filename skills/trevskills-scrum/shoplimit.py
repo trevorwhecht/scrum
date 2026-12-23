@@ -119,7 +119,7 @@ def next_limit(state, reading, now, ceiling, running):
         new, why = dict(state), None
     kind, text = verdict(reading, now)
     bad_since = _num(new.get("bad_since"))  # the run before this reading
-    _put(new, "healthy_since", (new.get("healthy_since") or reading["at"]) if kind == "room" else None)
+    _put(new, "healthy_since", (_num(new.get("healthy_since")) or reading["at"]) if kind == "room" else None)
     if kind != "unread":
         _put(new, "bad_since", (bad_since or reading["at"]) if kind == "bad" else None)
     limit, blocked = new["limit"], new.get("blocked") if isinstance(new.get("blocked"), dict) else {}
