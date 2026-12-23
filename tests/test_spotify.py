@@ -235,6 +235,56 @@ class ControlTest(Base):
         self.assertEqual(str(cm.exception), "Spotify GET /me/playlists failed (HTTP 500): Insufficient client scope")
         self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play") or c[1].endswith("/search")])
 
+    def shuffle_replies(self, *statuses):
+        """PUT /me/player/shuffle answers these statuses in turn (then 204)."""
+        seq = list(statuses)
+        real = self.fake_http
+
+        def http(method, url, headers=None, data=None):
+            if urllib.parse.urlparse(url).path == "/v1/me/player/shuffle" and seq:
+                real(method, url, headers, data)
+                st = seq.pop(0)
+                return st, json.dumps({"error": {"status": st, "message": "Player command failed: No active device found"}}).encode()
+            return real(method, url, headers, data)
+        p = unittest.mock.patch.object(spotify, "_http", side_effect=http)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def player_calls(self):
+        return [(c[0], c[1].replace("/v1", "", 1), c[2]) for c in self.api_calls() if c[1].startswith("/v1/me/player/")
+                and not c[1].endswith("/devices")]
+
+    def test_play_shuffle(self):
+        self.assertEqual(spotify.play("spotify:playlist:P1", None, "living", True), "Playing spotify:playlist:P1 on living. Shuffle on.")
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/shuffle", {"state": "true", "device_id": "d1"}),
+                                               ("PUT", "/me/player/play", {"device_id": "d1"})])
+        self.calls.clear()
+        self.assertEqual(spotify.play("spotify:playlist:P1", None, None, False), "Playing spotify:playlist:P1. Shuffle off.")
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/shuffle", {"state": "false"}), ("PUT", "/me/player/play", {})])
+        self.calls.clear()
+        spotify.play("spotify:playlist:P1", None, "living")
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/play", {"device_id": "d1"})])
+        for bad in ("true", 1, 0, "yes", [True]):
+            self.calls.clear()
+            with self.assertRaises(mcp_bridge.ToolError) as cm:
+                spotify.play("spotify:playlist:P1", None, "living", bad)
+            self.assertEqual(str(cm.exception), "shuffle must be true or false")
+            self.assertEqual(self.calls, [])
+
+    def test_play_shuffle_retried_after_playback_starts(self):
+        self.shuffle_replies(404)
+        self.assertEqual(spotify.play("spotify:playlist:P1", None, "living", True), "Playing spotify:playlist:P1 on living. Shuffle on.")
+        on = {"state": "true", "device_id": "d1"}
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/shuffle", on), ("PUT", "/me/player/play", {"device_id": "d1"}),
+                                               ("PUT", "/me/player/shuffle", on)])
+
+    def test_play_shuffle_failing_twice_is_not_a_plain_success(self):
+        self.shuffle_replies(404, 502)
+        msg = spotify.play("spotify:playlist:P1", None, "living", True)
+        self.assertTrue(msg.startswith("Playing spotify:playlist:P1 on living, but shuffle did not change: "), msg)
+        self.assertIn("HTTP 502", msg)
+        self.assertEqual([c[1] for c in self.player_calls()], ["/me/player/shuffle", "/me/player/play", "/me/player/shuffle"])
+
     def test_play_no_hit(self):
         self.routes["GET /search"] = (200, {"tracks": {"items": []}})
         with self.assertRaises(mcp_bridge.ToolError):

@@ -218,8 +218,14 @@ def _own_playlist(query):
     return next(p["uri"] for p in found if p["name"] == name), name
 
 
+def _shuffle_call(on, did):
+    _api("PUT", "/me/player/shuffle", {"state": "true" if on else "false", "device_id": did})
+
+
 @_tool_errors
-def play(query, kind=None, device=None):
+def play(query, kind=None, device=None, shuffle=None):
+    if shuffle is not None and not isinstance(shuffle, bool):
+        raise ToolError("shuffle must be true or false")
     query = str(query or "").strip()
     if not query:
         raise ToolError("query is required: search text, a spotify: URI or an open.spotify.com link")
@@ -243,8 +249,22 @@ def play(query, kind=None, device=None):
         if kind == "playlist":
             label += " (a public search result, not one of your playlists)"
     body = {"uris": [uri]} if uri.startswith("spotify:track:") else {"context_uri": uri}
+    missed = None
+    if shuffle is not None:
+        try:
+            _shuffle_call(shuffle, did)
+        except ToolError as e:  # an idle device takes no shuffle until playback starts; send it again after play
+            missed = e
     _api("PUT", "/me/player/play", {"device_id": did}, body)
-    return f"Playing {label}" + (f" on {device}." if device else ".")
+    done = f"Playing {label}" + (f" on {device}" if device else "")
+    if missed:
+        try:
+            _shuffle_call(shuffle, did)
+        except ToolError as e:
+            return f"{done}, but shuffle did not change: {e}"
+    if shuffle is None:
+        return done + "."
+    return done + (". Shuffle on." if shuffle else ". Shuffle off.")
 
 
 @_tool_errors

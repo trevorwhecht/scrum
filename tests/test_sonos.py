@@ -121,6 +121,40 @@ class SonosTest(unittest.TestCase):
             self.assertEqual(str(cm.exception), msg)
         self.assertEqual(self.kitchen.calls + self.den.calls, [])
 
+    def test_sonos_play_shuffle(self):
+        self.kitchen.mode, self.kitchen.queue_size = "REPEAT_ALL", 10
+        with unittest.mock.patch.object(sonos.random, "randrange", return_value=7) as rr:
+            self.assertEqual(sonos.play("Den", "playlist", "mix", True), "Playing Mix on Kitchen. Shuffle on.")
+        rr.assert_called_once_with(10)
+        self.assertEqual([(c[0], c[1]) for c in self.kitchen.calls if c[0] != "add_to_queue"],
+                         [("clear_queue", ()), ("play_mode", ("SHUFFLE",)), ("play_from_queue", (7,))])
+        self.kitchen.calls.clear()
+        self.kitchen.mode = "SHUFFLE_REPEAT_ONE"
+        self.assertEqual(sonos.play("Den", "playlist", "mix", False), "Playing Mix on Kitchen. Shuffle off.")
+        self.assertEqual([(c[0], c[1]) for c in self.kitchen.calls if c[0] != "add_to_queue"],
+                         [("clear_queue", ()), ("play_mode", ("REPEAT_ONE",)), ("play_from_queue", (0,))])
+        self.kitchen.calls.clear()
+        self.kitchen.queue_size = 0  # a queue whose size is not known yet starts at the top
+        sonos.play("Den", "playlist", "mix", True)
+        self.assertEqual(self.kitchen.calls[-1], ("play_from_queue", (0,), {}))
+        self.kitchen.mode = "REPEAT_ONE"
+        self.kitchen.calls.clear()
+        sonos.play("Den", "playlist", "mix")
+        self.assertEqual([c[0] for c in self.kitchen.calls], ["clear_queue", "add_to_queue", "play_from_queue"])
+        self.assertEqual(self.kitchen.mode, "REPEAT_ONE")
+        self.kitchen.calls.clear()
+        for kind, name in [("favorite", "Dinner"), ("station", "kbsu")]:
+            self.assertEqual(sonos.play("Den", kind, name, True),
+                             f"Playing {name.upper() if kind == 'station' else name} on Kitchen. Shuffle was not applied: "
+                             "it works only on a Sonos playlist.")
+        self.assertEqual([c[0] for c in self.kitchen.calls], ["play_uri", "play_uri"])
+        self.kitchen.calls.clear()
+        for bad in ("true", 1, 0, "yes", [True]):
+            with self.assertRaisesRegex(mcp_bridge.ToolError, "^shuffle must be true or false$"):
+                sonos.play("Den", "playlist", "mix", bad)
+        self.assertEqual(self.kitchen.calls + self.den.calls, [])
+        self.assertEqual(self.kitchen.mode, "REPEAT_ONE")
+
     def test_sonos_play_unknown_and_ambiguous(self):
         for room, name, msg in [("Garage", "Dinner", "Den, Kitchen"), ("Den", "Morning", "Morning Jazz, Morning Rock"),
                                 ("Den", "Opera", "Dinner")]:
