@@ -374,6 +374,45 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, str(answer)))
         self.assertEqual(seen, [("560", "shop"), ("compa", "shop")])
 
+    def test_owa_orders_listed_read_only(self):
+        entries = {e["action"]: e for e in json.loads(self.call("read", {"action": "actions"})["content"][0]["text"])}
+        entry = entries["owa_orders"]
+        self.assertEqual(entry["tool"], "read")
+        self.assertEqual(list(entry["params"]), ["column"])
+        self.assertEqual(entry["params"]["column"]["type"], "string")
+        self.assertEqual(entry["required"], [])
+        for title in ("Needs Review", "Awaiting Payment", "Print Ready", "Pick Up Ready", "Payment Needed"):
+            self.assertIn(title, entry["description"])
+        self.assertIn("The answer for live orders by column (due date, pieces, garments, prints)", entry["description"])
+        self.assertIn("owa_orders lists One With Arts' live orders", mcp_bridge.__doc__)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        self.assertIn("call owa_orders", init)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(l for l in readme.splitlines() if "Add custom connector" in l)
+        self.assertIn("`owa_orders` (read-only: One With Arts' live orders", line)
+
+    def test_owa_orders_relays_answer_and_errors(self):
+        import open_order
+        seen = []
+        cases = [("Print Ready: no orders.", {"column": "print ready"}, False),
+                 ("Every column.", {}, False),
+                 (open_order.OrderError("column must be one of Needs Review, not 'x'."), {"column": "x"}, True)]
+        for answer, params, is_error in cases:
+            with self.subTest(params):
+                def fake(column=None):
+                    seen.append(column)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                with unittest.mock.patch.object(open_order, "orders_by_column", fake):
+                    r = self.call("read", {"action": "owa_orders", "params": params})
+                self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, str(answer)))
+        self.assertEqual(seen, ["print ready", None, "x"])
+        r = self.call("act", {"action": "owa_orders", "params": {}})
+        self.assertEqual((r["isError"], r["content"][0]["text"]),
+                         (True, "owa_orders is an action of the read tool, not act"))
+        self.assertEqual(len(seen), 3)
+
     def test_launchagent_runs_interactive(self):
         # An Interactive agent keeps the bridge (and the label renderer it starts) off macOS's background CPU cap.
         import plistlib
@@ -1686,7 +1725,7 @@ class BridgeTest(unittest.TestCase):
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
-                       "sessions_read", "sessions_search", "botwork_needs"}
+                       "sessions_read", "sessions_search", "botwork_needs", "owa_orders"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",

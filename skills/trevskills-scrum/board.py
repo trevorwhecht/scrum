@@ -3211,7 +3211,8 @@ def write_waste(root, digest_id):
     key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`.
     A mem-hog catch is left out (and counted in one `- mem-hog left out: <n> (not a scrum process)` line under `## Counts`,
     when n > 0) unless its `name` is in MEM_HOG_SCRUM_NAMES or one of its `cmds` holds a MEM_HOG_SCRUM_CMDS marker:
-    Trevor's own apps (Spotify) are not scrum waste."""
+    Trevor's own apps (Spotify) are not scrum waste.
+    Last, `## Top CPU steps`: _top_cpu_steps (job 3175), also when there are no catches."""
     since = _pulse_since_any(root, digest_id)
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     catches = [l for l in _json_lines(waste_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
@@ -3222,8 +3223,9 @@ def write_waste(root, digest_id):
     catches = [l for l in catches if l["kind"] != "mem-hog" or scrum_mem(l)]
     catches = [l for _, l in sorted(enumerate(catches), key=lambda x: (x[1]["t"], x[0]))]  # time order, file order on ties
     path = Path(root) / "digests" / digest_id / "waste.md"
+    top = _top_cpu_steps(since)
     if not catches:
-        path.write_text("No catches since the last digest\n")
+        path.write_text("No catches since the last digest\n" + ("\n## Top CPU steps\n" + "\n".join(top) + "\n" if top else ""))
         return
     out = [f"# Waste: digest {digest_id}", "", f"Since: {_iso(since, 'minutes')}" if since is not None else "Since: the start",
            "", "## Counts"]
@@ -3234,7 +3236,42 @@ def write_waste(root, digest_id):
     for l in catches:
         rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "kind"))
         out.append(f"- {_iso(l['t'], 'minutes')} {l['kind']}" + (f" {rest}" if rest else ""))
+    if top:
+        out += ["", "## Top CPU steps", *top]
     path.write_text("\n".join(out) + "\n")
+
+
+TOP_CPU_STEPS = 5  # write_waste: runs listed under ## Top CPU steps
+STEP_CPU_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (\S+) (.+) wait=(\d+(?:\.\d+)?)s run=(\d+(?:\.\d+)?)s "
+                         r"cpu=(\d+(?:\.\d+)?)s load5=(\d+(?:\.\d+)?) cores=(\d+)$")
+
+
+def heavy_steps_path():
+    """buildlock.py's heavy-steps.log: $SCRUM_HEAVY_STEPS_LOG when set and non-empty, else beside pulse_path()'s file."""
+    return Path(os.environ.get("SCRUM_HEAVY_STEPS_LOG") or pulse_path().with_name("heavy-steps.log"))
+
+
+def _top_cpu_steps(since):
+    """`- <UTC time> <stem> <cwd> cpu=<s>s wait=<s>s run=<s>s load5=<n> cores=<n>` for the TOP_CPU_STEPS heavy-steps.log
+    runs at or after `since` (None: all) with the most cpu seconds, earlier line first on a tie. A line without cpu=, a
+    malformed line or timestamp, or an unreadable log is skipped."""
+    try:
+        text = heavy_steps_path().read_text(errors="replace")
+    except OSError:
+        return []
+    runs = []
+    for l in text.splitlines():
+        m = STEP_CPU_RE.match(l)
+        if not m:
+            continue
+        try:
+            at = datetime.strptime(m[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if since is None or at >= since:
+            runs.append((-float(m[6]), len(runs), f"- {_iso(at, 'minutes')} {m[2]} {m[3]} cpu={m[6]}s wait={m[4]}s "
+                                                   f"run={m[5]}s load5={m[7]} cores={m[8]}"))
+    return [r[2] for r in sorted(runs)[:TOP_CPU_STEPS]]
 
 
 MODEL_RANK = {"haiku": 0, "sonnet": 1, "opus": 2, "fable": 3}  # write_tokens' pricier-model rule, cheapest first
