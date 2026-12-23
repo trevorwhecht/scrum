@@ -350,8 +350,9 @@ class MachineMeter(unittest.TestCase):
 
     def test_shop_limit_label(self):
         """Job 3098: a shop entry with a limit (serve.py machine_status, from shoplimit.py) ends its group with
-        `jobs <running>/<limit>`, its tooltip giving the workers.txt ceiling, why the limit last moved and when; an
-        unreachable shop keeps it after its grey ring; an entry with no limit renders exactly as before."""
+        `jobs <running>/<limit>`, its tooltip giving the workers.txt ceiling, why the limit last moved and when. It
+        shares one dj span with the disk part, which stacks the two at 640 px or less so the label never wraps the
+        row; an unreachable shop keeps it after its grey ring; an entry with no limit renders exactly as before."""
         at = NOW - 40
         up = {"name": "shopmac", "free_ram_pct": 41, "cpu_load_pct": 62.5, "cpu_cores": 4, "free_disk_gb": 50.2, "at": at}
         down = {**up, "free_ram_pct": None, "cpu_load_pct": None, "free_disk_gb": None}
@@ -359,22 +360,24 @@ class MachineMeter(unittest.TestCase):
         lim = {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": NOW - 300}
         cases = [{**up, "limit": lim}, {**down, "limit": {**lim, "running": 3}},
                  {**up, "name": "mac2", "limit": {**lim, "limit": 1, "ceiling": 2, "running": 3, "why": 'lowered to 1: <b>&"x"', "since": None}},
-                 up, {**up, "limit": None}]
+                 {**up, "free_disk_gb": None, "limit": lim}, up, {**up, "limit": None}]
         out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(shop => {{\n"
                               "  renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, shop: [shop]});\n"
                               "  return el.innerHTML; })));")
         ring = lambda lvl, pct, text, tip: f'<span class="ring {lvl}" role="img" style="--pct:{pct}" aria-label="{tip}" title="{tip}">{text}</span>'
         mac = MAC(ring("ok", 60, "40%", "RAM 40% free · swap 1%") + L("RAM") + " " + CPU_NONE + ' <span class="ok">disk 100 GB</span>')
         rings = lambda label: (ring("ok", 59, "41%", f"{label} RAM 41% free · read 40s ago") + L("RAM") + " "
-                               + ring("ok", 63, "63%", f"{label} CPU load 63% of 4 cores · read 40s ago") + L("CPU")
-                               + ' <span class="ok">disk 50 GB</span>')
-        jobs = lambda tip, text: f' <span class="jobs" title="{tip}">jobs {text}</span>'
+                               + ring("ok", 63, "63%", f"{label} CPU load 63% of 4 cores · read 40s ago") + L("CPU"))
+        disk = '<span class="ok">disk 50 GB</span>'
+        jobs = lambda tip, text: f'<span class="jobs" title="{tip}">jobs {text}</span>'
+        tip = f"Shop Mac job limit 3, ceiling 8 · {why} · 5m ago"
         self.assertEqual(out, [
-            mac + SHOP("shopmac", rings("Shop Mac") + jobs(f"Shop Mac runs up to 3 jobs at once (ceiling 8) · {why} · 5m ago", "2/3")),
-            mac + SHOP("shopmac", ring("none", 0, "—", "Shop Mac unreachable · checked 40s ago") + L()
-                       + jobs(f"Shop Mac runs up to 3 jobs at once (ceiling 8) · {why} · 5m ago", "3/3")),
-            mac + SHOP("mac2", rings("Shop Mac mac2") + jobs("Shop Mac mac2 runs up to 1 jobs at once (ceiling 2) · lowered to 1: &lt;b&gt;&amp;&quot;x&quot;", "3/1")),
-            mac + SHOP("shopmac", rings("Shop Mac")), mac + SHOP("shopmac", rings("Shop Mac"))])
+            mac + SHOP("shopmac", rings("Shop Mac") + f' <span class="dj">{disk} {jobs(tip, "2/3")}</span>'),
+            mac + SHOP("shopmac", ring("none", 0, "—", "Shop Mac unreachable · checked 40s ago") + L() + " " + jobs(tip, "3/3")),
+            mac + SHOP("mac2", rings("Shop Mac mac2") + f' <span class="dj">{disk} '
+                       + jobs("Shop Mac mac2 job limit 1, ceiling 2 · lowered to 1: &lt;b&gt;&amp;&quot;x&quot;", "3/1") + "</span>"),
+            mac + SHOP("shopmac", rings("Shop Mac") + f' <span class="dj">{jobs(tip, "2/3")}</span>'),
+            mac + SHOP("shopmac", rings("Shop Mac") + " " + disk), mac + SHOP("shopmac", rings("Shop Mac") + " " + disk)])
 
     def test_machine_meter_sparklines(self):
         """A 40x14 line of each ring's last 30 min beside it, under its label, scaled 0-100 (CPU: to its peak past 100):
