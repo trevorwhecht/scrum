@@ -647,6 +647,12 @@ def format_item(item):
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
 
 
+def item_feature(item):
+    """A claimed item's feature text: its text, plus its {confirm:} marker when it has one (job 3087), so the job's
+    feature.md carries the unanswered tag and confirm-answer fills it there too."""
+    return item["text"] + (f" {{confirm: {item['confirm']}}}" if item.get("confirm") else "")
+
+
 def new_item_id(items):
     """4 random [a-z0-9] chars that no item in `items` carries as its id."""
     taken = {i.get("id") for i in items}
@@ -1215,7 +1221,7 @@ def cmd_next(root, index=None, shop=None):
         if twin := e2e_full_duplicate(board, Path(root) / "jobs", item["text"], job_id):
             abort_job(root, find(board, job_id), False, f"duplicate of {twin}")  # job 1301: the line stays claimed
             return {"id": None, "feature": None}
-        return {"id": job_id, "feature": item["text"], "points": item["points"]}
+        return {"id": job_id, "feature": item_feature(item), "points": item["points"]}
 
 
 def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
@@ -1277,7 +1283,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
             taken |= files | named
-            claimed.append({"id": job_id, "feature": item["text"]})
+            claimed.append({"id": job_id, "feature": item_feature(item)})
         if claimed:
             write_backlog(root, lines)
         return {"claimed": claimed}
@@ -9703,7 +9709,7 @@ def cmd_runall_start(root, match=None):
         parent = board["jobs"][-1]
         kids, by_id = [], {}
         for item in todo:
-            t = {"ticket": None, "title": short_title(item["text"]), "text": item["text"], "parallel": True,
+            t = {"ticket": None, "title": short_title(item["text"]), "text": item_feature(item), "parallel": True,
                  "points": item["points"]}
             kids.append(add_child(root, board, parent, t, [], "", plain=True))
             take_spec(root, item["text"], kids[-1])

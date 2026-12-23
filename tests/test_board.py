@@ -23101,3 +23101,14 @@ class ConfirmTagTest(unittest.TestCase):
             self.assertLessEqual(len(card["question"].split()), 40, card["question"])
         long_card = next(c for c in self.cards() if c["title"].startswith("Confirm: word0"))
         self.assertIn(long_q, self.stop_md(long_card["id"]))
+
+    def test_tagged_item_still_claimable(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.backlog_items(self.root)[0]["waits"], [])
+        out = board.cmd_next(self.root)
+        self.assertEqual(out["feature"], "Order spatulas {confirm: Which spatulas do we own? | the 3 in the photo | none}")
+        job = board.find(board.read_board(self.root), out["id"])
+        self.assertEqual((job["title"], job["stage"]), ("Order spatulas", "spec"))
+        self.assertNotIn("stopTitle", job)
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
