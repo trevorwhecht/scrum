@@ -11,7 +11,7 @@ One check per mistake of 2026-12-22 (Trevor: "tell Scrum how you are messing up"
 50. Say queued, held, started, sent or done only as the connector's reply says it (scrum_add's reply has a say line), never "under way", "pushed" or "flagged" before the reply shows it.
 51. Before saying a change is on an order, check the order itself, and until it shows there say "not on the order yet" first.
 52. Build first, he looks, then the message: never ask to send a message about a thing not made yet, like a quote not started or a proof he has not seen.
-53. When facts change, fix or cancel the old job before filing a new one (rule 33), and never point a handoff at an old job.
+53. When facts change, fix or cancel the old job before filing a new one (rule 33), file the new job with `replaces=<old job id>` so the old one is paused, and never point a handoff at an old job.
 54. Look on the label, in the notes and in the Open orders block before asking him.
 55. Answer what he just asked first, with no old news (held notes, usage) unless he asks for it.
 56. Repeat a time back exactly as he said it.

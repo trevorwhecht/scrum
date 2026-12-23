@@ -1763,6 +1763,9 @@ class Cross:
                        "--title BUILDER_BLOCKED", "ambiguous", "report.md first", "never re-sends", "add it as Scrum",
                        "keeps its own send rules", "recipient, channel"):
             self.assertIn(phrase, task, phrase)
+        step = next(l for l in task.splitlines() if "**Do the task.**" in l)  # job 3134: a send is found by its `SENT ` line
+        self.assertIn("Each message sent is one line starting `SENT `: recipient, channel", step)
+        self.assertIn("and the exact text sent", step)
         recipients = next(l for l in task.splitlines() if "**Recipients.**" in l)
         self.assertIn("sends nothing and stops: `B ask $ID", recipients)
         self.assertIn("--title BUILDER_BLOCKED", recipients)
