@@ -5186,8 +5186,8 @@ def start_bg(lock, threads, name, run) -> bool:
 
 
 def shop_tick_bg(shops) -> bool:
-    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, in turn, on one daemon
-    thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
+    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, those holding a quick
+    job first (shop_quick_first, job 3106), else in turn, on one daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
     the steps after it. One thread at a time across every project (SHOP_TICK_LOCK, non-blocking): while the last one
     runs this returns False at once and starts nothing, so no job is claimed or sent twice and two projects' passes never
     both take one worker's last slot (shop_worker counts only jobs already marked stage cloud). After a pass that took a
@@ -13377,6 +13377,8 @@ def board_with_activity(root, project):
             if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
                                                                               root, job.get("id"))):
                 job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
+                if act and act["text"] == PLAY_QUEUED:
+                    job["activity"] = None  # no second line promising "starts next"
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
         if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
@@ -16196,11 +16198,14 @@ class Handler(BaseHTTPRequestHandler):
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
+                    board.pin_main_only(root, job_id)  # job 3106: before the start queues, so no shop pass meets it untagged
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
                         ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
                         if board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
                             try:
-                                shop_tick_bg([(project, root.parent, root)])  # none while one runs: the tick sends it
+                                # every project, as the tick passes them: an older quick job elsewhere goes first
+                                shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()
+                                              if (repo / "scrum" / "board.json").exists()])  # none while one runs: the tick sends it
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
                         out = {"id": job_id, "feature": text,

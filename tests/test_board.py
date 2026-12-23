@@ -10292,14 +10292,18 @@ class QuickJobTest(unittest.TestCase):
                      ("Expand digests/3/proposals.json", "it expands a digest's proposals"),
                      ("Runs on: main\n\nFix the typo", "it is marked Runs on: main"),
                      ("Cut the clip\nKind: edit-reel", "edit jobs drive apps on this Mac"),
-                     ("Render it in blender", "it needs Blender, which the shop Mac cannot run"),
+                     ("Render it in blender", None),  # untagged: dispatch asks Jev, which may send it to the shop
                      ("Runs on: any\n\nRender it in blender", None)]
             for n, (text, want) in enumerate(cases):
                 with self.subTest(text=text):
                     self.write_board(self.job(f"{n:03d}-j", urgent=True), text)
                     self.assertEqual(board.main_only_reason(self.root, f"{n:03d}-j"), want)
-            with self.subTest("the spec names the term"):
-                self.write_board(self.job("020-s", urgent=True), "Ship the app")
+            with self.subTest("tagged main, the text names the term"):
+                self.write_board(self.job("019-s", urgent=True, runs_on="main"), "Render it in blender")
+                self.assertEqual(board.main_only_reason(self.root, "019-s"),
+                                 "it needs Blender, which the shop Mac cannot run")
+            with self.subTest("tagged main, the spec names the term"):
+                self.write_board(self.job("020-s", urgent=True, runs_on="main"), "Ship the app")
                 (self.root / "jobs" / "020-s" / "spec.md").write_text("Build it with Xcode\n")
                 self.assertEqual(board.main_only_reason(self.root, "020-s"),
                                  "it needs Xcode, which the shop Mac cannot run")
@@ -10526,6 +10530,23 @@ print("stub err", file=sys.stderr)
         self.assertEqual(current["hot_mac"]["text"], f"job {job_id} queued, not started on this Mac: CPU load 400% of "
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
+
+    def test_pin_main_only(self):
+        """Job 3106: an untagged job naming a main-only term is stored as main; a tagged or headed one, and one naming
+        no term, stay as they are."""
+        with mock.patch.object(board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(board, "jev_main_only", side_effect=AssertionError("no model call")):
+            for text, stored, want in (("Fix the error messages", None, "main"), ("Fix the typo", None, None),
+                                       ("Fix the error messages", "any", "any"),
+                                       ("Runs on: any\n\nFix the error messages", None, None)):
+                with self.subTest(text=text, stored=stored):
+                    job_id = self.hot_job()
+                    (self.root / "jobs" / job_id / "feature.md").write_text(text + "\n")
+                    with board.locked_board(self.root) as b:
+                        if stored:
+                            board.find(b, job_id)["runs_on"] = stored
+                    board.pin_main_only(self.root, job_id)
+                    self.assertEqual(self.job_row(job_id).get("runs_on"), want)
 
     def test_hot_hold_message_for_main_only_job(self):
         """Job 3106: the hold on a job only this Mac can run never says the shop Mac takes it."""

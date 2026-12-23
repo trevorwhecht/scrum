@@ -1000,6 +1000,35 @@ class ShopTickTest(unittest.TestCase):
                 self.join_shop_ticks()
             self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
 
+    def test_main_tagged_quick_job_never_opens_the_reserved_slot(self):
+        """A held quick job marked Runs on: main never makes shopmac's reserved slot the pick: the build goes to mac2."""
+        self.workers("shopmac 2 owa,main\nmac2 2 owa,main\n")
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"),
+                                   self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n")])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+
+    def test_main_tagged_quick_job_never_orders_projects(self):
+        """An older quick job marked Runs on: main never puts its project ahead of one whose quick job the shop takes."""
+        self.project("mm", [self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n",
+                                      play_queued=self.since(900)), self.fast("050-b")])
+        self.project("nn", [self.fast("070-q", urgent=True, play_queued=self.since(60))])
+        shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("mm", "nn")]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.serve.shop_tick_bg(shops))
+            self.join_shop_ticks()
+        self.assertEqual(self.sh.start.call_args_list[0].args[1], "070-q")
+
+    def test_build_behind_a_main_only_quick_job_names_the_reserve(self):
+        """The one free slot is reserved and its quick job turns out main-only: the build still held says why."""
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        with mock.patch.object(self.board, "tag_runs_on", return_value="main"):
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.serve.gate_entries(root, {"id": "050-b"}).get("shop_full:shopmac"),
+                         "shop_full:shopmac (its free slot is reserved for a quick job)")
+
     def test_quick_job_respects_pause_and_worker_holds(self):
         self.running_builds(1)
         root = self.project("mm", [self.fast("060-q", urgent=True, paused=True)])
@@ -1046,6 +1075,34 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(out, f"shop: mm: {reply['id']}: started on shopmac (pid 4242, account owa)\n")
         self.assertEqual(self.job(root, reply["id"])["stage"], "cloud")
         self.assertEqual(self.job(root, "040-b")["stage"], "spec")
+
+    def test_urgent_add_lets_an_older_quick_job_go_first(self):
+        """The add's pass covers every project, so another project's older quick job takes the one free slot."""
+        self.running_builds(1, name="bb")  # limit 2: one slot free, the quick one
+        aa = self.project("aa", [self.fast("060-q", urgent=True, play_queued=self.since(600))])
+        mm = self.project("mm", [])
+        self.project("cc", [])
+        (self.projects["cc"] / "scrum" / "board.json").unlink()  # registered, no board yet: left out, as the tick does
+        code, reply, out = self.add_now(mm, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertEqual(out, "shop: aa: 060-q: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(aa, "060-q")["stage"], "cloud")
+        self.assertEqual(self.job(mm, reply["id"])["stage"], "spec")
+
+    def test_urgent_add_naming_a_main_only_term_stays_home(self):
+        """The reply's Main Mac only note holds: the job is tagged main before any pass, so Jev is never asked and
+        the shop never takes it."""
+        root = self.project("mm", [])
+        with mock.patch.object(self.board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(self.board, "jev_main_only", return_value=False) as jev:
+            code, reply, out = self.add_now(root, "Fix the error messages on the signup form\nLane: fast")
+            self.assertEqual(self.tick()[0], False)
+        self.assertEqual((code, out), (202, ""))
+        self.assertEqual(reply["note"], "Main Mac only: it needs Messages, which the shop Mac cannot run. "
+                                        "It starts when this Mac has room.")
+        self.assertNotIn("the shop Mac takes it", reply["held"])
+        self.assertEqual((self.job(root, reply["id"])["stage"], self.job(root, reply["id"])["runs_on"]), ("spec", "main"))
+        jev.assert_not_called()
 
     def test_quick_job_skips_simple_hold_and_unknown_files(self):
         unknown = {"id": "010-u", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}  # names no file

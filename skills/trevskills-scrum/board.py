@@ -7443,8 +7443,7 @@ def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
     if not tag and edit_kind((folder / "feature.md").read_text(errors="replace") if (folder / "feature.md").is_file() else ""):
         tag = "main"  # an edit job drives apps on this Mac (Edits, Blender, QuickTime): never sent to a shop worker
     if not tag:
-        text = "\n\n".join(f.read_text(encoding="utf-8", errors="replace")
-                           for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
+        text = job_text(root, job_id)
         terms = main_only_terms()
         main = jev_main_only(text, terms, folder / "jev.log") if terms else False
         guess = main is None and bool(terms) and not (folder / "spec.md").is_file()
@@ -7718,28 +7717,49 @@ def shop_never(root, job: dict, feature: str) -> str | None:
     return "task jobs run only here" if job_lane(root, job) == "task" else None
 
 
+def job_text(root, job_id: str) -> str:
+    """The job's feature.md plus spec.md, "" for a missing one: what tag_runs_on reads main-only terms from."""
+    files = (Path(root) / "jobs" / job_id / name for name in ("feature.md", "spec.md"))
+    return "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files if f.is_file())
+
+
+def main_only_term(text: str) -> str | None:
+    """The first main_only_terms() term `text` names (names_main_only), else None."""
+    return next((t for t in main_only_terms() if names_main_only(text, [t])), None)
+
+
+def pin_main_only(root, job_id: str) -> None:
+    """Store runs_on main on an untagged job whose text names a main-only term (job 3106), with no Jev call: serve.py's
+    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does."""
+    if not main_only_term(job_text(root, job_id)):
+        return
+    with locked_board(root) as board:
+        job = find(board, job_id)
+        if stored_runs_on(root, job) is None:
+            job["runs_on"] = "main"
+
+
 def main_only_reason(root, job_id: str) -> str | None:
     """Why only this Mac can run the job (job 3106), by the checks shop dispatch applies, else None: a project the shop
     does not take (shop_project_excluded), a job shop_excluded refuses for good (shop_never), a `Runs on: main` tag, an
-    edit kind, or feature.md plus spec.md naming a main_only_terms() term. Never asks Jev and never writes, so it is
-    safe on a board build; an untagged job Jev alone would tag main reads None."""
+    edit kind. A job tagged main whose text names a main_only_terms() term gives that term as the why. Never asks Jev
+    and never writes, so it is safe on a board build; an untagged job reads None even when it names a term, as dispatch
+    asks Jev, which may send it to the shop (pin_main_only tags an urgent add first)."""
     jobs = read_board(root)["jobs"]
     job = find({"jobs": jobs}, check_id(job_id))
-    folder = Path(root) / "jobs" / job_id
-    read = lambda name: (folder / name).read_text(errors="replace") if (folder / name).is_file() else ""
-    feature = read("feature.md")
+    path = Path(root) / "jobs" / job_id / "feature.md"
+    feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     if shop_project_excluded(root, shop=True, tunnel=True):
         return "the shop Mac does not take this project"
     if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
         return why
     tag = stored_runs_on(root, job)
-    if tag:
-        return "it is marked Runs on: main" if tag == "main" else None
-    if edit_kind(feature):
+    if tag in (None, "main") and edit_kind(feature):
         return "edit jobs drive apps on this Mac"
-    text = f"{feature}\n\n{read('spec.md')}"
-    term = next((t for t in main_only_terms() if names_main_only(text, [t])), None)
-    return f"it needs {term}, which the shop Mac cannot run" if term else None
+    if tag != "main":
+        return None
+    term = main_only_term(job_text(root, job_id))
+    return f"it needs {term}, which the shop Mac cannot run" if term else "it is marked Runs on: main"
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:

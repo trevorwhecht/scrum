@@ -668,8 +668,29 @@ class ServeTest(unittest.TestCase):
             folder.mkdir(parents=True, exist_ok=True)
             folder.joinpath("feature.md").write_text("Fix it\nLane: fast\n" if job["id"] == "904-s"
                                                      else "Look it up\nLane: task\n")
-        got = {j["id"]: j.get("mainOnly") for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
-        self.assertEqual(got, {"901-u": "task jobs run only here", "902-n": None, "903-r": None, "904-s": None})
+        def rows(text):
+            with mock.patch.object(self.serve, "activity", side_effect=lambda *a, **k: {"text": text, "at": 1}):
+                return {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        got = rows("queued, starts next")
+        self.assertEqual({i: j.get("mainOnly") for i, j in got.items()},
+                         {"901-u": "task jobs run only here", "902-n": None, "903-r": None, "904-s": None})
+        self.assertIsNone(got["901-u"]["activity"], "no second line promising it starts next")
+        self.assertEqual(got["904-s"]["activity"]["text"], "queued, starts next")
+        self.assertEqual(rows("run log updated")["901-u"]["activity"]["text"], "run log updated")
+
+    def test_board_names_a_term_only_once_tagged_main(self):
+        """Job 3106: an untagged job that names a main-only term may still go to the shop (Jev decides), so its card
+        says nothing; stored as main, it names the term."""
+        queued = {"stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"}
+        jobs = [{"id": "905-u", **queued}, {"id": "906-m", "runs_on": "main", **queued}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job in jobs:
+            folder = self.root / "jobs" / job["id"]
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.joinpath("feature.md").write_text("Fix the error messages\nLane: fast\n")
+        with mock.patch.object(self.serve.board, "main_only_terms", return_value=["Messages"]):
+            got = {j["id"]: j.get("mainOnly") for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        self.assertEqual(got, {"905-u": None, "906-m": "it needs Messages, which the shop Mac cannot run"})
 
     def draft_approval(self):
         """A live Message Helper draft in a temp dir, and the approved_by_trevor that names it."""
