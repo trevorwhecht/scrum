@@ -23047,10 +23047,18 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
         self.assertFalse((self.jd / "lilguy-fit.json").exists())
 
-    def test_shop_excluded_reads_lilguy_anywhere_in_feature(self):
-        self.feature("Tweak the label\n\n## Notes\nLane: lilguy\n")
-        self.assertIsNone(board.job_lane(self.root, {"id": self.id}))
+    def test_shop_excluded_reads_a_pinned_lilguy_header(self):
+        self.feature("Tweak the label\nLane: lilguy\n\n## Notes\nbody\n")
         self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_shop_excluded_ignores_prose_lane_mention(self):  # job 3150
+        for text in ("Tweak the label\n\n## Notes\nLane: lilguy\n", "Tweak the label, the feature.md Lane: simple line\n"):
+            self.feature(text)
+            self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), text)
+
+    def test_heavy_job_item_ignores_prose_lane_mention(self):  # job 3150
+        self.assertTrue(board.heavy_job(self.root, {"text": "Fix the feature.md Lane: simple line in board.py"}), "prose: no lane")
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: simple, fix the typo in a.md"}), "pinned")
 
     def test_backlog_item_lane_lilguy_is_light(self):
         self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy, fix the typo in a.md"}))
