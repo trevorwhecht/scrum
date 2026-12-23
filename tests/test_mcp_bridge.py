@@ -1227,7 +1227,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(r["isError"], note)
                 self.assertNotIn("CANARY", r["content"][0]["text"])
                 self.assertIn("index", r["content"][0]["text"])
-                if note != "no such note":  # refused as a path before the map is built
+                if note not in ("no such note", 7):  # refused as a path before the map is built; 7 is read as the name "7"
                     self.assertIn("not a path", r["content"][0]["text"])
         self.assertFalse([f for f in opened if f.endswith("canary.md")])
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
@@ -1362,9 +1362,11 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
             self.call("scrum_messages", {"days": 2})
             self.assertEqual(calls[-1][0][-2:], ["--days", "2"])
-            for bad in (0, 31, "3", True, 1.5):
+            self.call("scrum_messages", {"days": "3"})  # digits as text: params carries no types (job 3144)
+            self.assertEqual(calls[-1][0][-2:], ["--days", "3"])
+            for bad in (0, 31, "31", "-1", "three", True, 1.5):
                 self.assertTrue(self.call("scrum_messages", {"days": bad})["isError"])
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
             R.returncode, R.stdout = 1, '{"error": "denied"}'
             self.assertIn("denied", self.call("scrum_messages", {})["content"][0]["text"])
         finally:
@@ -1479,6 +1481,48 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(r["content"][0]["text"], "force must be true or false")
         r = self.call("read", {"action": "scrum_projects", "params": [1]})
         self.assertEqual(r["content"][0]["text"], "params must be an object")
+
+    def test_inputs_are_held_to_their_type(self):
+        """params carries no types for the client, so a number for a text input, and digits for a whole number, still work."""
+        import board
+        import ink_label
+        import open_order
+        import sonos
+        got = unittest.mock.Mock(return_value="ok")
+        cases = [
+            (open_order, "open_order", "open_order", {"order": 560, "mac": "shop"}, unittest.mock.call("560", "shop")),
+            (open_order, "open_order", "open_order", {"order": 560.0, "mac": "shop"}, unittest.mock.call("560", "shop")),
+            (sonos, "set_volume", "sonos_volume", {"room": 5, "level": " 10 "}, unittest.mock.call("5", 10)),
+            (sonos, "set_volume", "sonos_volume", {"room": "Shop", "level": 10.0}, unittest.mock.call("Shop", 10)),
+        ]
+        for module, fn, action, params, want in cases:
+            for tool, args in (("act", {"action": action, "params": params}), ("act", {"action": action, **params}), (action, params)):
+                with self.subTest(tool=tool, args=args), unittest.mock.patch.object(module, fn, got):
+                    self.assertFalse(self.call(tool, args)["isError"])
+                    self.assertEqual(repr(got.call_args), repr(want))
+        label = unittest.mock.Mock(side_effect=ink_label.LabelError("stop"))
+        with unittest.mock.patch.object(ink_label, "print_ink_label", label):
+            self.call("act", {"action": "print_ink_label", "params": {"tub": "121", "copies": "2", "order_name": 612}})
+        self.assertEqual(label.call_args.kwargs, {"ink": None, "tub": 121, "copies": 2, "printer": "upstairs", "order_name": "612"})
+        FakeDashboard.seen.clear()
+        edit = {"project": "vanguard", "id": 1234, "text": "t"}
+        self.assertFalse(self.call("act", {"action": "scrum_backlog_edit", "params": {**edit, "points": "3"}})["isError"])
+        self.assertEqual([x[3] for x in FakeDashboard.seen], [{"op": "edit", "id": "1234", "text": "t", "points": 3}])
+        FakeDashboard.seen.clear()
+        for points in ("three", "", "3.5", 3.5, True, [3]):
+            r = self.call("act", {"action": "scrum_backlog_edit", "params": {**edit, "points": points}})
+            self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "points must be a whole number"), points)
+        for query in (True, ["Compa"], {"name": "Compa"}):
+            r = self.call("read", {"action": "contacts_search", "params": {"query": query}})
+            self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "query must be text"), query)
+        self.assertEqual(FakeDashboard.seen, [])
+        refuse = unittest.mock.Mock(return_value=(None, "no such draft"))
+        with unittest.mock.patch.object(board, "draft_check", refuse):
+            r = self.call("act", {"action": "scrum_add", "params": {
+                "project": "vanguard", "text": "send it", "urgency": "now",
+                "approved_by_trevor": {"draft_id": 12345678, "person": "Ann", "channel": "text", "message": 560}}})
+        self.assertTrue(r["isError"])
+        self.assertEqual(refuse.call_args.args, ("12345678", "Ann", "text", "560"))
 
     def test_tool_descriptions_lead_with_the_rule(self):
         for t in mcp_bridge.tool_list():

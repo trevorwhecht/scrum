@@ -1363,19 +1363,36 @@ def tool_list():
     return list(FIXED_TOOLS)
 
 
+def _as_type(name, v, spec):
+    """v as the type its TOOLS spec declares, or a ToolError: 560 for a text input is "560", "10" for a whole number
+    is 10, and a "false" string never reads as true."""
+    kind = spec.get("type")
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    number = isinstance(v, (int, float)) and not isinstance(v, bool)
+    if kind == "string" and not isinstance(v, str):
+        if not number:
+            raise ToolError(f"{name} must be text")
+        return str(v)
+    if kind == "integer" and (not number or isinstance(v, float)):
+        if not (isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,18}", v.strip())):
+            raise ToolError(f"{name} must be a whole number")
+        return int(v)
+    if kind == "boolean" and not isinstance(v, bool):
+        if str(v).lower() not in ("true", "false"):
+            raise ToolError(f"{name} must be true or false")
+        return str(v).lower() == "true"
+    if kind == "object" and isinstance(v, dict):
+        return {**v, **{k: _as_type(f"{name}.{k}", v[k], sub) for k, sub in spec.get("properties", {}).items()
+                        if v.get(k) is not None}}
+    return v
+
+
 def _typed(action, args):
-    """The open params object carries no types for the client, so the server holds each input to its type in TOOLS:
-    a "false" string must never read as true."""
+    """The open params object carries no types for the client, so the server holds each input to its type in TOOLS."""
     for k, spec in TOOLS[action][2].items():
-        v, kind = args.get(k), spec.get("type")
-        if v is None:
-            continue
-        if kind == "boolean" and not isinstance(v, bool):
-            if str(v).lower() not in ("true", "false"):
-                raise ToolError(f"{_pub(k)} must be true or false")
-            args[k] = str(v).lower() == "true"
-    if type(args.get("job_id")) is int:
-        args["job_id"] = str(args["job_id"])
+        if args.get(k) is not None:
+            args[k] = _as_type(_pub(k), args[k], spec)
 
 
 _INFLIGHT = 0
