@@ -14,6 +14,11 @@
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
                                    {"unblock": true, "n": N} is printed; else it parks and prints {"unblock": false}
                                    (lanes/unblock.md)
+  board.py confirm-scan             raise one CONFIRM needs-human card per {confirm: <question> | <safe> | <other>} question
+                                   in backlog.md, jobs/*/feature.md and project.md, adding new places to an open card;
+                                   print {"new","updated"} (job 3087)
+  board.py confirm-answer <id> <answer>  fill the card's question in every tagged place with <answer> (or the text of
+                                   option key a/b/c), close the card and log the pick; print {"id","answer","places"}
   board.py wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]
                                    park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
                                    number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
@@ -369,6 +374,8 @@ STOP_TITLES = {
                         "project's Product block does not settle, so the job waits for his answer before the spec",
     "PICK": "a job built options for Trevor (or his client) to choose from and waits for the letter or number he types "
             "before it builds the one picked",
+    "CONFIRM": "a {confirm: <question>} tag on a backlog item, a job's feature.md or project.md asks a fact only Trevor "
+               "can confirm; work goes on with the safe option until he answers, and his answer fills every tagged place",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
@@ -566,15 +573,15 @@ def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=Fa
         return add_job(root, board, title, job_id, started_by, urgent)
 
 
-# --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {by:t} → 003-id <!-- why -->";
-# points, the id, priority (1-5, highest claimed first), needs, setup, after and source markers, the job and the estimate's
-# reason are optional. The source marker is {by:t} (Trevor's item) or {by:back} (Trevor's, back of the backlog); no marker means an agent item.
+# --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {confirm: Q? | safe | other} {by:t} → 003-id <!-- why -->";
+# points, the id, priority (1-5, highest claimed first), needs, setup, after, confirm and source markers, the job and the estimate's
+# reason are optional. A confirm marker (job 3087) is a fact only Trevor can confirm later: confirm-scan raises its CONFIRM card. The source marker is {by:t} (Trevor's item) or {by:back} (Trevor's, back of the backlog); no marker means an agent item.
 # An item's text excludes the markers, so its spec_path never changes. A setup marker is a Human setup checklist: next and runall-start skip the item until Setup done.
 # An after marker names jobs on other registered repos' boards (repo:job, space-separated): next, cloud-claim and runall-start skip the item until each is done. ---
 FIB = (1, 2, 3, 5, 8, 13)
 AFTER_REF = r"[\w./-]+:\d+(?:-[a-z0-9-]+)?"  # one {after} ref: a registered repo's folder or dashboard name, then a job number or id
 ITEM_RE = re.compile(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*?)(?: \{#([a-z0-9]{4})\})?(?: \{p:([1-5])\})?(?: \{needs((?: #[a-z0-9]{4})+)\})?"
-                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
+                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{confirm: ([^{};]*)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
 ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 KEEP = object()
 ITEM_MAX = 2000  # backlog item text; long enough that a triage merge keeps every original requirement
@@ -584,14 +591,16 @@ def clean(text, limit=300):
     return re.sub(r"\s+", " ", str(text).replace("<!--", "").replace("-->", "")).strip()[:limit]
 
 
-LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
+LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|confirm: [^{};]*|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
 LOOSE_WHY_RE = re.compile(r" <!-- (.*?) -->")
 
 
 def loose_item(line):
     """ITEM_RE's groups for a backlog line, with the markers in any order: the text ends at the first well-formed marker
     (or the trailing estimate comment) when only markers follow it, else ITEM_RE decides, so prose that mentions marker
-    syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line."""
+    syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line.
+    The confirm marker's group comes last (after the estimate's reason), so the older positions stay put; repeated confirm
+    markers join with ";" (a tag body never holds one), so a second tag on one line is never dropped."""
     m = re.match(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*)$", line)
     if not m:
         return None
@@ -602,13 +611,17 @@ def loose_item(line):
     cut = LOOSE_MARK_RE.search(body)
     text, tail = (body[:cut.start()], body[cut.start():]) if cut else (body, "")
     if LOOSE_MARK_RE.sub("", tail).strip():
-        return g.groups() if (g := ITEM_RE.match(line)) else None  # prose after a marker-like mention: the text keeps it
+        if not (g := ITEM_RE.match(line)):  # prose after a marker-like mention: the text keeps it
+            return None
+        gs = g.groups()
+        return gs[:8] + gs[9:] + gs[8:9]  # ITEM_RE's confirm group sits after {after}; loose_item returns it last
     one = lambda pat: (re.search(pat, tail) or [None, None])[1]
     prios = re.findall(r" \{p:([1-5])\}", tail)
     needs = "".join(re.findall(r" \{needs((?: #[a-z0-9]{4})+)\}", tail))
     after = "".join(re.findall(r" \{after((?: " + AFTER_REF + r")+)\}", tail))
     return (m[1], m[2], text, one(r" \{#([a-z0-9]{4})\}"), min(prios) if prios else None, needs or None,
-            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{setup: [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None)
+            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{(?:setup|confirm): [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None,
+            ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None)
 
 
 def read_backlog(root):
@@ -618,12 +631,13 @@ def read_backlog(root):
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
-            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why = g
+            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why, confirm = g
             items.append({"index": len(items), "line": n, "done": done == "x",
                           "points": int(pts) if pts and pts.isdigit() else None, "text": text.strip(), "why": why, "job": job,
                           "id": item_id, "priority": int(prio) if prio else None, "needs": needs.replace("#", "").split() if needs else [],
                           "setup": [s.strip() for s in setup.split(";") if s.strip()] if setup else [],
-                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added})
+                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added,
+                          "confirm": [c.strip() for c in (confirm or "").split(";") if c.strip()]})
     return lines, items
 
 
@@ -634,9 +648,16 @@ def format_item(item):
             + (" {needs " + " ".join(f"#{n}" for n in item["needs"]) + "}" if item.get("needs") else "")
             + (" {setup: " + "; ".join(item["setup"]) + "}" if item.get("setup") else "")
             + (" {after " + " ".join(item["after"]) + "}" if item.get("after") else "")
+            + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
             + (f" {{by:{item['by']}}}" if item.get("by") else "")
             + (f" {{on:{item['added']}}}" if item.get("added") else "")
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
+
+
+def item_feature(item):
+    """A claimed item's feature text: its text, plus its {confirm:} marker when it has one (job 3087), so the job's
+    feature.md carries the unanswered tag and confirm-answer fills it there too."""
+    return item["text"] + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
 
 
 def new_item_id(items):
@@ -991,6 +1012,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
         else:
             raise SystemExit(f"unknown backlog op {op!r}")
         write_backlog(root, lines)
+    if op in ("add", "edit") and CONFIRM_RE.search(text or ""):  # job 3087: a new {confirm:} tag raises its card now
+        confirm_scan_quiet(root)
     return backlog_items(root)
 
 
@@ -1207,7 +1230,7 @@ def cmd_next(root, index=None, shop=None):
         if twin := e2e_full_duplicate(board, Path(root) / "jobs", item["text"], job_id):
             abort_job(root, find(board, job_id), False, f"duplicate of {twin}")  # job 1301: the line stays claimed
             return {"id": None, "feature": None}
-        return {"id": job_id, "feature": item["text"], "points": item["points"]}
+        return {"id": job_id, "feature": item_feature(item), "points": item["points"]}
 
 
 def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
@@ -1269,7 +1292,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
             taken |= files | named
-            claimed.append({"id": job_id, "feature": item["text"]})
+            claimed.append({"id": job_id, "feature": item_feature(item)})
         if claimed:
             write_backlog(root, lines)
         return {"claimed": claimed}
@@ -9787,7 +9810,7 @@ def cmd_runall_start(root, match=None):
         parent = board["jobs"][-1]
         kids, by_id = [], {}
         for item in todo:
-            t = {"ticket": None, "title": short_title(item["text"]), "text": item["text"], "parallel": True,
+            t = {"ticket": None, "title": short_title(item["text"]), "text": item_feature(item), "parallel": True,
                  "points": item["points"]}
             kids.append(add_child(root, board, parent, t, [], "", plain=True))
             take_spec(root, item["text"], kids[-1])
@@ -12394,6 +12417,209 @@ def _rewrite_project_md(root, cmd, edit) -> bool:
     return True
 
 
+# --- {confirm: <question> | <safe choice> | <other>} tags (job 3087): a fact only Trevor can confirm later. Work goes on with
+# the safe (first) choice; confirm-scan raises one CONFIRM card per question, and confirm-answer fills every tagged place. ---
+CONFIRM_RE = re.compile(r"\{confirm:\s*([^{};]*)\}")
+CONFIRM_SCAN_RE = re.compile(r"(```.*?```|`[^`\n]*`)|\{confirm:\s*([^{};]*)\}", re.S)  # a code span quotes the syntax: no tag
+CONFIRM_TYPED = "Type my own answer"  # the typed-answer option; its answers entry is None, so a note must come with it
+CONFIRM_SAFE = "Keep the safe option"  # the safe option of a tag with no choices
+CONFIRM_Q_WORDS = 30  # words of the tag's question the ask keeps; the rest of the 40-word cap is the tail it adds
+
+
+def confirm_key(question):
+    """The matching key of a tag's question: whitespace collapsed, lower-cased."""
+    return " ".join(str(question or "").split()).lower()
+
+
+def confirm_parts(body):
+    """(question, choices) of a tag's body: split on "|", each part's whitespace collapsed, empty choices dropped."""
+    parts = [" ".join(p.split()) for p in str(body or "").split("|")]
+    return parts[0], [p for p in parts[1:] if p]
+
+
+def confirm_tags(text):
+    """The {confirm:} tag bodies in text, skipping any inside a backtick code span or fence (documentation quoting it)."""
+    return [m[2] for m in CONFIRM_SCAN_RE.finditer(text) if m[2] is not None]
+
+
+def confirm_features(root, board):
+    """jobs/*/feature.md paths whose job is not done or aborted on board: a finished job's record is never a place."""
+    shut = {j["id"] for j in board.get("jobs", []) if j.get("stage") in ("done", "aborted")}
+    return [p for p in sorted((Path(root) / "jobs").glob("*/feature.md")) if p.parent.name not in shut]
+
+
+def confirm_places(root):
+    """Every place carrying a {confirm:} tag outside a code span, in this order: backlog.md item lines (where
+    `backlog.md {#id}`, else `backlog.md line N`), each open job's feature.md (`jobs/<id>/feature.md`, confirm_features)
+    and project.md. A place is {where, question, choices}; a tag with an empty question is skipped. An unreadable file
+    adds nothing."""
+    root, out = Path(root), []
+
+    def add(where, text):
+        for body in confirm_tags(text):
+            question, choices = confirm_parts(body)
+            if question:
+                out.append({"where": where, "question": question, "choices": choices})
+    lines, items = read_backlog(root)
+    for item in items:
+        add(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}", lines[item["line"]])
+    for path in [*confirm_features(root, read_board(root)), root / "project.md"]:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        add(path.relative_to(root).as_posix(), text)
+    return out
+
+
+def confirm_ask_question(question):
+    """The CONFIRM card's question, at most 40 words: the tag's question and what happens until he answers, or its first
+    CONFIRM_Q_WORDS words and where the rest is."""
+    words = question.split()
+    if len(words) > CONFIRM_Q_WORDS:
+        return " ".join(words[:CONFIRM_Q_WORDS]) + "… (the full question is in the stop.md tab)"
+    return f"{question} Until you answer, work goes on with the recommended option."
+
+
+def _confirm_stop_md(question, choices, places):
+    return (f"# Confirm: {question}\n\nA `{{confirm:}}` tag asks this. Work goes on with the safe option (the first choice) "
+            "until it is answered; the answer replaces the tag in every place below.\n\n## Question\n\n" + question
+            + "\n\n## Choices\n\n" + ("".join(f"- {c}\n" for c in choices) or f"- {CONFIRM_SAFE} (none given)\n")
+            + "\n## Places\n\n" + "".join(f"- {p}\n" for p in places))
+
+
+def cmd_confirm_scan(root):
+    """`confirm-scan`: one CONFIRM needs-human card per distinct tag question (confirm_key) in confirm_places. A question
+    with an open card (board `confirm.key`, stage not done or aborted) gets no second card: places it does not list yet
+    are added to its `confirm.places` and stop.md. A new card is a board job titled `Confirm: <question>`, made and
+    parked (park, cmd_ask's field update) in one board write, so it never sits in a watched stage; its stop.md lists the
+    question, every choice and every place. Its options are the tag's first 3 choices (the first, the safe one,
+    recommended) plus CONFIRM_TYPED when there is room, or CONFIRM_SAFE and CONFIRM_TYPED for a tag with no choices.
+    Each option runs `shell: board.py confirm-answer <id> <key>`; `confirm.answers` maps a key to the text the answer
+    writes (None: his typed note). Returns {"new": [ids], "updated": [ids]}."""
+    groups = {}
+    for place in confirm_places(root):
+        g = groups.setdefault(confirm_key(place["question"]), {"question": place["question"], "choices": [], "places": []})
+        g["choices"] = g["choices"] or place["choices"]
+        if place["where"] not in g["places"]:
+            g["places"].append(place["where"])
+    new, updated = [], []
+    for key, g in groups.items():
+        with locked_board(root) as board:
+            card = next((j for j in board["jobs"] if (j.get("confirm") or {}).get("key") == key
+                         and j.get("stage") not in ("done", "aborted")), None)
+            if card:
+                if more := [p for p in g["places"] if p not in card["confirm"]["places"]]:
+                    card["confirm"]["places"] = card["confirm"]["places"] + more
+                    (Path(root) / "jobs" / card["id"] / "stop.md").write_text(
+                        _confirm_stop_md(card["confirm"]["question"], card["confirm"]["choices"], card["confirm"]["places"]))
+                    updated.append(card["id"])
+                continue
+            job_id = add_job(root, board, short_title(f"Confirm: {g['question']}"), started_by="confirm")
+            choices = g["choices"]
+            labels = choices[:3] if choices else [CONFIRM_SAFE]
+            answers = dict(zip("abc", choices[:3] if choices else [f"not confirmed: {g['question']}"]))
+            if len(labels) < 3:
+                answers["abc"[len(labels)]] = None
+                labels = labels + [CONFIRM_TYPED]
+            (Path(root) / "jobs" / job_id / "stop.md").write_text(_confirm_stop_md(g["question"], choices, g["places"]))
+            card = find(board, job_id)
+            card["files"] = job_files(Path(root) / "jobs" / job_id)  # the dashboard's stop.md tab
+            card["confirm"] = {"key": key, "question": g["question"], "choices": choices, "places": g["places"], "answers": answers}
+            parsed = [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"}
+                      for k, label in zip("abc", labels)]
+            why = "it is the safe choice the tag names first" if choices else "work already goes on this way"
+            park(root, card, confirm_ask_question(g["question"]), parsed, "CONFIRM", recommend={"key": "a", "why": why})
+            new.append(job_id)
+    if new:
+        play(sound("needs-human"))
+    return {"new": new, "updated": updated}
+
+
+def confirm_scan_quiet(root):
+    """cmd_confirm_scan for a write path (a backlog add or edit, the dashboard's add Now): a failed scan is printed to
+    stderr and never fails the write that carried the tag; the next scan raises the card."""
+    try:
+        return cmd_confirm_scan(root)
+    except (Exception, SystemExit) as e:
+        print(f"confirm-scan: {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def _confirm_fill(text, key, answer):
+    """text with every {confirm:} tag whose question matches key replaced by answer; other tags and code spans are kept."""
+    return CONFIRM_SCAN_RE.sub(lambda m: answer if m[2] is not None and confirm_key(confirm_parts(m[2])[0]) == key
+                               else m[0], text)
+
+
+def cmd_confirm_answer(root, job_id, answer, literal=False):
+    """`confirm-answer <id> <answer>`: fill the CONFIRM card's question in every place carrying it, then close the card.
+    answer is the text to write, or an option key (a, b, c) of the card whose `confirm.answers` entry is not None;
+    literal=True (the dashboard's typed note) always writes answer as typed, so a typed `a` is never option a.
+    A backlog item's tag marker becomes part of its text (`<text> <answer>`, its other markers kept, its pre-written
+    spec moved with it); a tag inside its text, a feature.md or project.md tag becomes `<answer>`. Every backlog item is
+    length-checked before backlog.md is written and specs move only after it, so a refusal writes and moves nothing.
+    Braces are dropped from the answer so it never forms a new marker. The card goes to stage done with reason `confirmed: <answer>`, and one
+    questions.log line records the pick. A tag already removed by hand changes nothing and does not fail.
+    Returns {"id", "answer", "places": [where filled]}."""
+    root = Path(root)
+    filled = []
+    with locked_board(root) as board:
+        job = find(board, check_id(job_id))
+        conf = job.get("confirm")
+        if not conf:
+            raise SystemExit(f"job {job_id} is not a confirm card")
+        if job["stage"] in ("done", "aborted"):
+            raise SystemExit(f"job {job_id} is already {job['stage']}")
+        answers = conf.get("answers") or {}
+        raw = answer if literal or answer not in answers else answers.get(answer)
+        if raw is None:
+            raise SystemExit("type the answer: that option takes your own words")
+        check_item_length(raw)
+        text = clean(str(raw).replace("{", "").replace("}", ""), ITEM_MAX)
+        if not text:
+            raise SystemExit("confirm-answer needs the answer text")
+        key = conf["key"]
+        lines, items = read_backlog(root)
+        moves = []
+        for item in items:
+            had = item["text"]
+            rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
+            tagged = len(rest) < len(item["confirm"])
+            inline = _confirm_fill(had, key, text)
+            if not tagged and inline == had:
+                continue
+            new_text = f"{inline} {text}" if tagged else inline
+            check_item_length(new_text)  # never cut the item's text to fit the answer, marker or inline tag alike
+            item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
+            lines[item["line"]] = format_item(item)
+            filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
+            if not item["done"]:
+                moves.append((had, item["text"]))
+        if filled:
+            write_backlog(root, lines)
+        for had, new_text in moves:  # only once every item fit and backlog.md is written
+            if spec_path(root, had).is_file() and not spec_path(root, new_text).exists():
+                os.replace(spec_path(root, had), spec_path(root, new_text))  # the pre-written spec follows its item
+        for path in confirm_features(root, board):
+            try:
+                before = path.read_text()
+            except OSError:
+                continue
+            if (after := _confirm_fill(before, key, text)) != before:
+                tmp = path.with_name(f"feature.md.{os.getpid()}.tmp")
+                tmp.write_text(after)
+                os.replace(tmp, path)
+                filled.append(path.relative_to(root).as_posix())
+        if (root / "project.md").is_file() and _rewrite_project_md(
+                root, "confirm-answer", lambda t: None if (a := _confirm_fill(t, key, text)) == t else a):
+            filled.append("project.md")
+        job.update(stage="done", reason=clean(f"confirmed: {text}"), updatedAt=now())
+        questions_log(root, {"date": now(), "project": root.resolve().parent.name, "job": job["id"], "pick": text,
+                             "stopTitle": "CONFIRM", "question": conf.get("question"), "places": filled})
+    return {"id": job["id"], "answer": text, "places": filled}
+
+
 def cmd_project_note(root, line) -> dict:
     """`project-note '<line>'` (job 1369): append a spec's `Project note:` line to the first `- Notes:` line of
     <root>/project.md, or add `- Notes: <line>` as a new last line when there is none. A line whose stripped text is
@@ -14809,6 +15035,10 @@ def main(argv=None):
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
     sub.add_parser("project-note").add_argument("line")
+    sub.add_parser("confirm-scan")
+    ca = sub.add_parser("confirm-answer")
+    ca.add_argument("id")
+    ca.add_argument("answer")
     sub.add_parser("project-line").add_argument("line")
     fu = sub.add_parser("followup")
     fu.add_argument("id")
@@ -15041,6 +15271,10 @@ def main(argv=None):
         cmd_followup(a.dir, a.id, a.fix)
     elif a.cmd == "project-note":
         print(json.dumps(cmd_project_note(a.dir, a.line)))
+    elif a.cmd == "confirm-scan":
+        print(json.dumps(cmd_confirm_scan(a.dir)))
+    elif a.cmd == "confirm-answer":
+        print(json.dumps(cmd_confirm_answer(a.dir, a.id, a.answer)))
     elif a.cmd == "project-line":
         print(json.dumps(cmd_project_line(a.dir, a.line)))
     elif a.cmd == "next":

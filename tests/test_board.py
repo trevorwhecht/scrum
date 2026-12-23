@@ -23199,3 +23199,283 @@ class SyncLaneHealTest(unittest.TestCase):
         self.assertEqual(self.synced_lane(healed), "fast")
         (self.root / "jobs" / healed / "promoted.md").write_text("Promoted to standard: later\n")
         self.assertEqual(self.synced_lane(healed), "fast")
+
+
+class ConfirmTagTest(unittest.TestCase):
+    """Job 3087: a `{confirm: <question> | <safe choice> | <other>}` tag on a backlog line, a job's feature.md or
+    project.md raises one CONFIRM needs-human card per question, lets work go on, and its answer fills every place."""
+
+    LINE = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo | none} {by:t}"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        no_claude_pid(self)
+
+    def backlog(self, *lines):
+        (self.root / "backlog.md").write_text("# Backlog\n\n" + "\n".join(lines) + "\n")
+
+    def test_marker_round_trip(self):
+        plain = "- [ ] Plain item {#cd34} {by:t}"
+        self.backlog(self.LINE, plain)
+        _, items = board.read_backlog(self.root)
+        tagged, other = items
+        self.assertEqual(tagged["confirm"], ["Which spatulas do we own? | the 3 in the photo | none"])
+        self.assertEqual(tagged["text"], "Order spatulas")
+        self.assertEqual((tagged["id"], tagged["by"]), ("ab12", "t"))
+        self.assertEqual(board.format_item(tagged), self.LINE)
+        self.assertEqual(other["confirm"], [])
+        self.assertEqual(board.format_item(other), plain)
+
+    def feature(self, job_id, text):
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(text)
+
+    def cards(self):
+        return [j for j in board.read_board(self.root)["jobs"] if j.get("stopTitle") == "CONFIRM"]
+
+    def stop_md(self, job_id):
+        return (self.root / "jobs" / job_id / "stop.md").read_text()
+
+    def test_unknown_product_makes_one_card(self):
+        self.backlog(self.LINE)
+        self.feature("050-order-spatulas", "Order spatulas.\nWe own {confirm:  which SPATULAS   do we own? | the 3 in the photo | none}.\n")
+        out = board.cmd_confirm_scan(self.root)
+        cards = self.cards()
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertEqual(out, {"new": [card["id"]], "updated": []})
+        self.assertEqual(card["title"], "Confirm: Which spatulas do we own?")
+        self.assertEqual((card["stage"], card["stopTitle"]), ("needs-human", "CONFIRM"))
+        self.assertEqual(card["files"], ["stop.md"])  # the dashboard's stop.md tab
+        stop = self.stop_md(card["id"])
+        self.assertIn("- backlog.md {#ab12}", stop)
+        self.assertIn("- jobs/050-order-spatulas/feature.md", stop)
+        before = board.read_board(self.root)["jobs"]
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})
+        self.assertEqual(board.read_board(self.root)["jobs"], before)  # nothing new, nothing rewritten
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?}\n")
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": [card["id"]]})
+        self.assertEqual(len(self.cards()), 1)
+        self.assertIn("- project.md", self.stop_md(card["id"]))
+        self.assertEqual(self.cards()[0]["confirm"]["places"],
+                         ["backlog.md {#ab12}", "jobs/050-order-spatulas/feature.md", "project.md"])
+
+    def test_scan_tells_questions_and_closed_cards_apart(self):
+        self.backlog(self.LINE, "- [ ] Order spoons {#ef56} {confirm: Which spoons do we own?}")
+        board.cmd_confirm_scan(self.root)
+        self.assertEqual(sorted(c["title"] for c in self.cards()),
+                         ["Confirm: Which spatulas do we own?", "Confirm: Which spoons do we own?"])
+        first = next(c for c in self.cards() if c["title"].endswith("spatulas do we own?"))
+        with board.locked_board(self.root) as b:  # a card Trevor removed by hand no longer holds its question
+            board.find(b, first["id"]).update(stage="aborted")
+        out = board.cmd_confirm_scan(self.root)
+        self.assertEqual(len(out["new"]), 1)
+        self.assertNotEqual(out["new"][0], first["id"])
+
+    def test_card_choices_and_recommend(self):
+        self.backlog(self.LINE, "- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}",
+                     "- [ ] Buy pans {#ij90} {confirm: Which pans? | small | medium | large | huge}")
+        long_q = " ".join(f"word{n}" for n in range(50)) + "?"
+        (self.root / "project.md").write_text(f"# Project\n- Note: {{confirm: {long_q} | yes | no}}\n")
+        board.cmd_confirm_scan(self.root)
+        by_title = {c["title"]: c for c in self.cards()}
+        spat = by_title["Confirm: Which spatulas do we own?"]
+        self.assertEqual([o["label"] for o in spat["options"]], ["the 3 in the photo", "none", "Type my own answer"])
+        self.assertEqual(spat["recommend"]["key"], "a")
+        self.assertEqual(spat["confirm"]["answers"], {"a": "the 3 in the photo", "b": "none", "c": None})
+        bare = by_title["Confirm: What colour is the sign?"]
+        self.assertEqual([o["label"] for o in bare["options"]], ["Keep the safe option", "Type my own answer"])
+        self.assertEqual(bare["recommend"]["key"], "a")
+        pans = by_title["Confirm: Which pans?"]
+        self.assertEqual([o["label"] for o in pans["options"]], ["small", "medium", "large"])  # no room for a typed answer
+        self.assertIn("- huge", self.stop_md(pans["id"]))  # the 4th choice is still listed, and a typed note can pick it
+        for card in self.cards():
+            self.assertLessEqual(len(card["question"].split()), 40, card["question"])
+        long_card = next(c for c in self.cards() if c["title"].startswith("Confirm: word0"))
+        self.assertIn(long_q, self.stop_md(long_card["id"]))
+
+    def test_tagged_item_still_claimable(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.backlog_items(self.root)[0]["waits"], [])
+        out = board.cmd_next(self.root)
+        self.assertEqual(out["feature"], "Order spatulas {confirm: Which spatulas do we own? | the 3 in the photo | none}")
+        job = board.find(board.read_board(self.root), out["id"])
+        self.assertEqual((job["title"], job["stage"]), ("Order spatulas", "spec"))
+        self.assertNotIn("stopTitle", job)
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_answer_fills_every_place(self):
+        self.backlog(self.LINE, "- [ ] Plain item {#cd34} {by:t}")
+        self.feature("050-order-spatulas", "We own {confirm:  which SPATULAS do we own? | the 3 in the photo | none}.\n")
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?} {confirm: Which spoons? | wood}\n")
+        spec = board.spec_path(self.root, "Order spatulas")
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Spec\n")
+        board.cmd_confirm_scan(self.root)
+        by_title = {c["title"]: c["id"] for c in self.cards()}
+        card, spoons = by_title["Confirm: Which spatulas do we own?"], by_title["Confirm: Which spoons?"]
+        out = board.cmd_confirm_answer(self.root, card, "b")
+        self.assertEqual(out["answer"], "none")
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n\n- [ ] Order spatulas none {#ab12} {by:t}\n- [ ] Plain item {#cd34} {by:t}\n")
+        self.assertEqual((self.root / "jobs" / "050-order-spatulas" / "feature.md").read_text(), "We own none.\n")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: none {confirm: Which spoons? | wood}\n")
+        self.assertEqual(board.spec_path(self.root, "Order spatulas none").read_text(), "# Spec\n")
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "done")
+        logged = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual((logged["job"], logged["pick"], logged["stopTitle"]), (card, "none", "CONFIRM"))
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # only the spoons card, still open
+        self.assertEqual([c["title"] for c in board.read_board(self.root)["jobs"] if c.get("confirm")
+                          and c["stage"] == "needs-human"], ["Confirm: Which spoons?"])
+        with self.assertRaises(SystemExit):  # the typed option needs his words
+            board.cmd_confirm_answer(self.root, spoons, "b")
+        board.cmd_confirm_answer(self.root, spoons, "metal {p:5}")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: none metal p:5\n")
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_answer_after_tag_removed(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.backlog("- [ ] Order spatulas {#ab12} {by:t}")  # Trevor took the tag out by hand
+        before = (self.root / "backlog.md").read_text()
+        out = board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual(out["places"], [])
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "done")
+
+    def test_cli_scan_and_answer(self):
+        self.backlog(self.LINE)
+        res = run_board("--dir", str(self.root), "confirm-scan")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        card = json.loads(res.stdout)["new"][0]
+        res = run_board("--dir", str(self.root), "confirm-answer", card, "a")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["answer"], "the 3 in the photo")
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+
+    def test_marker_after_prose_keeps_every_position(self):
+        g = board.loose_item("- [ ] Text {#abcd} prose {confirm: Q? | yes} {by:t} <!-- why -->")  # ITEM_RE decides
+        self.assertEqual((g[2], g[3], g[8], g[11], g[12]), ("Text {#abcd} prose", None, "t", "why", "Q? | yes"))
+
+    def test_inline_tag_and_other_markers(self):
+        self.backlog("- [ ] Ask {confirm: Which glue?} then buy it {#ab12} {p:4} {needs #cd34} {by:t}",
+                     "- [ ] Buy glue {p:3} {confirm: Which glue? | wood glue}", "- [ ] Glue stand-in {#cd34}")
+        self.assertEqual([p["where"] for p in board.confirm_places(self.root)], ["backlog.md {#ab12}", "backlog.md line 4"])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.find(board.read_board(self.root), card)["confirm"]["answers"], {"a": "wood glue", "b": None})
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n"
+                         "- [ ] Ask wood glue then buy it {#ab12} {p:4} {needs #cd34} {by:t}\n"
+                         "- [ ] Buy glue wood glue {p:3}\n- [ ] Glue stand-in {#cd34}\n")
+
+    def test_bare_tag_safe_answer_says_not_confirmed(self):
+        self.backlog("- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn("- [ ] Paint the sign not confirmed: What colour is the sign? {#gh78}", (self.root / "backlog.md").read_text())
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_answer_refusals(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        plain = board.cmd_new(self.root, "Plain job")
+        for job_id, answer in ((plain, "x"), (card, "   "), (card, "x" * (board.ITEM_MAX + 1))):
+            with self.subTest(job_id=job_id, answer=answer[:5]), self.assertRaises(SystemExit):
+                board.cmd_confirm_answer(self.root, job_id, answer)
+        self.assertIn(self.LINE, (self.root / "backlog.md").read_text())
+        board.cmd_confirm_answer(self.root, card, "a")
+        with self.assertRaises(SystemExit):  # already closed: a second answer writes nothing
+            board.cmd_confirm_answer(self.root, card, "b")
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+        (self.root / "project.md").write_text("# Project\n- Pans: {confirm: Which pans?}\n")
+        pans = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # too long for any place: refused, never cut
+            board.cmd_confirm_answer(self.root, pans, "y" * (board.ITEM_MAX + 1))
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Pans: {confirm: Which pans?}\n")
+
+    def test_backlog_add_and_edit_raise_the_card(self):
+        self.backlog("- [ ] Plain item {#cd34}")
+        board.backlog_op(self.root, "add", text="Plain two")
+        self.assertEqual(self.cards(), [])
+        board.backlog_op(self.root, "edit", id="cd34", text="Plain item {confirm: Which one is it?}")
+        self.assertEqual([c["title"] for c in self.cards()], ["Confirm: Which one is it?"])
+        board.cmd_backlog_add(self.root, ["Order spoons {confirm: Which spoons do we own? | wood}"])
+        self.assertEqual(len(self.cards()), 2)
+
+    def test_scan_failure_never_fails_the_add(self):
+        self.backlog()
+        err = io.StringIO()
+        with mock.patch.object(board, "cmd_confirm_scan", side_effect=SystemExit("board.json is broken")), redirect_stderr(err):
+            board.backlog_op(self.root, "add", text="Order spoons {confirm: Which spoons?}")
+        self.assertIn("Order spoons {confirm: Which spoons?}", (self.root / "backlog.md").read_text())
+        self.assertIn("confirm-scan: board.json is broken", err.getvalue())
+
+    def test_answer_never_cuts_a_long_item(self):
+        long_line = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_answer_never_cuts_a_long_inline_item(self):
+        long_line = "- [ ] Order {confirm: Which spatulas?} " + "x" * (board.ITEM_MAX - 40) + " {#ab12}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "y" * 100)
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_later_long_item_leaves_earlier_spec_in_place(self):
+        first = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        second = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#cd34} {confirm: Which spatulas do we own?}"
+        self.backlog(first, second)
+        spec = board.spec_path(self.root, "Order spatulas")
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Spec\n")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # the second item has no room: nothing is written, nothing moves
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n" + first + "\n" + second + "\n")
+        self.assertEqual(spec.read_text(), "# Spec\n")
+        self.assertFalse(board.spec_path(self.root, "Order spatulas the 3 in the photo").exists())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_two_tags_on_one_line_both_kept(self):
+        line = "- [ ] Order pans {#ab12} {confirm: Which pans? | steel} {confirm: How many pans? | 2} {by:t}"
+        self.backlog(line)
+        _, items = board.read_backlog(self.root)
+        self.assertEqual(board.format_item(items[0]), line)
+        board.cmd_confirm_scan(self.root)
+        cards = {c["title"]: c["id"] for c in self.cards()}
+        self.assertEqual(sorted(cards), ["Confirm: How many pans?", "Confirm: Which pans?"])
+        board.cmd_confirm_answer(self.root, cards["Confirm: Which pans?"], "a")
+        self.assertIn("- [ ] Order pans steel {#ab12} {confirm: How many pans? | 2} {by:t}\n",
+                      (self.root / "backlog.md").read_text())
+        out = board.cmd_confirm_answer(self.root, cards["Confirm: How many pans?"], "a")
+        self.assertEqual(out["places"], ["backlog.md {#ab12}"])
+        self.assertIn("- [ ] Order pans steel 2 {#ab12} {by:t}\n", (self.root / "backlog.md").read_text())
+
+    def test_documented_and_finished_tags_raise_no_card(self):
+        self.backlog()
+        self.feature("060-doc", "Write `{confirm: question}` or\n```\n{confirm: Which spatulas do we own? | x}\n```\n")
+        old = board.cmd_new(self.root, "Old cups")
+        with board.locked_board(self.root) as b:
+            board.find(b, old)["stage"] = "done"
+        self.feature(old, "We own {confirm: Which cups?}.\n")
+        self.feature("080-live", "Live {confirm: Which cups?} and `{confirm: Which cups?}`.\n")
+        (self.root / "project.md").write_text("# Project\n- Tags: `{confirm: <question>}`\n")
+        self.assertEqual([(p["where"], p["question"]) for p in board.confirm_places(self.root)],
+                         [("jobs/080-live/feature.md", "Which cups?")])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(len(self.cards()), 1)
+        board.cmd_confirm_answer(self.root, card, "two")
+        self.assertEqual((self.root / "jobs" / "080-live" / "feature.md").read_text(), "Live two and `{confirm: Which cups?}`.\n")
+        self.assertEqual((self.root / "jobs" / old / "feature.md").read_text(), "We own {confirm: Which cups?}.\n")

@@ -27495,7 +27495,7 @@ class AutoAnswerTest(unittest.TestCase):
     def test_refused_titles_never_answered(self):
         self.assertEqual(self.serve.AUTO_ANSWER_HUMAN_TITLES, {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS",
                                                                 "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP",
-                                                                "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"})
+                                                                "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"})
         for title in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES):
             with self.subTest(title=title):
                 jid = self.ask(title, age=7200)
@@ -28965,3 +28965,100 @@ class NotesBackupTickTest(unittest.TestCase):
         src = inspect.getsource(self.serve.watchdog_tick)
         self.assertRegex(src, r"try:[^\n]*\n\s+notes_backup_tick\(\)[^\n]*\n\s+except \(Exception, SystemExit\) as e:\n"
                               r"\s+print\(f\"watchdog: notes backup: \{e\}\"")
+
+
+class ConfirmServeTest(unittest.TestCase):
+    """Job 3087: an answer on a CONFIRM card runs board.cmd_confirm_answer with the picked choice's text or the typed
+    note, and a {confirm:} tag added through the dashboard's backlog box raises its card with no manual command."""
+
+    LINE = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo | none} {by:t}"
+
+    def setUp(self):
+        import serve
+        self.serve, self.board = serve, serve.board
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.root = self.base / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "backlog.md").write_text("# Backlog\n" + self.LINE + "\n")
+        for name, value in (("spawn", "runs/x.log"), ("running", False)):  # nothing may start a session
+            p = mock.patch.object(serve, name, return_value=value)
+            setattr(self, name, p.start()); self.addCleanup(p.stop)
+
+    def route(self, rest, body=None):
+        return self.serve.Handler.route(None, "repo", self.root, rest, body or {})
+
+    def cards(self):
+        return [j for j in self.board.read_board(self.root)["jobs"] if j.get("stopTitle") == "CONFIRM"
+                or (j.get("confirm") and j["stage"] == "done")]
+
+    def backlog(self):
+        return (self.root / "backlog.md").read_text()
+
+    def test_answer_with_a_choice_fills_its_text(self):
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "b", "manual": True})
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["command"], out["answer"]), ("confirm", "none"))
+        self.assertIn("- [ ] Order spatulas none {#ab12} {by:t}", self.backlog())
+        self.assertEqual(self.board.find(self.board.read_board(self.root), card)["stage"], "done")
+        self.spawn.assert_not_called()
+
+    def test_answer_with_a_typed_note(self):
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c"})  # Type my own answer, nothing typed
+        self.assertEqual(code, 400, out)
+        self.assertIn(self.LINE, self.backlog())
+        self.assertEqual(self.board.find(self.board.read_board(self.root), card)["stage"], "needs-human")
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c", "note": "two wooden ones"})
+        self.assertEqual(code, 200, out)
+        self.assertIn("- [ ] Order spatulas two wooden ones {#ab12} {by:t}", self.backlog())
+
+    def test_typed_letter_is_written_as_typed(self):
+        (self.root / "jobs" / "050-spatulas").mkdir()
+        (self.root / "jobs" / "050-spatulas" / "feature.md").write_text("We own {confirm: Which spatulas do we own?}.\n")
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?}\n")
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c", "note": "a"})  # his words, never option a
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["answer"], "a")
+        self.assertIn("- [ ] Order spatulas a {#ab12} {by:t}", self.backlog())
+        self.assertEqual((self.root / "jobs" / "050-spatulas" / "feature.md").read_text(), "We own a.\n")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: a\n")
+        (self.root / "backlog.md").write_text("# Backlog\n" + self.LINE.replace("Which", "And which") + "\n")
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c", "note": "c"})  # never refused as the typed option
+        self.assertEqual(code, 200, out)
+        self.assertIn("- [ ] Order spatulas c {#ab12} {by:t}", self.backlog())
+
+    def test_backlog_add_raises_its_card(self):
+        (self.root / "backlog.md").write_text("# Backlog\n")
+        code, out = self.route("/backlog", {"op": "add", "text": "Buy pans {confirm: Which pans fit the shelf? | small | big}"})
+        self.assertEqual(code, 200, out)
+        cards = self.cards()
+        self.assertEqual([c["title"] for c in cards], ["Confirm: Which pans fit the shelf?"])
+        self.assertEqual([o["label"] for o in cards[0]["options"]], ["small", "big", "Type my own answer"])
+        code, out = self.route("/backlog", {"op": "add", "text": "Plain item"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_backlog_add_now_raises_its_card(self):
+        code, out = self.route("/backlog", {"op": "add", "urgency": "now", "cooldown_bypass": True,
+                                            "text": "Sand the bench {confirm: Which bench is it?}"})
+        self.assertEqual(code, 202, out)
+        titles = sorted(c["title"] for c in self.cards())
+        self.assertEqual(titles, ["Confirm: Which bench is it?", "Confirm: Which spatulas do we own?"])
+
+    def test_card_is_never_auto_answered_or_stuck(self):
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        job = self.board.find(self.board.read_board(self.root), card)
+        later = time.time() + 86400
+        self.assertFalse(self.serve.auto_answer_candidate(job, later))
+        self.assertFalse(self.serve.stuck_eligible(self.root, job, later, None, later))
+
+    def test_answer_while_cooling_down(self):
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        with mock.patch.object(self.board, "cooling_down", return_value=True):  # an answer starts no session
+            code, out = self.route(f"/jobs/{card}/answer", {"key": "a"})
+        self.assertEqual(code, 200, out)
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", self.backlog())
