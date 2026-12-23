@@ -125,7 +125,7 @@ def next_limit(state, reading, now, ceiling, running):
     swap, ref = _num((reading or {}).get("swap_pct")), new.get("swap_ref")
     base = _num(ref.get("pct")) if isinstance(ref, dict) else None
     kind, text = verdict(reading, now, growing=None not in (swap, base) and swap - base > SWAP_GROW_PCT)
-    if kind != "unread":  # kept only while swap is high enough to matter
+    if kind != "unread" and swap is not None:  # kept only while swap is high enough to matter
         stale = base is None or swap < base or now - (_num(ref.get("at")) or 0) >= SETTLE_S
         _put(new, "swap_ref", None if swap <= RAISE_SWAP_PCT else {"pct": swap, "at": now} if stale else ref)
     bad_since = _num(new.get("bad_since"))  # the run before this reading

@@ -179,6 +179,11 @@ class ShopLimitTest(unittest.TestCase):
         self.assertEqual(feed(self.FOUR, {**old, "free_ram_pct": 49.0}, T0, T0 + 30)[0]["limit"], 3)
         self.assertEqual(feed(self.FOUR, {**old, "load5_pct": 210.0}, T0, T0 + 30)[0]["limit"], 3)
 
+    def test_bad_reading_without_swap_still_lowers(self):
+        """Job 3131: low RAM with no swap value lowers the limit."""
+        state, moves = feed(self.FOUR, {**TIGHT, "swap_pct": None}, T0, T0 + 30)
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 3)])
+
     def test_garbled_fields_still_step(self):
         """A record with a good limit but garbled times and blocks (a hand edit) never stops the controller: each bad
         field reads as unset, so room raises one step after a full settle window and two tight readings lower one."""
