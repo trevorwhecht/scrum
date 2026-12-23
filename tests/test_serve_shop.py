@@ -578,7 +578,7 @@ class ShopTickTest(unittest.TestCase):
             os.environ.pop("SCRUM_REGISTRY")
             self.assertIsNone(s.shop_limit_tick(s.SHOP_STATS["value"]))
 
-    PARK ="parked for cool down; resumes when cool down ends"  # board.COOLDOWN_PARK, written out
+    PARK = "parked for cool down; resumes when cool down ends"  # board.COOLDOWN_PARK, written out
 
     def test_cooled_worker_ended_job_parks_not_aborts(self):
         """Job 1994: while a worker's own flag exists, cloud_tick never probes that worker's stage-cloud shop jobs, so
@@ -797,8 +797,8 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(hj.mock_calls[0].kwargs["parent_lane"], "runall")
 
     def test_two_job_cap_across_boards(self):
-        # job 3098: no workers.txt gives a ceiling of shop.AUTO_CEILING, and no shop-limit.json starts the limit at 2
-        self.assertEqual(self.serve.shop.workers(), [("shopmac", self.serve.shop.AUTO_CEILING, ("owa", "main"))])
+        # job 3098: no workers.txt gives a ceiling of shop.AUTO_CEILING (8), and no shop-limit.json starts the limit at 2
+        self.assertEqual(self.serve.shop.workers(), [("shopmac", 8, ("owa", "main"))])
         self.assertFalse((self.base / "shop-limit.json").exists())
         root = self.project("mm", self.runall({"id": "043-a"}))
         self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}])
