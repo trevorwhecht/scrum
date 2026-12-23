@@ -800,6 +800,16 @@ class BridgeTest(unittest.TestCase):
         failed = self.init_text(ok=False, error="boom")
         self.assertRegex(failed[len(know) + 2:], r"^Open orders, read at [^\n]*\nopen orders could not be read at .*: boom\n")
 
+    def test_opening_text_survives_a_broken_digest(self):
+        """Job 3100: when the digest code itself fails, the chat still starts, saying so straight after the know-this part."""
+        import open_order
+        with unittest.mock.patch.object(open_order, "orders_digest_parts", side_effect=RuntimeError("bad cache")):
+            init = self.init_text()
+        know = init.split("\n\n", 1)[0]
+        self.assertTrue(init[len(know) + 2:].startswith(
+            "Open orders: could not be loaded (RuntimeError). Say so; never guess at an order.\n\nThis connector has three tools"),
+            init[len(know):len(know) + 200])
+
     def test_opening_text_keeps_printing_orders_under_the_cut(self):
         """Job 3100: the know-this part and the in queue and ready orders end by character 3,500; Garments and Prints
         lines go first from the latest due order, then whole orders, named by one line. The phone rules note is uncut."""
@@ -820,6 +830,8 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('#601 "Run 1" Ann Lee: Order In Queue, due Jan 2, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', init)
         self.assertIn('#612 "Run 12" Ann Lee: Order In Queue, due Jan 13, 2027, 50 pieces\n\nThis connector', init)
         self.assertNotIn("more orders", init)
+        self.assertNotIn("Also open", init)  # no other open order: no label line and no empty part after the hints
+        self.assertTrue(init.endswith('the full rule is scrum_map note "what lives where".'), init[-80:])
         many = self.init_text([order(n) for n in range(1, 81)])
         cut = many.index("\n\nThis connector has three tools")
         self.assertLessEqual(cut, 3500)
