@@ -12061,6 +12061,39 @@ def cmd_approval_check(root, job_id, recipient, message):
             "person": record["person"], "channel": record["channel"], "message": record["text"]}
 
 
+def cmd_approval_audit(since):
+    """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
+    1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
+    count), 75 when there are none yet, else 0. Reads only."""
+    checked, bad = 0, []
+    for name, repo in projects().items():
+        for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):
+            job = f"{name} job {path.parent.name}"
+            try:
+                stored = json.loads(path.read_text(encoding="utf-8"))
+                at = stored["at"][:10]
+            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+                bad.append(f"{job}: approval.json is unreadable or has no date")
+                continue
+            if at < since:
+                continue
+            checked += 1
+            if not stored.get("draft_id"):
+                bad.append(f"{job}: no draft_id")
+                continue
+            record, why = read_draft(stored["draft_id"])
+            if record is None:
+                bad.append(f"{job}: {why}")
+            elif stored.get("person") != record["person"] or stored.get("channel") != record["channel"] \
+                    or _same_words(str(stored.get("message") or "")) != _same_words(record["text"]):
+                bad.append(f"{job}: person, channel or message differ from draft {stored['draft_id']}")
+    if bad:
+        return 1, bad
+    if not checked:
+        return 75, [f"no send approvals since {since} yet"]
+    return 0, [f"{checked} send approvals since {since} hold Message Helper's own words"]
+
+
 def cmd_unblock_log(root, job_id):
     """Log the verdict of the job's latest scrum-unblocker file (jobs/<id>/unblock-<unblocks>.md) to questions.log."""
     with locked_board(root) as board:
@@ -14612,6 +14645,7 @@ def main(argv=None):
     ac.add_argument("id")
     ac.add_argument("--to", required=True)
     ac.add_argument("--message", required=True)
+    sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
@@ -14835,6 +14869,11 @@ def main(argv=None):
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
     elif a.cmd == "approval-check":
         print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
+    elif a.cmd == "approval-audit":
+        code, lines = cmd_approval_audit(a.since.date().isoformat())
+        print("\n".join(lines))
+        if code:
+            sys.exit(code)
     elif a.cmd == "stuck-start":
         print(json.dumps(cmd_stuck_start(a.dir, a.id)))
     elif a.cmd == "stuck-escalate":

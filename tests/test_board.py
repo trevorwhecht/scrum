@@ -22764,6 +22764,62 @@ class ApprovalCheckTest(unittest.TestCase):
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
 
 
+class ApprovalAuditTest(unittest.TestCase):
+    """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "scrum" / "jobs").mkdir(parents=True)
+        self.drafts = self.tmp / "drafts"
+        self.drafts.mkdir()
+        registry = self.tmp / "projects.json"
+        registry.write_text(json.dumps([str(self.repo)]))
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts), "SCRUM_REGISTRY": str(registry)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, name, at="2026-12-24T10:00:00+00:00", **over):
+        folder = self.repo / "scrum" / "jobs" / name
+        folder.mkdir()
+        record = {"draft_id": "0123456789abcdef", "person": "Nick Poma", "channel": "text", "message": "Ready for pickup.",
+                  "approved_by": "trevor", "at": at, **over}
+        (folder / "approval.json").write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+
+    def audit(self, since="2026-12-23"):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                board.main(["approval-audit", "--since", since])
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue() + err.getvalue()
+
+    def test_approval_audit_exit_codes(self):
+        draft = {"person": "Nick Poma", "channel": "text", "text": "Ready for pickup.", "created": 1.0, "sent": 2.0}
+        (self.drafts / "0123456789abcdef.json").write_text(json.dumps(draft))
+        self.assertEqual(self.audit()[0], 75)  # none yet
+        self.job("100-old", at="2026-12-22T10:00:00+00:00", draft_id=None)  # before --since
+        self.assertEqual(self.audit()[0], 75)
+        self.job("101-ok", message="Ready  for pickup.")  # a sent, expired draft still counts
+        before = sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file())
+        self.assertEqual(self.audit()[0], 0)
+        self.assertEqual(sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file()), before)
+        for name, over in (("102-nodraft", {"draft_id": None}), ("103-words", {"message": "Words the chat wrote."}),
+                           ("104-person", {"person": "Mike"}), ("105-channel", {"channel": "gmail"}),
+                           ("106-gone", {"draft_id": "4444444444444444"})):
+            with self.subTest(name):
+                self.job(name, **over)
+                code, said = self.audit()
+                self.assertEqual(code, 1)
+                self.assertIn(name, said)
+                self.assertNotIn("101-ok", said)
+                shutil.rmtree(self.repo / "scrum" / "jobs" / name)
+        self.assertEqual(self.audit("2026-12-25")[0], 75)
+
+
 class ChatOnlyTest(unittest.TestCase):
     """Job 3014: a `Lane: task` text that reads Messages or Gmail goes to a Claude chat."""
 
