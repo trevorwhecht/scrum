@@ -45,6 +45,11 @@ Code sessions open in Trevor's terminals, or active in the last 24 hours, on thi
 over shop.run; an unreachable shop Mac is a line in the reply, never a tool error), so a chat sees an agent already on
 a problem before it files a second job. Only user and assistant text comes back, redacted, with the connector's own
 address as [redacted]; tool results and customer messages never do. They never type into, answer or stop a session.
+message_draft and message_send are how a chat messages anyone but Trevor, with no scrum job: message_draft has
+message_helper (messageManager, uv run) write the draft and returns its exact words, redrafting with every fact given so
+far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
+showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
+projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
@@ -1285,8 +1290,8 @@ TOOL_GROUPS = ("read", "act", "decide")
 TOOL_RULES = {
     "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
             "(it ends with the open orders) often hold the answer.",
-    "act": "Every message to anyone but Trevor goes through Message Helper, a scrum job that writes it too; "
-           "say queued, held, started or sent only as this tool's reply says it.",
+    "act": "Every message to anyone but Trevor goes through Message Helper (message_draft, message_send), "
+           "which writes it too; say queued, held, started or sent only as this tool's reply says it.",
     "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
 }
 

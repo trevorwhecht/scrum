@@ -1128,6 +1128,38 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('#680 "Run 80" Ann Lee: Order In Queue, due Mar 25, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', note)
         self.assertNotIn("more orders", note)
 
+    def test_phone_rules_read_aloud_and_right_away(self):
+        """Job 3130: the chat drafts with message_draft, reads the words aloud, and only then sends."""
+        here = Path(mcp_bridge.__file__).resolve().parent
+        rules = (here / "phone-chat-rules.md").read_text()
+        rule = {l.split(". ")[0]: l for l in rules.splitlines() if re.match(r"\d+\. ", l)}
+        for phrase in ("never write the wording", "message_draft", "with the draft id",
+                       "check it against everything he said about that message", "how he wants the person to feel",
+                       "redraft what is missing", "Read the exact words aloud and get his yes after that",
+                       "a summary or text on a screen does not count", "changed words are read again",
+                       "right away", "then tell him what went out", "is not right away",
+                       "Texts and emails to Trevor himself stay allowed"):
+            self.assertIn(phrase, rule["10"], phrase)
+        self.assertIn("unless he said to send that one right away (rule 10)", rule["25"])
+        self.assertIn("draft he heard and said yes to", rule["27"])
+        self.assertIn("message_send", rule["48"])
+        self.assertIn("a message draft or send (rule 10)", rule["7"])
+        self.assertNotIn("Message Helper job", rules)
+        self.assertNotIn("(a text to a customer)", rules)
+        self.assertIn("with the words he said yes to", rule["31"])
+        handoff = (here / "phone-chat-handoff.md").read_text()
+        for text in (handoff, mcp_bridge.__doc__, mcp_bridge.TOOL_RULES["act"]):
+            self.assertIn("message_draft", text)
+            self.assertIn("message_send", text)
+            self.assertNotIn("Message Helper job", text)
+            self.assertNotIn("a scrum job that writes it", text)
+        self.assertIn("draft_id, person, channel, message", mcp_bridge.__doc__)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(l for l in readme.splitlines() if "Add custom connector" in l)
+        for phrase in ("`message_draft`", "`message_send`", "`{draft_id, person, channel, message}`", "--to <person>"):
+            self.assertIn(phrase, line)
+        self.assertNotIn("{recipient, message}", line)
+
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
@@ -1384,8 +1416,8 @@ class BridgeTest(unittest.TestCase):
         want = {
             "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
                     "(it ends with the open orders) often hold the answer.",
-            "act": "Every message to anyone but Trevor goes through Message Helper, a scrum job that writes it too; "
-                   "say queued, held, started or sent only as this tool's reply says it.",
+            "act": "Every message to anyone but Trevor goes through Message Helper (message_draft, message_send), "
+                   "which writes it too; say queued, held, started or sent only as this tool's reply says it.",
             "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
         }
         for name, first in want.items():
