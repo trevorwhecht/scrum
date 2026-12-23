@@ -1016,6 +1016,14 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.job(root, "060-q")["stage"], "spec")
         self.assertEqual(self.tick(), self.started("060-q"))
 
+    def test_full_worker_takes_no_quick_job(self):
+        """Job 3106: the reserved slot is inside the limit, so a worker running its limit takes no quick job either."""
+        self.running_builds(3)  # over the limit of 2: nothing is stopped, nothing more starts
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual((root / "jobs" / "060-q" / "queue-gates.txt").read_text(), "shop_full:shopmac\n")
+
     def add_now(self, root, text):
         """A dashboard or phone add with urgency Now on project mm, with this Mac out of RAM (setUp), joined to its pass."""
         out, err = io.StringIO(), io.StringIO()
