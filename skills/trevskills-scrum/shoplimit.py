@@ -25,7 +25,7 @@ RAISE_VM_PRESSURE = 1  # and kernel vm pressure at most this (1 normal, 2 warn, 
 LOWER_CPU_LOAD_PCT = 200  # too tight: CPU load over this, free RAM under board.MIN_FREE_RAM_PCT, swap over board.MAX_SWAP_PCT
 LOWER_VM_PRESSURE = 2  # or vm pressure at least this
 OLD_SWAP_FREE_RAM_PCT = 50  # swap counts for neither band with this much RAM free and no growth: macOS keeps it long
-SWAP_GROW_PCT = 3  # growth: more than this many points over the lowest swap seen in the last SETTLE_S or so
+SWAP_GROW_PCT = 3  # growth: more than this many points over the baseline, the lowest swap seen in the last SETTLE_S or so
 KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
 
 
@@ -114,7 +114,9 @@ def next_limit(state, reading, now, ceiling, running):
     "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
     "healthy_since" (the "at" of the first reading of the unbroken run with room; gone once one has none) and
     "bad_since" (the "at" of the first reading of the run over a lower limit; an unreadable reading keeps it, one
-    between the bands or with room drops it), "swap_ref" ({"pct", "at"}: the swap growth baseline)."""
+    between the bands or with room drops it) and "swap_ref", the swap growth baseline: "pct", and while swap is
+    over it "at" (when the rise began, restarted when it passes SWAP_GROW_PCT: after SETTLE_S the baseline moves up)
+    and "grew" (the last reading was past SWAP_GROW_PCT). Flat swap never changes it."""
     ceiling = max(1, int(ceiling))
     if _limit(state) is None:
         n = start(ceiling)
@@ -125,9 +127,17 @@ def next_limit(state, reading, now, ceiling, running):
     swap, ref = _num((reading or {}).get("swap_pct")), new.get("swap_ref")
     base = _num(ref.get("pct")) if isinstance(ref, dict) else None
     kind, text = verdict(reading, now, growing=None not in (swap, base) and swap - base > SWAP_GROW_PCT)
-    if kind != "unread" and swap is not None:  # kept only while swap is high enough to matter
-        stale = base is None or swap < base or now - (_num(ref.get("at")) or 0) >= SETTLE_S
-        _put(new, "swap_ref", None if swap <= RAISE_SWAP_PCT else {"pct": swap, "at": now} if stale else ref)
+    if kind != "unread" and swap is not None:
+        rose = None if base is None else _num(ref.get("at"))
+        grew = base is not None and swap - base > SWAP_GROW_PCT
+        if base is None or swap <= base:
+            new["swap_ref"] = {"pct": swap}
+        elif rose is None or (grew and not ref.get("grew")):
+            new["swap_ref"] = {"pct": base, "at": now, "grew": grew}
+        elif now - rose >= SETTLE_S:
+            new["swap_ref"] = {"pct": swap}
+        else:
+            new["swap_ref"] = {**ref, "grew": grew}
     bad_since = _num(new.get("bad_since"))  # the run before this reading
     _put(new, "healthy_since", (_num(new.get("healthy_since")) or reading["at"]) if kind == "room" else None)
     if kind != "unread":

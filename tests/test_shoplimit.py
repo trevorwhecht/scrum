@@ -158,15 +158,16 @@ class ShopLimitTest(unittest.TestCase):
         self.assertEqual(state["blocked"], {}, "a raise drops the blocks that ended")
 
     def test_middle_band_holds(self):
-        """Between the bands (free RAM 20-35%, CPU 150-200%, swap 10-25%) the limit holds for hours, and the state is
-        returned unchanged, so nothing is written."""
+        """Between the bands (free RAM 20-35%, CPU 150-200%, swap 10-25%) the limit holds for hours. The first reading
+        stores the swap baseline; after it the state is returned unchanged, so nothing is written."""
         for values in (MID, {**ROOM, "cpu_load_pct": 180.0}, {**ROOM, "free_ram_pct": 40.0, "swap_pct": 20.0},
                        {"free_ram_pct": 20.0, "cpu_load_pct": 200.0, "swap_pct": 25.0, "vm_pressure": 1}):
             with self.subTest(values=values):
-                state, moves = feed(self.FOUR, values, T0, T0 + 7200)
+                first, _ = feed(self.FOUR, values, T0, T0)
+                self.assertEqual(first, {**self.FOUR, "swap_ref": {"pct": values["swap_pct"]}, "at": T0})
+                state, moves = feed(first, values, T0 + 30, T0 + 7200)
                 self.assertEqual(moves, [])
-                state.pop("swap_ref", None)  # the growth baseline is the one field high swap adds
-                self.assertEqual({**state, "at": self.FOUR["at"]}, self.FOUR)
+                self.assertEqual(state, first)
 
     def test_old_swap_does_not_block_but_growing_swap_does(self):
         """Job 3131: 46% swap with 83% RAM free raises; the same swap growing, or with under 50% free, lowers. The
@@ -178,6 +179,46 @@ class ShopLimitTest(unittest.TestCase):
         self.assertEqual([m[1] for m in moves], [2])
         self.assertEqual(feed(self.FOUR, {**old, "free_ram_pct": 49.0}, T0, T0 + 30)[0]["limit"], 3)
         self.assertEqual(feed(self.FOUR, {**old, "load5_pct": 210.0}, T0, T0 + 30)[0]["limit"], 3)
+
+    HELD = {**ROOM, "free_ram_pct": 60.0}  # enough free RAM that only growth makes swap count
+
+    def swap(self, pct):
+        return {**self.HELD, "swap_pct": pct}
+
+    def test_swap_jump_from_low_counts_as_growing(self):
+        """Job 3131: 8% swap held past SETTLE_S, then 30%: no raise, and two readings lower."""
+        state, _ = feed(self.FOUR, self.swap(8.0), T0, T0 + 1200, running=0)
+        state, moves = feed(state, self.swap(30.0), T0 + 1230, T0 + 1260)
+        self.assertEqual([(m[0], m[2]) for m in moves], [(T0 + 1260, "lowered to 3: swap 30% (over 25%)")])
+
+    def test_growth_ends_once_swap_stays_flat_past_settle(self):
+        """Swap that climbed and then stayed flat for SETTLE_S is old swap again: the limit rises."""
+        state, _ = feed(self.FOUR, self.swap(30.0), T0, T0, running=0)
+        state, _ = feed(state, self.swap(40.0), T0 + 30, T0 + 600, running=0)
+        self.assertNotIn("healthy_since", state)
+        state, _ = feed(state, self.swap(40.0), T0 + 630, T0 + 660, running=0)
+        self.assertEqual(state["healthy_since"], T0 + 660)
+
+    def test_swap_baseline_follows_a_fall(self):
+        """Swap falls 46 to 30, then rises to 36: growing from 30."""
+        state, _ = feed(self.FOUR, self.swap(46.0), T0, T0)
+        state, _ = feed(state, self.swap(30.0), T0 + 30, T0 + 30)
+        state, _ = feed(state, self.swap(36.0), T0 + 60, T0 + 90)
+        self.assertEqual(state["limit"], 3)
+
+    def test_small_rise_does_not_cut_a_later_jump_short(self):
+        """A 1 point rise, then a jump just before that rise is SETTLE_S old, still lowers."""
+        state, _ = feed(self.FOUR, self.swap(30.0), T0, T0)
+        state, _ = feed(state, self.swap(31.0), T0 + 30, T0 + 600, running=0)
+        state, _ = feed(state, self.swap(40.0), T0 + 630, T0 + 660)
+        self.assertEqual(state["limit"], 3)
+
+    def test_unread_reading_keeps_the_swap_baseline(self):
+        """A reading with a value missing, or a stale one, never moves the baseline."""
+        state, _ = feed(self.FOUR, self.swap(30.0), T0, T0)
+        for values, at in (({**self.swap(20.0), "vm_pressure": None}, T0 + 30), (self.swap(20.0), T0 - 200)):
+            state, _ = shoplimit.next_limit(state, {**values, "at": at}, T0 + 30, 8, 99)
+            self.assertEqual(state["swap_ref"], {"pct": 30.0})
 
     def test_bad_reading_without_swap_still_lowers(self):
         """Job 3131: low RAM with no swap value lowers the limit."""
