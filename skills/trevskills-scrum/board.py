@@ -45,11 +45,16 @@
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
                                    {"stuck","added"}
-  board.py approval-check <id> --to <recipient> --message <text>
+  board.py approval-check <id> --to <person> --message <text>
                                    print {"approved", "reason"}: approved only when jobs/<id>/approval.json (written by
-                                   serve.py from scrum_add's approved_by_trevor) holds this recipient and message, each
-                                   compared after trimming and collapsing whitespace, case-sensitive; a missing or
-                                   malformed file, or any difference, is false (a send step stops for Trevor)
+                                   serve.py from scrum_add's approved_by_trevor) holds this person and message, each
+                                   compared after trimming and collapsing whitespace, case-sensitive, and its Message
+                                   Helper draft is still unsent, under an hour old and the same; a yes also carries
+                                   draft_id, person, channel and message. Anything else is false (stop for Trevor)
+  board.py approval-audit --since <YYYY-MM-DD>
+                                   read every registered project's jobs/*/approval.json dated on or after that day, write
+                                   nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
+                                   there are none yet, else 0
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
@@ -9711,9 +9716,11 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Jobs 1373, 1403, 1420, 1386: cache-tax drops a cold session's wake prompt, so the -p session exits mid-job.
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
+# Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
 NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
-    {"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
-        str(Path(__file__).resolve().parent / "agent-model-clamp.py"))}]}]}})
+    {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
+        str(Path(__file__).resolve().parent / script))}]}
+    for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
 SESSION_NICE = 10  # spawn: every headless claude -p session runs at this nice level, below Trevor's own apps
 MAX_LAUNCH_CPU_LOAD_PCT = 500  # serve.spawn queues every non-manual job launch (resume, approve, rework, start) above this load
 CPU_SAMPLES = 3  # cpu_busy_pct: the mean of at most this many watchdog samples (record_cpu_sample) ...
@@ -11989,14 +11996,65 @@ def wake_waiting(root, room=None, hold=None) -> dict:
 APPROVAL_FILE = "approval.json"  # jobs/<id>/approval.json, never feature.md: job text alone grants no send approval
 
 
+DRAFT_ID_RE = re.compile(r"[0-9a-f]{16}")  # message_helper.py DRAFT_ID; also keeps a path out of the drafts folder
+DRAFT_TTL_S = 3600  # message_helper.py DRAFT_TTL_S: it never sends an older draft
+NEED_DRAFT = ("approved_by_trevor takes only Message Helper's own draft: ask Message Helper for a draft "
+              "(message_draft), read it to him and pass its id as draft_id")
+
+
+def drafts_dir():
+    """Where message_helper.py keeps its drafts: $MESSAGE_HELPER_DRAFTS, else ~/.claude/message-helper-drafts."""
+    return Path(os.environ.get("MESSAGE_HELPER_DRAFTS") or Path.home() / ".claude" / "message-helper-drafts")
+
+
+def read_draft(draft_id):
+    """(the Message Helper draft record, "") or (None, why it cannot be read)."""
+    if not isinstance(draft_id, str) or not DRAFT_ID_RE.fullmatch(draft_id):
+        return None, "draft_id must be 16 lowercase hex characters"
+    try:
+        record = json.loads((drafts_dir() / f"{draft_id}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "there is no draft with that id"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "the draft file is unreadable"
+    if not isinstance(record, dict) or not all(isinstance(record.get(k), str) for k in ("person", "channel", "text")) \
+            or not isinstance(record.get("created"), (int, float)):
+        return None, "the draft file is unreadable"
+    return record, ""
+
+
+def draft_check(draft_id, person, channel, message):
+    """(draft record, "") when Message Helper's draft draft_id is unsent, under an hour old and holds exactly this
+    person, channel and message; else (None, the reason)."""
+    record, why = read_draft(draft_id)
+    if record is None:
+        return None, why
+    if record.get("sent") is not None:
+        return None, "that draft was already sent or replaced"
+    if not 0 <= time.time() - record["created"] < DRAFT_TTL_S:
+        return None, f"that draft is over {DRAFT_TTL_S // 60} minutes old"
+    if person != record["person"]:
+        return None, "person differs from the draft's"
+    if channel != record["channel"]:
+        return None, "channel differs from the draft's"
+    if _same_words(message) != _same_words(record["text"]):
+        return None, "message differs from the draft's words"
+    return record, ""
+
+
 def approval_record(raw):
-    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983)."""
+    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983). Only a
+    Message Helper draft counts, so a chat can never approve words it wrote itself (messageManager 483 and 487)."""
     if not isinstance(raw, dict):
-        raise SystemExit("approved_by_trevor must be an object with recipient and message")
-    for key in ("recipient", "message"):
+        raise SystemExit(f"approved_by_trevor must be an object with draft_id, person, channel and message. {NEED_DRAFT}")
+    for key in ("draft_id", "person", "channel", "message"):
         if not isinstance(raw.get(key), str) or not raw[key].strip():
-            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string")
-    return {"recipient": raw["recipient"].strip(), "message": raw["message"].strip(), "approved_by": "trevor", "at": now()}
+            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string. {NEED_DRAFT}")
+    record, why = draft_check(raw["draft_id"], raw["person"], raw["channel"], raw["message"])
+    if record is None:
+        raise SystemExit(f"approved_by_trevor refused: {why}. {NEED_DRAFT}")
+    return {"draft_id": raw["draft_id"], "person": record["person"], "channel": record["channel"],
+            "message": record["text"], "approved_by": "trevor", "at": now()}
 
 
 def _same_words(text):
@@ -12004,7 +12062,8 @@ def _same_words(text):
 
 
 def cmd_approval_check(root, job_id, recipient, message):
-    """Whether jobs/<id>/approval.json approves sending this message to this recipient; never raises (job 2983)."""
+    """Whether jobs/<id>/approval.json approves sending this message to this recipient, and its Message Helper draft
+    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs."""
     if not isinstance(job_id, str) or not ID_RE.match(job_id):
         return {"approved": False, "reason": f"bad job id {job_id!r}"}
     try:
@@ -12013,13 +12072,52 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": "no approval recorded for this job; ask Trevor"}
     except (OSError, UnicodeDecodeError, ValueError):
         return {"approved": False, "reason": "approval.json is unreadable or not JSON; ask Trevor"}
-    if not isinstance(stored, dict) or not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("recipient", "message")):
-        return {"approved": False, "reason": "approval.json has no recipient and message; ask Trevor"}
-    if _same_words(recipient or "") != _same_words(stored["recipient"]):
+    if not isinstance(stored, dict) or not stored.get("draft_id"):
+        return {"approved": False, "reason": "approval.json names no Message Helper draft; ask Trevor"}
+    if not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("person", "channel", "message")):
+        return {"approved": False, "reason": "approval.json has no person, channel and message; ask Trevor"}
+    if _same_words(recipient or "") != _same_words(stored["person"]):
         return {"approved": False, "reason": "recipient differs from the approved one; ask Trevor"}
     if _same_words(message or "") != _same_words(stored["message"]):
         return {"approved": False, "reason": "message differs from the approved one; ask Trevor"}
-    return {"approved": True, "reason": "matches the approval"}
+    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"])
+    if record is None:
+        return {"approved": False, "reason": f"{why}; draft it again and ask Trevor"}
+    return {"approved": True, "reason": "matches the approval", "draft_id": stored["draft_id"],
+            "person": record["person"], "channel": record["channel"], "message": record["text"]}
+
+
+def cmd_approval_audit(since):
+    """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
+    1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
+    count), 75 when there are none yet, else 0. Reads only."""
+    checked, bad = 0, []
+    for name, repo in projects().items():
+        for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):
+            job = f"{name} job {path.parent.name}"
+            try:
+                stored = json.loads(path.read_text(encoding="utf-8"))
+                at = datetime.fromisoformat(stored["at"]).astimezone().date().isoformat()  # his local day
+            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+                bad.append(f"{job}: approval.json is unreadable or has no date")
+                continue
+            if at < since:
+                continue
+            checked += 1
+            if not stored.get("draft_id"):
+                bad.append(f"{job}: no draft_id")
+                continue
+            record, why = read_draft(stored["draft_id"])
+            if record is None:
+                bad.append(f"{job}: {why}")
+            elif stored.get("person") != record["person"] or stored.get("channel") != record["channel"] \
+                    or _same_words(str(stored.get("message") or "")) != _same_words(record["text"]):
+                bad.append(f"{job}: person, channel or message differ from draft {stored['draft_id']}")
+    if bad:
+        return 1, bad
+    if not checked:
+        return 75, [f"no send approvals since {since} yet"]
+    return 0, [f"{checked} send approvals since {since} hold Message Helper's own words"]
 
 
 def cmd_unblock_log(root, job_id):
@@ -14587,6 +14685,7 @@ def main(argv=None):
     ac.add_argument("id")
     ac.add_argument("--to", required=True)
     ac.add_argument("--message", required=True)
+    sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
@@ -14810,6 +14909,11 @@ def main(argv=None):
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
     elif a.cmd == "approval-check":
         print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
+    elif a.cmd == "approval-audit":
+        code, lines = cmd_approval_audit(a.since.date().isoformat())
+        print("\n".join(lines))
+        if code:
+            sys.exit(code)
     elif a.cmd == "stuck-start":
         print(json.dumps(cmd_stuck_start(a.dir, a.id)))
     elif a.cmd == "stuck-escalate":

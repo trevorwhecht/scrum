@@ -10718,6 +10718,11 @@ print("stub err", file=sys.stderr)
         script = ROOT / "skills" / "trevskills-scrum" / "agent-model-clamp.py"
         self.assertEqual(shlex.split(hook["command"]), ["python3", str(script)])
         self.assertTrue(script.is_file())
+        guard = settings["hooks"]["PreToolUse"][1]  # job 3130: sends to anyone but Trevor are denied
+        self.assertEqual(guard["matcher"], "Bash")
+        script = ROOT / "skills" / "trevskills-scrum" / "send-guard.py"
+        self.assertEqual(shlex.split(guard["hooks"][0]["command"]), ["python3", str(script)])
+        self.assertTrue(script.is_file())
 
     def test_spawn_records_pid_so_short_id_prompt_reads_alive(self):
         """Job 1274: a chat hand-off spawns with a short-id prompt; the recorded pid keeps the session alive for the watchdog."""
@@ -22689,14 +22694,32 @@ class TaskLaneTest(unittest.TestCase):
 class ApprovalCheckTest(unittest.TestCase):
     """Job 2983: approval-check reads jobs/<id>/approval.json, which serve.py writes from scrum_add's approved_by_trevor."""
 
+    DRAFT = "0123456789abcdef"
+    WORDS = "Your order is ready for pickup."
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.job = "419-text-nick"
         (self.root / "jobs" / self.job).mkdir(parents=True)
+        self.drafts = self.root / "drafts"
+        self.drafts.mkdir()
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.draft()
+
+    def draft(self, **over):
+        record = {"person": "Nick Poma", "channel": "text", "text": self.WORDS, "created": time.time(), "sent": None,
+                  **over}
+        (self.drafts / f"{self.DRAFT}.json").write_text(json.dumps(record))
 
     def store(self, raw):
         (self.root / "jobs" / self.job / "approval.json").write_text(raw)
+
+    def approve(self, **over):
+        self.store(json.dumps({"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text", "message": self.WORDS,
+                               "approved_by": "trevor", "at": "2026-12-21T10:00:00+00:00", **over}))
 
     def cli(self, to, message):
         buf = io.StringIO()
@@ -22705,27 +22728,51 @@ class ApprovalCheckTest(unittest.TestCase):
         return json.loads(buf.getvalue())
 
     def test_approval_check_exact_match_only(self):
-        self.store(json.dumps({"recipient": "Nick Poma", "message": "Your order is ready  for pickup.",
-                               "approved_by": "trevor", "at": "2026-12-21T10:00:00+00:00"}))
-        self.assertEqual(self.cli("  Nick Poma ", "Your order is ready for pickup.\n"), {"approved": True, "reason": "matches the approval"})
+        self.approve()
+        ok = {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT, "person": "Nick Poma",
+              "channel": "text", "message": self.WORDS}
+        self.assertEqual(self.cli("  Nick Poma ", "Your order is ready  for pickup.\n"), ok)
         self.assertTrue(board.cmd_approval_check(self.root, self.job, "Nick\tPoma", " Your  order is\nready for pickup. ")["approved"])
-        for to, message in (("Nick Poma", "Your order is ready for collection."), ("Nick Pomas", "Your order is ready for pickup."),
-                            ("nick poma", "Your order is ready for pickup."), ("Nick Poma", "your order is ready for pickup."),
-                            ("", "Your order is ready for pickup."), ("Nick Poma", "  ")):
+        for to, message in (("Nick Poma", "Your order is ready for collection."), ("Nick Pomas", self.WORDS),
+                            ("nick poma", self.WORDS), ("Nick Poma", "your order is ready for pickup."),
+                            ("", self.WORDS), ("Nick Poma", "  ")):
             with self.subTest(to=to, message=message):
                 out = self.cli(to, message)
                 self.assertIs(out["approved"], False)
                 self.assertTrue(out["reason"].strip())
-        self.assertIn("recipient", self.cli("Nick Pomas", "Your order is ready for pickup.")["reason"])
+        self.assertIn("recipient", self.cli("Nick Pomas", self.WORDS)["reason"])
         self.assertIn("message", self.cli("Nick Poma", "Your order is ready.")["reason"])
+
+    def test_approval_check_rereads_draft(self):
+        args = ("Nick Poma", self.WORDS)
+        self.approve()
+        self.assertTrue(self.cli(*args)["approved"])
+        for why, over in (("already sent", {"sent": time.time()}), ("60 minutes", {"created": time.time() - 3601}),
+                          ("words", {"text": "Something else now."}), ("person", {"person": "Nick Pomas"}),
+                          ("channel", {"channel": "gmail"})):
+            with self.subTest(why):
+                self.draft(**over)
+                out = self.cli(*args)
+                self.assertEqual(set(out), {"approved", "reason"})
+                self.assertIs(out["approved"], False)
+                self.assertIn(why, out["reason"])
+        (self.drafts / f"{self.DRAFT}.json").unlink()
+        self.assertIn("no draft", self.cli(*args)["reason"])
+        self.draft()
+        self.store(json.dumps({"recipient": "Nick Poma", "message": self.WORDS}))  # the shape before drafts
+        out = self.cli(*args)
+        self.assertIs(out["approved"], False)
+        self.assertIn("no Message Helper draft", out["reason"])
 
     def test_approval_check_missing_or_malformed(self):
         args = ("Nick Poma", "Your order is ready.")
         out = self.cli(*args)
         self.assertEqual(out["approved"], False)
         self.assertIn("no approval", out["reason"])
-        for raw in ("", "{not json", "[]", '"Nick Poma"', '{"recipient": "Nick Poma"}',
-                    '{"recipient": 3, "message": "Your order is ready."}', '\xff'):
+        for raw in ("", "{not json", "[]", '"Nick Poma"', '{"person": "Nick Poma"}',
+                    '{"draft_id": "%s", "person": "Nick Poma", "channel": "text"}' % self.DRAFT,
+                    '{"draft_id": "%s", "person": 3, "channel": "text", "message": "Your order is ready."}' % self.DRAFT,
+                    '\xff'):
             with self.subTest(raw=raw):
                 self.store(raw)
                 out = self.cli(*args)
@@ -22733,8 +22780,74 @@ class ApprovalCheckTest(unittest.TestCase):
                 self.assertTrue(out["reason"].strip())
         (self.root / "jobs" / self.job / "approval.json").write_bytes(b"\xff\xfe{")
         self.assertIs(board.cmd_approval_check(self.root, self.job, *args)["approved"], False)
-        (self.root / "approval.json").write_text(json.dumps({"recipient": args[0], "message": args[1]}))  # outside any job folder
+        (self.root / "approval.json").write_text(json.dumps({"person": args[0], "message": args[1]}))  # outside any job folder
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
+
+
+class ApprovalAuditTest(unittest.TestCase):
+    """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "scrum" / "jobs").mkdir(parents=True)
+        self.drafts = self.tmp / "drafts"
+        self.drafts.mkdir()
+        registry = self.tmp / "projects.json"
+        registry.write_text(json.dumps([str(self.repo)]))
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts), "SCRUM_REGISTRY": str(registry)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, name, at="2026-12-24T10:00:00+00:00", **over):
+        folder = self.repo / "scrum" / "jobs" / name
+        folder.mkdir()
+        record = {"draft_id": "0123456789abcdef", "person": "Nick Poma", "channel": "text", "message": "Ready for pickup.",
+                  "approved_by": "trevor", "at": at, **over}
+        (folder / "approval.json").write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+
+    def audit(self, since="2026-12-23"):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                board.main(["approval-audit", "--since", since])
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue() + err.getvalue()
+
+    def test_approval_audit_exit_codes(self):
+        draft = {"person": "Nick Poma", "channel": "text", "text": "Ready for pickup.", "created": 1.0, "sent": 2.0}
+        (self.drafts / "0123456789abcdef.json").write_text(json.dumps(draft))
+        self.assertEqual(self.audit()[0], 75)  # none yet
+        self.job("100-old", at="2026-12-22T10:00:00+00:00", draft_id=None)  # before --since
+        self.assertEqual(self.audit()[0], 75)
+        self.job("101-ok", message="Ready  for pickup.")  # a sent, expired draft still counts
+        before = sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file())
+        self.assertEqual(self.audit()[0], 0)
+        self.assertEqual(sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file()), before)
+        for name, over in (("102-nodraft", {"draft_id": None}), ("103-words", {"message": "Words the chat wrote."}),
+                           ("104-person", {"person": "Mike"}), ("105-channel", {"channel": "gmail"}),
+                           ("106-gone", {"draft_id": "4444444444444444"})):
+            with self.subTest(name):
+                self.job(name, **over)
+                code, said = self.audit()
+                self.assertEqual(code, 1)
+                self.assertIn(name, said)
+                self.assertNotIn("101-ok", said)
+                shutil.rmtree(self.repo / "scrum" / "jobs" / name)
+        self.assertEqual(self.audit("2026-12-25")[0], 75)
+
+    def test_approval_audit_dates_are_local(self):
+        """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit."""
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+        self.addCleanup(lambda: (os.environ.pop("TZ") if old is None else os.environ.update(TZ=old), time.tzset()))
+        self.job("487-evening", at="2026-12-23T04:06:18+00:00", draft_id=None)
+        self.assertEqual(self.audit()[0], 75)
+        self.assertEqual(self.audit("2026-12-22")[0], 1)
 
 
 class ChatOnlyTest(unittest.TestCase):
