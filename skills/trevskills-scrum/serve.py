@@ -11541,8 +11541,10 @@ def refresh_shop_stats():
             except (IndexError, ValueError):
                 disk = None
             swap = SHOP_SWAP_RE.search(out)
+            load5 = lines[0].strip("{} ").split()[1:2] if load is not None else []
             value.append({"name": w.alias, "free_ram_pct": float(ram.group(1)) if ram else None,
                           "cpu_load_pct": round(load / cores * 100, 1) if load is not None and cores else None,
+                          "load5_pct": round(float(load5[0]) / cores * 100, 1) if load5 and cores else None,
                           "cpu_cores": cores,
                           "swap_pct": round(float(swap[1]) * 1048576 / int(swap[2]) * 100, 1) if swap and int(swap[2]) else None,
                           "vm_pressure": int(swap[3]) if swap and swap[3] else None,

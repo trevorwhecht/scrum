@@ -18,11 +18,14 @@ LOWER_S = 120  # at most one lower per this many seconds
 BLOCK_S = 1800  # a lower from N to N-1 keeps a raise back to N off for this long, so the limit eases at the edge
 STALE_S = 120  # a reading read longer ago than this is unreadable: it holds the limit
 RAISE_FREE_RAM_PCT = 35  # room to raise: free RAM at least this %,
-RAISE_CPU_LOAD_PCT = 60  # CPU load (% of all cores, serve.py's cpu_load_pct) at most this,
-RAISE_SWAP_PCT = 10  # swap in use (% of RAM) at most this,
+RAISE_CPU_LOAD_PCT = 150  # CPU load (% of all cores: the 5 min load5_pct, else cpu_load_pct) at most this,
+RAISE_SWAP_PCT = 10  # swap in use (% of RAM) at most this, or old swap (below),
 RAISE_VM_PRESSURE = 1  # and kernel vm pressure at most this (1 normal, 2 warn, 4 critical)
-LOWER_CPU_LOAD_PCT = 100  # too tight: CPU load over this, free RAM under board.MIN_FREE_RAM_PCT, swap over board.MAX_SWAP_PCT
+# Job 3131: the shop's heavy-steps.log builds ran 85-100 s up to 200% load, 140 s at 200-250%, 205 s past 300%.
+LOWER_CPU_LOAD_PCT = 200  # too tight: CPU load over this, free RAM under board.MIN_FREE_RAM_PCT, swap over board.MAX_SWAP_PCT
 LOWER_VM_PRESSURE = 2  # or vm pressure at least this
+OLD_SWAP_FREE_RAM_PCT = 50  # swap counts for neither band with this much RAM free and no growth: macOS keeps it long
+SWAP_GROW_PCT = 3  # growth: more than this many points over the lowest swap seen in the last SETTLE_S or so
 KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
 
 
@@ -64,7 +67,7 @@ def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def verdict(reading, now):
+def verdict(reading, now, growing=False):
     """(kind, text) for one reading at `now`: "unread" when it has no "at" or was read over STALE_S ago, "bad" when a
     known value is past a lower limit (text names each), "unread" when a value is missing, "room" when all four sit in
     the raise band (text gives them), else "mid" (between the bands: the limit holds)."""
@@ -73,12 +76,14 @@ def verdict(reading, now):
     if at is None or now - at > STALE_S:
         return "unread", "no fresh reading"
     ram, cpu, swap, vm = (_num(r.get(k)) for k in KEYS)
+    cpu = cpu if _num(r.get("load5_pct")) is None else r["load5_pct"]
+    old_swap = ram is not None and ram >= OLD_SWAP_FREE_RAM_PCT and not growing
     bad = []
     if ram is not None and ram < board.MIN_FREE_RAM_PCT:
         bad.append(f"free RAM {ram:.0f}% (under {board.MIN_FREE_RAM_PCT}%)")
     if cpu is not None and cpu > LOWER_CPU_LOAD_PCT:
         bad.append(f"CPU load {cpu:.0f}% (over {LOWER_CPU_LOAD_PCT}%)")
-    if swap is not None and swap > board.MAX_SWAP_PCT:
+    if swap is not None and swap > board.MAX_SWAP_PCT and not old_swap:
         bad.append(f"swap {swap:.0f}% (over {board.MAX_SWAP_PCT}%)")
     if vm is not None and vm >= LOWER_VM_PRESSURE:
         bad.append(f"vm pressure {vm}")
@@ -86,7 +91,7 @@ def verdict(reading, now):
         return "bad", ", ".join(bad)
     if None in (ram, cpu, swap, vm):
         return "unread", "a value is missing"
-    if ram >= RAISE_FREE_RAM_PCT and cpu <= RAISE_CPU_LOAD_PCT and swap <= RAISE_SWAP_PCT and vm <= RAISE_VM_PRESSURE:
+    if ram >= RAISE_FREE_RAM_PCT and cpu <= RAISE_CPU_LOAD_PCT and (swap <= RAISE_SWAP_PCT or old_swap) and vm <= RAISE_VM_PRESSURE:
         return "room", f"RAM {ram:.0f}% free, CPU {cpu:.0f}%, swap {swap:.0f}%"
     return "mid", ""
 
@@ -109,7 +114,7 @@ def next_limit(state, reading, now, ceiling, running):
     "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
     "healthy_since" (the "at" of the first reading of the unbroken run with room; gone once one has none) and
     "bad_since" (the "at" of the first reading of the run over a lower limit; an unreadable reading keeps it, one
-    between the bands or with room drops it)."""
+    between the bands or with room drops it), "swap_ref" ({"pct", "at"}: the swap growth baseline)."""
     ceiling = max(1, int(ceiling))
     if _limit(state) is None:
         n = start(ceiling)
@@ -117,7 +122,12 @@ def next_limit(state, reading, now, ceiling, running):
         why = new["why"]
     else:
         new, why = dict(state), None
-    kind, text = verdict(reading, now)
+    swap, ref = _num((reading or {}).get("swap_pct")), new.get("swap_ref")
+    base = _num(ref.get("pct")) if isinstance(ref, dict) else None
+    kind, text = verdict(reading, now, growing=None not in (swap, base) and swap - base > SWAP_GROW_PCT)
+    if kind != "unread":  # kept only while swap is high enough to matter
+        stale = base is None or swap < base or now - (_num(ref.get("at")) or 0) >= SETTLE_S
+        _put(new, "swap_ref", None if swap <= RAISE_SWAP_PCT else {"pct": swap, "at": now} if stale else ref)
     bad_since = _num(new.get("bad_since"))  # the run before this reading
     _put(new, "healthy_since", (_num(new.get("healthy_since")) or reading["at"]) if kind == "room" else None)
     if kind != "unread":

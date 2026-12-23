@@ -54,13 +54,13 @@ class ShopLimitTest(unittest.TestCase):
         """In use (running >= limit) with room in every reading: one step up 600 s after the start, the next one 600 s
         after that, each by exactly 1, and raised_at and peak follow."""
         self.assertEqual((shoplimit.SETTLE_S, shoplimit.RAISE_FREE_RAM_PCT, shoplimit.RAISE_CPU_LOAD_PCT,
-                          shoplimit.RAISE_SWAP_PCT, shoplimit.RAISE_VM_PRESSURE), (600, 35, 60, 10, 1))
+                          shoplimit.RAISE_SWAP_PCT, shoplimit.RAISE_VM_PRESSURE), (600, 35, 150, 10, 1))
         state, moves = feed(None, ROOM, T0, T0 + 1230)
         self.assertEqual([(m[0], m[1]) for m in moves], [(T0, 2), (T0 + 600, 3), (T0 + 1200, 4)])
         self.assertTrue(moves[1][2].startswith("raised to 3: 10 min with room"), moves[1][2])
         self.assertEqual((state["limit"], state["since"], state["raised_at"], state["peak"], state["why"]),
                          (4, T0 + 1200, T0 + 1200, 4, moves[2][2]))
-        edge = {"free_ram_pct": 35.0, "cpu_load_pct": 60.0, "swap_pct": 10.0, "vm_pressure": 1}  # each band's own edge
+        edge = {"free_ram_pct": 35.0, "cpu_load_pct": 150.0, "swap_pct": 10.0, "vm_pressure": 1}  # each band's own edge
         self.assertEqual([m[1] for m in feed(None, edge, T0, T0 + 600)[1]], [2, 3], "the raise band includes its edges")
 
     def test_no_raise_when_unused_or_unsettled_or_blocked_or_unread(self):
@@ -73,8 +73,8 @@ class ShopLimitTest(unittest.TestCase):
             state, _ = feed(state, MID, T0 + 300, T0 + 300)
             state, moves = feed(state, ROOM, T0 + 330, T0 + 960)
             self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 930, 3)])
-        for name, values in (("RAM under 35% free", {**ROOM, "free_ram_pct": 34.9}), ("CPU over 60%", {**ROOM, "cpu_load_pct": 60.1}),
-                             ("swap over 10%", {**ROOM, "swap_pct": 10.1}), ("vm pressure 2", {**ROOM, "vm_pressure": 2})):
+        for name, values in (("RAM under 35% free", {**ROOM, "free_ram_pct": 34.9}), ("CPU over 150%", {**ROOM, "cpu_load_pct": 150.1}),
+                             ("swap over 10%", {**ROOM, "free_ram_pct": 49.0, "swap_pct": 10.1}), ("vm pressure 2", {**ROOM, "vm_pressure": 2})):
             with self.subTest(f"one reading with {name} in the window"):
                 state, _ = feed(two, ROOM, T0 + 30, T0 + 270)
                 state, _ = feed(state, values, T0 + 300, T0 + 300)
@@ -113,11 +113,11 @@ class ShopLimitTest(unittest.TestCase):
             "raised_at": T0 - 3600, "peak": 4, "blocked": {}}  # raised an hour ago
 
     def test_lowers_after_two_bad_reads(self):
-        """Free RAM under 20%, CPU load over 100%, swap over 25% or vm pressure 2 or more in two readings in a row:
+        """Free RAM under 20%, CPU load over 200%, swap over 25% or vm pressure 2 or more in two readings in a row:
         one step down, its why naming the reading; one such reading, or two with a reading between the bands or with
         room between them, holds."""
-        for values, named in ((TIGHT, "free RAM 15% (under 20%)"), ({**ROOM, "cpu_load_pct": 130.0}, "CPU load 130% (over 100%)"),
-                              ({**ROOM, "swap_pct": 30.0}, "swap 30% (over 25%)"), ({**ROOM, "vm_pressure": 2}, "vm pressure 2"),
+        for values, named in ((TIGHT, "free RAM 15% (under 20%)"), ({**ROOM, "cpu_load_pct": 230.0}, "CPU load 230% (over 200%)"),
+                              ({**ROOM, "free_ram_pct": 40.0, "swap_pct": 30.0}, "swap 30% (over 25%)"), ({**ROOM, "vm_pressure": 2}, "vm pressure 2"),
                               ({**ROOM, "vm_pressure": 4}, "vm pressure 4")):
             with self.subTest(named):
                 state, moves = feed(self.FOUR, values, T0, T0)
@@ -125,7 +125,7 @@ class ShopLimitTest(unittest.TestCase):
                 state, moves = feed(state, values, T0 + 30, T0 + 30)
                 self.assertEqual([(m[0], m[1], m[2]) for m in moves], [(T0 + 30, 3, f"lowered to 3: {named}")])
                 self.assertEqual((state["since"], state["why"]), (T0 + 30, f"lowered to 3: {named}"))
-        edge = {"free_ram_pct": 20.0, "cpu_load_pct": 100.0, "swap_pct": 25.0, "vm_pressure": 1}  # each limit's own edge
+        edge = {"free_ram_pct": 20.0, "cpu_load_pct": 200.0, "swap_pct": 25.0, "vm_pressure": 1}  # each limit's own edge
         self.assertEqual(feed(self.FOUR, edge, T0, T0 + 600)[1], [], "a reading at the limits is not over them")
         for between in (MID, ROOM):
             with self.subTest("a reading between two bad ones", between=between):
@@ -158,14 +158,26 @@ class ShopLimitTest(unittest.TestCase):
         self.assertEqual(state["blocked"], {}, "a raise drops the blocks that ended")
 
     def test_middle_band_holds(self):
-        """Between the bands (free RAM 20-35%, CPU 60-100%, swap 10-25%) the limit holds for hours, and the state is
+        """Between the bands (free RAM 20-35%, CPU 150-200%, swap 10-25%) the limit holds for hours, and the state is
         returned unchanged, so nothing is written."""
-        for values in (MID, {**ROOM, "cpu_load_pct": 80.0}, {**ROOM, "swap_pct": 20.0},
-                       {"free_ram_pct": 20.0, "cpu_load_pct": 100.0, "swap_pct": 25.0, "vm_pressure": 1}):
+        for values in (MID, {**ROOM, "cpu_load_pct": 180.0}, {**ROOM, "free_ram_pct": 40.0, "swap_pct": 20.0},
+                       {"free_ram_pct": 20.0, "cpu_load_pct": 200.0, "swap_pct": 25.0, "vm_pressure": 1}):
             with self.subTest(values=values):
                 state, moves = feed(self.FOUR, values, T0, T0 + 7200)
                 self.assertEqual(moves, [])
-                self.assertEqual(state, self.FOUR)
+                state.pop("swap_ref", None)  # the growth baseline is the one field high swap adds
+                self.assertEqual({**state, "at": self.FOUR["at"]}, self.FOUR)
+
+    def test_old_swap_does_not_block_but_growing_swap_does(self):
+        """Job 3131: 46% swap with 83% RAM free raises; the same swap growing, or with under 50% free, lowers. The
+        5 min load, when read, is the one judged."""
+        old = {**ROOM, "free_ram_pct": 83.0, "swap_pct": 46.0, "cpu_load_pct": 245.0, "load5_pct": 140.0}
+        state, moves = feed(None, old, T0, T0 + 600)
+        self.assertEqual([m[1] for m in moves], [2, 3])
+        state, moves = feed(state, {**old, "swap_pct": 50.0}, T0 + 630, T0 + 660)
+        self.assertEqual([m[1] for m in moves], [2])
+        self.assertEqual(feed(self.FOUR, {**old, "free_ram_pct": 49.0}, T0, T0 + 30)[0]["limit"], 3)
+        self.assertEqual(feed(self.FOUR, {**old, "load5_pct": 210.0}, T0, T0 + 30)[0]["limit"], 3)
 
     def test_garbled_fields_still_step(self):
         """A record with a good limit but garbled times and blocks (a hand edit) never stops the controller: each bad
