@@ -1516,7 +1516,7 @@ class ServeTest(unittest.TestCase):
     def test_resume_keeps_the_plain_prompt(self):
         """Every resume simple.md's Resume paragraph does not cover, another lane, or a note stays on the full skill."""
         cases = ({"lane": "fast"}, {"lane": "standard"}, {"lane": None}, {"stage": "needs-human", "stalled": False},
-                 {"stage": "deploying"}, {"stage": "spec"}, {"stalled": False}, {"worktree": None}, {"base": None})
+                 {"stage": "deploying"}, {"stage": "spec"}, {"stalled": False}, {"worktree": None}, {"base": None}, {"parent": "999-gone"})
         for fields in cases:
             with self.subTest(fields=fields):
                 _, cmd, prompt = self.resume_prompt_run(fields)
