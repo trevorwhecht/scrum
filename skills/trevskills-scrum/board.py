@@ -9692,9 +9692,11 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Jobs 1373, 1403, 1420, 1386: cache-tax drops a cold session's wake prompt, so the -p session exits mid-job.
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
+# Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
 NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
-    {"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
-        str(Path(__file__).resolve().parent / "agent-model-clamp.py"))}]}]}})
+    {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
+        str(Path(__file__).resolve().parent / script))}]}
+    for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
 SESSION_NICE = 10  # spawn: every headless claude -p session runs at this nice level, below Trevor's own apps
 MAX_LAUNCH_CPU_LOAD_PCT = 500  # serve.spawn queues every non-manual job launch (resume, approve, rework, start) above this load
 CPU_SAMPLES = 3  # cpu_busy_pct: the mean of at most this many watchdog samples (record_cpu_sample) ...

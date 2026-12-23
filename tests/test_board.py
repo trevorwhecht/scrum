@@ -10703,6 +10703,11 @@ print("stub err", file=sys.stderr)
         script = ROOT / "skills" / "trevskills-scrum" / "agent-model-clamp.py"
         self.assertEqual(shlex.split(hook["command"]), ["python3", str(script)])
         self.assertTrue(script.is_file())
+        guard = settings["hooks"]["PreToolUse"][1]  # job 3130: sends to anyone but Trevor are denied
+        self.assertEqual(guard["matcher"], "Bash")
+        script = ROOT / "skills" / "trevskills-scrum" / "send-guard.py"
+        self.assertEqual(shlex.split(guard["hooks"][0]["command"]), ["python3", str(script)])
+        self.assertTrue(script.is_file())
 
     def test_spawn_records_pid_so_short_id_prompt_reads_alive(self):
         """Job 1274: a chat hand-off spawns with a short-id prompt; the recorded pid keeps the session alive for the watchdog."""
