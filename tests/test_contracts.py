@@ -871,7 +871,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("respawns once with no override", plan)
         new_job = self.section(skill_text(), "## New job", "## Run all")
         self.assertIn("B fable-ok $ID spec-writer", new_job)
-        self.assertIn("never step 5's builder", new_job)
+        self.assertIn("B fable-ok $ID builder", new_job)
         self.assertIn("respawn once without it", new_job)
 
     def test_bigboy_step2_runs_spec_models(self):
