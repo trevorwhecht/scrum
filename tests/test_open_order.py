@@ -926,5 +926,158 @@ class DigestTextTest(unittest.TestCase):
             thread.assert_not_called()
 
 
+class OrdersByColumnTest(MacCase):
+    """orders_by_column, the owa_orders action: live orders under the dashboard's column titles."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.dir / "cache.json"
+        patcher = unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(self.cache)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # an earlier test's background refresh may still hold the lock, and orders_by_column would then read nothing
+        self.assertTrue(open_order._refresh_lock.acquire(timeout=60))
+        open_order._refresh_lock.release()
+
+    def write(self, age=0, **data):
+        self.cache.write_text(json.dumps({"at": time.time() - age, "ok": True, "orders": [], **data}))
+
+    def cached(self, oid, state=3, due=None, qty=10):
+        return {"id": oid, "stateId": state, "stateName": "In production", "nickname": None, "firstName": "Jane",
+                "lastName": "Doe", "company": None, "due": due, "totalQty": qty, "items": [], "prints": []}
+
+    def test_orders_by_column_groups_all_five_columns(self):
+        self.rows([digest_row(10, state=0, nickname="Gone"), digest_row(11, state=1, qty=None),
+                   digest_row(14, state=3, qty=30), digest_row(15, state=3, qty=1, due="2026-12-30T20:00:00Z"),
+                   digest_row(16, state=3, qty=4, due="2026-12-28T20:00:00Z"), digest_row(17, state=4, qty=1),
+                   digest_row(13, state=6, nickname="Done")])
+        lines = open_order.orders_by_column().splitlines()
+        self.assertRegex(lines[0], r"^Open orders by column, read at [A-Z][a-z]{2} \d+, \d{4} \d+:\d\d [AP]M P[SD]T "
+                                   r"\(Pacific\)\. Archived and completed orders are not listed\.$")
+        self.assertEqual([ln for ln in lines[1:] if not ln.startswith("  ")], [
+            "Needs Review: 1 order, 0 pieces", "#11 Jane Doe: In production, no due date, ? pieces",
+            "Awaiting Payment: no orders.",
+            "Print Ready: 3 orders, 35 pieces", "#16 Jane Doe: In production, due Dec 28, 2026, 4 pieces",
+            "#15 Jane Doe: In production, due Dec 30, 2026, 1 pieces",
+            "#14 Jane Doe: In production, no due date, 30 pieces",
+            "Pick Up Ready: 1 order, 1 piece", "#17 Jane Doe: In production, no due date, 1 pieces",
+            "Payment Needed: no orders."])
+        first = lines.index("#16 Jane Doe: In production, due Dec 28, 2026, 4 pieces")
+        self.assertEqual(lines[first + 1:first + 3], [
+            "  Garments: 42 Gildan 5000 Black; 8 Gildan 5000 Navy; 7 Bella 3001 White",
+            "  Prints: front, 2 colors, plastisol; back, 1 color"])
+        self.assertEqual(sum(ln.startswith("  Garments: ") for ln in lines), 5)
+
+    def test_orders_by_column_filters_one_column(self):
+        self.write(orders=[self.cached(21, state=3, qty=12), self.cached(22, state=2, qty=5)])
+        for name in ("Print Ready", "print ready", "print-ready", "printready", " PRINT_READY. "):
+            with self.subTest(name):
+                self.assertEqual(open_order.orders_by_column(name).splitlines()[1:], [
+                    "Print Ready: 1 order, 12 pieces", "#21 Jane Doe: In production, no due date, 12 pieces"])
+        self.assertEqual(open_order.orders_by_column("payment needed").splitlines()[1:], ["Payment Needed: no orders."])
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                self.assertEqual(open_order.orders_by_column(blank), open_order.orders_by_column())
+
+    def test_orders_by_column_refuses_unknown_column(self):
+        for bad in ("Printing", "print", "---", "Print Ready and Needs Review", 3, ["Print Ready"], False, 0):
+            with self.subTest(bad=bad), self.assertRaises(open_order.OrderError) as caught:
+                open_order.orders_by_column(bad)
+            self.assertIn("Needs Review, Awaiting Payment, Print Ready, Pick Up Ready, Payment Needed",
+                          str(caught.exception))
+        self.assertEqual(self.lookups(), [])
+
+    def test_orders_by_column_refreshes_an_old_cache_first(self):
+        self.rows([digest_row(31, nickname="Fresh")])
+        for age in (None, 6 * 60, 3600):
+            with self.subTest(age=age):
+                self.cache.unlink(missing_ok=True)
+                if age:
+                    self.write(age=age, orders=[self.cached(99)])
+                before = len(self.lookups())
+                text = open_order.orders_by_column()
+                self.assertIn('#31 "Fresh" Jane Doe', text)
+                self.assertNotIn("#99", text)
+                self.assertNotIn("out of date", text)
+                self.assertEqual(len(self.lookups()), before + 1)
+
+    def test_orders_by_column_fresh_cache_runs_no_lookup(self):
+        self.write(age=4 * 60, orders=[self.cached(99)])
+        self.assertIn("#99 Jane Doe", open_order.orders_by_column())
+        self.assertEqual(self.lookups(), [])
+
+    def test_orders_by_column_failure_names_time_and_reason_redacted(self):
+        crash = self.dir / "crash.py"
+        crash.write_text(f"import sys; sys.stderr.write('open-order-lookup: bad {DB_URL} here'); sys.exit(1)")
+        os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = f"{sys.executable} {crash}"
+        self.write(age=3600, orders=[self.cached(99)])
+        text = open_order.orders_by_column()
+        self.assertRegex(text, r"^Open orders could not be read at [A-Z][a-z]{2} \d+, \d{4} \d+:\d\d [AP]M P[SD]T "
+                               r"\(Pacific\): The order lookup failed: bad \[redacted\] here\.$")
+        self.assertNotIn("hunter2", text)
+        self.assertEqual(open_order.orders_by_column("print ready"), text)
+
+    def test_orders_by_column_failure_that_writes_no_cache_lists_no_order(self):
+        os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = str(self.dir / "no-such-command")
+        self.write(age=10 * 60, orders=[self.cached(99)])
+        text = open_order.orders_by_column()
+        self.assertIn("could not be read", text)
+        self.assertIn("no-such-command", text)
+        self.assertNotIn("#99", text)
+
+    def test_orders_by_column_failure_with_no_message_names_the_error(self):
+        with unittest.mock.patch.object(open_order, "_lookup", side_effect=OSError()):
+            self.assertIn("(Pacific): OSError", open_order.orders_by_column())
+
+    def test_orders_by_column_broken_lookup_reply_redacts_the_url(self):
+        with unittest.mock.patch.object(open_order, "_lookup", side_effect=OSError(f"bad {DB_URL} here")):
+            text = open_order.orders_by_column()
+        self.assertIn("(Pacific): bad [redacted] here", text)
+        self.assertNotIn("hunter2", text)
+
+    def test_orders_by_column_keeps_a_good_read_the_cache_cannot_hold(self):
+        self.rows([digest_row(31, nickname="Fresh")])
+        with unittest.mock.patch.object(open_order.os, "replace", side_effect=OSError("disk full")):
+            self.assertIn('#31 "Fresh" Jane Doe', open_order.orders_by_column())
+
+    def test_orders_by_column_while_another_refresh_runs(self):
+        self.assertTrue(open_order._refresh_lock.acquire(blocking=False))
+        try:
+            self.assertIn("not loaded yet", open_order.orders_by_column())
+            self.write(age=10 * 60, orders=[self.cached(99)])
+            text = open_order.orders_by_column()
+            self.assertIn("#99 Jane Doe", text)
+            self.assertNotIn("out of date", text)
+            self.write(age=16 * 60, orders=[self.cached(99)])
+            text = open_order.orders_by_column()
+            self.assertRegex(text.splitlines()[0], r"\(Pacific\), may be out of date\. Archived")
+            self.assertIn("#99 Jane Doe", text)
+        finally:
+            open_order._refresh_lock.release()
+        self.assertEqual(self.lookups(), [])
+
+    def test_orders_by_column_no_open_orders(self):
+        self.rows([digest_row(10, state=0), digest_row(13, state=6)])
+        for column in (None, "Print Ready"):
+            with self.subTest(column):
+                lines = open_order.orders_by_column(column).splitlines()
+                self.assertEqual(lines[1:], ["No open orders."])
+                self.assertIn("read at ", lines[0])
+
+    def test_orders_by_column_carries_no_price_payment_or_contact(self):
+        self.rows([digest_row(12, nickname="Necessity")])
+        text = open_order.orders_by_column()
+        self.assertIn('#12 "Necessity" Jane Doe', text)
+        for title in ("Awaiting Payment", "Payment Needed"):  # the dashboard's own column titles
+            text = text.replace(title, "")
+        for leak in LEAKS:
+            self.assertNotRegex(text, "(?i)" + re.escape(leak))
+
+    def test_orders_by_column_test_run_reads_nothing(self):
+        del os.environ["SCRUM_ORDERS_DIGEST_CACHE"]
+        self.assertIn("not loaded yet", open_order.orders_by_column())
+        self.assertEqual(self.lookups(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
