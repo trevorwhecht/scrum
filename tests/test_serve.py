@@ -2483,6 +2483,66 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(m["resume"].call_count, 1)
         self.assertEqual(m["resume"].call_args.args[2]["id"], job_id)  # the job is not RESUMABLE-flagged, still runs
 
+    def task_answer(self, job_id, command, **patches):
+        """POST /answer for a task job with resume_refusal and resume_job real; only spawn (and the board's machine
+        readings, pinned calm) are patched. Returns (status, body, spawn mock)."""
+        self.calm_machine()
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(self.serve.board, "cooling_down", return_value=False), \
+                mock.patch.object(self.serve, "running", return_value=False):
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+        return code, out, spawn
+
+    def test_answer_task_resume(self):
+        """Job 3122: lanes/task.md's Mac permission option `resume <id>` resumes the task job instead of a 409."""
+        job_id = self.asked("resume 77", lane="task")
+        self.edit_job(job_id, options=[{"key": "a", "label": "I switched it on, carry on", "command": f"resume {job_id}"}])
+        code, out, spawn = self.task_answer(job_id, f"resume {job_id}")
+        self.assertEqual((code, out["command"]), (202, "resume"), out)
+        self.assertNotIn("queued", out)
+        self.assertEqual([c.args[2:5] for c in spawn.call_args_list],
+                         [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
+
+    def test_answer_task_resume_queued_then_played(self):
+        """Job 3122: the machine guard queues the pick; play_queue_tick resumes it once the guard clears."""
+        s, b = self.serve, self.serve.board
+        job_id = self.asked("resume 77", lane="task")
+        self.edit_job(job_id, options=[{"key": "a", "label": "Carry on", "command": f"resume {job_id}"}])
+        self.calm_machine()
+        with mock.patch.object(b, "resume_gate", return_value="swap used 80% (limit 70%)"), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "spawn") as spawn:
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+        self.assertEqual((code, out.get("queued")), (202, True), out)
+        spawn.assert_not_called()
+        self.assertIn("play_queued", self.stage_of(job_id))
+        jobs = [j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id]
+        with mock.patch.object(b, "resume_gate", return_value=None), mock.patch.object(s, "take_room", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+            s.play_queue_tick("repo", self.root, jobs)
+        self.assertEqual([c.args[2:5] for c in spawn.call_args_list],
+                         [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
+
+    def test_task_lane_option_commands_are_accepted(self):
+        """Job 3122: every `--a/--b/--c <Label>=<command>` lanes/task.md writes is answerable on a needs-human task job."""
+        text = (Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
+        cmds = [m.group(2).replace('\\"', '"').replace("$ID", "77-t")
+                for m in re.finditer(r'--([abc]) "[^"=]+=((?:[^"\\]|\\.)*)"', text)]
+        self.assertTrue(cmds, "no option found in lanes/task.md")
+        verbs = {c.split()[0] for c in cmds}
+        self.assertGreaterEqual(verbs, {"resume", "rework", "followup", "approve", "abort"})
+        self.calm_machine()
+        for command in cmds:
+            with self.subTest(command=command):
+                job_id = self.asked(command, lane="task")
+                b = self.serve.board
+                with mock.patch.object(b, "cooling_down", return_value=False), mock.patch.object(b, "cmd_followup"), \
+                        mock.patch.object(b, "cmd_answer", create=True, return_value={"key": "a", "label": "x", "command": command}), \
+                        mock.patch.object(b, "cmd_abort", return_value=[job_id]), mock.patch.object(self.serve, "stop"), \
+                        mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
+                    code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a"})
+                self.assertNotEqual(code, 409, out)
+
     def test_answer_dispatch_shell(self):
         job_id = self.asked("shell: npm run seed -- --force")
         with mock.patch.object(self.serve.subprocess, "run") as run, mock.patch.object(self.serve.subprocess, "Popen") as popen:
@@ -10153,7 +10213,8 @@ class AutoResumeTest(unittest.TestCase):
                 with self.subTest(lane=lane, stage=stage):
                     s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear(); s.MASS_SPENT.clear()
                     self.jobs = [{"id": "t", "stage": stage, "lane": lane, "stalled": stage == "spec",
-                                  "reason": reason, "runlog": "runs/t.log"}]
+                                  "reason": reason, "runlog": "runs/t.log",  # job 3122: a `resume` option never lets auto_resume start a task job
+                                  "options": [{"key": "a", "label": "Carry on", "command": "resume t"}]}]
                     with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True):
                         self.assertEqual(self.sweep(), want)
 
@@ -10162,6 +10223,21 @@ class AutoResumeTest(unittest.TestCase):
         for manual in (False, True):
             self.assertTrue(s.resume_refusal("p", self.root, {"id": "t", "lane": "task", "stage": "spec"}, manual=manual)
                             .startswith("task job: a Lilguy lane task has no worktree"))
+
+    def test_task_resume_refusal_without_resume_option(self):
+        """Job 3122: a task job passes resume_refusal only at needs-human with a `resume` option; an ops job never."""
+        s = self.serve
+        resume = [{"key": "a", "label": "Go", "command": "resume t"}]
+        other = [{"key": "a", "label": "Go", "command": "approve t"}, {"key": "b", "label": "No", "command": "abort t"}]
+        cases = ({"stage": "spec", "options": resume}, {"stage": "build"}, {"stage": "needs-human"},
+                 {"stage": "needs-human", "options": []}, {"stage": "needs-human", "options": other})
+        for fields in cases:
+            for manual in (False, True):
+                with self.subTest(manual=manual, **fields):
+                    self.assertTrue(s.resume_refusal("p", self.root, {"id": "t", "lane": "task", **fields}, manual=manual)
+                                    .startswith("task job: a Lilguy lane task has no worktree"))
+        ops = s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "needs-human", "options": resume}, manual=True)
+        self.assertIn("ops job", ops)
 
     def test_ops_resume_refusal(self):
         s = self.serve
@@ -27879,6 +27955,21 @@ class StuckTickTest(unittest.TestCase):
         with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
             self.tick().assert_not_called()
         start.assert_not_called()
+
+    def test_task_jobs_never_get_a_stuck_pass(self):
+        """Job 3122: a Lilguy lane (task) job gets no unblocker, by its board lane or by feature.md's `Lane: task` alone."""
+        board_lane, header_only, plain = (self.ask(recommend=None) for _ in range(3))
+        self.edit(board_lane, lane="task")
+        (self.root / "jobs" / header_only / "feature.md").write_text("# T\nLane: task\n\n## Problem\nx\n")
+        self.assertNotIn("lane", self.job(header_only))
+        with mock.patch.object(self.serve.board, "cmd_stuck_start") as start:
+            self.tick(running={plain}).assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.items(), [])
+        sp = self.tick()  # the job with no lane at all still gets its pass (one per tick)
+        sp.assert_called_once_with("reg", self.root, plain, "unblock", f"/trevskills-scrum unblock {plain} 1")
+        for jid in (board_lane, header_only):
+            self.assertNotIn("stuck", self.job(jid))
 
     def test_candidate_waits_for_sweep(self):
         jid = self.ask()  # recommend a: resume, a candidate auto-answer has not blocked

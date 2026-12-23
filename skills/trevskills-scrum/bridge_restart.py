@@ -13,7 +13,7 @@ was on before that pull. It never blocks the merge: every outcome exits 0 and pr
      none listening, counts as idle). Still busy after --wait seconds (default 120): `bridge: restart pending - calls
      still in flight`, no restart.
   3. `launchctl kickstart -k gui/<uid>/com.trevskills.scrum-mcp`, only that label.
-  4. It reads tools/list for up to 30 s and compares the names with mcp_bridge.TOOLS of this checkout:
+  4. It reads tools/list for up to 30 s and compares the names with those mcp_bridge.tool_list() of this checkout serves:
      `bridge: restarted, <n> tools match`, or `bridge: restarted but tools/list differs: missing <names>, extra
      <names>`, or `bridge: restart pending - tools/list unreachable`.
   A failed git diff or launchctl prints `bridge: restart pending - <reason>`. The secret and URL are never printed.
@@ -127,7 +127,7 @@ def restart(old_head, wait=120.0, repo=None, call=None, run=run_cmd, sleep=time.
     names = tool_names(call, now() + LIST_WAIT, sleep, now)
     if names is None:
         return "bridge: restart pending - tools/list unreachable"
-    want = set(mcp_bridge.TOOLS)
+    want = {t["name"] for t in mcp_bridge.tool_list()}
     if names == want:
         return f"bridge: restarted, {len(want)} tools match"
     return (f"bridge: restarted but tools/list differs: missing {', '.join(sorted(want - names)) or 'none'}, "

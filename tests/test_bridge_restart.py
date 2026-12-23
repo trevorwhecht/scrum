@@ -12,6 +12,9 @@ LABEL = "gui/501/com.trevskills.scrum-mcp"
 SECRET = "s3cr3t-" * 6
 
 
+SERVED = sorted(t["name"] for t in mcp_bridge.tool_list())
+
+
 class Clock:
     def __init__(self):
         self.t = 0.0
@@ -40,7 +43,7 @@ class Runner:
 def bridge(inflight=(0,), names=None):
     """A fake bridge: scrum/inflight answers the given counts in turn (None = method missing); tools/list answers
     `names` (a list of lists, one per ask; an exception instance is raised; the last one repeats)."""
-    inflight, names = list(inflight), list(names if names is not None else [sorted(mcp_bridge.TOOLS)])
+    inflight, names = list(inflight), list(names if names is not None else [SERVED])
 
     def call(method, params=None):
         if method == "scrum/inflight":
@@ -81,7 +84,7 @@ class RestartTest(unittest.TestCase):
         line, run = self.go(f"README.md\n{BRIDGE}\n")
         self.assertEqual(run.kicks(), [["launchctl", "kickstart", "-k", LABEL]])
         self.assertEqual(run.cmds[0], ["git", "-C", str(self.repo), "diff", "--name-only", "--end-of-options", "abc123", "HEAD"])
-        self.assertEqual(line, f"bridge: restarted, {len(mcp_bridge.TOOLS)} tools match")
+        self.assertEqual(line, f"bridge: restarted, {len(SERVED)} tools match")
 
     def test_imported_module_change_restarts(self):
         for name in ("helper", "notes", "deep"):  # direct, inside a function, transitive
@@ -137,12 +140,12 @@ class RestartTest(unittest.TestCase):
         self.assertTrue(line.startswith("bridge: restarted"))
 
     def test_tools_match_reported(self):
-        line, _ = self.go(BRIDGE, call=bridge(names=[OSError("down"), sorted(mcp_bridge.TOOLS)]))
-        self.assertEqual(line, f"bridge: restarted, {len(mcp_bridge.TOOLS)} tools match")
+        line, _ = self.go(BRIDGE, call=bridge(names=[OSError("down"), SERVED]))
+        self.assertEqual(line, f"bridge: restarted, {len(SERVED)} tools match")
         self.assertNotIn(SECRET, line)
 
     def test_tools_mismatch_reported(self):
-        have = sorted(mcp_bridge.TOOLS)
+        have = SERVED
         line, _ = self.go(BRIDGE, call=bridge(names=[have[1:] + ["old_tool"]]))
         self.assertEqual(line, f"bridge: restarted but tools/list differs: missing {have[0]}, extra old_tool")
 
