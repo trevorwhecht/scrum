@@ -87,6 +87,8 @@ class LoginTest(Base):
         self.assertNotIn("err", out)
         self.assertEqual(q["redirect_uri"], f"http://127.0.0.1:{port}/callback")
         self.assertEqual(q["client_id"], "cid")
+        self.assertIn("playlist-read-private", q["scope"].split())
+        self.assertIn("playlist-read-collaborative", q["scope"].split())
         tok = self.dir / "token.json"
         self.assertEqual(json.loads(tok.read_text()), {"refresh_token": "RT-NEW"})
         self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
@@ -172,6 +174,59 @@ class ControlTest(Base):
         self.calls.clear()
         spotify.play("https://open.spotify.com/track/abc123?si=x")
         self.assertEqual(json.loads(self.play_call()[3]), {"uris": ["spotify:track:abc123"]})
+
+    def own_pages(self, *pages):
+        """GET /me/playlists answers page by page, keyed by offset; each page but the last has a next link."""
+        real = self.fake_http
+
+        def http(method, url, headers=None, data=None):
+            u = urllib.parse.urlparse(url)
+            if u.path == "/v1/me/playlists":
+                self.calls.append((method, u.path, dict(urllib.parse.parse_qsl(u.query)), data, headers or {}, url))
+                off = int(dict(urllib.parse.parse_qsl(u.query)).get("offset", 0))
+                i = off // 50
+                if isinstance(pages[0], int):
+                    return pages[0], json.dumps({"error": {"status": pages[0], "message": "Insufficient client scope"}}).encode()
+                return 200, json.dumps({"items": pages[i], "next": "more" if i + 1 < len(pages) else None}).encode()
+            return real(method, url, headers, data)
+        p = unittest.mock.patch.object(spotify, "_http", side_effect=http)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_play_own_playlist_by_name(self):
+        first = [{"name": f"List {n}", "uri": f"spotify:playlist:L{n}"} for n in range(49)] + [None]
+        self.own_pages(first, [{"name": "Beam Me Up", "uri": "spotify:playlist:BMU"}, {"name": "Beam Me Down"}])
+        self.assertEqual(spotify.play("beam me up", "playlist", "Living Room"), "Playing Beam Me Up on Living Room.")
+        lists = [c for c in self.api_calls() if c[1] == "/v1/me/playlists"]
+        self.assertEqual([(c[2]["limit"], c[2]["offset"]) for c in lists], [("50", "0"), ("50", "50")])
+        c = self.play_call()
+        self.assertEqual((json.loads(c[3]), c[2]), ({"context_uri": "spotify:playlist:BMU"}, {"device_id": "d1"}))
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/search")])
+
+    def test_play_own_playlist_ambiguous_and_fallback(self):
+        self.own_pages([{"name": "Beam Me Up", "uri": "spotify:playlist:A"}, {"name": "Beam Me Up Live", "uri": "spotify:playlist:B"},
+                        {"name": "Dinner", "uri": "spotify:playlist:C"}])
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.play("beam", "playlist")
+        self.assertEqual(str(cm.exception), "playlist 'beam' matches more than one: Beam Me Up, Beam Me Up Live")
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play")])
+        spotify.play("BEAM ME UP", "playlist")  # exact beats substring
+        self.assertEqual(json.loads(self.play_call()[3]), {"context_uri": "spotify:playlist:A"})
+        self.calls.clear()
+        self.routes["GET /search"] = (200, {"playlists": {"items": [None, {"uri": "spotify:playlist:PUB", "name": "Opera Hits"}]}})
+        self.assertEqual(spotify.play("opera", "playlist"),
+                         "Playing Opera Hits (a public search result, not one of your playlists).")
+        self.assertEqual(json.loads(self.play_call()[3]), {"context_uri": "spotify:playlist:PUB"})
+        s = [c for c in self.api_calls() if c[1].endswith("/search")][0]
+        self.assertEqual((s[2]["q"], s[2]["type"]), ("opera", "playlist"))
+
+    def test_play_own_playlist_missing_scope(self):
+        self.own_pages(403)
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.play("beam me up", "playlist")
+        self.assertIn("python3 skills/trevskills-scrum/spotify.py login", str(cm.exception))
+        self.assertIn("playlist", str(cm.exception))
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play") or c[1].endswith("/search")])
 
     def test_play_no_hit(self):
         self.routes["GET /search"] = (200, {"tracks": {"items": []}})

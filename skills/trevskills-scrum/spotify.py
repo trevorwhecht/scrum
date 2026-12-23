@@ -31,7 +31,8 @@ PORT = 8767
 API = "https://api.spotify.com/v1"
 AUTHORIZE = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
-SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-modify"
+SCOPES = ("user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-modify "
+          "playlist-read-private playlist-read-collaborative")
 LOGIN = "python3 skills/trevskills-scrum/spotify.py login"
 KINDS = ("track", "album", "playlist", "artist")
 TRANSPORT = {"pause": ("PUT", "/me/player/pause"), "resume": ("PUT", "/me/player/play"),
@@ -193,6 +194,30 @@ def _direct_uri(query):
     return f"spotify:{m.group(1)}:{m.group(2)}" if m else None
 
 
+def _own_playlist(query):
+    """Trevor's own and followed playlist matching query by _pick's rules → (uri, name), or None when none matches."""
+    found, offset = [], 0
+    while True:
+        try:
+            _, page = _api("GET", "/me/playlists", {"limit": 50, "offset": offset})
+        except ToolError as e:
+            if "(HTTP 403)" not in str(e):
+                raise
+            raise ToolError(f"Spotify would not list your playlists ({e}); log in again with `{LOGIN}` to allow it")
+        items = (page or {}).get("items") or []
+        found += [p for p in items if p and p.get("name") and p.get("uri")]
+        if not items or not (page or {}).get("next"):
+            break
+        offset += 50
+    try:
+        name = _pick(query, list(dict.fromkeys(p["name"] for p in found)), "playlist")
+    except ToolError as e:
+        if str(e).startswith("no playlist "):
+            return None
+        raise
+    return next(p["uri"] for p in found if p["name"] == name), name
+
+
 @_tool_errors
 def play(query, kind=None, device=None):
     query = str(query or "").strip()
@@ -204,7 +229,10 @@ def play(query, kind=None, device=None):
     did = _device_id(device)
     uri = _direct_uri(query)
     label = query
-    if not uri:
+    own = None if uri or kind != "playlist" else _own_playlist(query)
+    if own:
+        uri, label = own
+    elif not uri:
         _, found = _api("GET", "/search", {"q": query, "type": kind, "limit": 1})
         items = [i for i in ((found or {}).get(kind + "s") or {}).get("items") or [] if i]
         if not items:
@@ -212,6 +240,8 @@ def play(query, kind=None, device=None):
         uri, label = items[0]["uri"], items[0].get("name") or query
         if kind == "track" and items[0].get("artists"):
             label += " by " + items[0]["artists"][0].get("name", "")
+        if kind == "playlist":
+            label += " (a public search result, not one of your playlists)"
     body = {"uris": [uri]} if uri.startswith("spotify:track:") else {"context_uri": uri}
     _api("PUT", "/me/player/play", {"device_id": did}, body)
     return f"Playing {label}" + (f" on {device}." if device else ".")
