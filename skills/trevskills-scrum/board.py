@@ -598,7 +598,8 @@ def loose_item(line):
     """ITEM_RE's groups for a backlog line, with the markers in any order: the text ends at the first well-formed marker
     (or the trailing estimate comment) when only markers follow it, else ITEM_RE decides, so prose that mentions marker
     syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line.
-    The confirm marker's group comes last (after the estimate's reason), so the older positions stay put."""
+    The confirm marker's group comes last (after the estimate's reason), so the older positions stay put; repeated confirm
+    markers join with ";" (a tag body never holds one), so a second tag on one line is never dropped."""
     m = re.match(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*)$", line)
     if not m:
         return None
@@ -619,7 +620,7 @@ def loose_item(line):
     after = "".join(re.findall(r" \{after((?: " + AFTER_REF + r")+)\}", tail))
     return (m[1], m[2], text, one(r" \{#([a-z0-9]{4})\}"), min(prios) if prios else None, needs or None,
             one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{(?:setup|confirm): [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None,
-            one(r" \{confirm: ([^{};]*)\}"))
+            ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None)
 
 
 def read_backlog(root):
@@ -635,7 +636,7 @@ def read_backlog(root):
                           "id": item_id, "priority": int(prio) if prio else None, "needs": needs.replace("#", "").split() if needs else [],
                           "setup": [s.strip() for s in setup.split(";") if s.strip()] if setup else [],
                           "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added,
-                          "confirm": confirm.strip() if confirm and confirm.strip() else None})
+                          "confirm": [c.strip() for c in (confirm or "").split(";") if c.strip()]})
     return lines, items
 
 
@@ -646,7 +647,7 @@ def format_item(item):
             + (" {needs " + " ".join(f"#{n}" for n in item["needs"]) + "}" if item.get("needs") else "")
             + (" {setup: " + "; ".join(item["setup"]) + "}" if item.get("setup") else "")
             + (" {after " + " ".join(item["after"]) + "}" if item.get("after") else "")
-            + (f" {{confirm: {item['confirm']}}}" if item.get("confirm") else "")
+            + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
             + (f" {{by:{item['by']}}}" if item.get("by") else "")
             + (f" {{on:{item['added']}}}" if item.get("added") else "")
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
@@ -655,7 +656,7 @@ def format_item(item):
 def item_feature(item):
     """A claimed item's feature text: its text, plus its {confirm:} marker when it has one (job 3087), so the job's
     feature.md carries the unanswered tag and confirm-answer fills it there too."""
-    return item["text"] + (f" {{confirm: {item['confirm']}}}" if item.get("confirm") else "")
+    return item["text"] + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
 
 
 def new_item_id(items):
@@ -12310,6 +12311,7 @@ def _rewrite_project_md(root, cmd, edit) -> bool:
 # --- {confirm: <question> | <safe choice> | <other>} tags (job 3087): a fact only Trevor can confirm later. Work goes on with
 # the safe (first) choice; confirm-scan raises one CONFIRM card per question, and confirm-answer fills every tagged place. ---
 CONFIRM_RE = re.compile(r"\{confirm:\s*([^{};]*)\}")
+CONFIRM_SCAN_RE = re.compile(r"(```.*?```|`[^`\n]*`)|\{confirm:\s*([^{};]*)\}", re.S)  # a code span quotes the syntax: no tag
 CONFIRM_TYPED = "Type my own answer"  # the typed-answer option; its answers entry is None, so a note must come with it
 CONFIRM_SAFE = "Keep the safe option"  # the safe option of a tag with no choices
 CONFIRM_Q_WORDS = 30  # words of the tag's question the ask keeps; the rest of the 40-word cap is the tail it adds
@@ -12326,21 +12328,33 @@ def confirm_parts(body):
     return parts[0], [p for p in parts[1:] if p]
 
 
+def confirm_tags(text):
+    """The {confirm:} tag bodies in text, skipping any inside a backtick code span or fence (documentation quoting it)."""
+    return [m[2] for m in CONFIRM_SCAN_RE.finditer(text) if m[2] is not None]
+
+
+def confirm_features(root, board):
+    """jobs/*/feature.md paths whose job is not done or aborted on board: a finished job's record is never a place."""
+    shut = {j["id"] for j in board.get("jobs", []) if j.get("stage") in ("done", "aborted")}
+    return [p for p in sorted((Path(root) / "jobs").glob("*/feature.md")) if p.parent.name not in shut]
+
+
 def confirm_places(root):
-    """Every place carrying a {confirm:} tag, in this order: backlog.md item lines (where `backlog.md {#id}`, else
-    `backlog.md line N`), each jobs/*/feature.md (`jobs/<id>/feature.md`) and project.md. A place is {where, question,
-    choices}; a tag with an empty question is skipped. An unreadable file adds nothing."""
+    """Every place carrying a {confirm:} tag outside a code span, in this order: backlog.md item lines (where
+    `backlog.md {#id}`, else `backlog.md line N`), each open job's feature.md (`jobs/<id>/feature.md`, confirm_features)
+    and project.md. A place is {where, question, choices}; a tag with an empty question is skipped. An unreadable file
+    adds nothing."""
     root, out = Path(root), []
 
     def add(where, text):
-        for m in CONFIRM_RE.finditer(text):
-            question, choices = confirm_parts(m[1])
+        for body in confirm_tags(text):
+            question, choices = confirm_parts(body)
             if question:
                 out.append({"where": where, "question": question, "choices": choices})
     lines, items = read_backlog(root)
     for item in items:
         add(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}", lines[item["line"]])
-    for path in [*sorted((root / "jobs").glob("*/feature.md")), root / "project.md"]:
+    for path in [*confirm_features(root, read_board(root)), root / "project.md"]:
         try:
             text = path.read_text(errors="replace")
         except OSError:
@@ -12424,8 +12438,9 @@ def confirm_scan_quiet(root):
 
 
 def _confirm_fill(text, key, answer):
-    """text with every {confirm:} tag whose question matches key replaced by answer; other tags are kept."""
-    return CONFIRM_RE.sub(lambda m: answer if confirm_key(confirm_parts(m[1])[0]) == key else m[0], text)
+    """text with every {confirm:} tag whose question matches key replaced by answer; other tags and code spans are kept."""
+    return CONFIRM_SCAN_RE.sub(lambda m: answer if m[2] is not None and confirm_key(confirm_parts(m[2])[0]) == key
+                               else m[0], text)
 
 
 def cmd_confirm_answer(root, job_id, answer):
@@ -12457,21 +12472,21 @@ def cmd_confirm_answer(root, job_id, answer):
         lines, items = read_backlog(root)
         for item in items:
             had = item["text"]
-            tagged = bool(item.get("confirm")) and confirm_key(confirm_parts(item["confirm"])[0]) == key
+            rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
+            tagged = len(rest) < len(item["confirm"])
             inline = _confirm_fill(had, key, text)
             if not tagged and inline == had:
                 continue
-            if tagged:
-                check_item_length(f"{inline} {text}")  # never cut the item's text to fit the answer
-            item["text"] = clean(f"{inline} {text}", ITEM_MAX) if tagged else inline
-            item["confirm"] = None if tagged else item.get("confirm")
+            new_text = f"{inline} {text}" if tagged else inline
+            check_item_length(new_text)  # never cut the item's text to fit the answer, marker or inline tag alike
+            item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
             lines[item["line"]] = format_item(item)
             filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
             if not item["done"] and spec_path(root, had).is_file() and not spec_path(root, item["text"]).exists():
                 os.replace(spec_path(root, had), spec_path(root, item["text"]))  # the pre-written spec follows its item
         if filled:
             write_backlog(root, lines)
-        for path in sorted((root / "jobs").glob("*/feature.md")):
+        for path in confirm_features(root, board):
             try:
                 before = path.read_text()
             except OSError:

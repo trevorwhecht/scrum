@@ -23027,11 +23027,11 @@ class ConfirmTagTest(unittest.TestCase):
         self.backlog(self.LINE, plain)
         _, items = board.read_backlog(self.root)
         tagged, other = items
-        self.assertEqual(tagged["confirm"], "Which spatulas do we own? | the 3 in the photo | none")
+        self.assertEqual(tagged["confirm"], ["Which spatulas do we own? | the 3 in the photo | none"])
         self.assertEqual(tagged["text"], "Order spatulas")
         self.assertEqual((tagged["id"], tagged["by"]), ("ab12", "t"))
         self.assertEqual(board.format_item(tagged), self.LINE)
-        self.assertIsNone(other["confirm"])
+        self.assertEqual(other["confirm"], [])
         self.assertEqual(board.format_item(other), plain)
 
     def feature(self, job_id, text):
@@ -23228,3 +23228,44 @@ class ConfirmTagTest(unittest.TestCase):
             board.cmd_confirm_answer(self.root, card, "a")
         self.assertIn(long_line, (self.root / "backlog.md").read_text())
         self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_answer_never_cuts_a_long_inline_item(self):
+        long_line = "- [ ] Order {confirm: Which spatulas?} " + "x" * (board.ITEM_MAX - 40) + " {#ab12}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "y" * 100)
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_two_tags_on_one_line_both_kept(self):
+        line = "- [ ] Order pans {#ab12} {confirm: Which pans? | steel} {confirm: How many pans? | 2} {by:t}"
+        self.backlog(line)
+        _, items = board.read_backlog(self.root)
+        self.assertEqual(board.format_item(items[0]), line)
+        board.cmd_confirm_scan(self.root)
+        cards = {c["title"]: c["id"] for c in self.cards()}
+        self.assertEqual(sorted(cards), ["Confirm: How many pans?", "Confirm: Which pans?"])
+        board.cmd_confirm_answer(self.root, cards["Confirm: Which pans?"], "a")
+        self.assertIn("- [ ] Order pans steel {#ab12} {confirm: How many pans? | 2} {by:t}\n",
+                      (self.root / "backlog.md").read_text())
+        out = board.cmd_confirm_answer(self.root, cards["Confirm: How many pans?"], "a")
+        self.assertEqual(out["places"], ["backlog.md {#ab12}"])
+        self.assertIn("- [ ] Order pans steel 2 {#ab12} {by:t}\n", (self.root / "backlog.md").read_text())
+
+    def test_documented_and_finished_tags_raise_no_card(self):
+        self.backlog()
+        self.feature("060-doc", "Write `{confirm: question}` or\n```\n{confirm: Which spatulas do we own? | x}\n```\n")
+        old = board.cmd_new(self.root, "Old cups")
+        with board.locked_board(self.root) as b:
+            board.find(b, old)["stage"] = "done"
+        self.feature(old, "We own {confirm: Which cups?}.\n")
+        self.feature("080-live", "Live {confirm: Which cups?} and `{confirm: Which cups?}`.\n")
+        (self.root / "project.md").write_text("# Project\n- Tags: `{confirm: <question>}`\n")
+        self.assertEqual([(p["where"], p["question"]) for p in board.confirm_places(self.root)],
+                         [("jobs/080-live/feature.md", "Which cups?")])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(len(self.cards()), 1)
+        board.cmd_confirm_answer(self.root, card, "two")
+        self.assertEqual((self.root / "jobs" / "080-live" / "feature.md").read_text(), "Live two and `{confirm: Which cups?}`.\n")
+        self.assertEqual((self.root / "jobs" / old / "feature.md").read_text(), "We own {confirm: Which cups?}.\n")
