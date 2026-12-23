@@ -742,7 +742,7 @@ class HeavyStepsLogTest(unittest.TestCase):
     """Job 1244: buildlock.py appends one line per run to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it) and
     never changes the exit code over it."""
     setUp, tearDown, run_wrap = BuildLockTest.setUp, BuildLockTest.tearDown, BuildLockTest.run_wrap
-    LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ check work wait=\d+\.\ds run=\d+\.\ds load5=\d+\.\d\d "
+    LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ check work wait=\d+\.\ds run=\d+\.\ds cpu=\d+\.\ds load5=\d+\.\d\d "
                       r"cores=\d+$")
 
     def wrap_in(self, *args, **env):
@@ -764,6 +764,17 @@ class HeavyStepsLogTest(unittest.TestCase):
         self.wrap_in(sys.executable, "-c", "import time; time.sleep(1.2)", SCRUM_BUILD_LOCK=str(self.dir / "sub" / "check.lock"))
         run = float(re.search(r" run=(\d+\.\d)s ", (self.dir / "heavy-steps.log").read_text()).group(1))
         self.assertGreaterEqual(run, 1.2)
+
+    def test_cpu_seconds_of_child_processes(self):
+        lock = str(self.dir / "sub" / "check.lock")
+        burn = ("import subprocess,sys; subprocess.call([sys.executable, '-c', "
+                "\"import time; exec('while time.process_time() < 1.0: pass')\"])")
+        self.wrap_in(sys.executable, "-c", burn, SCRUM_BUILD_LOCK=lock)
+        self.wrap_in(sys.executable, "-c", "import time; time.sleep(1.2)", SCRUM_BUILD_LOCK=lock)
+        burned, slept = [float(re.search(r" cpu=(\d+\.\d)s ", l).group(1))
+                         for l in (self.dir / "heavy-steps.log").read_text().splitlines()]
+        self.assertGreaterEqual(burned, 0.8)
+        self.assertLess(slept, 1.0)
 
     def test_unwritable_log_keeps_exit_code(self):
         bad = self.dir / "is-a-dir"
