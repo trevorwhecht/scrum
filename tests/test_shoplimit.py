@@ -1,6 +1,6 @@
 """Job 3098: shoplimit.py, each shop worker's own job limit. next_limit takes the clock as `now`, so no test reads the
 real one, and every file lives in a temp dir (SCRUM_REGISTRY)."""
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -346,6 +346,79 @@ class ShopLimitFileTest(unittest.TestCase):
                     self.assertFalse(path.exists())
                 else:
                     self.assertEqual((path.read_text(), path.stat().st_mtime_ns), (text, 1_000_000_000))
+
+
+class OverLimitTest(unittest.TestCase):
+    """Job 3137: a failure report lowers a worker's limit by one."""
+    def test_over_limit_lowers_blocks_and_restarts_settle(self):
+        state = {"limit": 4, "since": T0 - 5000, "why": "raised to 4: x", "at": T0 - 5000, "peak": 4, "blocked": {},
+                 "healthy_since": T0 - 900}
+        new, why = shoplimit.over_limit(state, T0, 8, "mm job 050-x ended unfinished")
+        self.assertEqual(why, "lowered to 3: mm job 050-x ended unfinished")
+        self.assertEqual((new["limit"], new["since"], new["why"], new["lowered_at"], new["at"]), (3, T0, why, T0, T0))
+        self.assertEqual(new["blocked"], {"4": T0 + 1800})
+        self.assertNotIn("healthy_since", new)
+        self.assertEqual(state["limit"], 4, "the input is never changed")
+        # a stored limit over the ceiling counts as the ceiling
+        new, why = shoplimit.over_limit({**state, "limit": 6}, T0, 3, "t")
+        self.assertEqual((new["limit"], new["blocked"], why), (2, {"3": T0 + 1800}, "lowered to 2: t"))
+        # no stored state: from start(ceiling)
+        new, why = shoplimit.over_limit(None, T0, 8, "t")
+        self.assertEqual((new["limit"], new["blocked"], why), (1, {"2": T0 + 1800}, "lowered to 1: t"))
+        # the blocked raise really holds the next_limit raise off
+        new, _ = shoplimit.over_limit({**state, "limit": 3, "healthy_since": T0 - 900}, T0, 8, "t")
+        later, moves = feed(new, ROOM, T0 + 30, T0 + 1500, running=99)
+        self.assertEqual(moves, [], "no raise back to 3 inside BLOCK_S")
+
+    def test_over_limit_floor_and_rate(self):
+        state = {"limit": 1, "since": T0 - 5000, "why": "w", "at": T0 - 5000, "peak": 2, "blocked": {}}
+        new, why = shoplimit.over_limit(state, T0, 1, "t")
+        self.assertEqual((new["limit"], why, new["blocked"]), (1, None, {"1": T0 + 1800}))
+        new, why = shoplimit.over_limit({**state, "limit": 1}, T0, 8, "t")
+        self.assertEqual((new["limit"], why, new["blocked"], new["since"]), (1, None, {"1": T0 + 1800}, T0 - 5000))
+        first, why = shoplimit.over_limit({**state, "limit": 5}, T0, 8, "a")
+        self.assertEqual(first["limit"], 4)
+        again, why = shoplimit.over_limit(first, T0 + 119, 8, "b")
+        self.assertEqual((again, why), (first, None), "a second report within LOWER_S changes nothing")
+        third, why = shoplimit.over_limit(first, T0 + 120, 8, "c")
+        self.assertEqual((third["limit"], why), (3, "lowered to 3: c"))
+
+    def test_report_saves_and_returns_the_move(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "shop-limit.json"
+        self.assertEqual(shoplimit.report(path, "shopmac", 8, "t", T0), (None, 1, "lowered to 1: t"))
+        self.assertEqual(json.loads(path.read_text())["shopmac"]["limit"], 1)
+        self.assertIsNone(shoplimit.report(path, "shopmac", 8, "t2", T0 + 5))
+
+    def test_report_and_update_hold_one_lock(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "shop-limit.json"
+
+        class Spy:
+            held = 0
+            entered = 0
+            def __enter__(self):
+                Spy.held, Spy.entered = 1, Spy.entered + 1
+            def __exit__(self, *a):
+                Spy.held = 0
+
+        seen = []
+        real_load, real_save = shoplimit.load, shoplimit.save
+        def load(p):
+            seen.append(("load", Spy.held))
+            return real_load(p)
+        def save(p, s):
+            seen.append(("save", Spy.held))
+            real_save(p, s)
+        with mock.patch.object(shoplimit, "LOCK", Spy()), mock.patch.object(shoplimit, "load", load), \
+                mock.patch.object(shoplimit, "save", save):
+            shoplimit.report(path, "shopmac", 8, "t", T0)
+            shoplimit.update(path, {}, T0 + 500, {"shopmac": 8, "mac2": 2}, {})
+        self.assertEqual(seen, [("load", 1), ("save", 1), ("load", 1), ("save", 1)])
+        self.assertEqual(Spy.entered, 2)
+        self.assertIsInstance(shoplimit.LOCK, type(threading.Lock()))
 
 
 if __name__ == "__main__":

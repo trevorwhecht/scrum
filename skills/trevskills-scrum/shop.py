@@ -354,6 +354,7 @@ for s in skills/*; do
 done'''))
 
 # ponytail: module globals with no lock; add one when a second thread calls probe(). Callers treat the dicts as read-only.
+TIMED_OUT: dict[str, float] = {}  # job 3137: alias -> time.monotonic() of its last timed-out run call (serve.py shop_tick reads it)
 _cache = {}  # alias -> (time.monotonic() of the probe, its result)
 _ready = {}  # alias -> (time.monotonic() of the ready() check, its result)
 REAL_RUN = subprocess.run  # run() refuses ssh under unittest unless a test replaced subprocess.run
@@ -382,6 +383,7 @@ def run(cmd: str, timeout: float, input: str | bytes | None = None, alias: str =
     try:
         r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **feed)
     except subprocess.TimeoutExpired:
+        TIMED_OUT[alias] = time.monotonic()
         _mark_down(alias)
         return subprocess.CompletedProcess(argv, 124, "", f"ssh {alias} timed out after {timeout} s")
     except OSError as e:
