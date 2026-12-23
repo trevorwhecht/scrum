@@ -4394,13 +4394,14 @@ def offload_boards():
     return out
 
 
-def offload_held(project, root, jobs):
+def offload_held(project, root, jobs, left=None):
     """The oldest (lowest numeric id) held `start` launch, or waiting child of a running Run-all parent (job 1947), offload_tick may send to the API runner instead of a new backlog
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES, `shop_full:<alias>` or `shop_heavy:<alias>`, a
     spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
     (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
-    not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies."""
+    not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies.
+    Job 3086: each job held on such a gate but skipped on its files appends `<id>: <first failing condition>` to `left`."""
     jobs_dir = Path(root) / "jobs"
     terms, busy = board.main_only_terms(), None
     for job in sorted(held_work(project, jobs), key=lambda j: (int(j["id"].split("-")[0]), j["id"])):
@@ -4415,8 +4416,12 @@ def offload_held(project, root, jobs):
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
-        if not files or board.stored_runs_on(root, job) == "main" or board.names_main_only(ftext + "\n" + text, terms) \
-                or board.shop_excluded(root, job, jobs):  # a simple job goes only once the shop would take it
+        why = "names no file" if not files else "stored Runs on main" if board.stored_runs_on(root, job) == "main" \
+            else "main-only term" if board.names_main_only(ftext + "\n" + text, terms) \
+            else "shop_excluded" if board.shop_excluded(root, job, jobs) else None  # a simple job goes only once the shop would take it
+        if why:
+            if left is not None:
+                left.append(f"{job['id']}: {why}")
             continue
         if busy is None:  # job 2131: a shop or cloudSpec job naming no file blocks only its own item, never every launch
             shops = {j["id"] for j in jobs if j.get("shop")}
@@ -4425,6 +4430,8 @@ def offload_held(project, root, jobs):
                    if (f := board.child_files(jobs_dir, j["id"])) or not j.get("cloudSpec")]
         if clear_of_busy(files, busy):
             return job
+        if left is not None:
+            left.append(f"{job['id']}: busy files")
     return None
 
 
@@ -4522,7 +4529,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
+    logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Simple scrum route takes. With the api route and
@@ -4551,13 +4558,15 @@ def offload_tick(project, repo, root, jobs, now=None):
             cloud_runner.settle(client_for, root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
+    left = []  # job 3086: held jobs offload_held passed over, and why
+
     def skipped(reason):
-        offload_skip_log(project, repo, reason, now)
+        offload_skip_log(project, repo, reason + (f"; held jobs left: {', '.join(left)}" if left else ""), now)
     if auto_continue(root) is None or board.shop_project_excluded(root, offload=True):
         return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
-    held_job = offload_held(project, root, jobs)  # held work needs no backlog line: claimable gates only new work
+    held_job = offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return skipped("nothing claimable")
     why = board.machine_ok(root, claim=True, cool=False)
