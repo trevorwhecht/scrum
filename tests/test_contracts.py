@@ -84,8 +84,8 @@ def duplicate_methods(source):
     """(class, method) for each method name one class body of `source` defines twice, sync or async, nested classes
     included. A `@<name>.setter`, `@<name>.deleter` or `@overload` definition is not a repeat."""
     def allowed(fn, deco):
-        if isinstance(deco, ast.Attribute) and deco.attr in ("setter", "deleter"):
-            return isinstance(deco.value, ast.Name) and deco.value.id == fn.name
+        if ast.unparse(deco) in (f"{fn.name}.setter", f"{fn.name}.deleter"):  # another property's setter is a repeat
+            return True
         return getattr(deco, "id", getattr(deco, "attr", None)) == "overload"
 
     found = []
@@ -127,8 +127,12 @@ class One:
     def e(self): pass
 class Two:
     def e(self): pass
+class Cross:
+    def f(self): pass
+    @g.setter
+    def f(self, v): pass
 """
-        self.assertEqual(duplicate_methods(sample), [("Twice", "a"), ("Inner", "b")])
+        self.assertEqual(duplicate_methods(sample), [("Twice", "a"), ("Cross", "f"), ("Inner", "b")])
         files = sorted((ROOT / "tests").glob("*.py"))
         self.assertIn("test_board.py", [f.name for f in files])
         self.assertEqual([f"{f.name}: {cls}.{name}" for f in files for cls, name in duplicate_methods(f.read_text())], [])
