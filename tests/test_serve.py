@@ -21857,6 +21857,32 @@ class UiSweepTickTest(unittest.TestCase):
             if want == "error":
                 self.assertEqual(log.call_args.args[:2], ("UI sweep", "error"))
 
+    def held_lines(self, rec_age, ticks=1, dirty=b" M x\n"):
+        """`UI sweep` `held` log_process calls over `ticks` ticks with a last record rec_age secs old."""
+        self.serve.UI_SWEEP_HELD_AT.clear()
+        self.addCleanup(self.serve.UI_SWEEP_HELD_AT.clear)
+        self.record(at=time.time() - rec_age, head=self.HEAD, result="pass")
+        self.dirty = dirty
+        with mock.patch.object(self.serve.board, "log_process") as log:
+            for _ in range(ticks):
+                self.tick()
+        return [c for c in log.call_args_list if c.args[:2] == ("UI sweep", "held")]
+
+    def test_held_line_names_gate_for_old_record(self):
+        lines = self.held_lines(49 * 3600)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].kwargs["gate"], "dirty tree")
+
+    def test_held_line_once_per_24h(self):
+        self.assertEqual(len(self.held_lines(49 * 3600, ticks=3)), 1)
+        self.serve.UI_SWEEP_HELD_AT["p"] -= 24 * 3600 + 1
+        with mock.patch.object(self.serve.board, "log_process") as log:
+            self.tick()
+        self.assertEqual(log.call_count, 1)
+
+    def test_no_held_line_for_young_record(self):
+        self.assertEqual(self.held_lines(47 * 3600), [])
+
     def test_skip_held_work_on_any_board(self):
         """Job 1876: held work (a queued launch) on another project's board stops the sweep; none lets it go on."""
         job = {"id": "j1", "stage": "build", "queued_launch": {"stage": "build"}}
