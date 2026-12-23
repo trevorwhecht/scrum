@@ -474,7 +474,8 @@ HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 
 
 def held_by_cached(root, job, stage, memo=None, stale_ok=False):
-    """held_by(root, job, stage), each job's result kept for HELD_BY_TTL seconds from its own read (job 2973: 73 board.json requests over 5 s,
+    """held_by(root, job, stage), each job's result kept for HELD_BY_TTL seconds from its own read
+    (job 2973: 73 board.json requests over 5 s,
     held_by's stats of a waiting job's gate files and project.md read 2-4 s on billmeez). A result stands while the job's
     own state it reads (stage, depends_on and their stages, pause, play queue, overlap hold, setup) is unchanged; a job that
     is not waiting is not cached (held_by returns None for it with no file read). `stale_ok` (board_with_activity's build

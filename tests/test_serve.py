@@ -28305,7 +28305,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "digest_alerts",
             "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
-            "cached_board"] + ["stored_runs_on", "held_by", "cpu_held"] * 2))
+            "cached_board"] + ["stored_runs_on", "held_by", "cpu_held", "routing_log", "resumable", "running", "waiting_on"] * 2))
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):
