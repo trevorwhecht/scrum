@@ -1597,7 +1597,9 @@ const VERBS = {spec: "Writing spec", plan: "Planning", build: "Building", check:
 const hoursMins = secs => `${Math.floor(secs / 3600)}h ${String(Math.floor(secs % 3600 / 60)).padStart(2, "0")}m`;
 const e2eWaitLine = w => `Waiting for the E2E queue ${hoursMins(w.waitSecs)}${w.holder ? `, held by ${w.holder.job} for ${hoursMins(w.holder.ageSecs)}` : ""}`;
 const answering = job => job.stage === "needs-human" && !!runs[job.key]?.alive && runs[job.key].action !== "discuss";
-const statusLine = job => !job.waitingOn && job.play_queued && job.ram_hold && !["done", "aborted"].includes(job.stage)
+const statusLine = job => !job.waitingOn && !job.paused && job.mainOnly && !["done", "aborted"].includes(job.stage)
+  ? `Main Mac only: ${job.mainOnly}. Starts when this Mac has room`
+  : !job.waitingOn && job.play_queued && job.ram_hold && !["done", "aborted"].includes(job.stage)
   ? `Waiting for RAM: ${job.ram_hold}`
   : !job.waitingOn && job.play_queued && job.cpuHeldSecs != null && !["done", "aborted"].includes(job.stage)
   ? `Waiting for CPU ${hoursMins(job.cpuHeldSecs)}`

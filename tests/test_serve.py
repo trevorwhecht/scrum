@@ -656,6 +656,21 @@ class ServeTest(unittest.TestCase):
                 self.assertNotIn("note", out)
                 self.assertNotIn("main_only", self.serve.gate_entries(self.root, {"id": out["id"]}))
 
+    def test_board_names_main_only_on_urgent_queued_job(self):
+        """Job 3106: only an urgent queued job the shop cannot run carries mainOnly."""
+        jobs = [{"id": "901-u", "stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"},
+                {"id": "902-n", "stage": "spec", "play_queued": "2026-01-01T00:00:00Z"},
+                {"id": "903-r", "stage": "spec", "urgent": True},
+                {"id": "904-s", "stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job in jobs:
+            folder = self.root / "jobs" / job["id"]
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.joinpath("feature.md").write_text("Fix it\nLane: fast\n" if job["id"] == "904-s"
+                                                     else "Look it up\nLane: task\n")
+        got = {j["id"]: j.get("mainOnly") for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        self.assertEqual(got, {"901-u": "task jobs run only here", "902-n": None, "903-r": None, "904-s": None})
+
     def draft_approval(self):
         """A live Message Helper draft in a temp dir, and the approved_by_trevor that names it."""
         tmp = tempfile.TemporaryDirectory()

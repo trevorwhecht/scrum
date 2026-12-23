@@ -13315,7 +13315,8 @@ def board_with_activity(root, project):
     (its `overlap_hold`, live holders only). A job not done or aborted whose
     board.orchestrator_model names a Fable model gets `fable: True` (the card's Fable chip). Every job gets `runsOn`
     (board.stored_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
-    waiting or has a queued `start` launch gets `shopWait: True` (job 1155). A stalled or limit-held job gets
+    waiting or has a queued `start` launch gets `shopWait: True` (job 1155). An urgent queued job only this Mac can run
+    gets `mainOnly` (board.main_only_reason, job 3106). A stalled or limit-held job gets
     `nextRetryAt` (epoch seconds, or None). A cpu_held job without ram_hold gets `cpuHeldSecs` (seconds since play_queued).
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
@@ -13373,6 +13374,9 @@ def board_with_activity(root, project):
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
+            if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
+                                                                              root, job.get("id"))):
+                job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
         if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
