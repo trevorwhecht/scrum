@@ -857,9 +857,10 @@ class DigestTextTest(unittest.TestCase):
         self.assertNotIn("out of date", open_order.orders_digest_text())
 
     def test_missing_or_empty_cache_says_not_loaded_and_lists_nothing(self):
-        self.assertIn("not loaded yet", open_order.orders_digest_text())
-        self.cache.write_text("")
-        text = open_order.orders_digest_text()
+        with unittest.mock.patch.object(open_order.threading, "Thread"):  # a refresh would write over the empty cache
+            self.assertIn("not loaded yet", open_order.orders_digest_text())
+            self.cache.write_text("")
+            text = open_order.orders_digest_text()
         self.assertIn("not loaded yet", text)
         self.assertNotIn("#", text)
 
