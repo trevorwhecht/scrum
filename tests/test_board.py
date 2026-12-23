@@ -22839,3 +22839,12 @@ class SyncLaneHealTest(unittest.TestCase):
     def test_no_header_leaves_lane_unset(self):
         job_id = self.job()
         self.assertIsNone(self.synced_lane(job_id))
+
+    def test_set_lane_is_left_unchanged(self):
+        job_id = self.job("Do it\nLane: simple\n", "Promoted to standard: sensitive path\n")
+        board.cmd_set(self.root, job_id, ["lane=debug"])
+        self.assertEqual(self.synced_lane(job_id), "debug")
+        healed = self.job("Do it\nLane: fast\n")
+        self.assertEqual(self.synced_lane(healed), "fast")
+        (self.root / "jobs" / healed / "promoted.md").write_text("Promoted to standard: later\n")
+        self.assertEqual(self.synced_lane(healed), "fast")
