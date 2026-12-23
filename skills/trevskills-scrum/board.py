@@ -2818,7 +2818,7 @@ PROCESSES = (
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
-                    "shop_tunnel_tick", "project_notes_tick"), ()),
+                    "shop_tunnel_tick", "project_notes_tick", "shop_limit_tick"), ()),
     ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "free_reset_scan_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
@@ -7435,6 +7435,12 @@ def shop_room_path() -> Path:
     return registry_path().parent / "shop-room.json"
 
 
+def shop_limit_path() -> Path:
+    """shop-limit.json beside projects.json: each shop worker's own job limit (job 3098), kept by serve.py's
+    shop_limit_tick through shoplimit.py and read back after a restart."""
+    return registry_path().parent / "shop-limit.json"
+
+
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
 RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
 EDIT_KINDS = "edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery"
@@ -10237,7 +10243,7 @@ def light_job(root, job: dict) -> bool:
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
-SHOP_HEAVY_PER_WORKER = 1  # heavy jobs one shop worker runs at once (serve.py shop_tick)
+SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once: shoplimit.heavy_slots' floor (job 3098)
 
 
 def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
@@ -10333,7 +10339,8 @@ def heavy_cap_reason(root, job=None) -> str | None:
 
 def shop_heavy_by_worker():
     """Counter of the heavy (heavy_job) stage-cloud `shop` jobs per worker alias, every registered board (shop_jobs_by_worker's
-    alias rule); serve.py shop_tick keeps a worker at SHOP_HEAVY_PER_WORKER."""
+    alias rule); serve.py shop_tick keeps a worker at shoplimit.heavy_slots of its shop limit (job 3098), never under
+    SHOP_HEAVY_PER_WORKER."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values()
                    for j in read_board(r / "scrum")["jobs"]
                    if j.get("stage") == "cloud" and j.get("shop") and heavy_job(r / "scrum", j))
