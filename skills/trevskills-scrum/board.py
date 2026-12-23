@@ -10401,7 +10401,7 @@ def ram_room(floor=1, light=False):
     return max(floor, room) if floor else room
 
 
-SESSION_RE = re.compile(r"(\S*/)?claude -p /trevskills-scrum [a-z-]+")
+SESSION_RE = re.compile(r"(\S*/)?claude -p (Slim simple session for (?=/trevskills-scrum resume ))?/trevskills-scrum [a-z-]+")
 ETIME_RE = re.compile(r"\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+) (.*)")  # ps etime: [[dd-]hh:]mm:ss, then the command
 
 
@@ -14412,6 +14412,51 @@ def require_scrum_dir(d: Path) -> Path:
     return d
 
 
+def _simple_reads():
+    """(lanes/simple.md, the command printing SKILL.md's Merge steps 1-2, the one printing its Headless sessions block):
+    what a slim simple session loads in place of SKILL.md."""
+    skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
+    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph simple.md step 3 waits on a background check by
+    return LANE_DIR / "simple.md", merge, headless
+
+
+def simple_resume_prompt(root, job) -> str:
+    """Job 3127: the prompt a note-less `resume` of a lane `simple` job runs, loading what simple_prompt loads instead of
+    SKILL.md, then simple.md's **Resume** paragraph. Only the states that paragraph covers get it: a held (stalled,
+    paused or limit-held) job with a worktree and base in build, check or merging, or in spec with a `pr`. Any other
+    resume (an answered question, a deploying or unbuilt spec stall, a BigBoy child) keeps the plain
+    `/trevskills-scrum resume <id>`."""
+    job_id, stage, base = job.get("id"), job.get("stage"), job.get("base")
+    plain = f"/trevskills-scrum resume {job_id}"
+    held = (job.get("stalled") or job.get("paused") or job.get("limitResetAt")
+            or str(job.get("reason") or "").startswith("stalled in "))
+    covered = stage in ("build", "check", "merging") or (stage == "spec" and job.get("pr"))
+    if job.get("lane") != "simple" or not (held and covered and job.get("worktree") and base):
+        return plain
+    try:
+        if job.get("parent") and find(read_board(root), job["parent"]).get("lane") != "runall":
+            return plain
+    except (SystemExit, OSError, ValueError, KeyError):
+        return plain
+    lane, merge, headless = _simple_reads()
+    root = os.path.abspath(root)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
+            f"WT={shlex.quote(job['worktree'])}; BASE={shlex.quote(base)}; "
+            f"DEFAULT={shlex.quote(base.removeprefix('origin/'))}; "
+            f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    return (f"Slim simple session for /trevskills-scrum resume {job_id} (a stalled simple-lane job in stage {stage}). "
+            f"Do not invoke the trevskills-scrum skill and never read SKILL.md. In your first message make these three "
+            f"Bash calls together (one call each, so no output passes the 30,000-character preview cut), each starting "
+            f"with `{defs}; `: (1) `cat {shlex.quote(str(lane))}`; (2) `{merge}`; (3) `{headless}`. (2) prints SKILL.md's "
+            f"`## Merge` steps 1-2, which Merge needs; (3) prints its Headless sessions block, which says how to wait on "
+            f"a background check without ending the turn. If any of the three prints nothing, run the plain "
+            f"`/trevskills-scrum resume {job_id}` command instead, by invoking the trevskills-scrum skill with the "
+            f"argument `resume {job_id}`. Otherwise run `B set --unpause $ID stage={stage} reason=` (before any other "
+            f"write; if it is refused, stop), then run the **Resume** paragraph of {lane} for job {job_id}, reading no "
+            f"other lane or SKILL file except as that lane says.")
+
+
 def simple_prompt(root, job) -> str:
     """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _simple_verdict calls fit
     (no parent or a Run-all parent, simple_read() found its anchors, not an ops job) gets a slim prompt that loads
@@ -14436,10 +14481,7 @@ def simple_prompt(root, job) -> str:
             return plain
     except (SystemExit, OSError, ValueError, KeyError):
         return plain
-    lane = LANE_DIR / "simple.md"
-    skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
-    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
-    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph simple.md step 3 waits on a background check by
+    lane, merge, headless = _simple_reads()
     boardpy = Path(__file__).resolve()
     root = os.path.abspath(root)  # job 1944: the session runs in root.parent, so a relative --dir must not reach $F (abspath keeps symlinks)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
