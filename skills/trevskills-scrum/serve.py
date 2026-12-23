@@ -848,9 +848,13 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
         with contextlib.ExitStack() as stack:  # the lock wait is in __enter__, so enter_context is what gets timed
             b = timed("launch_queued.spawn.locked_board", stack.enter_context, board.locked_board(root))  # the live job, re-read under the lock
             live = next((j for j in b["jobs"] if j["id"] == job_id), {})  # {}: removed meanwhile, nothing to mark
-            if proc is None:  # setdefault: a second click keeps the first time and launch
+            if proc is None:  # setdefault: a second click keeps the first time and launch, except a rework, whose latest pick's note wins (job 3107)
                 live.setdefault("play_queued", board.now())
-                live.setdefault("queued_launch", {"action": action, "prompt": prompt, "stage": live.get("stage")})
+                launch = {"action": action, "prompt": prompt, "stage": live.get("stage")}
+                if action == "rework":
+                    live["queued_launch"] = launch
+                else:
+                    live.setdefault("queued_launch", launch)
                 if manual:  # Trevor's click: play_queue_tick re-runs it past the CPU gate, as he sent it
                     live["play_queued_manual"] = True
                 if live and hold and held_over(live.get("play_queued")):  # re-checked on the live job
@@ -1492,7 +1496,7 @@ def parked_resume_tick() -> set[str]:
             continue
         found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
                   if str(j.get("reason") or "").startswith(PARKED_RESUME_REASONS) and board.stalled(j)
-                  and not j.get("paused") and not board.no_pr_job(j) and not board.simple_in_checkout(j)
+                  and not j.get("paused") and not board.no_pr_job(j, root) and not board.simple_in_checkout(j)
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
@@ -1880,8 +1884,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     timed = timed or board.untimed
     if board.simple_in_checkout(job):
         return SIMPLE_RESUME
-    if board.no_pr_job(job) and not task_resume_pick(job):
-        return TASK_RESUME if job.get("lane") == "task" else OPS_RESUME
+    if board.no_pr_job(job, root) and not task_resume_pick(job):
+        return TASK_RESUME if board.job_lane(root, job) == "task" else OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
     machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
@@ -3904,7 +3908,7 @@ def auto_resume(project, root, jobs):
             caused = True
             claim_cause(prev_id, project)
         prev_id = job.get("id")
-        if job.get("paused") or board.no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
+        if job.get("paused") or board.no_pr_job(job, root):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
             busy = resume_held(project, root, job, jobs, now) or busy
@@ -3952,7 +3956,7 @@ def auto_resume(project, root, jobs):
                     check_resumed = True
                 resume_job(project, root, job, jobs)
             continue
-        if not board.stalled(job) or board.simple_in_checkout(job) or board.no_pr_job(job) or running(project, job["id"]):
+        if not board.stalled(job) or board.simple_in_checkout(job) or board.no_pr_job(job, root) or running(project, job["id"]):
             continue
         key = f"{project}/{job['id']}"
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
@@ -6013,7 +6017,7 @@ def respawn_exited(project, root):
     alive, flagged = None, []
     for key, run in runs:
         job = next((j for j in jobs if j["id"] == key.split("/", 1)[1]), None)
-        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.simple_in_checkout(job) or board.no_pr_job(job) \
+        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.simple_in_checkout(job) or board.no_pr_job(job, root) \
                 or job.get("paused") or job.get("stalled") or board.queue_waiting(job):
             run["handled"] = True
             continue
@@ -6853,6 +6857,7 @@ AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CO
                             "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"}
 AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
 AUTO_ANSWER_FIRST_PERSON = re.compile(r"(?:^|\s)I(?:\s|'ve|\u2019ve)")  # a label in Trevor's voice, capital I as a whole word
+AUTO_ANSWER_PLACEHOLDER = re.compile(r"<[^<>\s][^<>]*>")  # an unfilled `<fix text>` in an option's command (job 3107)
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
 
@@ -6890,11 +6895,13 @@ def auto_answer_candidate(job, now, project=None):
     parsed = option_command(opt.get("command"))
     if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS):
         return False
+    if AUTO_ANSWER_PLACEHOLDER.search(str(opt.get("command") or "")):
+        return False  # an auto pick carries no note to fill the placeholder, so it would run the literal template (OWA job 3425)
     return not (project is not None and running(project, job.get("id")))
 
 
 AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent", "allow local network",
-                              "privacy settings")
+                              "privacy settings", "nodeviceconnectederror", "iphone not connected")
 
 
 def denied_stop(root, job):
@@ -7086,7 +7093,7 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
         return False
     if job.get("paused") or board.stalled(job) or job.get("play_queued") or job.get("queued_launch"):
         return False
-    if job.get("children") or board.no_pr_job(job):  # a parent or ops job: no worktree or builder to rework
+    if job.get("children") or board.no_pr_job(job, root):  # a parent or ops job: no worktree or builder to rework
         return False
     if board.job_lane(root, job) == "task":  # a task job's only lane has no diagnose step; a missing board lane reads feature.md
         return False

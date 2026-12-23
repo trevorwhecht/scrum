@@ -27766,6 +27766,16 @@ class AutoAnswerTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertFalse(self.candidate(self.ask(label=label)))
 
+    def test_unfilled_placeholder_command_is_not_a_candidate(self):
+        """Job 3107: an auto pick carries no note, so a rework option still holding `<...>` would run the literal template."""
+        for command in ('rework {id} "send back with the <template name> template"', 'rework {id} "set the front width to <width>"',
+                        'followup {id} "<fix>"'):
+            with self.subTest(command=command):
+                self.assertFalse(self.candidate(self.ask(command=command)))
+        for command in ('rework {id} "fix it, width < 5 and > 2"', 'rework {id} "fix it"'):
+            with self.subTest(command=command):
+                self.assertTrue(self.candidate(self.ask(command=command)))
+
     def test_plain_label_is_still_a_candidate(self):
         for label in ("Try again", "Retry in dev", "Continue Is fine"):
             with self.subTest(label=label):
@@ -27864,7 +27874,8 @@ class AutoAnswerTest(unittest.TestCase):
     def test_denied_stop_blocks_rework_pick(self):
         """Job 3042: a rework pick on a stop only a permission clears is held, as a resume pick is."""
         for phrase in ("Read denied by permission", "authorization denied", "tools absent",
-                       "allow Local Network for python3.14", "macOS Privacy Settings"):
+                       "allow Local Network for python3.14", "macOS Privacy Settings",
+                       "NoDeviceConnectedError", "iPhone not connected"):
             for command in ("rework {id} \"fix it\"", "resume {id}"):
                 with self.subTest(phrase=phrase, command=command):
                     jid = self.ask(command=command)
