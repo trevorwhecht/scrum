@@ -23294,14 +23294,13 @@ class ApprovalAuditTest(unittest.TestCase):
         self.assertEqual(self.audit("2026-12-25")[0], 75)
 
     def test_approval_audit_dates_are_local(self):
-        """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit."""
-        old = os.environ.get("TZ")
-        os.environ["TZ"] = "America/Los_Angeles"
-        time.tzset()
-        self.addCleanup(lambda: (os.environ.pop("TZ") if old is None else os.environ.update(TZ=old), time.tzset()))
+        """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit.
+        A child process takes TZ at start: the shop Mac's Python has no time.tzset (job 3204)."""
         self.job("487-evening", at="2026-12-23T04:06:18+00:00", draft_id=None)
-        self.assertEqual(self.audit()[0], 75)
-        self.assertEqual(self.audit("2026-12-22")[0], 1)
+        for since, code in (("2026-12-23", 75), ("2026-12-22", 1)):
+            run = subprocess.run([sys.executable, board.__file__, "approval-audit", "--since", since],
+                                 env={**os.environ, "TZ": "America/Los_Angeles"}, capture_output=True, text=True)
+            self.assertEqual(run.returncode, code, run.stdout + run.stderr)
 
 
 class ChatOnlyTest(unittest.TestCase):
