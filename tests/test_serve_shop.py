@@ -2,6 +2,7 @@
 cloud_tick requeues a shop session that ended without a PR. Every shop.py function is a mock: no test reaches ssh."""
 import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -971,6 +972,49 @@ class ShopTickTest(unittest.TestCase):
         self.running_builds(1)
         self.serve.write_shop_room()
         self.assertEqual(self.room_file()["workers"], ["mac2"])
+
+    def since(self, secs):
+        """The play_queued stamp board.now() would have written `secs` ago."""
+        return datetime.fromtimestamp(time.time() - secs, timezone.utc).isoformat(timespec="seconds")
+
+    def test_quick_jobs_go_oldest_first_across_projects(self):
+        self.running_builds(1)  # one free slot
+        build = self.fast("040-b", play_queued=self.since(900))
+        newer = self.fast("060-q", urgent=True, play_queued=self.since(60))
+        older = self.fast("070-q", urgent=True, play_queued=self.since(600))
+        root = self.project("mm", [build, newer, older])
+        self.assertEqual(self.tick(), self.started("070-q"), "the older quick job, before an older build")
+        self.assertEqual([self.job(root, j)["stage"] for j in ("040-b", "060-q")], ["spec", "spec"])
+        with self.subTest("the same stamp: the lowest numeric id"):
+            at = self.since(300)
+            self.project("mm", [self.fast("1000-q", urgent=True, play_queued=at), self.fast("999-q", urgent=True, play_queued=at)])
+            self.assertEqual(self.tick(), self.started("999-q"))
+        with self.subTest("across projects: the oldest quick job's project has its pass first"):
+            self.sh.reset_mock()
+            self.project("mm", [self.fast("060-q", urgent=True, play_queued=self.since(60))])
+            self.project("nn", [self.fast("080-b", play_queued=self.since(900))])
+            self.project("oo", [self.fast("090-q", urgent=True, play_queued=self.since(600))])
+            shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("nn", "mm", "oo")]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(self.serve.shop_tick_bg(shops))
+                self.join_shop_ticks()
+            self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
+
+    def test_quick_job_respects_pause_and_worker_holds(self):
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("060-q", urgent=True, paused=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        holds = (("backoff", mock.patch.dict(self.serve.SHOP_RETRY_AT, {"shopmac": time.time() + 600})),
+                 ("cooled down", mock.patch.object(self.board, "cooling_down", side_effect=lambda alias=None: alias == "shopmac")),
+                 ("low disk", mock.patch.dict(self.serve.SHOP_STATS, {"value": [{"name": "shopmac", "free_disk_gb": 1}]})))
+        for why, hold in holds:
+            with self.subTest(why), hold:
+                self.assertEqual(self.tick(), (False, "", ""))
+                self.assertIn(why, self.serve.SHOP_WHY["shopmac"])
+                self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual(self.tick(), self.started("060-q"))
 
     def test_machine_status_shop_limit(self):
         """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is

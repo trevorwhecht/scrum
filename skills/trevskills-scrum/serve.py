@@ -5207,7 +5207,7 @@ def shop_tick_bg(shops) -> bool:
                 sync()
             except (Exception, SystemExit) as e:
                 print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
-            for project, repo, root in shops:
+            for project, repo, root in sorted(shops, key=lambda s: shop_quick_first(s[0], s[2])):  # job 3106
                 for name, step in (("shop park", park), ("shop hard stop", shop_hard_stop), ("shop resume", resume)):  # job 1994: each in its own guard
                     try:
                         step(project, repo, root)
@@ -5264,6 +5264,23 @@ def shop_held_pool(project, root, jobs) -> list:
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
 
 
+def quick_order(job):
+    """Job 3106: quick jobs' send order, oldest play_queued first, then lowest numeric id."""
+    return str(job.get("play_queued") or ""), int(job["id"].split("-")[0]), job["id"]
+
+
+def shop_quick_first(project, root) -> tuple:
+    """shop_tick_bg's order of projects (job 3106): those holding a quick job (board.quick_job) the shop may take come
+    first, by their oldest one (quick_order); the rest keep their order. An unreadable board sorts with the rest."""
+    try:
+        oldest = min((quick_order(j) for j in shop_held_pool(project, root, board.read_board(root)["jobs"])
+                      if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"), default=None)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: {project}: shop order: {e}", file=sys.stderr, flush=True)
+        return (1,)
+    return (1,) if oldest is None else (0, *oldest)
+
+
 def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
@@ -5281,7 +5298,8 @@ def shop_tick(project, repo, root) -> bool:
     with tunnel=True would not refuse it) sends nothing; its held jobs get a `shop_full:<alias>` gate (passed_over) for each
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
-    Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
+    Order: quick jobs (board.quick_job) first, oldest play_queued then lowest id (job 3106), and shop_tick_bg gives the
+    project with the oldest one its pass first. Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
     half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
     jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
@@ -5328,7 +5346,8 @@ def shop_tick(project, repo, root) -> bool:
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
-    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
+    pool.sort(key=lambda j: (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: quick jobs before all else
+              (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
     new_ok = lambda: auto_continue(root) is not None and not running(project, "run-all") and claimable(root)
