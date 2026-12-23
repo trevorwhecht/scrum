@@ -15977,7 +15977,10 @@ class Handler(BaseHTTPRequestHandler):
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
-                    spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True)
+                    if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
+                        ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
+                        return 202, {"id": job_id, "feature": text,
+                                     "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock

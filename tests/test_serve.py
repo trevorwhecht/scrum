@@ -602,6 +602,25 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(spawn.call_args.args[2:], (job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(path.read_text(), before)
 
+    def test_backlog_add_now_held_start_says_so(self):
+        """Job 3100: an add-now start that spawn queued (None) answers held with the job's current gate text, else
+        "queued, not started"; a start that ran answers no held."""
+        self.keep_backlog()
+
+        def held(project, root, job_id, *a, **k):
+            self.serve.board.note_queue_gate(root, job_id, "hard_stop", reason="hard_stop: owa at 98%")
+            return None
+        with mock.patch.object(self.serve, "spawn", side_effect=held):
+            code, out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Compa the pickup", "urgency": "now"})
+        self.assertEqual(code, 202)
+        self.assertEqual(out, {"id": out["id"], "feature": "Text Compa the pickup", "held": "hard_stop: owa at 98%"})
+        with mock.patch.object(self.serve, "spawn", return_value=None):
+            out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Dylan", "urgency": "now"})[1]
+        self.assertEqual(out["held"], "queued, not started")
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
+            out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
+        self.assertEqual(set(out), {"id", "feature"})
+
     def test_backlog_add_now_records_approval(self):
         """Job 2983: scrum_add's approved_by_trevor lands in jobs/<id>/approval.json, never in feature.md."""
         self.keep_backlog()
