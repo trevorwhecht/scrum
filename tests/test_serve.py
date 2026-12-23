@@ -19721,6 +19721,27 @@ class E2eFullTest(unittest.TestCase):
         rec, runs, calls, _, _ = self.run_attempts([lock, "5 passed (9s)\n"], [1, 0])
         self.assertEqual((rec["result"], runs, calls), ("pass", 2, [(62501, signal.SIGTERM)]), "gone after TERM")
 
+    def test_db_down_is_busy_and_runs_nothing(self):
+        """Docker quit: db_up on the worktree's .env.local says up false, so the run is busy (due again), never error."""
+        (self.wt / ".env.local").write_text("DATABASE_URL=postgresql://u@localhost:5433/db\n")
+        (self.wt / "run-e2e.sh").write_text("echo run >> runs.txt\n")
+        (self.wt / "runs.txt").unlink(missing_ok=True)
+        with mock.patch.object(self.serve.board, "db_up", return_value={"up": False, "started": True}) as up:
+            rec, lines = processes_logged(lambda: self.serve.e2e_full_run(
+                self.repo, self.root, "sh run-e2e.sh", self.base, 123.0, "lg"))
+        self.assertEqual(up.call_args.args[0], self.wt / ".env.local")
+        self.assertEqual((rec["result"], rec["exit"], rec["failed"], rec["lastGreen"]), ("busy", None, [], "lg"))
+        self.assertEqual(json.loads((self.root / "e2e-full.json").read_text()), rec)
+        self.assertFalse((self.wt / "runs.txt").exists())
+        self.assertEqual([line["result"] for line in lines], ["busy"])
+
+    def test_db_up_falls_back_to_env_and_runs_when_up(self):
+        (self.wt / ".env").write_text("DATABASE_URL=postgresql://u@localhost:5433/db\n")
+        with mock.patch.object(self.serve.board, "db_up", return_value={"up": True, "started": False}) as up:
+            rec, runs, _, _, _ = self.run_attempts(["1 passed\n"], [0])
+        self.assertEqual(up.call_args.args[0], self.wt / ".env")
+        self.assertEqual((rec["result"], runs), ("pass", 1))
+
     def test_stale_dev_lock_twice_is_busy(self):
         self.dev_log(61566).write_text("x\n")
         lock = next_dev_lock_output()

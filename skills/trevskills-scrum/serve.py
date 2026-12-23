@@ -3416,6 +3416,12 @@ def e2e_full_run(repo, root, cmd, head, at, last_green, retried=False, attach=No
         else:
             wt = e2e_full_worktree(repo, root, head)  # the run's cwd: no main-checkout dev server holds its Next dev lock
             before = board.listeners()
+            env_file = next((p for p in (wt / ".env.local", wt / ".env") if p.exists()), wt / ".env")
+            if board.db_up(env_file).get("up") is False:  # Docker quit: next dev would wait out Playwright's 180 s webServer timeout
+                rec = {"at": at, "head": head, "result": "busy", "exit": None, "failed": [], "lastGreen": last_green}
+                write_e2e_full(root, rec)
+                board.log_process("Full E2E on main", "busy", repo=str(repo), head=head, reason="database down")
+                return rec
         env = {**os.environ, "SCRUM_BUILD_LOCK": str(Path.home() / ".claude" / "trevskills-scrum" / "e2e.lock")}
         log = root / "e2e-full.log"
         lock = stopped = None
