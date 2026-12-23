@@ -7912,7 +7912,7 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     if quick_job(root, job):  # job 3106: the shop's reserved slot takes it at once, with no hold on this Mac first
         return False
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
-    if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*(?:simple|lilguy)\b", feature, re.I)  # legacy lilguy = simple
+    if not (job_lane(root, job) == "simple" or header_in(feature, "Lane", LANES) == "simple"  # a pinned header Lane (legacy lilguy = simple), never prose
             or runall and _health_file(fit_file(folder), dict).get("fit") is True):
         return False
     try:
@@ -10514,8 +10514,8 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
         return points >= BIG_POINTS
     text = str(job.get("text") or "")
     lane = header_value(spec_path(root, text), "Lane", LANES) if text else None
-    if not lane and (m := re.search(r"\bLane:\s*(" + "|".join(LANES) + r")\b", text, re.I)):
-        lane = legacy_lane(m[1].lower())
+    if not lane:
+        lane = header_in(feature_text(text), "Lane", LANES)  # job 3150: only a clause feature_text pins, never prose
     return lane not in LIGHT_LANES
 
 
