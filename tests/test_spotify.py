@@ -228,6 +228,13 @@ class ControlTest(Base):
         self.assertIn("playlist", str(cm.exception))
         self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play") or c[1].endswith("/search")])
 
+    def test_play_own_playlist_server_error_is_not_a_login_problem(self):
+        self.own_pages(500)
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            spotify.play("beam me up", "playlist")
+        self.assertEqual(str(cm.exception), "Spotify GET /me/playlists failed (HTTP 500): Insufficient client scope")
+        self.assertFalse([c for c in self.api_calls() if c[1].endswith("/me/player/play") or c[1].endswith("/search")])
+
     def test_play_no_hit(self):
         self.routes["GET /search"] = (200, {"tracks": {"items": []}})
         with self.assertRaises(mcp_bridge.ToolError):
