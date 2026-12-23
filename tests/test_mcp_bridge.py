@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import io, json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,6 +54,39 @@ def write_draft(case, draft_id=DRAFT_ID, **over):
 
 
 APPROVAL = {"draft_id": DRAFT_ID, "person": "Nick Poma", "channel": "text", "message": "Your order is ready for pickup."}
+
+
+class FakeHelper:
+    """Stands in for message_helper: draft writes a draft file, send marks it sent; every argv is kept."""
+
+    def __init__(self, drafts):
+        self.drafts, self.calls, self.made = drafts, [], 0
+        self.reply = None  # a dict to answer instead, or an exception to raise
+        self.on_draft = None
+
+    def __call__(self, argv, **kw):
+        args = argv[argv.index("message_manager.core.message_helper") + 1:]
+        self.calls.append(args)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        if isinstance(self.reply, subprocess.CompletedProcess):
+            return self.reply
+        if self.reply is not None:
+            out = self.reply
+        elif args[0] == "draft":
+            self.made += 1
+            draft_id = f"{self.made:016x}"
+            record = {"id": draft_id, "person": "Nick Poma", "channel": args[1].split("=", 1)[1], "to": "+1555",
+                      "text": f"Draft number {self.made}", "created": time.time()}
+            (self.drafts / f"{draft_id}.json").write_text(json.dumps({**record, "sent": None}))
+            if self.on_draft:
+                self.on_draft()
+            out = {"status": "drafted", **record}
+        else:
+            path = self.drafts / f"{args[1]}.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "sent": time.time()}))
+            out = {"status": "sent", "reason": ""}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
 
 
 def by_action(tools):
@@ -783,6 +816,162 @@ class BridgeTest(unittest.TestCase):
                 else:
                     self.assertIn("at least one real word", text)
 
+    def helper(self):
+        """A temp drafts dir and connector state, with message_helper faked."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        drafts = Path(tmp.name) / "drafts"
+        drafts.mkdir()
+        fake = FakeHelper(drafts)
+        for patch in (unittest.mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(drafts),
+                                                            "SCRUM_REGISTRY": str(Path(tmp.name) / "projects.json")}),
+                      unittest.mock.patch.object(mcp_bridge.subprocess, "run", fake),
+                      unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: "/x/uv")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return fake
+
+    def stored(self, fake, draft_id):
+        return json.loads((fake.drafts / f"{draft_id}.json").read_text())
+
+    def ok(self, name, args):
+        r = self.call(name, args)
+        self.assertFalse(r["isError"], r)
+        return json.loads(r["content"][0]["text"])
+
+    def refused(self, name, args):
+        r = self.call(name, args)
+        self.assertTrue(r["isError"], r)
+        return r["content"][0]["text"]
+
+    def new_draft(self, about="order is ready"):
+        return self.ok("message_draft", {"query": "nick", "channel": "text", "about": about})
+
+    def send_args(self, draft, **over):
+        return {"draft_id": draft["draft_id"], "person": draft["person"], "channel": draft["channel"],
+                "message": draft["message"], **over}
+
+    def job_draft(self, fake, draft_id="abcdefabcdefabcd"):
+        record = {"id": draft_id, "person": "Nick Poma", "channel": "text", "to": "+1555",
+                  "text": "Your order is ready for pickup.", "created": time.time(), "sent": None}
+        (fake.drafts / f"{draft_id}.json").write_text(json.dumps(record))
+
+    def test_message_draft_creates_and_shows(self):
+        fake = self.helper()
+        out = self.new_draft()
+        self.assertEqual((out["draft_id"], out["person"], out["channel"], out["message"]),
+                         ("0000000000000001", "Nick Poma", "text", "Draft number 1"))
+        self.assertEqual(fake.calls[-1], ["draft", "--channel=text", "--about=order is ready", "--", "nick"])
+        shown = self.ok("message_draft", {"draft_id": out["draft_id"]})
+        self.assertEqual((shown["person"], shown["channel"], shown["message"]), ("Nick Poma", "text", "Draft number 1"))
+        self.assertNotIn("note", shown)
+        for over, word in (({"sent": time.time()}, "sent"), ({"sent": None, "created": time.time() - 3700}, "expired")):
+            with self.subTest(word):
+                path = fake.drafts / f"{out['draft_id']}.json"
+                path.write_text(json.dumps({**self.stored(fake, out["draft_id"]), **over}))
+                self.assertIn(word, self.ok("message_draft", {"draft_id": out["draft_id"]})["note"])
+        self.assertEqual(len(fake.calls), 1)  # showing drafts nothing
+        for reply, reason in (({"status": "refused", "reason": "Nick Poma has no Gmail thread"}, "has no Gmail thread"),
+                              ({"status": "failed", "reason": "draft failed (Timeout)"}, "draft failed")):
+            fake.reply = reply
+            self.assertIn(reason, self.refused("message_draft", {"query": "nick", "channel": "gmail", "about": "hi"}))
+        for bad in ({}, {"query": "nick"}, {"query": "nick", "channel": "text"}, {"about": "x"},
+                    {"query": "nick", "channel": "sms", "about": "x"}, {"draft_id": "../x"}):
+            with self.subTest(bad=bad):
+                self.refused("message_draft", bad)
+
+    def test_message_draft_revision_keeps_all_facts_and_retires_old(self):
+        fake = self.helper()
+        first = self.new_draft("came out sick")
+        second = self.ok("message_draft", {"draft_id": first["draft_id"], "about": "get him stoked"})
+        self.assertEqual(fake.calls[-1], ["draft", "--channel=text", "--about=came out sick\nget him stoked", "--", "nick"])
+        self.assertEqual(second["message"], "Draft number 2")
+        old = self.stored(fake, first["draft_id"])
+        self.assertEqual(old["superseded"], second["draft_id"])
+        self.assertIsNotNone(old["sent"])
+        self.assertIsNotNone(old["text"])
+        self.assertIn("replaced", self.refused("message_send", self.send_args(first)))
+        self.assertIn(second["draft_id"], self.refused("message_draft", {"draft_id": first["draft_id"], "about": "x"}))
+        third = self.ok("message_draft", {"draft_id": second["draft_id"], "about": "tomorrow"})
+        self.assertIn("--about=came out sick\nget him stoked\ntomorrow", fake.calls[-1])
+        fake.reply = {"status": "failed", "reason": "draft failed (Timeout)"}
+        self.assertIn("draft failed", self.refused("message_draft", {"draft_id": third["draft_id"], "about": "more"}))
+        fake.reply = None
+        self.assertIsNone(self.stored(fake, third["draft_id"])["sent"])  # the old one is still usable
+
+        def send_while_writing():
+            path = fake.drafts / f"{third['draft_id']}.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "sent": time.time()}))
+        fake.on_draft = send_while_writing
+        said = self.refused("message_draft", {"draft_id": third["draft_id"], "about": "late fact"})
+        self.assertIn("was sent", said)
+        self.assertNotIn("superseded", self.stored(fake, third["draft_id"]))
+        fourth = self.new_draft()
+
+        def replaced_while_writing():
+            path = fake.drafts / f"{fourth['draft_id']}.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "sent": time.time(),
+                                        "superseded": "ffffffffffffffff"}))
+        fake.on_draft = replaced_while_writing
+        self.assertIn("replaced by ffffffffffffffff",
+                      self.refused("message_draft", {"draft_id": fourth["draft_id"], "about": "late"}))
+        fake.on_draft = None
+        calls = len(fake.calls)
+        self.assertIn("was sent", self.refused("message_draft", {"draft_id": third["draft_id"], "about": "again"}))
+        self.job_draft(fake)
+        self.assertIn("all the facts", self.refused("message_draft", {"draft_id": "abcdefabcdefabcd", "about": "x"}))
+        self.assertEqual(len(fake.calls), calls)
+
+    def test_message_send_needs_read_or_right_away(self):
+        fake = self.helper()
+        self.job_draft(fake)  # the connector never showed it
+        args = {"draft_id": "abcdefabcdefabcd", "person": "Nick Poma", "channel": "text",
+                "message": "Your order is ready for pickup."}
+        for words in (None, "", "send it", "yes"):
+            with self.subTest(words=words):
+                said = self.refused("message_send", {**args, **({"send_right_away": words} if words is not None else {})})
+                self.assertIn("message_draft", said)
+        self.assertEqual(fake.calls, [])
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            out = self.ok("message_send", {**args, "send_right_away": "Just SEND it to him"})
+        self.assertIn("Just SEND it to him", log.getvalue())
+        self.assertEqual(out["message"], "Your order is ready for pickup.")
+        other = self.new_draft()
+        path = fake.drafts / f"{other['draft_id']}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "text": "Changed after he heard it"}))
+        self.assertIn("message_draft", self.refused("message_send", self.send_args(other, message="Changed after he heard it")))
+        self.ok("message_send", self.send_args(self.new_draft(), send_right_away="send it right away"))
+
+    def test_approved_draft_goes_out(self):
+        fake = self.helper()
+        draft = self.new_draft()
+        out = self.ok("message_send", self.send_args(draft, message="Draft  number 1"))
+        self.assertEqual((out["status"], out["message"], out["person"]), ("sent", "Draft number 1", "Nick Poma"))
+        self.assertEqual(fake.calls[-1], ["send", draft["draft_id"], "--person=Nick Poma", "--channel=text",
+                                          "--text=Draft number 1", "--yes"])
+        calls = len(fake.calls)
+        self.assertIn("already sent", self.refused("message_send", self.send_args(draft)))
+        for bad in ({"message": "Words the chat wrote"}, {"person": "Mike"}, {"channel": "gmail"}):
+            with self.subTest(bad=bad):
+                self.refused("message_send", self.send_args(self.new_draft(), **bad))
+        self.assertEqual([c for c in fake.calls[calls:] if c[0] == "send"], [])
+
+    def test_message_send_failure_and_timeout(self):
+        fake = self.helper()
+        draft = self.new_draft()
+        fake.reply = {"status": "failed", "reason": "Messages did not send it: nothing went out"}
+        self.assertIn("nothing went out", self.refused("message_send", self.send_args(draft)))
+        fake.reply = {"status": "refused", "reason": "--text differs from the draft"}
+        self.assertIn("differs", self.refused("message_send", self.send_args(draft)))
+        fake.reply = subprocess.TimeoutExpired("uv", 120)
+        said = self.refused("message_send", self.send_args(draft))
+        self.assertIn("may have gone out", said)
+        self.assertIn("check the thread", said)
+        for code, out in ((1, "Traceback"), (0, "not json")):
+            with self.subTest(out=out):
+                fake.reply = subprocess.CompletedProcess([], code, out, "")
+                self.assertIn("may have gone out", self.refused("message_send", self.send_args(draft)))
+
     def test_map(self):
         f = Path(self.tmp.name) / "map.md"
         f.write_text("# Map\nvanguard: ~/Developer/repos/vanguard\n")
@@ -1344,7 +1533,7 @@ class BridgeTest(unittest.TestCase):
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
-                   "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next"}
+                   "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]

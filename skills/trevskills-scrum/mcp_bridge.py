@@ -72,7 +72,7 @@ scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answe
 requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -760,6 +760,7 @@ ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists 
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
 MESSAGES_DAYS_MAX = 30
+MESSAGE_CHANNELS = ("text", "instagram", "gmail")
 MESSAGE_FIND_LIMIT_MAX = 50
 MESSAGES_READ_DAYS_MAX = 365
 UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
@@ -808,17 +809,19 @@ def t_scrum_messages(a):
     return out or "{}"
 
 
-def _message_helper(name, args):
+def _message_helper(name, args, after=""):
+    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing."""
     argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
     try:
         r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
     except (OSError, subprocess.SubprocessError) as e:
-        raise ToolError(f"could not run {name} ({e.__class__.__name__}); this tool only works on the Mac")
+        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
     out = (r.stdout or "").strip()
     if r.returncode != 0:
-        raise ToolError(f"{name} failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+        said = (out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"
+        raise ToolError(f"{name} failed: {said}" + (f"; {after}" if after else ""))
     return out or "{}"
 
 
@@ -846,6 +849,124 @@ def t_message_find(a):
 def t_message_read(a):
     q, days = _message_query(a), _whole(a, "days", 30, MESSAGES_READ_DAYS_MAX)
     return _message_helper("scrum_message_read", ["read", "--days", str(days), "--", q])
+
+
+MAYBE_SENT = "it may have gone out: check the thread before trying again"
+SEND_AT_ONCE = ("right away", "just send")
+
+
+def _helper_json(name, args, after=""):
+    try:
+        out = json.loads(_message_helper(name, args, after))
+    except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        raise ToolError(f"{name} gave no result" + (f"; {after}" if after else ""))
+    return out
+
+
+def _draft_state(change=None):
+    """Each draft id's query, channel, about list and the words last shown, kept beside projects.json under one lock."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "message-drafts.json"
+    with open(folder / "message-drafts.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        if change is not None:
+            change(state)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, path)
+    return state
+
+
+def _shown(draft_id, record, note="", **entry):
+    """The reply holding a draft's exact words, recorded as the words read."""
+    read = {k: record[k] for k in ("person", "channel", "text")}
+    _draft_state(lambda state: state.setdefault(draft_id, {}).update(entry, read=read))
+    out = {"draft_id": draft_id, "person": read["person"], "channel": read["channel"], "message": read["text"]}
+    return json.dumps({**out, "note": note} if note else out, ensure_ascii=False)
+
+
+def _new_draft(query, channel, about):
+    """(Message Helper's new draft record, its connector state entry)."""
+    text = "\n".join(about)
+    out = _helper_json("message_draft", ["draft", f"--channel={channel}", f"--about={text}", "--", query])
+    if out.get("status") != "drafted":
+        names = out.get("matches") or out.get("closest")
+        raise ToolError(f"no draft: {out.get('reason') or out.get('status')}" + (f" {names}" if names else ""))
+    return out, {"query": query, "channel": channel, "about": about}
+
+
+def _retire(old_id, new_id):
+    """Marks the old draft replaced under message_helper's own file lock, so it can be neither sent nor approved."""
+    import board  # beside this file
+    with open(board.drafts_dir() / f"{old_id}.json", "r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        record = json.load(f)
+        if record.get("superseded"):
+            raise ToolError(f"that draft was already replaced by {record['superseded']}")
+        if record.get("sent") is not None:
+            raise ToolError("the old draft was sent while the new one was being written; check the thread")
+        record.update(sent=time.time(), superseded=new_id)
+        f.seek(0)
+        f.truncate()
+        json.dump(record, f, ensure_ascii=False)
+
+
+def t_message_draft(a):
+    import board  # beside this file
+    draft_id, about, channel = (str(a.get(k) or "").strip() for k in ("draft_id", "about", "channel"))
+    if not draft_id:
+        if channel not in MESSAGE_CHANNELS or not about:
+            raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
+        out, entry = _new_draft(_message_query(a), channel, [about])
+        return _shown(out["id"], out, **entry)
+    if a.get("query") or channel:
+        raise ToolError("pass draft_id alone, or with about to redraft it; query and channel start a new draft")
+    record, why = board.read_draft(draft_id)
+    if record is None:
+        raise ToolError(why)
+    replaced = record.get("superseded")
+    if not about:
+        note = (f"replaced by draft {replaced}" if replaced else "already sent" if record.get("sent") is not None
+                else "expired: redraft it with about" if time.time() - record["created"] >= board.DRAFT_TTL_S else "")
+        return _shown(draft_id, record, note)
+    if replaced:
+        raise ToolError(f"that draft was already replaced by {replaced}")
+    if record.get("sent") is not None:
+        raise ToolError("that draft was sent, so it is not redrafted; a follow-up is a new draft")
+    was = _draft_state().get(draft_id, {})
+    if not was.get("about"):
+        raise ToolError("the connector does not know the facts behind that draft; draft it again with all the facts "
+                        "(message_draft with query, channel and about)")
+    out, entry = _new_draft(was["query"], was["channel"], [*was["about"], about])
+    _retire(draft_id, out["id"])
+    return _shown(out["id"], out, **entry)
+
+
+def t_message_send(a):
+    import board  # beside this file
+    draft_id, person, channel, message = (str(a.get(k) or "") for k in ("draft_id", "person", "channel", "message"))
+    record, why = board.draft_check(draft_id, person, channel, message)
+    if record is None:
+        raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
+    words = str(a.get("send_right_away") or "")
+    if any(p in words.lower() for p in SEND_AT_ONCE):
+        print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
+    elif _draft_state().get(draft_id, {}).get("read") != {k: record[k] for k in ("person", "channel", "text")}:
+        raise ToolError("not sent: these words were not shown here. Run message_draft with this draft_id, read them "
+                        "to him and get his yes")
+    out = _helper_json("message_send", ["send", draft_id, f"--person={record['person']}",
+                                        f"--channel={record['channel']}", f"--text={record['text']}", "--yes"], MAYBE_SENT)
+    if out.get("status") != "sent":
+        raise ToolError(f"not sent: {out.get('reason') or out.get('status')}")
+    return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
+                       "message": record["text"], "note": out.get("reason") or ""}, ensure_ascii=False)
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -1068,6 +1189,23 @@ TOOLS = {
                             "days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_READ_DAYS_MAX,
                                      "description": "How many days back, default 30"}},
                            ["query"], RO),
+    "message_draft": (t_message_draft, "Message Helper writes the message (message_helper draft); you never write its "
+                      "words. query, channel and about make a draft; draft_id with about redrafts it with the new facts "
+                      "added and retires the old one; draft_id alone shows its stored words. Read the returned words "
+                      "aloud to him.",
+                      {"query": {"type": "string", "description": f"Who: a name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                       "about": {"type": "string", "description": "The facts and how he wants them to feel, not the wording"},
+                       "draft_id": {"type": "string"}},
+                      [], RW),
+    "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
+                     "message_draft showed. Pass its draft_id, person, channel and exact words. send_right_away is his "
+                     "own words, only when he said to send that one right away; then tell him what went out.",
+                     {"draft_id": {"type": "string"}, "person": {"type": "string"},
+                      "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                      "message": {"type": "string", "description": "The draft's exact words"},
+                      "send_right_away": {"type": "string", "description": "His words, e.g. just send it"}},
+                     ["draft_id", "person", "channel", "message"], RW),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
