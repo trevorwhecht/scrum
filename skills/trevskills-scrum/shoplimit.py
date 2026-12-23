@@ -3,7 +3,23 @@
 held near the edge, under its workers.txt max (the ceiling; shop.AUTO_CEILING with no file). Stdlib only, and pure:
 next_limit decides, and only load() and save() touch a file. serve.py's shop_limit_tick runs it after each shop
 stats refresh; shop_worker, shop_full and shop_tick read the limit back. See lanes/shop.md **Limit**."""
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import board  # noqa: E402
+
 START = 2  # the first limit, min(START, ceiling): the fixed 2 the shop ran before job 3098
+SETTLE_S = 600  # a raise waits this long after the last change, and every reading in the last SETTLE_S must have room
+STALE_S = 120  # a reading read longer ago than this is unreadable: it holds the limit
+RAISE_FREE_RAM_PCT = 35  # room to raise: free RAM at least this %,
+RAISE_CPU_LOAD_PCT = 60  # CPU load (% of all cores, serve.py's cpu_load_pct) at most this,
+RAISE_SWAP_PCT = 10  # swap in use (% of RAM) at most this,
+RAISE_VM_PRESSURE = 1  # and kernel vm pressure at most this (1 normal, 2 warn, 4 critical)
+LOWER_CPU_LOAD_PCT = 100  # too tight: CPU load over this, free RAM under board.MIN_FREE_RAM_PCT, swap over board.MAX_SWAP_PCT
+LOWER_VM_PRESSURE = 2  # or vm pressure at least this
+KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
 
 
 def start(ceiling) -> int:
@@ -22,21 +38,74 @@ def effective(state, ceiling) -> int:
     return max(1, min(_limit(state) or start(ceiling), int(ceiling)))
 
 
+def _num(v):
+    """v when it is a number (never a bool), else None."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def verdict(reading, now):
+    """(kind, text) for one reading at `now`: "unread" when it has no "at" or was read over STALE_S ago, "bad" when a
+    known value is past a lower limit (text names each), "unread" when a value is missing, "room" when all four sit in
+    the raise band (text gives them), else "mid" (between the bands: the limit holds)."""
+    r = reading if isinstance(reading, dict) else {}
+    at = _num(r.get("at"))
+    if at is None or now - at > STALE_S:
+        return "unread", "no fresh reading"
+    ram, cpu, swap, vm = (_num(r.get(k)) for k in KEYS)
+    bad = []
+    if ram is not None and ram < board.MIN_FREE_RAM_PCT:
+        bad.append(f"free RAM {ram:.0f}% (under {board.MIN_FREE_RAM_PCT}%)")
+    if cpu is not None and cpu > LOWER_CPU_LOAD_PCT:
+        bad.append(f"CPU load {cpu:.0f}% (over {LOWER_CPU_LOAD_PCT}%)")
+    if swap is not None and swap > board.MAX_SWAP_PCT:
+        bad.append(f"swap {swap:.0f}% (over {board.MAX_SWAP_PCT}%)")
+    if vm is not None and vm >= LOWER_VM_PRESSURE:
+        bad.append(f"vm pressure {vm}")
+    if bad:
+        return "bad", ", ".join(bad)
+    if None in (ram, cpu, swap, vm):
+        return "unread", "a value is missing"
+    if ram >= RAISE_FREE_RAM_PCT and cpu <= RAISE_CPU_LOAD_PCT and swap <= RAISE_SWAP_PCT and vm <= RAISE_VM_PRESSURE:
+        return "room", f"RAM {ram:.0f}% free, CPU {cpu:.0f}%, swap {swap:.0f}%"
+    return "mid", ""
+
+
+def _put(state, key, value):
+    """Set key to value, or drop it when value is None, so a state that gained nothing compares equal to its input."""
+    if value is None:
+        state.pop(key, None)
+    else:
+        state[key] = value
+
+
 def next_limit(state, reading, now, ceiling, running):
-    """One worker's next state from its last `state` (None or malformed: a fresh start), one `reading` ({"free_ram_pct",
-    "cpu_load_pct", "swap_pct", "vm_pressure", "at"}), the clock `now`, its workers.txt `ceiling` and the shop jobs
-    `running` on it. Returns (new state, why) where why is the text of a limit move, else None; the input is never
-    changed, and an unchanged state comes back equal to it, so the caller writes only on a change."""
-    old = _limit(state)
-    if old is None:
+    """One worker's next state from its last `state` (None or malformed: a fresh start at start(ceiling)), one
+    `reading` ({"free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure", "at"}), the clock `now`, its workers.txt
+    `ceiling` and the shop jobs `running` on it. Returns (new state, why): why is the text of a limit move (start,
+    clamp, raise), else None. The input is never changed, and a state nothing changed comes back equal to it (same
+    "at"), so the caller writes only on a change.
+    State: "limit", "since" (when it took that value), "why" (that move's text), "at" (last change of any field),
+    "raised_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then), "healthy_since" (the
+    "at" of the first reading of the unbroken run with room; gone once one has none)."""
+    ceiling = max(1, int(ceiling))
+    if _limit(state) is None:
         n = start(ceiling)
-        return {"limit": n, "since": now, "why": f"started at {n}", "at": now, "raised_at": None, "peak": n,
-                "blocked": {}}, f"started at {n}"
-    new = dict(state)
-    why = None
-    if old > ceiling:
+        new = {"limit": n, "since": now, "why": f"started at {n}", "at": now, "raised_at": None, "peak": n, "blocked": {}}
+        why = new["why"]
+    else:
+        new, why = dict(state), None
+    kind, text = verdict(reading, now)
+    _put(new, "healthy_since", (new.get("healthy_since") or reading["at"]) if kind == "room" else None)
+    limit, blocked = new["limit"], new.get("blocked") if isinstance(new.get("blocked"), dict) else {}
+    if why is None and limit > ceiling:
         why = f"held at the ceiling {ceiling} (workers.txt)"
-        new.update(limit=max(1, int(ceiling)), since=now, why=why)
+        new.update(limit=ceiling, since=now, why=why)
+    elif why is None and kind == "room" and running >= limit and limit < ceiling \
+            and now - (_num(new.get("since")) or 0) >= SETTLE_S and now - new["healthy_since"] >= SETTLE_S \
+            and not (_num(blocked.get(str(limit + 1))) or 0) > now:
+        why = f"raised to {limit + 1}: {SETTLE_S // 60} min with room ({text})"
+        new.update(limit=limit + 1, since=now, why=why, raised_at=now, peak=max(_num(new.get("peak")) or 0, limit + 1),
+                   blocked={k: v for k, v in blocked.items() if (_num(v) or 0) > now})
     if new != state:
         new["at"] = now
     return new, why

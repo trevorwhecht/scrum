@@ -49,6 +49,65 @@ class ShopLimitTest(unittest.TestCase):
         self.assertEqual([shoplimit.effective({"limit": 5}, 2), shoplimit.effective(None, 2), shoplimit.effective(None, 1),
                           shoplimit.effective(None, 8), shoplimit.effective({"limit": 6}, 8)], [2, 2, 1, 2, 6])
 
+    def test_raises_one_step_after_settle(self):
+        """In use (running >= limit) with room in every reading: one step up 600 s after the start, the next one 600 s
+        after that, each by exactly 1, and raised_at and peak follow."""
+        self.assertEqual((shoplimit.SETTLE_S, shoplimit.RAISE_FREE_RAM_PCT, shoplimit.RAISE_CPU_LOAD_PCT,
+                          shoplimit.RAISE_SWAP_PCT, shoplimit.RAISE_VM_PRESSURE), (600, 35, 60, 10, 1))
+        state, moves = feed(None, ROOM, T0, T0 + 1230)
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0, 2), (T0 + 600, 3), (T0 + 1200, 4)])
+        self.assertTrue(moves[1][2].startswith("raised to 3: 10 min with room"), moves[1][2])
+        self.assertEqual((state["limit"], state["since"], state["raised_at"], state["peak"], state["why"]),
+                         (4, T0 + 1200, T0 + 1200, 4, moves[2][2]))
+        edge = {"free_ram_pct": 35.0, "cpu_load_pct": 60.0, "swap_pct": 10.0, "vm_pressure": 1}  # each band's own edge
+        self.assertEqual([m[1] for m in feed(None, edge, T0, T0 + 600)[1]], [2, 3], "the raise band includes its edges")
+
+    def test_no_raise_when_unused_or_unsettled_or_blocked_or_unread(self):
+        two = feed(None, ROOM, T0, T0)[0]  # limit 2, set at T0
+        with self.subTest("unused: running below the limit"):
+            state, moves = feed(two, ROOM, T0 + 30, T0 + 7200, running=1)
+            self.assertEqual((state["limit"], moves), (2, []))
+        with self.subTest("unsettled: one reading out of the band restarts the 600 s"):
+            state, moves = feed(two, ROOM, T0 + 30, T0 + 270)
+            state, _ = feed(state, MID, T0 + 300, T0 + 300)
+            state, moves = feed(state, ROOM, T0 + 330, T0 + 960)
+            self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 930, 3)])
+        for name, values in (("RAM under 35% free", {**ROOM, "free_ram_pct": 34.9}), ("CPU over 60%", {**ROOM, "cpu_load_pct": 60.1}),
+                             ("swap over 10%", {**ROOM, "swap_pct": 10.1}), ("vm pressure 2", {**ROOM, "vm_pressure": 2})):
+            with self.subTest(f"one reading with {name} in the window"):
+                state, _ = feed(two, ROOM, T0 + 30, T0 + 270)
+                state, _ = feed(state, values, T0 + 300, T0 + 300)
+                state, moves = feed(state, ROOM, T0 + 330, T0 + 900)
+                self.assertEqual(moves, [])
+        with self.subTest("inside SETTLE_S of the last change, whatever the readings before it"):
+            state, moves = feed({**two, "since": T0 + 1000}, ROOM, T0 + 30, T0 + 1570)
+            self.assertEqual(moves, [])
+            self.assertEqual([m[1] for m in feed(state, ROOM, T0 + 1600, T0 + 1600)[1]], [3], "600 s after the change")
+        with self.subTest("at the ceiling"):
+            state, moves = feed(None, ROOM, T0, T0 + 7200, ceiling=3)
+            self.assertEqual([m[1] for m in moves], [2, 3])
+        with self.subTest("under a blocked entry until it ends"):
+            state, moves = feed({**two, "blocked": {"3": T0 + 5000}}, ROOM, T0 + 30, T0 + 7200)
+            self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 5010, 3), (T0 + 5610, 4), (T0 + 6210, 5), (T0 + 6810, 6)])
+        for name, values in (("free RAM", {"free_ram_pct": None}), ("CPU", {"cpu_load_pct": None}), ("swap", {"swap_pct": None}),
+                             ("vm pressure", {"vm_pressure": None}),
+                             ("shop down", {"free_ram_pct": None, "cpu_load_pct": None, "swap_pct": None, "vm_pressure": None})):
+            with self.subTest(f"unreadable: no {name} reading"):
+                state, moves = feed(two, {**ROOM, **values}, T0 + 30, T0 + 7200)
+                self.assertEqual((state["limit"], moves), (2, []))
+        with self.subTest("stale: every reading read 121 s before now"):
+            state, now = two, T0 + 30
+            while now <= T0 + 7200:
+                state, why = shoplimit.next_limit(state, {**ROOM, "at": now - 121}, now, 8, 99)
+                self.assertIsNone(why)
+                now += 30
+            self.assertEqual(state["limit"], 2)
+        with self.subTest("an unreadable reading in the window restarts it"):
+            state, _ = feed(two, ROOM, T0 + 30, T0 + 270)
+            state, _ = feed(state, {**ROOM, "swap_pct": None}, T0 + 300, T0 + 300)
+            state, moves = feed(state, ROOM, T0 + 330, T0 + 900)
+            self.assertEqual(moves, [])
+
 
 if __name__ == "__main__":
     unittest.main()
