@@ -975,13 +975,32 @@ def note_hold(root, reason, text=None):
             CLAIM_HOLD_TEXT[key] = (str(text), now)
 
 
-def note_held(root, reason, job_ids, text=None):
+HELD_STAMP_SECS = 30  # job 3148: note_held writes a job's unchanged hold at most this often; under board.GATE_HELD_GAP_SECS
+# (resolved root, job id) -> (gate, whether the text had a Memory: clause, time.time()) of note_held's last write; memory only
+HELD_STAMPS: dict[tuple[Path, str], tuple[str, bool, float]] = {}
+
+
+def note_held(root, reason, job_ids, text=None, timed=None):
     """note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
-    `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any."""
-    if job_ids and text and (clause := held_memory_clause(text)):  # job 1810: name the memory holders, never top inline
+    `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any.
+    A job written under HELD_STAMP_SECS ago with the same gate (`reason` before `(`) and the same presence of a Memory:
+    clause is not written again (job 3148), so its card text may lag that long; note_hold runs on every call.
+    timed is the caller's step_timer (default: untimed): the two slow parts are timed as
+    note_held.held_memory_clause and note_held.note_queue_gate."""
+    timed = timed or board.untimed
+    clause = ""
+    if job_ids and text:  # job 1810: name the memory holders, never top inline
+        clause = timed("note_held.held_memory_clause", held_memory_clause, text)
+    if clause:
         text = f"{text} {clause}"
+    gate, key_root = reason.split("(", 1)[0], Path(root).resolve()
     for job_id in job_ids:
-        board.note_queue_gate(root, job_id, reason, reason=text)
+        key, now = (key_root, job_id), time.time()
+        last = HELD_STAMPS.get(key)
+        if last and last[:2] == (gate, bool(clause)) and 0 <= now - last[2] < HELD_STAMP_SECS:
+            continue
+        timed("note_held.note_queue_gate", board.note_queue_gate, root, job_id, reason, reason=text)
+        HELD_STAMPS[key] = (gate, bool(clause), now)
     if job_ids:
         note_hold(root, reason, text)
 
@@ -1021,15 +1040,15 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     so a slow one names itself in the caller's slow step (job 2248)."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
-        timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text())
+        timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text(), timed=timed)
         return {"ready": []}
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
     if held := out.get("held"):
-        timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held)
+        timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held, timed=timed)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
-        timed("start_ready.note_held", note_held, root, "runs_on_shop", out["left"])
+        timed("start_ready.note_held", note_held, root, "runs_on_shop", out["left"], timed=timed)
     if out.get("heavy") and not out["ready"] and not out.get("held"):  # job 1623: held at this Mac's heavy cap, not the shop-first wait
-        timed("start_ready.note_held", note_held, root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root))
+        timed("start_ready.note_held", note_held, root, "heavy_cap", out["heavy"], board.heavy_cap_reason(root), timed=timed)
     for child in out["ready"]:
         timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
     return out
@@ -6223,12 +6242,12 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                        for k in p["children"] if k in by_id):
                 return None
             if pass_held:
-                timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0])
+                timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0], timed=timed)
                 return {"ready": [], "held": pass_held[0]}
             if len(turns) >= SWEEP_TURN_MAX:
                 skipped.append(p["id"])
                 timed("note_held", note_held, root, "sweep_turn", waiting(p["id"]),
-                      f"sweep_turn: this pass started its {SWEEP_TURN_MAX} other parents first")
+                      f"sweep_turn: this pass started its {SWEEP_TURN_MAX} other parents first", timed=timed)
                 return None
             turns.append(p["id"])
             out = start_ready(project, root, p["id"], timed=timed)
@@ -6267,7 +6286,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             held = fresh or (why.removeprefix(board.MACHINE_WAIT) if usage else None)
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
             if machine_wait:
-                timed("note_held", note_held, root, held_token(held), waiting(p["id"]), board.MACHINE_WAIT + held if fresh else why)  # every tick, so held minutes keep running (jobs 1584, 1587)
+                timed("note_held", note_held, root, held_token(held), waiting(p["id"]), board.MACHINE_WAIT + held if fresh else why, timed=timed)  # every tick, so held minutes keep running (jobs 1584, 1587)
         if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
                                                                         held=orphan_held):
             continue  # a child was just respawned (a resumed one now reads stalled, i.e. idle): not idle this tick
@@ -6276,7 +6295,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 if not board.chain_lock_live(root, p["id"]) and claim:
                     ready(p, why, fresh)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
-                    timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), waiting(p["id"]))
+                    timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), waiting(p["id"]), timed=timed)
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
                 if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
@@ -6284,7 +6303,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
-                            timed("note_held", note_held, root, f"bigboy_sibling:{k['id']}", waiting(p["id"]))
+                            timed("note_held", note_held, root, f"bigboy_sibling:{k['id']}", waiting(p["id"]), timed=timed)
             continue
         if finished_bigboy(p, by_id):
             # backstop for a missed chain-back: mark it MAIN_FF once it sits idle, so main_ff_tick resumes its final review
@@ -6310,7 +6329,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 or any(running(project, k["id"]) for k in kids) or any(alive()(k) for k in kids) or not claim:
             if any(k.get("stage") == "waiting" for k in kids) and not machine_wait \
                     and (not claim or board.chain_lock_live(root, p["id"])):
-                timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", waiting(p["id"]))
+                timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", waiting(p["id"]), timed=timed)
             continue
         ready(p, why, fresh)
     if skipped:
