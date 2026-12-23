@@ -4243,6 +4243,7 @@ def resume_held(project, root, job, jobs, now):
             for j in b["jobs"]:
                 if j["id"] == job["id"]:
                     j.pop("limitResetAt", None)
+                    j["stalled"] = True  # commands.md resume accepts a stalled job; with no hold it refused this one
     if resume_job(project, root, job, jobs):  # a queued launch spends no try
         AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
     return True
