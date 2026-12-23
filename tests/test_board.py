@@ -21134,6 +21134,87 @@ class HeldFreeResetTest(unittest.TestCase):
         self.assertNotIn(self.TOKEN, board.FREE_RESET_WHY["main"])
 
 
+class TopCpuStepsTest(unittest.TestCase):
+    """Job 3175: write_waste lists the 5 heavy-steps.log runs with the most cpu seconds since the last digest."""
+    S = 1_700_000_000  # 2023-11-14T22:13:20Z
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "app" / "scrum"
+        (self.root / "digests").mkdir(parents=True)
+        self.steps = Path(self.tmp.name) / "machine" / "heavy-steps.log"
+        self.steps.parent.mkdir()
+        env = mock.patch.dict(os.environ, {"SCRUM_PULSE": str(self.steps.with_name("pulse.log")),
+                                           "SCRUM_REGISTRY": str(self.steps.with_name("projects.json")),
+                                           "SCRUM_HEAVY_STEPS_LOG": str(self.steps)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def digest(self, name, at):
+        d = self.root / "digests" / name
+        d.mkdir()
+        (d / "jobs.txt").write_text("")
+        os.utime(d / "jobs.txt", (at, at))
+
+    def line(self, at, stem="check", cwd="work", cpu="1.0", wait="2.0", run="3.0", load="4.50", cores=8):
+        t = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return f"{t} {stem} {cwd} wait={wait}s run={run}s cpu={cpu}s load5={load} cores={cores}"
+
+    def waste(self, *lines, catches=()):
+        self.steps.write_text("".join(l + "\n" for l in lines))
+        self.steps.with_name("waste.log").write_text("".join(json.dumps(c) + "\n" for c in catches))
+        (self.root / "digests" / "002").mkdir(exist_ok=True)
+        board.write_waste(self.root, "002")
+        return (self.root / "digests" / "002" / "waste.md").read_text()
+
+    def test_lists_five_most_cpu_seconds(self):
+        S = self.S
+        out = self.waste(
+            self.line(S, cpu="5.0", cwd="a"), self.line(S + 60, cpu="9.5", cwd="my work", stem="e2e", wait="0.0", run="40.2",
+                                                          load="25.10", cores=8),
+            self.line(S + 120, cpu="5.0", cwd="b"), self.line(S + 180, cpu="7.0", cwd="c"),
+            self.line(S + 240, cpu="0.5", cwd="d"), self.line(S + 300, cpu="6.0", cwd="e"),
+            self.line(S + 360, cpu="5.0", cwd="f"))
+        self.assertEqual(out, (
+            "No catches since the last digest\n\n## Top CPU steps\n"
+            "- 2023-11-14T22:14+00:00 e2e my work cpu=9.5s wait=0.0s run=40.2s load5=25.10 cores=8\n"
+            "- 2023-11-14T22:16+00:00 check c cpu=7.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:18+00:00 check e cpu=6.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:13+00:00 check a cpu=5.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:15+00:00 check b cpu=5.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"))
+
+    def test_only_since_last_digest(self):
+        S = self.S
+        self.digest("001", S)
+        out = self.waste(self.line(S - 60, cpu="99.0", cwd="old"), self.line(S, cpu="1.0", cwd="at"),
+                         self.line(S + 60, cpu="2.0", cwd="new"))
+        self.assertIn("check new cpu=2.0s", out)
+        self.assertIn("check at cpu=1.0s", out)
+        self.assertNotIn("old", out)
+
+    def test_with_and_without_catches(self):
+        S = self.S
+        catch = {"t": S, "kind": "leftover", "project": "app", "jobs": ["1-a"], "pids": [1], "cpu_min": 1}
+        out = self.waste(self.line(S, cwd="w"), catches=[catch])
+        head, _, tail = out.partition("## Catches\n")
+        self.assertIn("- 2023-11-14T22:13+00:00 leftover", tail)
+        self.assertTrue(tail.endswith("\n\n## Top CPU steps\n- 2023-11-14T22:13+00:00 check w cpu=1.0s wait=2.0s "
+                                      "run=3.0s load5=4.50 cores=8\n"), tail)
+        self.assertEqual(self.waste(self.line(S, cwd="w")).splitlines()[:3],
+                         ["No catches since the last digest", "", "## Top CPU steps"])
+
+    def test_skips_old_and_bad_lines(self):
+        S = self.S
+        old = f"2023-11-14T22:13:20Z check w wait=1.0s run=2.0s load5=1.00 cores=8"
+        out = self.waste(old, "garbage", self.line(S, cwd="ok", cpu="1.0").replace("2023-11-14T22:13:20Z", "not-a-time"),
+                         self.line(S, cwd="bad", cpu="x"))
+        self.assertEqual(out, "No catches since the last digest\n")
+        self.steps.unlink()
+        board.write_waste(self.root, "002")
+        self.assertEqual((self.root / "digests" / "002" / "waste.md").read_text(), "No catches since the last digest\n")
+
+
 if __name__ == "__main__":
     unittest.main()
 

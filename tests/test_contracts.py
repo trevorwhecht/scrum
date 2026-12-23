@@ -2469,7 +2469,7 @@ class ContractTest(unittest.TestCase):
         self.assertLess(read.index("- `DIGEST_DIR/processes.md`"), read.index(bullet))
         line = read[read.index(bullet):]
         line = line[:line.index("\n")]
-        for phrase in ("`## Counts`", "`## Catches`", "`No catches"):
+        for phrase in ("`## Counts`", "`## Catches`", "`No catches", "`## Top CPU steps`"):
             self.assertIn(phrase, line, phrase)
         digester = (ROOT / "agents" / "scrum-digester.md").read_text()
         waste = digester[digester.index("**Waste.**"):digester.index("**Backlog fallback.**")]
