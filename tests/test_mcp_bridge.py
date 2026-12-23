@@ -1567,6 +1567,40 @@ class SessionsTest(unittest.TestCase):
         for phrase in ("sessions_list", "sessions_read"):
             self.assertIn(phrase, sess)
 
+    def test_phone_rules_2026_12_22_checks(self):
+        """Job 3100: one check per phone chat mistake of 2026-12-22 opens phone-chat-rules.md."""
+        text = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
+        self.assertIn("\n## Before you speak or act\n", text)
+        self.assertLess(text.index("## Before you speak or act"), text.index("## How you talk"))
+        section = text.split("## Before you speak or act", 1)[1].split("\n## ", 1)[0]
+        numbered = [ln for ln in section.splitlines() if re.match(r"\d+\. ", ln)]
+        self.assertTrue(1 <= len(numbered) <= 12, numbered)
+        self.assertTrue(all(int(ln.split(".", 1)[0]) >= 46 for ln in numbered), numbered)
+        for check, phrase in (("a", "line to Scrum"), ("b", "The moment you make a mistake"),
+                              ("c", "which also writes the wording"), ("d", "who must NOT get it"),
+                              ("d", '"text them yourself now"'), ("e", 'never "under way", "pushed" or "flagged"'),
+                              ("f", '"not on the order yet"'), ("g", "Build first, he looks, then the message"),
+                              ("h", "fix or cancel the old job"), ("i", "on the label, in the notes"),
+                              ("j", "Answer what he just asked first"), ("k", "exactly as he said it"),
+                              ("l", '"not yet, Scrum has it"')):
+            self.assertIn(phrase, section, check)
+
+    def test_phone_rules_numbers_are_unique_and_merged(self):
+        """Job 3100: no rule number twice, and the new corrections live in the rule that already covered them."""
+        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
+        self.assertLess(len(lines), 150)
+        nums = [m[1] for ln in lines if (m := re.match(r"(\d+)\. ", ln))]
+        self.assertEqual(sorted(n for n in set(nums) if nums.count(n) > 1), [])
+
+        def rule(n):
+            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
+        self.assertIn("send_me_text", rule(43))
+        self.assertIn("for now", rule(43))
+        self.assertIn("never write the rule's wording", rule(35))
+        self.assertIn("cleanup", rule(38))
+        self.assertIn("never a new tool name", rule(45))
+        self.assertLessEqual(len([ln for ln in lines if re.match(r"\d+\. ", ln) and "Message Helper" in ln]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
