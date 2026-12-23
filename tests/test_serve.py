@@ -29083,3 +29083,56 @@ class ConfirmServeTest(unittest.TestCase):
             code, out = self.route(f"/jobs/{card}/answer", {"key": "a"})
         self.assertEqual(code, 200, out)
         self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", self.backlog())
+
+
+class WatchdogReadsTest(unittest.TestCase):
+    """Job 3186: cpu_first reads project.md once per project, job_root_for_cwd resolves cwd once."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.repo = self.base / "repo"
+        self.root = self.repo / "scrum"
+        self.root.mkdir(parents=True)
+
+    def test_cpu_first_reads_project_md_once_for_three_held_jobs(self):
+        jobs = [{"id": f"00{i}-x", "stage": "build", "queued_launch": {"action": "start"}, "play_queued": f"2026-01-0{i}"}
+                for i in (1, 2, 3)]
+        reads = []
+        real = self.serve.board._project_light
+        s = self.serve
+        with mock.patch.object(s.board, "projects", return_value={"p": self.repo}), \
+                mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                mock.patch.object(s, "held_work", return_value=jobs), \
+                mock.patch.object(s, "cpu_held", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "gate_heads", return_value=set()), \
+                mock.patch.object(s.board, "ram_room", return_value=5), \
+                mock.patch.object(s.board, "_project_light", lambda r: (reads.append(r), real(r))[1]):
+            self.assertEqual(s.cpu_first(), ("p", "001-x"))
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_job_root_for_cwd_resolves_cwd_once_over_many_jobs(self):
+        wts = []
+        for i in range(8):
+            wt = self.base / f"wt{i}"
+            wt.mkdir()
+            wts.append(wt)
+        jobs = [{"id": f"00{i}-x", "stage": "build", "worktree": str(w)} for i, w in enumerate(wts)]
+        cwd = wts[-1] / "sub"
+        cwd.mkdir()
+        self.serve.WT_REAL.clear()
+        calls = []
+        real = os.path.realpath
+        s = self.serve
+        with mock.patch.object(s.board, "projects", return_value={"p": self.repo}), \
+                mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                mock.patch.object(s.os.path, "realpath", lambda p, *a, **k: (calls.append(str(p)), real(p, *a, **k))[1]):
+            self.assertEqual(s.job_root_for_cwd(cwd), (self.root, jobs[-1]))
+            self.assertEqual(s.job_root_for_cwd(cwd), (self.root, jobs[-1]))
+        self.assertEqual(calls.count(str(cwd)), 2, "once per call, never once per job")
+        for w in wts:
+            self.assertEqual(calls.count(str(w)), 1, "each stored worktree path resolved once across both calls")
