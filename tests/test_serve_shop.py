@@ -2902,6 +2902,7 @@ class ShopTickTest(unittest.TestCase):
             ("needs-human PR", "Done\n", [], {"sync": "needs-human"}),
             ("usage limit", "Working\nYou've hit your limit\n", [], {}),
             ("subscription refusal", "Working\nClaude Code can't use your Claude subscription, usually because x\n", [], {}),
+            ("brought home on a usage limit", "Working\nYou've hit your limit\n", [], {"sync": "spec"}),
             ("closed on purpose", "obsolete: nothing left to do\n", [], {}),
             ("requeue line", "Stopping\nrequeue: needs the main Mac\n\n", [], {}),
             ("still running", None, [], {}),
@@ -2918,7 +2919,9 @@ class ShopTickTest(unittest.TestCase):
 
                 def sync(r, ended=(), stage=stage):  # the sync moved it: a merged or needs-human PR
                     with self.board.locked_board(r) as b:
-                        self.board.find(b, "050-x").update(stage=stage, pr="https://github.com/trevorwhecht/mm/pull/7")
+                        self.board.find(b, "050-x").update(stage=stage, pr="https://github.com/trevorwhecht/mm/pull/7",
+                                                           **({"reason": "stalled: shop session ended leaving PR x open"}
+                                                              if stage == "spec" else {}))
                     return {"moved": [], "arrived": [], "error": None}
                 with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
                         mock.patch.object(self.board, "cmd_cloud_sync", side_effect=sync if stage else self.board.cmd_cloud_sync):
