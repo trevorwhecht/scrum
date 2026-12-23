@@ -23238,6 +23238,21 @@ class ConfirmTagTest(unittest.TestCase):
         self.assertIn(long_line, (self.root / "backlog.md").read_text())
         self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
 
+    def test_later_long_item_leaves_earlier_spec_in_place(self):
+        first = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        second = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#cd34} {confirm: Which spatulas do we own?}"
+        self.backlog(first, second)
+        spec = board.spec_path(self.root, "Order spatulas")
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Spec\n")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # the second item has no room: nothing is written, nothing moves
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n" + first + "\n" + second + "\n")
+        self.assertEqual(spec.read_text(), "# Spec\n")
+        self.assertFalse(board.spec_path(self.root, "Order spatulas the 3 in the photo").exists())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
     def test_two_tags_on_one_line_both_kept(self):
         line = "- [ ] Order pans {#ab12} {confirm: Which pans? | steel} {confirm: How many pans? | 2} {by:t}"
         self.backlog(line)

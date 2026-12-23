@@ -28943,6 +28943,23 @@ class ConfirmServeTest(unittest.TestCase):
         self.assertEqual(code, 200, out)
         self.assertIn("- [ ] Order spatulas two wooden ones {#ab12} {by:t}", self.backlog())
 
+    def test_typed_letter_is_written_as_typed(self):
+        (self.root / "jobs" / "050-spatulas").mkdir()
+        (self.root / "jobs" / "050-spatulas" / "feature.md").write_text("We own {confirm: Which spatulas do we own?}.\n")
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?}\n")
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c", "note": "a"})  # his words, never option a
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["answer"], "a")
+        self.assertIn("- [ ] Order spatulas a {#ab12} {by:t}", self.backlog())
+        self.assertEqual((self.root / "jobs" / "050-spatulas" / "feature.md").read_text(), "We own a.\n")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: a\n")
+        (self.root / "backlog.md").write_text("# Backlog\n" + self.LINE.replace("Which", "And which") + "\n")
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        code, out = self.route(f"/jobs/{card}/answer", {"key": "c", "note": "c"})  # never refused as the typed option
+        self.assertEqual(code, 200, out)
+        self.assertIn("- [ ] Order spatulas c {#ab12} {by:t}", self.backlog())
+
     def test_backlog_add_raises_its_card(self):
         (self.root / "backlog.md").write_text("# Backlog\n")
         code, out = self.route("/backlog", {"op": "add", "text": "Buy pans {confirm: Which pans fit the shelf? | small | big}"})

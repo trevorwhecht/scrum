@@ -12443,12 +12443,14 @@ def _confirm_fill(text, key, answer):
                                else m[0], text)
 
 
-def cmd_confirm_answer(root, job_id, answer):
+def cmd_confirm_answer(root, job_id, answer, literal=False):
     """`confirm-answer <id> <answer>`: fill the CONFIRM card's question in every place carrying it, then close the card.
-    answer is the text to write, or an option key (a, b, c) of the card whose `confirm.answers` entry is not None.
+    answer is the text to write, or an option key (a, b, c) of the card whose `confirm.answers` entry is not None;
+    literal=True (the dashboard's typed note) always writes answer as typed, so a typed `a` is never option a.
     A backlog item's tag marker becomes part of its text (`<text> <answer>`, its other markers kept, its pre-written
-    spec moved with it); a tag inside its text, a feature.md or project.md tag becomes `<answer>`. Braces are dropped from
-    the answer so it never forms a new marker. The card goes to stage done with reason `confirmed: <answer>`, and one
+    spec moved with it); a tag inside its text, a feature.md or project.md tag becomes `<answer>`. Every backlog item is
+    length-checked before backlog.md is written and specs move only after it, so a refusal writes and moves nothing.
+    Braces are dropped from the answer so it never forms a new marker. The card goes to stage done with reason `confirmed: <answer>`, and one
     questions.log line records the pick. A tag already removed by hand changes nothing and does not fail.
     Returns {"id", "answer", "places": [where filled]}."""
     root = Path(root)
@@ -12461,7 +12463,7 @@ def cmd_confirm_answer(root, job_id, answer):
         if job["stage"] in ("done", "aborted"):
             raise SystemExit(f"job {job_id} is already {job['stage']}")
         answers = conf.get("answers") or {}
-        raw = answers.get(answer) if answer in answers else answer
+        raw = answer if literal or answer not in answers else answers.get(answer)
         if raw is None:
             raise SystemExit("type the answer: that option takes your own words")
         check_item_length(raw)
@@ -12470,6 +12472,7 @@ def cmd_confirm_answer(root, job_id, answer):
             raise SystemExit("confirm-answer needs the answer text")
         key = conf["key"]
         lines, items = read_backlog(root)
+        moves = []
         for item in items:
             had = item["text"]
             rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
@@ -12482,10 +12485,13 @@ def cmd_confirm_answer(root, job_id, answer):
             item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
             lines[item["line"]] = format_item(item)
             filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
-            if not item["done"] and spec_path(root, had).is_file() and not spec_path(root, item["text"]).exists():
-                os.replace(spec_path(root, had), spec_path(root, item["text"]))  # the pre-written spec follows its item
+            if not item["done"]:
+                moves.append((had, item["text"]))
         if filled:
             write_backlog(root, lines)
+        for had, new_text in moves:  # only once every item fit and backlog.md is written
+            if spec_path(root, had).is_file() and not spec_path(root, new_text).exists():
+                os.replace(spec_path(root, had), spec_path(root, new_text))  # the pre-written spec follows its item
         for path in confirm_features(root, board):
             try:
                 before = path.read_text()

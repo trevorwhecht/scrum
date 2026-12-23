@@ -2180,7 +2180,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 409, {"error": "job isn't waiting on that answer, or is already running"}
     if job.get("stopTitle") == "CONFIRM" and job.get("confirm"):
         try:
-            out = board.cmd_confirm_answer(root, job["id"], note if board.clean(note or "") else key)
+            typed = bool(board.clean(note or ""))  # his words are written as typed, never read as an option key
+            out = board.cmd_confirm_answer(root, job["id"], note if typed else key, literal=typed)
         except SystemExit as e:
             return 400, {"error": str(e)}
         return 200, {"id": job["id"], "action": "answer", "command": "confirm", "stage": "done", "answer": out["answer"]}
