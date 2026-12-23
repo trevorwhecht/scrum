@@ -13,6 +13,7 @@ import board  # noqa: E402
 import shop  # noqa: E402
 
 START = 2  # the first limit, min(START, ceiling): the fixed 2 the shop ran before job 3098
+FLOOR = 2  # job 3106: never lowered under min(FLOOR, ceiling), so one slot stays for a quick job (board.quick_job)
 SETTLE_S = 600  # a raise waits this long after the last change, and every reading in the last SETTLE_S must have room
 LOWER_S = 120  # at most one lower per this many seconds
 BLOCK_S = 1800  # a lower from N to N-1 keeps a raise back to N off for this long, so the limit eases at the edge
@@ -34,6 +35,11 @@ def start(ceiling) -> int:
     return max(1, min(START, int(ceiling)))
 
 
+def floor(ceiling) -> int:
+    """The lowest limit a worker takes: min(FLOOR, ceiling), so its reserved quick slot sits inside the limit."""
+    return max(1, min(FLOOR, int(ceiling)))
+
+
 def _limit(state):
     """The stored limit of one worker's state, or None when the state is missing or malformed."""
     v = state.get("limit") if isinstance(state, dict) else None
@@ -41,8 +47,9 @@ def _limit(state):
 
 
 def effective(state, ceiling) -> int:
-    """The cap shop_worker and shop_full apply: the stored limit (start(ceiling) when none), never above the ceiling."""
-    return max(1, min(_limit(state) or start(ceiling), int(ceiling)))
+    """The cap shop_worker and shop_full apply: the stored limit (start(ceiling) when none), never above the ceiling nor
+    under floor(ceiling)."""
+    return max(floor(ceiling), min(_limit(state) or start(ceiling), int(ceiling)))
 
 
 def heavy_slots(limit) -> int:
@@ -53,12 +60,15 @@ def heavy_slots(limit) -> int:
 
 def current(state, ceiling):
     """(effective limit, why) for shop_worker's `at limit <n> of <ceiling> (<why>)`: the stored move's text, `held at the
-    ceiling` when the stored limit is over the ceiling, `started at <n>` with no stored limit."""
+    ceiling` when the stored limit is over the ceiling, `held at the floor` when it is under floor(ceiling), `started
+    at <n>` with no stored limit."""
     n = effective(state, ceiling)
     if _limit(state) is None:
         return n, f"started at {n}"
     if _limit(state) > n:
         return n, f"held at the ceiling {n} (workers.txt)"
+    if _limit(state) < n:
+        return n, f"held at the floor {n} (quick job slot)"
     return n, state.get("why") or f"limit {n}"
 
 
@@ -108,7 +118,7 @@ def next_limit(state, reading, now, ceiling, running):
     """One worker's next state from its last `state` (None or malformed: a fresh start at start(ceiling)), one
     `reading` ({"free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure", "at"}), the clock `now`, its workers.txt
     `ceiling` and the shop jobs `running` on it. Returns (new state, why): why is the text of a limit move (start,
-    clamp, raise, lower), else None. The input is never changed, and a state nothing changed comes back equal to it
+    clamp, floor, raise, lower), else None. The input is never changed, and a state nothing changed comes back equal to it
     (same "at"), so the caller writes only on a change. At most one move per call.
     State: "limit", "since" (when it took that value), "why" (that move's text), "at" (last change of any field),
     "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
@@ -146,13 +156,16 @@ def next_limit(state, reading, now, ceiling, running):
     if why is None and limit > ceiling:
         why = f"held at the ceiling {ceiling} (workers.txt)"
         new.update(limit=ceiling, since=now, why=why)
-    elif why is None and kind == "room" and running >= limit and limit < ceiling \
+    elif why is None and limit < floor(ceiling):
+        why = f"held at the floor {floor(ceiling)} (quick job slot)"
+        new.update(limit=floor(ceiling), since=now, why=why)
+    elif why is None and kind == "room" and running >= max(1, limit - 1) and limit < ceiling \
             and now - (_num(new.get("since")) or 0) >= SETTLE_S and now - new["healthy_since"] >= SETTLE_S \
             and not (_num(blocked.get(str(limit + 1))) or 0) > now:
         why = f"raised to {limit + 1}: {SETTLE_S // 60} min with room ({text})"
         new.update(limit=limit + 1, since=now, why=why, raised_at=now, peak=max(_num(new.get("peak")) or 0, limit + 1),
                    blocked={k: v for k, v in blocked.items() if (_num(v) or 0) > now})
-    elif why is None and kind == "bad" and bad_since is not None and reading["at"] > bad_since and limit > 1 \
+    elif why is None and kind == "bad" and bad_since is not None and reading["at"] > bad_since and limit > floor(ceiling) \
             and now - (_num(new.get("lowered_at")) or 0) >= LOWER_S:
         why = f"lowered to {limit - 1}: {text}"
         new.update(limit=limit - 1, since=now, why=why, lowered_at=now,

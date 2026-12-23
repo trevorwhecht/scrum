@@ -66,7 +66,7 @@ class ShopLimitTest(unittest.TestCase):
     def test_no_raise_when_unused_or_unsettled_or_blocked_or_unread(self):
         two = feed(None, ROOM, T0, T0)[0]  # limit 2, set at T0
         with self.subTest("unused: running below the limit"):
-            state, moves = feed(two, ROOM, T0 + 30, T0 + 7200, running=1)
+            state, moves = feed(two, ROOM, T0 + 30, T0 + 7200, running=0)
             self.assertEqual((state["limit"], moves), (2, []))
         with self.subTest("unsettled: one reading out of the band restarts the 600 s"):
             state, moves = feed(two, ROOM, T0 + 30, T0 + 270)
@@ -144,18 +144,41 @@ class ShopLimitTest(unittest.TestCase):
             self.assertEqual((state["limit"], why), (4, None))
 
     def test_lower_floor_and_rate_and_block(self):
-        """Tight readings on and on: one step down at most every LOWER_S (120 s), never below 1, and each lower from N
+        """Tight readings on and on: one step down at most every LOWER_S (120 s), never below 2, and each lower from N
         blocks a raise back to N for 1800 s, so the limit climbs back only as each block ends."""
         self.assertEqual((shoplimit.LOWER_S, shoplimit.BLOCK_S), (120, 1800))
         state, moves = feed(self.FOUR, TIGHT, T0, T0 + 270)
-        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 3), (T0 + 150, 2), (T0 + 270, 1)])
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 3), (T0 + 150, 2)])
         self.assertEqual((state["limit"], state["lowered_at"], state["blocked"]),
-                         (1, T0 + 270, {"4": T0 + 1830, "3": T0 + 1950, "2": T0 + 2070}))
+                         (2, T0 + 150, {"4": T0 + 1830, "3": T0 + 1950}))
         floor, moves = feed(state, TIGHT, T0 + 300, T0 + 1800)
-        self.assertEqual((floor["limit"], moves), (1, []), "never below 1")
-        state, moves = feed(state, ROOM, T0 + 300, T0 + 3300)  # room from T0 + 300: settled at T0 + 900, blocked till T0 + 2070
-        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 2070, 2), (T0 + 2670, 3), (T0 + 3270, 4)])
+        self.assertEqual((floor["limit"], moves), (2, []), "never below 2")
+        state, moves = feed(state, ROOM, T0 + 300, T0 + 3300)  # room from T0 + 300: settled at T0 + 900, blocked till T0 + 1950
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 1950, 3), (T0 + 2550, 4), (T0 + 3150, 5)])
         self.assertEqual(state["blocked"], {}, "a raise drops the blocks that ended")
+
+    def test_floor_keeps_a_quick_slot(self):
+        """Job 3106: the limit never goes under min(2, ceiling), so one slot stays for a quick job; a stored 1 reads as 2
+        where the ceiling allows it, and a ceiling of 1 keeps 1."""
+        self.assertEqual([shoplimit.effective({"limit": 1}, 8), shoplimit.effective({"limit": 1}, 2),
+                          shoplimit.effective({"limit": 1}, 1), shoplimit.effective({"limit": 2}, 8)], [2, 2, 1, 2])
+        self.assertEqual(shoplimit.current({"limit": 1, "why": "lowered to 1: swap"}, 8),
+                         (2, "held at the floor 2 (quick job slot)"))
+        state, why = shoplimit.next_limit({**self.FOUR, "limit": 1}, {**MID, "at": T0}, T0, 8, 0)
+        self.assertEqual((state["limit"], why), (2, "held at the floor 2 (quick job slot)"))
+        for ceiling, floor in ((8, 2), (1, 1)):
+            with self.subTest(ceiling=ceiling):
+                state, _ = feed(None, TIGHT, T0, T0 + 3600, ceiling=ceiling)
+                self.assertEqual(state["limit"], floor)
+
+    def test_raises_with_quick_slot_empty(self):
+        """Job 3106: a worker running max(1, limit - 1) jobs, its quick slot empty, still raises; one job fewer holds."""
+        three = {**self.FOUR, "limit": 3, "peak": 3}
+        self.assertEqual(feed(three, ROOM, T0, T0 + 600, running=2)[0]["limit"], 4)
+        self.assertEqual(feed(three, ROOM, T0, T0 + 600, running=1)[0]["limit"], 3)
+        two = {**self.FOUR, "limit": 2, "peak": 2}
+        self.assertEqual(feed(two, ROOM, T0, T0 + 600, running=1)[0]["limit"], 3)
+        self.assertEqual(feed(two, ROOM, T0, T0 + 600, running=0)[0]["limit"], 2)
 
     def test_middle_band_holds(self):
         """Between the bands (free RAM 20-35%, CPU 150-200%, swap 10-25%) the limit holds for hours. The first reading
@@ -233,8 +256,8 @@ class ShopLimitTest(unittest.TestCase):
         state, moves = feed(garbled, ROOM, T0, T0 + 630)
         self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 600, 3)])
         self.assertEqual((state["healthy_since"], state["peak"]), (T0, 3))
-        state, moves = feed(garbled, TIGHT, T0, T0 + 60)
-        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 1)])
+        state, moves = feed({**garbled, "limit": 3}, TIGHT, T0, T0 + 60)
+        self.assertEqual([(m[0], m[1]) for m in moves], [(T0 + 30, 2)])
 
 
 # A fresh process: loads shop-limit.json at argv[1], feeds one room reading at argv[2], prints [limit, moves].
