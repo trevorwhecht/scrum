@@ -3609,6 +3609,8 @@ def e2e_full_backlog(repo, root, failed, last_green, head, timeouts_only=False):
 
 
 UI_SWEEP_BEFORE: dict[str, list] = {}  # project -> board.listeners() ui_sweep_tick took before its spawn (hot_stop_tick)
+UI_SWEEP_HELD_AT: dict[str, float] = {}  # project -> when ui_sweep_tick last logged a `held` line (once per 24 h)
+UI_SWEEP_HELD_AFTER = 48 * 3600  # a last record older than this makes a held gate worth a processes line
 UI_SWEEP_NICE = 19  # ui_sweep_tick's session runs below every job session (board.SESSION_NICE 10), job 1244
 
 
@@ -3620,6 +3622,35 @@ def ui_sweep_record(root):
 
 def write_ui_sweep(root, rec):
   board._write_json(root / "ui-sweep.json", rec)
+
+
+def ui_sweep_hold(project, repo, root, now) -> str | None:
+    """The name of the first gate that stops ui_sweep_tick starting a sweep (another sweep running, held_work with its
+    project, the E2E queue, a solo hold, live sessions, a dirty tree, machine_ok, memory pressure), else None."""
+    for name, other in board.projects().items():
+        rec = ui_sweep_record(other / "scrum")
+        if rec and rec.get("result") == "running" and now - (rec.get("at") or 0) < E2E_FULL_STALE:
+            return f"another sweep running ({name})"
+        try:
+            if held_work(name, board.read_board(other / "scrum")["jobs"]):
+                return f"held_work on {name}"
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+    if not e2e_queue_free():
+        return "E2E queue busy"
+    if e2e_job_waiting():
+        return "a job waits on the E2E queue"
+    if board.solo_hold(read=cached_board):
+        return "solo hold"
+    if board.live_sessions():
+        return "live job sessions"
+    if board._git(repo, "status", "--porcelain", "--untracked-files=no").strip():
+        return "dirty tree"
+    if board.machine_ok(root, claim=True):
+        return "machine_ok"
+    if board.vm_pressure_reason():
+        return "memory pressure"
+    return None
 
 
 def ui_sweep_tick(project, repo, root) -> None:
@@ -3647,18 +3678,12 @@ def ui_sweep_tick(project, repo, root) -> None:
             or board.no_git(root):
         return
     now = time.time()
-    for name, other in board.projects().items():
-        rec = ui_sweep_record(other / "scrum")
-        if rec and rec.get("result") == "running" and now - (rec.get("at") or 0) < E2E_FULL_STALE:
-            return
-        try:
-            if held_work(name, board.read_board(other / "scrum")["jobs"]):
-                return
-        except (SystemExit, OSError, ValueError, KeyError):
-            continue
-    if not e2e_queue_free() or e2e_job_waiting() or board.solo_hold(read=cached_board) or board.live_sessions() \
-            or board._git(repo, "status", "--porcelain", "--untracked-files=no").strip() \
-            or board.machine_ok(root, claim=True) or board.vm_pressure_reason():
+    held = ui_sweep_hold(project, repo, root, now)
+    if held:
+        last = (ui_sweep_record(root) or {}).get("at") or 0
+        if now - last > UI_SWEEP_HELD_AFTER and now - UI_SWEEP_HELD_AT.get(project, 0) >= 24 * 3600:
+            UI_SWEEP_HELD_AT[project] = now
+            board.log_process("UI sweep", "held", repo=str(repo), gate=held)
         return
     record = ui_sweep_record(root)
     if now - ((record or {}).get("at") or 0) < E2E_FULL_EVERY and not (
