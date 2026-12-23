@@ -23196,6 +23196,11 @@ class ConfirmTagTest(unittest.TestCase):
         with self.assertRaises(SystemExit):  # already closed: a second answer writes nothing
             board.cmd_confirm_answer(self.root, card, "b")
         self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+        (self.root / "project.md").write_text("# Project\n- Pans: {confirm: Which pans?}\n")
+        pans = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # too long for any place: refused, never cut
+            board.cmd_confirm_answer(self.root, pans, "y" * (board.ITEM_MAX + 1))
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Pans: {confirm: Which pans?}\n")
 
     def test_backlog_add_and_edit_raise_the_card(self):
         self.backlog("- [ ] Plain item {#cd34}")
