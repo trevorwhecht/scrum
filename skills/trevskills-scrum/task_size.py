@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sorts an ask into `direct` (a script, no Claude session), `quick` (one short task session) or `build` (the lanes)."""
-import json, os, re, subprocess, sys  # noqa: E401
+import json, os, re, shlex, subprocess, sys  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
@@ -63,6 +63,18 @@ def quick_lookup(text: str) -> bool:
     return len(text.strip()) <= QUICK_MAX and bool(LOOKUP_RE.match(unprefixed(text))) and not EDIT_RE.search(text)
 
 
+def ask_size(root, text: str) -> str:
+    """`quick` or `build` for a text the plain rules could not sort: Jev's size step, or the SCRUM_SIZE_JEV command."""
+    if command := os.environ.get("SCRUM_SIZE_JEV"):
+        try:
+            done = subprocess.run(shlex.split(command), input=text, capture_output=True, text=True, timeout=5)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "build"
+        return "quick" if done.returncode == 0 and done.stdout.strip() == "quick" else "build"
+    gate = board.jev_gate()
+    return gate.run("size", lambda asked: gate.size_ticket(text, asked), Path(root) / "jev.log")
+
+
 def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
     """`direct` for the first entry, in file order, whose pattern matches the whole ask and fills every needed argument;
     `quick` when a pattern matched but none could be filled; None when nothing matched."""
@@ -92,7 +104,9 @@ def sort_ask(root, text: str, ask_jev: bool = True) -> tuple[str, dict | None, d
         return QUICK if lane == "task" else BUILD
     if found := match_direct(text):
         return found
-    return QUICK if quick_lookup(text) else BUILD
+    if quick_lookup(text):
+        return QUICK
+    return QUICK if ask_jev and ask_size(root, text) == "quick" else BUILD
 
 
 def command_of(entry: dict, args: dict) -> list[str]:

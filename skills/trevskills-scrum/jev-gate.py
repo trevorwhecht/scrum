@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak size runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -34,6 +34,8 @@ STEPS = {
     "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
                     "minor changes, not a new direction, a redo or a new piece)?", 0.5,
                     "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
+    "size": ("This request is a small one-off task that one short session can finish without changing code in a "
+             "repository", 0.7, "build"),  # prints quick or build (task_size.py: an ask its plain rules could not sort)
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
     "runs-on": ("Does building, testing or checking this job need any of these, which only this Mac has: {terms}? A job that only edits a skill, doc or test that names them does not.", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
@@ -114,6 +116,17 @@ def critical_ticket(text, asked):
     asked.append(q)
     v, raw = jev.noul(text.strip(), q)
     return q, raw, "critical" if v >= cut else "normal"
+
+
+def size_ticket(text, asked):
+    """(question, raw answer, decision) for one ask: `quick` at the cutoff or more, else `build`; 5 s timeout.
+    task_size.sort_ask calls this too."""
+    q, cut, _ = STEPS["size"]
+    if not text.strip():
+        return "-", "-", "build"
+    asked.append(q)
+    v, raw = jev.noul(text.strip(), q, timeout=5)
+    return q, raw, "quick" if v >= cut else "build"
 
 
 def runs_on(text, terms, asked):
@@ -229,6 +242,8 @@ def decide(step, job, asked):
         return rank_ticket(stdin, job.parent.parent, asked)
     if step == "critical":
         return critical_ticket(stdin, asked)
+    if step == "size":
+        return size_ticket(stdin, asked)
     if step == "safe-pick":
         return safe_pick(stdin, asked)
     if step == "prod-error":

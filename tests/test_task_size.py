@@ -294,5 +294,59 @@ class PlainRulesTest(Base):
         self.assertEqual(self.size("text me the queue"), "quick")
 
 
+class JevTest(Base):
+    def test_jev_unsure(self):
+        for score, want in ((0.7, "quick"), (0.95, "quick"), (0.69, "build"), (0.0, "build")):
+            with self.subTest(score=score):
+                self.score, self.asked = score, []
+                self.assertEqual(task_size.sort_ask(self.root, "tidy the desk notes"), (want, None, {}))
+                (state, questions, timeout), = self.asked
+                self.assertEqual((state, timeout, [q["type"] for q in questions.values()]),
+                                 ("tidy the desk notes", 5, ["noul"]))
+        fields = (self.root / "jev.log").read_text().splitlines()[0].split("\t")
+        self.assertEqual((fields[1], fields[4]), ("size", "quick"))
+
+    def test_jev_skipped_when_told(self):
+        self.score = 0.99
+        self.assertEqual(self.size("tidy the desk notes", ask_jev=False), "build")
+        self.assertEqual(self.asked, [])
+
+    def test_jev_error_is_build(self):
+        for error in (jev.JevError("down"), TimeoutError()):
+            with self.subTest(error=error):
+                self.score = error
+                self.assertEqual(self.size("tidy the desk notes"), "build")
+        self.assertEqual(len(self.asked), 2)
+
+    def test_jev_gate_size_step(self):
+        gate = task_size.board.jev_gate()
+        for text, score, want in (("tidy the desk notes", 0.8, "quick"), ("tidy the desk notes", 0.2, "build"),
+                                  ("", 0.9, "build")):
+            with self.subTest(text=text, score=score):
+                self.score = score
+                out = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO(text)), redirect_stdout(out):
+                    self.assertEqual(gate.main(["size", str(self.root)]), 0)
+                self.assertEqual(out.getvalue(), want + "\n")
+        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(gate.STEPS["size"][1:], (0.7, "build"))
+        self.assertIn(" size ", gate.__doc__)
+
+    def test_jev_env_override(self):
+        script = self.root / "fake.py"
+        script.write_text("import sys\nsays, code = sys.argv[1:]\n"
+                          "open(__file__ + '.in', 'w').write(sys.stdin.read())\nprint(says)\nsys.exit(int(code))\n")
+        self.score = 0.99
+        for says, code, want in (("quick", 0, "quick"), ("build", 0, "build"), ("quick", 1, "build"),
+                                 ("quickly", 0, "build")):
+            with self.subTest(says=says, code=code):
+                os.environ["SCRUM_SIZE_JEV"] = shlex.join([sys.executable, str(script), says, str(code)])
+                self.assertEqual(self.size("tidy the desk notes"), want)
+        self.assertEqual((self.root / "fake.py.in").read_text(), "tidy the desk notes")
+        os.environ["SCRUM_SIZE_JEV"] = str(self.root / "missing")
+        self.assertEqual(self.size("tidy the desk notes"), "build")
+        self.assertEqual(self.asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()
