@@ -9,6 +9,8 @@ other text is matched here against open orders' nickname, customer name and comp
 Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_OPEN_ORDER_LOOKUP (a command run instead of
 `node open-order-lookup.mjs`), SCRUM_OPEN_ORDER_ROWS (fixture rows passed as --rows), SCRUM_ORDERS_DIGEST_CACHE (the
 digest cache file; a test run with none set reads and refreshes nothing).
+
+orders_by_column, the connector's owa_orders action, lists the open orders under the dashboard's column titles.
 """
 import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time  # noqa: E401
 from datetime import datetime

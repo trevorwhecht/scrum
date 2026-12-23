@@ -68,6 +68,9 @@ open_order puts a One With Arts order (an order number, or a customer name match
 read-only from prod) on the screen of a Mac in open_order.MACS through open_order.py (imported only when it is
 called): one shell on that Mac (ssh, or this Mac for main) wakes the display, brings an open tab of the order to the
 front or opens the staff dashboard link through open-link, and reads the front tab back before it says opened.
+owa_orders lists One With Arts' live orders under the dashboard's column titles, all five or the one named, through
+open_order.orders_by_column: read from prod read-only, no older than open_order.DIGEST_REFRESH unless another read is
+running, with no price or contact detail.
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
 botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
 that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
@@ -488,7 +491,8 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "song, album or artist with spotify_play, optionally on a Connect device. Print an ink label with "
               "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
               "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
-              "the main or shop Mac) and read him its answer as it is. botwork_needs says what waits in Chang's, "
+              "the main or shop Mac) and read him its answer as it is. For his live orders in a dashboard column "
+              "(Print Ready and the rest), with due dates, pieces, garments and prints, call owa_orders. botwork_needs says what waits in Chang's, "
               "Weslee's or Korbin's Needs you lane. Search the local notes with notes_search before answering about "
               "Trevor's work, and read one with notes_read; notes_list lists a folder under ~/Developer, and "
               "notes_read reads any text file there. When he teaches a fact, save it with memory_save, or as a "
@@ -726,6 +730,14 @@ def t_open_order(a):
     import open_order  # beside this file, so on sys.path when the connector runs as a script
     try:
         return open_order.open_order(a.get("order"), a.get("mac"))
+    except open_order.OrderError as e:
+        raise ToolError(str(e)) from None
+
+
+def t_owa_orders(a):
+    import open_order  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return open_order.orders_by_column(a.get("column"))
     except open_order.OrderError as e:
         raise ToolError(str(e)) from None
 
@@ -1287,6 +1299,12 @@ TOOLS = {
                     "mac": {"type": "string", "enum": ["main", "shop"],  # open_order.MACS, not imported until called
                             "description": "main is this Mac; shop is the shop Mac"}},
                    ["order", "mac"], RW),
+    "owa_orders": (t_owa_orders, "List One With Arts' open orders under the dashboard's column titles: Needs Review, "
+                   "Awaiting Payment, Print Ready, Pick Up Ready, Payment Needed. The answer for live orders by column "
+                   "(due date, pieces, garments, prints), so use it over the Open orders block, which can be hours old. "
+                   "Read from prod read-only; the answer says when it was read. No prices or contact details.",
+                   {"column": {"type": "string", "description": "One column title, e.g. Print Ready; omit for all five"}},
+                   [], RO),
     "botwork_needs": (t_botwork_needs, "List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
                       "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
                       "a Mac that is asleep is said so. Say the names as given.",
