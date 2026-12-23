@@ -255,5 +255,44 @@ class BrokenTest(Base):
         self.assertEqual(self.asked, [])
 
 
+class PlainRulesTest(Base):
+    def test_pinned_lane(self):
+        self.score = 0.99
+        for text in ("pause spotify Lane: task", "pause spotify\nLane: task", "Tidy the desk.\nLane: task"):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text), ("quick", None, {}))
+        for lane in ("simple", "fast", "standard", "debug", "bigboy", "lilguy"):
+            with self.subTest(lane=lane):
+                self.assertEqual(task_size.sort_ask(self.root, f"pause spotify\nLane: {lane}"), ("build", None, {}))
+        self.assertEqual(self.asked, [])
+
+    def test_quick_lookup(self):
+        for text in ("check the queue on the shop Mac", "Find the order for Sam", "look up Sam's shirt size",
+                     "list open jobs", "show the board", "count the tubs", "tell me the weather", "what is in the queue",
+                     "what's in the queue", "which jobs wait", "when does UPS come", "where is the box",
+                     "who opened order 560", "how many tubs are low", "is the dryer on", "are the jobs done",
+                     "did UPS come", "text me the queue", "send me the list", "remind me to call Sam",
+                     "please check the queue"):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text), ("quick", None, {}))
+        self.assertEqual(self.asked, [])
+
+    def test_quick_lookup_limits(self):
+        for text in ("check the queue and fix it", "find the bug", "list the errors", "show me the repo",
+                     "tell me what changed, then update it", "check " + "x" * 300, "checkers are fun",
+                     "tidy the queue"):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(self.size(text, ask_jev=False), "build")
+        self.assertEqual(self.size("check " + "x" * 294, ask_jev=False), "quick")
+
+    def test_chat_read_is_build(self):
+        self.score = 0.99
+        for text in ("check my texts from Sam", "list the emails from UPS\nLane: task", "search Gmail for the label"):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text), ("build", None, {}))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.size("text me the queue"), "quick")
+
+
 if __name__ == "__main__":
     unittest.main()

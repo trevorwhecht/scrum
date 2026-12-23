@@ -4,6 +4,7 @@ import json, os, re, subprocess, sys  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
+import board  # noqa: E402
 
 # The risk rule: a schema or migration, money, logins or auth, a customer-facing page. Whole words, plurals included.
 RISK_RE = re.compile(r"\b(?:" + "|".join((
@@ -17,6 +18,12 @@ RISK_RE = re.compile(r"\b(?:" + "|".join((
     r"product[ -]pages?", r"onewitharts\.com",
 )) + r")\b", re.I)
 BUILD = ("build", None, {})
+QUICK = ("quick", None, {})
+QUICK_MAX = 300
+LOOKUP_RE = re.compile(r"(?:check|find|look up|list|show|count|tell me|what|which|when|where|who|how many|is|are|did|"
+                       r"text me|send me|remind me)\b", re.I)
+EDIT_RE = re.compile(r"\b(?:fix(?:es)?|add|change|update|edit|build|implement|refactor|remove|delete|rename|create|"
+                     r"write|make|redesign|style|bug|broken|error|code|repo|commit|merge|deploy)s?\b", re.I)
 REGISTRY = Path(__file__).resolve().with_name("direct-tasks.json")
 PLACEHOLDER_RE = re.compile(r"\{(\w+)(\?)?\}")  # {name} is needed, {name?} is left out when nothing was captured
 OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable and this module's folder
@@ -46,10 +53,20 @@ def load_registry() -> list[dict]:
     return good
 
 
+def unprefixed(text: str) -> str:
+    """text without outer spaces and a leading `please`."""
+    return re.sub(r"\Aplease\b[\s,]*", "", text.strip(), flags=re.I)
+
+
+def quick_lookup(text: str) -> bool:
+    """A short ask that opens with a lookup or small data verb and names no repo edit."""
+    return len(text.strip()) <= QUICK_MAX and bool(LOOKUP_RE.match(unprefixed(text))) and not EDIT_RE.search(text)
+
+
 def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
     """`direct` for the first entry, in file order, whose pattern matches the whole ask and fills every needed argument;
     `quick` when a pattern matched but none could be filled; None when nothing matched."""
-    ask = re.sub(r"\Aplease\b[\s,]*", "", text.strip(), flags=re.I).rstrip(" .!?,:")
+    ask = unprefixed(text).rstrip(" .!?,:")
     if len(text.strip()) > DIRECT_MAX or COMPOUND_RE.search(ask):  # compound or oversized: the later rules decide
         return None
     matched = False
@@ -69,9 +86,13 @@ def sort_ask(root, text: str, ask_jev: bool = True) -> tuple[str, dict | None, d
     """(size, registry entry or None, args as {name: str}); the entry and args are set only for `direct`."""
     if RISK_RE.search(text) or not text.strip():
         return BUILD
+    if board.chat_only_reason(f"Lane: task\n{text}"):  # asked as a task, since only a task is refused
+        return BUILD
+    if lane := board.header_in(board.feature_text(text), "Lane", board.LANES):
+        return QUICK if lane == "task" else BUILD
     if found := match_direct(text):
         return found
-    return BUILD
+    return QUICK if quick_lookup(text) else BUILD
 
 
 def command_of(entry: dict, args: dict) -> list[str]:
