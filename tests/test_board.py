@@ -2352,6 +2352,26 @@ class BoardTest(unittest.TestCase):
             board.cmd_set(self.root, a, ["stage=build"])
             self.assertEqual(board.resume_blocker(self.root, b2), f"sibling {a} shares src/shared.py")
 
+    def test_resume_blocker_memo_reads_a_sibling_once(self):
+        """Job 3186: two resume_blocker calls sharing a memo read one busy sibling's files, funcs and lane once."""
+        parent, (a, b2, c) = self.runall(3)
+        for k in (a, b2, c):
+            self.spec(k, "src/shared.py")
+        board.cmd_set(self.root, a, ["stage=build"])
+        board.cmd_set(self.root, b2, self.STALLED, internal=True)
+        calls = {"child_files": [], "spec_funcs": [], "spec_lane": []}
+        wrap = lambda name: (lambda real: lambda jd, jid: (calls[name].append(jid), real(jd, jid))[1])(getattr(board, name))
+        memo = {}
+        with mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True)), \
+                mock.patch.object(board, "child_files", wrap("child_files")), \
+                mock.patch.object(board, "spec_funcs", wrap("spec_funcs")), \
+                mock.patch.object(board, "spec_lane", wrap("spec_lane")):
+            for _ in range(2):
+                self.assertEqual(board.resume_blocker(self.root, b2, memo=memo), f"sibling {a} shares src/shared.py")
+        self.assertEqual(calls["child_files"].count(a), 1, calls)
+        self.assertEqual(calls["spec_funcs"].count(a), 1, calls)
+        self.assertEqual(calls["spec_lane"].count(b2), 1, calls)
+
     def lane_spec(self, job_id, lane, *paths, name="spec.md"):
         self.write(f"{job_id}/{name}", f"# x\nLane: {lane}\n## Likely files\n" + "".join(f"- `{p}`: why\n" for p in paths)
                    + "## Assumptions\n- none\n")

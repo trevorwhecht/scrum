@@ -10474,10 +10474,12 @@ def _ask_only_ops_data(root, job: dict) -> bool:
     return (job.get("kind") == "ops-data" or ops_kind(text) == "ops-data") and not RUN_LINE_RE.search(text)
 
 
-def light_job(root, job: dict) -> bool:
+def light_job(root, job: dict, project_light=None) -> bool:
     """True when the job's lane (job_lane) is in LIGHT_LANES, project.md says no Build and no UI (_project_light), or
-    it is an ops-data job with no `Run: ` line (_ask_only_ops_data). A job with no id or no folder is not light by lane."""
-    return job_lane(root, job) in LIGHT_LANES or _project_light(root) or _ask_only_ops_data(root, job)
+    it is an ops-data job with no `Run: ` line (_ask_only_ops_data). A job with no id or no folder is not light by lane.
+    `project_light` (a caller's one _project_light(root) read, job 3186) skips that project.md read."""
+    return job_lane(root, job) in LIGHT_LANES or (_project_light(root) if project_light is None else project_light) \
+        or _ask_only_ops_data(root, job)
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
@@ -10832,13 +10834,15 @@ def parked_bigboy(k, by_id, live, root) -> bool:
         and all(idle(c) and c["id"] not in live and not starts(c) for c in kids) and not chain_lock_live(root, k["id"])
 
 
-def resume_blocker(root, job_id, live=(), jobs=None, alive_fn=None):
+def resume_blocker(root, job_id, live=(), jobs=None, alive_fn=None, memo=None):
     """Why a stalled child may not resume now (a Blocker), or None. Applies `ready`'s overlap rules
     (slot_conflict) against its in-progress siblings: the ids in `live` (serve.py's running sessions, which still
     read needs-human until they write the board) and the non-idle ones with a live session (see below); a sibling in
     POST_BUILD never blocks, live or not. Reads the board without writing anything. `jobs` (the caller's already-read
     job list) skips the read_board, and `alive_fn` (default session_alive_fn) returns the one ps result: serve.py's
-    board.json build passes both through resume_refusal's memo, so its 36 calls per build read and scan once."""
+    board.json build passes both through resume_refusal's memo, so its 36 calls per build read and scan once. `memo`
+    (that same dict, job 3186) also holds each sibling's child_files, spec_funcs and spec_lane under its "reads" key, so
+    a busy sibling's files are read once per build, not once per call."""
     jobs_dir = Path(root) / "jobs"
     jobs = {j["id"]: j for j in (read_board(root)["jobs"] if jobs is None else jobs)}
     job = jobs.get(job_id)
@@ -10858,9 +10862,13 @@ def resume_blocker(root, job_id, live=(), jobs=None, alive_fn=None):
     if not busy:
         return None
     held = [job, *busy]  # slot_conflict reads only these ids' files and functions, so an idle sibling's are never read
-    files = {k["id"]: child_files(jobs_dir, k["id"]) for k in held}
-    fast = spec_lane(jobs_dir, job_id) == "fast"  # as cmd_ready
-    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: spec_funcs(jobs_dir, k["id"]) for k in held})
+    reads = memo.setdefault("reads", {}) if memo is not None else {}
+
+    def once(name, jid):
+        return reads[name, jid] if (name, jid) in reads else reads.setdefault((name, jid), globals()[name](jobs_dir, jid))
+    files = {k["id"]: once("child_files", k["id"]) for k in held}
+    fast = once("spec_lane", job_id) == "fast"  # as cmd_ready
+    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: once("spec_funcs", k["id"]) for k in held})
     return Blocker(*hit) if hit else None
 
 
@@ -13873,6 +13881,9 @@ def mark_solo_run(root, job_id) -> None:
         job["soloRun"], job["soloAt"] = job.get("stage"), now()
 
 
+SCRUM_PATHS: dict[Path, Path] = {}  # job 3186: registry repo path -> its resolved <repo>/scrum path, kept for the process
+
+
 def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None:
     """`<project>/<id> runs alone` for the first solo holder on root's board (`jobs` when given) or any registered
     project's, else, only when `waiting`, `<project>/<id> waits for a solo run` for the first solo waiter, else None
@@ -13882,7 +13893,8 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
     a project board (serve.py passes cached_board, which raises OSError or ValueError instead of SystemExit)."""
     here = Path(root).resolve() if root else None
     first_wait = None
-    for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
+    for scrum in dict.fromkeys(([here] if here else []) + [SCRUM_PATHS.get(p) or SCRUM_PATHS.setdefault(p, (p / "scrum").resolve())
+                                                              for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read(scrum)["jobs"]
         except (SystemExit, OSError, ValueError):

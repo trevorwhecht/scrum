@@ -160,6 +160,27 @@ class FinishFirst(unittest.TestCase):
         self.assertIsNone(board.solo_hold(waiting=False))
         self.assertEqual(board.solo_hold(), "other/091-wait waits for a solo run")
 
+    def test_solo_hold_resolves_each_project_once(self):
+        """Job 3186: solo_hold caches each registered project's resolved scrum path; a newly registered project is still seen."""
+        board.SCRUM_PATHS.clear()
+        real, seen = Path.resolve, []
+
+        def counting(p, *a, **k):
+            seen.append(str(p))
+            return real(p, *a, **k)
+        with mock.patch.object(Path, "resolve", counting):
+            board.solo_hold(waiting=False)
+            board.solo_hold(waiting=False)
+        mine = [s for s in seen if s.endswith("scrum") and ("repo" in s or "other" in s)]
+        self.assertEqual(len(mine), 2, mine)  # repo/scrum and other/scrum, once each across both calls
+        third = self.other.parent / "third"
+        (third / "scrum" / "jobs").mkdir(parents=True)
+        (third / "scrum" / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "093-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()}]}))
+        reg = Path(os.environ["SCRUM_REGISTRY"])
+        reg.write_text(json.dumps([str(self.repo), str(self.other), str(third)]))
+        self.assertEqual(board.solo_hold(waiting=False), "third/093-solo runs alone")
+
     def test_solo_run_ends_with_its_stage_or_cap(self):
         fresh = board.now()
         old = (datetime.now(timezone.utc) - timedelta(seconds=board.SOLO_RUN_MAX_S + 60)).isoformat(timespec="seconds")

@@ -497,16 +497,18 @@ def held_by_cached(root, job, stage, memo=None, stale_ok=False):
     return result
 
 
-def mem_held(root, job, memo=None):
-    """True for a non-manual light job whose queue-gates.txt names vm_pressure or swap; cpu_first lets it lead while held_work."""
-    return (not job.get("play_queued_manual") and board.light_job(root, job)
+def mem_held(root, job, memo=None, light=None):
+    """True for a non-manual light job whose queue-gates.txt names vm_pressure or swap; cpu_first lets it lead while held_work.
+    `light` (cpu_first's one board.light_job result for the job, job 3186) skips that read."""
+    return (not job.get("play_queued_manual") and (board.light_job(root, job) if light is None else light)
             and bool(gate_heads(root, job, memo) & {"vm_pressure", "swap"}))
 
 
-def held_order(root, job):
+def held_order(root, job, light=None):
     """The queued-launch order: light jobs (board.light_job: fast or simple) first, then queued launches ahead of a waiting
-    child of the same weight (no queued_launch: idle_claim treats a queued launch as work in flight first), then the oldest play_queued."""
-    return not board.light_job(root, job), not job.get("queued_launch"), job.get("play_queued") or ""
+    child of the same weight (no queued_launch: idle_claim treats a queued launch as work in flight first), then the oldest play_queued.
+    `light` is the job's already-computed board.light_job (job 3186)."""
+    return not (board.light_job(root, job) if light is None else light), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
 CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap")  # gate heads a CPU-only start cannot clear
@@ -532,9 +534,17 @@ def cpu_first():
         except (OSError, ValueError, AttributeError):
             continue
         held = {j["id"] for j in held_work(project, jobs)}
+        plight, lights = [], {}  # job 3186: project.md read once per project, light_job once per job, both on first need
+
+        def light(job):
+            if job["id"] not in lights:
+                plight or plight.append(board._project_light(root))
+                lights[job["id"]] = board.light_job(root, job, plight[0])
+            return lights[job["id"]]
         for job in jobs:
-            if ((cpu_held(root, job) or job["id"] in held and mem_held(root, job)) and not running(project, job["id"])
-                    and board.ram_room(floor=0, light=board.light_job(root, job)) >= 1
+            if ((cpu_held(root, job) or job["id"] in held and mem_held(root, job, light=light(job) if job["id"] in held else None))
+                    and not running(project, job["id"])
+                    and board.ram_room(floor=0, light=light(job)) >= 1
                     and not any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or solo_held())
                                 for g in gate_heads(root, job))):
                 if not job.get("queued_launch"):  # a waiting child: idle_claim starts none while finish_first holds
@@ -542,7 +552,7 @@ def cpu_first():
                     if fin[0]:
                         continue
                 # job 2662: Trevor's own hand starts first (oldest first, job 1454), then project rank, then held_order
-                key = (-1, False, False, job.get("play_queued") or "") if board.hand_queued(root, job) else (rank, *held_order(root, job))
+                key = (-1, False, False, job.get("play_queued") or "") if board.hand_queued(root, job) else (rank, *held_order(root, job, light(job)))
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
     return best and best[1:]
@@ -1865,7 +1875,7 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     memo = {} if memo is None else memo  # the board.json build's: "jobs" is its already-read board, "alive" one ps scan
     alive_fn = lambda: memo["alive"] if "alive" in memo else memo.setdefault("alive", board.session_alive_fn())
     blocker = job.get("parent") and timed("resume_refusal.resume_blocker", board.resume_blocker, root, job["id"], live_ids(project),
-                                          jobs=memo.get("jobs"), alive_fn=alive_fn)
+                                          jobs=memo.get("jobs"), alive_fn=alive_fn, memo=memo)
     if not blocker:
         return None
     refusal = Refusal(f"can't resume yet: {blocker}. Fix: click Resume when {', '.join(blocker.ids)} finish.")
@@ -3108,15 +3118,27 @@ def port_listeners(ports=(*board.KEEP_PORTS, 3000)) -> set[int]:
     return {int(x) for x in out.stdout.split() if x.isdigit()}
 
 
+WT_REAL: dict[str, tuple[float, str]] = {}  # job 3186: stored worktree path -> (when resolved, os.path.realpath), re-resolved after WT_REAL_SECS
+WT_REAL_SECS = 30
+
+
 def job_root_for_cwd(cwd):
-    """(scrum root, job) of the job on any registered board whose worktree holds cwd; (None, None) when none does."""
+    """(scrum root, job) of the job on any registered board whose worktree holds cwd; (None, None) when none does.
+    cwd is resolved once per call and each stored worktree path at most once per WT_REAL_SECS (job 3186)."""
+    here, now = os.path.realpath(cwd), time.time()
+
+    def real(wt):
+        hit = WT_REAL.get(wt)
+        if hit is None or now - hit[0] > WT_REAL_SECS:
+            hit = WT_REAL[wt] = (now, os.path.realpath(wt))
+        return hit[1]
     for repo in board.projects().values():
         try:
             jobs = cached_board(repo / "scrum").get("jobs", [])
         except (OSError, ValueError):
             continue
         for j in jobs:
-            if j.get("worktree") and in_tree(cwd, j["worktree"]):
+            if j.get("worktree") and (here == (wt := real(j["worktree"])) or here.startswith(wt + os.sep)):
                 return repo / "scrum", j
     return None, None
 
