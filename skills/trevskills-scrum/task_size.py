@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sorts an ask into `direct` (a script, no Claude session), `quick` (one short task session) or `build` (the lanes)."""
-import json, os, re, shlex, subprocess, sys  # noqa: E401
+import contextlib, json, os, re, shlex, signal, subprocess, sys, time  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
@@ -35,6 +35,9 @@ OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable
 
 
 COMPOUND_RE = re.compile(r"[;\r\n\u2028\u2029]|\bthen\b|\band also\b|[.!?][\"')\]]*\s+\S", re.I)
+TIMEOUT_MAX = 15
+OUTPUT_MAX = 4000
+JEV_TIMEOUT = 5
 DIRECT_MAX = 200  # a longer ask is more than one script call
 
 
@@ -72,10 +75,10 @@ def ask_size(root, text: str) -> str:
     """`quick` or `build` for a text the plain rules could not sort: Jev's size step, or the SCRUM_SIZE_JEV command."""
     if command := os.environ.get("SCRUM_SIZE_JEV"):
         try:
-            done = subprocess.run(shlex.split(command), input=text, capture_output=True, text=True, timeout=5)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            code, out = spawn(shlex.split(command), JEV_TIMEOUT, text, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
             return "build"
-        return "quick" if done.returncode == 0 and done.stdout.strip() == "quick" else "build"
+        return "quick" if code == 0 and out.strip() == "quick" else "build"
     gate = board.jev_gate()
     return gate.run("size", lambda asked: gate.size_ticket(text, asked), Path(root) / "jev.log")
 
@@ -122,10 +125,43 @@ def command_of(entry: dict, args: dict) -> list[str]:
             if all(m[1] in values for m in PLACEHOLDER_RE.finditer(part))]
 
 
+def timeout_of(entry: dict) -> float:
+    """The entry's timeout in seconds, cut to TIMEOUT_MAX; TIMEOUT_MAX when missing or not a number over 0."""
+    t = entry.get("timeout")
+    return min(t, TIMEOUT_MAX) if type(t) in (int, float) and t > 0 else TIMEOUT_MAX
+
+
+def spawn(command: list[str], timeout: float, text: str = "", stderr: int = subprocess.STDOUT) -> tuple[int | None, str]:
+    """(exit code, stdout plus, unless stderr says otherwise, stderr) of command with text on stdin and no shell; code
+    None on a timeout, after its whole process group is killed. OSError or ValueError when it cannot start."""
+    if not command:
+        raise ValueError("empty command")
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                            start_new_session=True)
+    try:
+        out, _ = proc.communicate(text.encode(errors="replace"), timeout=timeout)
+        return proc.returncode, out.decode(errors="replace")
+    except subprocess.TimeoutExpired as expired:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            out, _ = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:  # a child that left the group still holds the pipe
+            out = expired.output
+        return None, (out or b"").decode(errors="replace")
+
+
 def run_direct(entry: dict, args: dict) -> tuple[bool, str, float]:
-    """Run entry's command with no shell: (exit was 0, what it printed, seconds)."""
-    done = subprocess.run(command_of(entry, args), capture_output=True, text=True, timeout=entry["timeout"])
-    return done.returncode == 0, done.stdout, 0.0
+    """Run entry's command: (exit was 0, what it printed up to OUTPUT_MAX characters, seconds). Never raises for a
+    command that cannot start or runs too long."""
+    start, limit = time.monotonic(), timeout_of(entry)
+    try:
+        code, out = spawn(command_of(entry, args), limit)
+    except (OSError, ValueError) as e:
+        code, out = 1, f"could not start the command: {e}"
+    if code is None:
+        out = f"timed out after {limit:g} s and may already have gone through\n{out}"
+    return code == 0, out[:OUTPUT_MAX], time.monotonic() - start
 
 
 def job_size(root, job: str) -> str:

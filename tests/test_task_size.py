@@ -335,7 +335,7 @@ class JevTest(Base):
     def test_jev_env_override(self):
         script = self.root / "fake.py"
         script.write_text("import sys\nsays, code = sys.argv[1:]\n"
-                          "open(__file__ + '.in', 'w').write(sys.stdin.read())\nprint(says)\nsys.exit(int(code))\n")
+                          "open(__file__ + '.in', 'w').write(sys.stdin.read())\nprint('a warning', file=sys.stderr)\nprint(says)\nsys.exit(int(code))\n")
         self.score = 0.99
         for says, code, want in (("quick", 0, "quick"), ("build", 0, "build"), ("quick", 1, "build"),
                                  ("quickly", 0, "build")):
@@ -370,6 +370,52 @@ class JobSizeTest(Base):
                 self.assertEqual(self.job(text), want)
         self.assertEqual(task_size.job_size(self.root, "002-none"), "build")
         self.assertEqual(self.asked, [])
+
+
+def py(code, timeout=15):
+    return {"command": ["{python}", "-c", code], "timeout": timeout}
+
+
+class RunDirectTest(Base):
+    def test_run_direct_ok_and_failure(self):
+        ok, out, seconds = task_size.run_direct(py("print('hi')"), {})
+        self.assertEqual((ok, out), (True, "hi\n"))
+        self.assertTrue(0 < seconds < 15)
+        ok, out, _ = task_size.run_direct(py("import sys; print('a', flush=True); print('b', file=sys.stderr); sys.exit(3)"), {})
+        self.assertEqual((ok, out), (False, "a\nb\n"))
+        ok, out, _ = task_size.run_direct(py("print('x' * 9000)"), {})
+        self.assertEqual((ok, out), (True, "x" * 4000))
+        for command, args in (([str(self.root / "missing")], {}), (["{python}", "{q}"], {"q": "a\0b"}), ([], {})):
+            with self.subTest(command=command):
+                ok, out, _ = task_size.run_direct({"command": command, "timeout": 5}, args)
+                self.assertEqual((ok, out.startswith("could not start")), (False, True))
+
+    def test_run_direct_timeout(self):
+        pid = self.root / "child.pid"
+        code = ("import subprocess, sys, time\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"open({str(pid)!r}, 'w').write(str(c.pid))\nprint('sending', flush=True)\ntime.sleep(60)\n")
+        start = time.monotonic()
+        ok, out, seconds = task_size.run_direct(py(code, timeout=3), {})
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(ok, False)
+        self.assertIn("timed out after 3 s and may already have gone through", out)
+        self.assertIn("sending", out)
+        self.assertGreaterEqual(seconds, 3)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:  # the grandchild dies with the group
+            state = subprocess.run(["ps", "-o", "stat=", "-p", pid.read_text()], capture_output=True, text=True).stdout
+            if not state.strip() or state.startswith("Z"):
+                return
+            time.sleep(0.1)
+        self.fail("the child of the timed-out command is still running")
+
+    def test_run_direct_timeout_cap(self):
+        for given, used in ((3, 3), (15, 15), (60, 15), (None, 15), (0, 15), (-1, 15), ("9", 15), (True, 15),
+                            (float("nan"), 15), (0.5, 0.5)):
+            with self.subTest(given=given):
+                self.assertEqual(task_size.timeout_of({"timeout": given}), used)
+        self.assertEqual(task_size.timeout_of({}), 15)
 
 
 if __name__ == "__main__":
