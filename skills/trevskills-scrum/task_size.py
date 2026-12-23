@@ -27,11 +27,23 @@ DIRECT_MAX = 200  # a longer ask is more than one script call
 
 
 def load_registry() -> list[dict]:
+    """The registry's usable entries, each with its compiled `regexes`. A missing or malformed file gives none and a
+    bad entry is skipped."""
     path = Path(os.environ.get("SCRUM_DIRECT_TASKS") or REGISTRY)
-    entries = json.loads(path.read_text(encoding="utf-8"))
-    for entry in entries:
-        entry["regexes"] = [re.compile(p, re.I) for p in entry["patterns"]]
-    return entries
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    good = []
+    for entry in entries if isinstance(entries, list) else []:
+        try:
+            if not (isinstance(entry["name"], str) and all(isinstance(c, str) for c in entry["command"])
+                    and isinstance(entry["command"], list) and isinstance(entry["patterns"], list)):
+                continue
+            good.append({**entry, "regexes": [re.compile(p, re.I) for p in entry["patterns"]]})
+        except (KeyError, TypeError, re.error, OverflowError, RecursionError):
+            continue
+    return good
 
 
 def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
@@ -55,11 +67,11 @@ def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
 
 def sort_ask(root, text: str, ask_jev: bool = True) -> tuple[str, dict | None, dict]:
     """(size, registry entry or None, args as {name: str}); the entry and args are set only for `direct`."""
-    if RISK_RE.search(text):
+    if RISK_RE.search(text) or not text.strip():
         return BUILD
     if found := match_direct(text):
         return found
-    return "quick", None, {}
+    return BUILD
 
 
 def command_of(entry: dict, args: dict) -> list[str]:

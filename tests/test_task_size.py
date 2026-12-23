@@ -230,5 +230,30 @@ class RunNoShellTest(Base):
         self.assertFalse(marker.exists())
 
 
+class BrokenTest(Base):
+    def test_broken_registry(self):
+        reg = self.root / "reg.json"
+        os.environ["SCRUM_DIRECT_TASKS"] = str(reg)
+        good = {"name": "ok", "patterns": ["go"], "command": ["x"], "timeout": 5}
+        for content in (None, "{not json", '{"name": "ok"}', "7", b"\xff\xfe"):
+            with self.subTest(content=content):
+                reg.unlink(missing_ok=True)
+                if content is not None:
+                    reg.write_bytes(content if isinstance(content, bytes) else content.encode())
+                self.assertEqual(task_size.sort_ask(self.root, "go", ask_jev=False), ("build", None, {}))
+        bad = [{**good, "name": "regex", "patterns": ["go", "("]}, "nope", {"name": "no-command", "patterns": ["go"]},
+               {**good, "name": "str-command", "command": "x"}, {**good, "name": "int-pattern", "patterns": [4]},
+               {**good, "name": "int-part", "command": [4]}, good]
+        reg.write_text(json.dumps(bad))
+        self.assertEqual(task_size.sort_ask(self.root, "go")[1]["name"], "ok")
+
+    def test_empty_text(self):
+        self.score = 0.99
+        for text in ("", "   ", "\n\t "):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text), ("build", None, {}))
+        self.assertEqual(self.asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()
