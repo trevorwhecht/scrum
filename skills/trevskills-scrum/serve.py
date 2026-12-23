@@ -13136,6 +13136,13 @@ def board_with_activity(root, project):
     except (OSError, ValueError):
         model_lines = ""
     any_fable = "fable" in model_lines.lower()
+    with HELD_BY_LOCK:
+        read_at = {i: hit[0] for i, hit in HELD_BY_CACHE.get(str(root), {}).items()}
+    held = {}  # {job id: held_by result}, read oldest entry first (none before any) so the budget reaches every job in turn
+    for job in sorted(data["jobs"], key=lambda j: read_at.get(j.get("id"), 0)):
+        began = time.monotonic()
+        held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
+        held_by_secs += time.monotonic() - began
     for job in data["jobs"]:
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
@@ -13175,11 +13182,8 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        began = time.monotonic()
-        gates = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
-        held_by_secs += time.monotonic() - began
-        if gates and not job.get("waitingOn"):
-            job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
+        if held.get(job.get("id")) and not job.get("waitingOn"):
+            job["heldBy"] = held[job.get("id")]  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
                 ids := [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]):

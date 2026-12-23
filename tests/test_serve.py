@@ -13937,6 +13937,31 @@ class WatchdogIdleParentTest(unittest.TestCase):
     def test_board_under_held_by_budget_reads_fresh(self):
         self.assertEqual(self._held_by_build(0.1), "heavy_cap(2/2)")
 
+    def test_board_held_by_budget_reaches_every_job_in_turn(self):
+        """Job 3128 review: each build spends its budget on the oldest entries, so a job low on the board is not left on
+        its first gate read when every build runs past the budget and starts after the TTL."""
+        s = self.serve
+        s.HELD_BY_CACHE.clear()
+        self.addCleanup(s.HELD_BY_CACHE.clear)
+        jobs = [self._held_by_job("027-top", "heavy_cap(1/2)"), self._held_by_job("028-low", "heavy_cap(1/2)")]
+        clock, real, now = [0.0], s.held_by, time.time()
+
+        def slow_held_by(*a):
+            clock[0] += 2.0
+            return real(*a)
+
+        def build(at):
+            with mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                    mock.patch.object(s, "held_by", slow_held_by), \
+                    mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(s.time, "time", return_value=at):
+                return [j["heldBy"] for j in s.board_with_activity(self.root, "repo")["jobs"]]
+        self.assertEqual(build(now), ["heavy_cap(1/2)", "heavy_cap(1/2)"])
+        for jid in ("027-top", "028-low"):
+            self._held_by_job(jid, "heavy_cap(2/2)")
+        self.assertEqual(build(now + 20), ["heavy_cap(2/2)", "heavy_cap(1/2)"])  # one read spends the budget
+        self.assertEqual(build(now + 40), ["heavy_cap(2/2)", "heavy_cap(2/2)"])
+
     def test_current_gates_cache_survives_mtime_change_between_calls(self):
         """Job 2964 review: many threads reading while the file changes each get a value, never a KeyError or a stale one."""
         d = self.root / "jobs" / "009-x"
