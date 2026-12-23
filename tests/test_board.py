@@ -22827,3 +22827,15 @@ class SyncLaneHealTest(unittest.TestCase):
         self.assertEqual(self.synced_lane(fast), "fast")
         twice = self.job(feature, "Promoted to fast: binary file\nPromoted to standard: sensitive path\n")
         self.assertEqual(self.synced_lane(twice), "standard")
+
+    def test_header_lane_fills_missing_lane(self):
+        for promoted in (None, "Kept in simple lane: line count\n", b"\xff\xfe"):
+            self.assertEqual(self.synced_lane(self.job("Do it\nLane: lilguy\n", promoted)), "simple", promoted)
+        job_id = self.job()
+        (self.root / "jobs" / job_id / "promoted.md").mkdir()  # unreadable
+        (self.root / "jobs" / job_id / "spec.md").write_text("# Spec\nLane: debug\n")
+        self.assertEqual(self.synced_lane(job_id), "debug")
+
+    def test_no_header_leaves_lane_unset(self):
+        job_id = self.job()
+        self.assertIsNone(self.synced_lane(job_id))

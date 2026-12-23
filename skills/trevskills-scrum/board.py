@@ -12291,7 +12291,7 @@ def cmd_sync(root, job_id):
         job = live(board, job_id)
         job.update(rounds=rounds, files=files, diverged=diverged(d), reviews=reviews, round=max(job["round"], last_n), updatedAt=now())
         if not job.get("lane"):  # job 3135: a cloud PR body can miss its `Scrum lane:` line
-            lane = _promoted_lane(d)
+            lane = _promoted_lane(d) or job_lane(root, job)
             if lane:
                 job["lane"] = lane
     complete = bool(last) and "pending" not in reviews.values()
