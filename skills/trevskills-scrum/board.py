@@ -11331,10 +11331,11 @@ def simple_in_checkout(job: dict) -> bool:
     return legacy_lane(job.get("lane")) == "simple" and not job.get("worktree") and not job.get("runlog")
 
 
-def no_pr_job(job: dict) -> bool:
+def no_pr_job(job: dict, root=None) -> bool:
     """True for an ops job (lanes/ops.md) or a Lilguy lane job (lane task, lanes/task.md): no worktree, branch, PR or
-    builder session, so nothing resumes it."""
-    return job.get("lane") in ("ops", "task")
+    builder session, so nothing resumes it. Given `root`, a job with no board lane whose feature.md header says
+    `Lane: task` counts too (job_lane; job 3107)."""
+    return job.get("lane") in ("ops", "task") or (root is not None and job_lane(root, job) == "task")
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
