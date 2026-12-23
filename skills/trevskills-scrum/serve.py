@@ -16204,8 +16204,7 @@ class Handler(BaseHTTPRequestHandler):
                         if board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
                             try:
                                 # every project, as the tick passes them: an older quick job elsewhere goes first
-                                shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()
-                                              if (repo / "scrum" / "board.json").exists()])  # none while one runs: the tick sends it
+                                shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])  # none while one runs: the tick sends it
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
                         out = {"id": job_id, "feature": text,

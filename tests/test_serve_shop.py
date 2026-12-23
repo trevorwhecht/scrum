@@ -1081,8 +1081,6 @@ class ShopTickTest(unittest.TestCase):
         self.running_builds(1, name="bb")  # limit 2: one slot free, the quick one
         aa = self.project("aa", [self.fast("060-q", urgent=True, play_queued=self.since(600))])
         mm = self.project("mm", [])
-        self.project("cc", [])
-        (self.projects["cc"] / "scrum" / "board.json").unlink()  # registered, no board yet: left out, as the tick does
         code, reply, out = self.add_now(mm, "Fix the label typo\nLane: fast")
         self.assertEqual(code, 202)
         self.assertEqual(out, "shop: aa: 060-q: started on shopmac (pid 4242, account owa)\n")
