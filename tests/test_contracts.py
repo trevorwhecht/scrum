@@ -4808,6 +4808,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, sync, phrase)
         self.assertLess(sync.index("fetch origin"), sync.index("--is-ancestor"))
 
+    def test_merge_waits_for_ci_on_main_moved_head(self):
+        """Job 3120: merge step 6 merged the head its main-moved re-check pushed without waiting for CI."""
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")
+        moved = step6[step6.index("main moved since the last check"):step6.index("B sync $ID")]
+        rule = "then push and re-run step 4's **Checks** loop on that head before going on"
+        self.assertIn(rule, moved)
+        self.assertIn("related-test or CI failure is handled as a step 4 CI failure", moved)
+
     def test_merge_gh_missing_fix_installs_first(self):
         text = skill_text()
         merge = self.section(text, "## Merge", "## Resuming the builder")
