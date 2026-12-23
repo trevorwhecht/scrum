@@ -493,7 +493,7 @@ class RunsOnTest(unittest.TestCase):
     def test_ready_claims_simple_and_digest_children_despite_room(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a", lane="simple"),
-                    self.kid("011-b", "b", feature="Fix the widget\n\n## Notes\nLane: simple\n"),
+                    self.kid("011-b", "b", feature="Fix the widget\nLane: simple\n\n## Notes\nbody\n"),
                     self.kid("012-c", "c", fit=True, lane="fast"),  # light: job 1314's heavy cap (2) never holds it
                     self.kid("013-d", "d", feature="Expand digests/042/proposals.json\n", lane="fast"),
                     self.kid("014-e", "e"))
