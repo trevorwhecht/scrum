@@ -55,6 +55,8 @@ class ShopTickTest(unittest.TestCase):
         self.addCleanup(serve.SHOP_JOB_HOLD.clear)
         serve.SHOP_NOTES.clear()
         self.addCleanup(serve.SHOP_NOTES.clear)
+        serve.SHOP_LIMIT_VIEW = {}  # job 3098: a refresh's shop_limit_tick replaces it whole; no later test meets it
+        self.addCleanup(setattr, serve, "SHOP_LIMIT_VIEW", {})
         serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
         self.addCleanup(serve.SHOP_SETUP_AT.clear)
         for s in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST, serve.RUNS, serve.IDLE_SINCE):
@@ -875,33 +877,54 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
 
     def test_machine_status_shop_limit(self):
-        """Job 3098: each machine_status shop entry whose worker has a shop-limit.json record carries "limit":
-        {"limit", "ceiling", "running", "why", "since"} (the dashboard's jobs <running>/<limit>): shoplimit.current's
-        limit and why under the workers.txt max, that worker's running shop jobs and when the limit last moved. An entry
-        with no record, or whose name left workers.txt, has no "limit" key, as before."""
-        self.workers("shopmac 8 owa,main\nmac2 2 main\nmac3 4 main\n")  # mac3: no record; gone: a record, not a worker
+        """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is
+        in it carries "limit": {"limit", "ceiling", "running", "why", "since"} (the dashboard's jobs <running>/<limit>):
+        shoplimit.current's limit and why under the workers.txt max, that worker's running shop jobs and when the limit
+        last moved (None when unreadable). The 2 s poll itself reads no file and no board (one read of every board.json
+        took 330 ms here). Before the first tick, and for an entry whose name left workers.txt, there is no "limit"."""
+        s = self.serve
+        self.workers("shopmac 8 owa,main\nmac2 2 main\nmac3 4 main\nmac4 1 main\n")  # mac4: no record; gone: not a worker
+        self.stats_state()
         why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
         self.limit(limit=3, why=why, since=1000.0)
-        self.limit("mac2", limit=4, why="raised to 4: 10 min with room (RAM 70% free, CPU 20%, swap 0%)", since="x")
+        self.limit("mac2", limit=4, why="raised to 4: 10 min with room (RAM 70% free, CPU 20%, swap 0%)", since=2000.0)
+        self.limit("mac3", limit=1, why="lowered to 1: free RAM 15% (under 20%)", since="x")
         self.limit("gone", limit=2, why="started at 2")
         self.busy(2)
-        self.project("bb", [{"id": "020-y", "stage": "cloud", "shop": "20", "account": "main", "worker": "mac2"},
-                            {"id": "021-y", "stage": "done", "shop": "21", "account": "main"}])
+        bb = [{"id": "020-y", "stage": "cloud", "shop": "20", "account": "main", "worker": "mac2"},
+              {"id": "021-y", "stage": "done", "shop": "21", "account": "main"}]
+        self.project("bb", bb)
         entry = lambda name: {"name": name, "free_ram_pct": 40.0, "cpu_load_pct": 10.0, "cpu_cores": 4, "at": 1000.0}
-        stats = [entry("shopmac"), entry("mac2"), entry("mac3"), entry("gone")]
-        with mock.patch.object(self.serve, "shop_stats", return_value=stats), \
-                mock.patch.object(self.serve, "machine_history", return_value={}):
-            status = self.serve.machine_status()
-        self.assertEqual([(e["name"], e.get("limit")) for e in status["shop"]], [
-            ("shopmac", {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": 1000.0}),
-            ("mac2", {"limit": 2, "ceiling": 2, "running": 1, "why": "held at the ceiling 2 (workers.txt)", "since": None}),
-            ("mac3", None), ("gone", None)])
-        self.assertEqual(["limit" in e for e in status["shop"]], [True, True, False, False])
-        self.assertEqual(stats, [entry("shopmac"), entry("mac2"), entry("mac3"), entry("gone")], "the cached list is never edited")
-        with self.subTest("no shop-limit.json: no entry has a limit and no board is read for it"), \
-                mock.patch.object(self.serve.board, "shop_jobs_by_worker", side_effect=AssertionError("read the boards")):
-            (self.base / "shop-limit.json").unlink()
-            self.assertEqual(self.serve.shop_limit_view(), {})
+        stats = [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")]
+
+        def status():
+            with mock.patch.object(s, "shop_stats", return_value=stats), \
+                    mock.patch.object(s, "machine_history", return_value={}), \
+                    mock.patch.object(s.board, "shop_jobs_by_worker", side_effect=AssertionError("read the boards")), \
+                    mock.patch.object(s.shoplimit, "load", side_effect=AssertionError("read shop-limit.json")):
+                return [(e["name"], e.get("limit"), "limit" in e) for e in s.machine_status()["shop"]]
+
+        self.assertEqual(status(), [(n, None, False) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")],
+                         "before the first tick")
+        t0 = time.time()
+        down = {a: (255, "") for a in ("shopmac", "mac2", "mac3", "mac4")}  # unreachable: every limit holds
+        with mock.patch.object(s.time, "time", return_value=t0):
+            self.assertEqual(self.refresh(down), ("shop limit: mac2 4 -> 2: held at the ceiling 2 (workers.txt)\n"
+                                                  "shop limit: mac4 - -> 1: started at 1\n", ""))
+        self.assertEqual(status(), [
+            ("shopmac", {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": 1000.0}, True),
+            ("mac2", {"limit": 2, "ceiling": 2, "running": 1, "why": "held at the ceiling 2 (workers.txt)", "since": t0}, True),
+            ("mac3", {"limit": 1, "ceiling": 4, "running": 0, "why": "lowered to 1: free RAM 15% (under 20%)", "since": None},
+             True),
+            ("mac4", {"limit": 1, "ceiling": 1, "running": 0, "why": "started at 1", "since": t0}, True),
+            ("gone", None, False)])
+        self.assertEqual(stats, [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")], "the cached list is never edited")
+        with self.subTest("the next tick's running counts land"):
+            self.project("bb", bb + [{"id": "022-y", "stage": "cloud", "shop": "22", "account": "main", "worker": "mac3"}])
+            with mock.patch.object(s.time, "time", return_value=t0 + 30):
+                self.assertEqual(self.refresh(down), ("", ""))
+            self.assertEqual([(n, lim and lim["running"]) for n, lim, _ in status()],
+                             [("shopmac", 2), ("mac2", 1), ("mac3", 1), ("mac4", 0), ("gone", None)])
 
     def test_second_worker_when_first_full(self):
         self.workers("shopmac 2 owa,main\nnewmac 1 main\n")

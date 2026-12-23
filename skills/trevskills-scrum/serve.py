@@ -4835,20 +4835,22 @@ def shop_limits() -> dict:
     return shoplimit.load(board.shop_limit_path())
 
 
-def shop_limit_view() -> dict:
-    """machine_status's per-shop "limit" (job 3098; the dashboard's jobs <running>/<limit>): {alias: {"limit", "ceiling",
-    "running", "why", "since"}} for each shop.workers() worker with a shop-limit.json record: shoplimit.current's limit
-    and why under the worker's workers.txt max (its "ceiling"), its running shop jobs (board.shop_jobs_by_worker) and
-    when the stored limit took its value (None when unreadable). A worker with no record is left out."""
-    limits = shop_limits()
-    if not limits:
-        return {}
-    on, out = board.shop_jobs_by_worker(), {}
-    for w in shop.workers():
-        if (state := limits.get(w.alias)) is not None:
-            limit, why = shoplimit.current(state, w.max)
-            out[w.alias] = {"limit": limit, "ceiling": w.max, "running": on[w.alias], "why": why,
-                            "since": state["since"] if board.is_num(state.get("since")) else None}
+# job 3098: shop_limit_tick's last shop_limit_view, replaced whole (never edited in place), so machine_status's 2 s poll
+# reads it with no file or board read (one read of every board.json takes 300+ ms); {} until the first tick
+SHOP_LIMIT_VIEW: dict = {}
+
+
+def shop_limit_view(states, workers, on) -> dict:
+    """machine_status's per-shop "limit" (job 3098; the dashboard's jobs <running>/<limit>), which shop_limit_tick
+    keeps in SHOP_LIMIT_VIEW: {alias: {"limit", "ceiling", "running", "why", "since"}} for each of `workers` (its
+    shoplimit.update `states` hold one record per worker): shoplimit.current's limit and why under the worker's
+    workers.txt max (its "ceiling"), its running shop jobs in `on` (board.shop_jobs_by_worker) and when the stored
+    limit took its value (None when unreadable)."""
+    out = {}
+    for w in workers:
+        limit, why = shoplimit.current(state := states[w.alias], w.max)
+        out[w.alias] = {"limit": limit, "ceiling": w.max, "running": on[w.alias], "why": why,
+                        "since": state["since"] if board.is_num(state.get("since")) else None}
     return out
 
 
@@ -11559,14 +11561,17 @@ def refresh_shop_stats():
 def shop_limit_tick(value):
     """Job 3098: one shoplimit.update step per shop.workers() worker from refresh_shop_stats' `value` entries (a worker
     with no entry, or an unreachable one whose readings are null, holds its limit), its workers.txt max as the ceiling
-    and board.shop_jobs_by_worker's count as running. Writes board.shop_limit_path() only on a change and prints one
+    and board.shop_jobs_by_worker's count as running. Writes board.shop_limit_path() only on a change, leaves
+    shop_limit_view of the result in SHOP_LIMIT_VIEW for machine_status and prints one
     `shop limit: <alias> <old or -> -> <new>: <why>` line per start or move. Under unittest it runs only with
     SCRUM_REGISTRY set, so no test writes the real file."""
+    global SHOP_LIMIT_VIEW
     if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
         return
     workers, on = shop.workers(), board.shop_jobs_by_worker()
-    _, moves = shoplimit.update(board.shop_limit_path(), {e["name"]: e for e in value}, time.time(),
-                                {w.alias: w.max for w in workers}, {w.alias: on[w.alias] for w in workers})
+    states, moves = shoplimit.update(board.shop_limit_path(), {e["name"]: e for e in value}, time.time(),
+                                     {w.alias: w.max for w in workers}, {w.alias: on[w.alias] for w in workers})
+    SHOP_LIMIT_VIEW = shop_limit_view(states, workers, on)
     for alias, old, new, why in moves:
         print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
@@ -11594,8 +11599,8 @@ def machine_status():
     file's volume (the dashboard spans every project, and they share one disk). machine_ok re-reads each value (a few
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
-    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one, and "limit" (shop_limit_view:
-    its adaptive job limit, job 3098) only when its worker has a shop-limit.json record. "eta_at", here and on each
+    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one, and "limit" (its adaptive job limit,
+    job 3098) only when its worker is in SHOP_LIMIT_VIEW, shop_limit_tick's last view (never read here). "eta_at", here and on each
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
@@ -11604,7 +11609,7 @@ def machine_status():
     r = lambda v: None if v is None else round(v, 1)
     timed = request_timer("machine")
     now, ram, cpu = time.time(), r(timed("free_ram_pct", board.free_ram_pct)), r(timed("cpu_load_pct", board.cpu_load_pct))
-    limits = timed("shop_limit_view", shop_limit_view)
+    limits = SHOP_LIMIT_VIEW  # one tick's view for every entry; no file or board read on this poll
     return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(timed("swap_used_pct", board.swap_used_pct)),
             "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
