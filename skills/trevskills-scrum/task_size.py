@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sorts an ask into `direct` (a script, no Claude session), `quick` (one short task session) or `build` (the lanes)."""
-import contextlib, json, os, re, shlex, signal, subprocess, sys, time  # noqa: E401
+import contextlib, fcntl, json, os, re, shlex, signal, subprocess, sys, time  # noqa: E401
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
@@ -32,8 +33,6 @@ EDIT_RE = re.compile(r"\b(?:fix(?:es)?|add|change|update|edit|build|implement|re
 REGISTRY = Path(__file__).resolve().with_name("direct-tasks.json")
 PLACEHOLDER_RE = re.compile(r"\{(\w+)(\?)?\}")  # {name} is needed, {name?} is left out when nothing was captured
 OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable and this module's folder
-
-
 COMPOUND_RE = re.compile(r"[;\r\n\u2028\u2029]|\bthen\b|\band also\b|[.!?][\"')\]]*\s+\S", re.I)
 TIMEOUT_MAX = 15
 OUTPUT_MAX = 4000
@@ -178,6 +177,22 @@ def job_size(root, job: str) -> str:
     if lane := board.header_in(text, "Lane", board.LANES):  # its own pin still counts once the header lines are gone
         body = f"Lane: {lane}\n{body}" if body else ""
     return sort_ask(root, body, ask_jev=False)[0]
+
+
+def record_direct(root, entry_name: str, seconds: float, ok: bool) -> None:
+    """Add one line for a direct run to <root>/direct-runs.jsonl under the board lock; board.json is not touched."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "entry": entry_name,
+                       "seconds": seconds, "ok": ok}) + "\n"
+    log, tmp = root / "direct-runs.jsonl", root / "direct-runs.jsonl.tmp"
+    with open(root / ".board.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = log.read_bytes() if log.exists() else b""
+        if old and not old.endswith(b"\n"):
+            old += b"\n"
+        tmp.write_bytes(old + line.encode())
+        os.replace(tmp, log)
 
 
 def run_tool(name: str, pairs: list[str]) -> int:

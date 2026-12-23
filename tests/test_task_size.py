@@ -418,5 +418,46 @@ class RunDirectTest(Base):
         self.assertEqual(task_size.timeout_of({}), 15)
 
 
+class RecordTest(Base):
+    def lines(self, root):
+        return [json.loads(line) for line in (root / "direct-runs.jsonl").read_text().splitlines()]
+
+    def test_record_direct(self):
+        root = self.root / "scrum"
+        task_size.record_direct(root, "sonos-pause", 1.25, True)
+        task_size.record_direct(root, "open-order", 15.0, False)
+        first, second = self.lines(root)
+        self.assertEqual({k: v for k, v in first.items() if k != "at"},
+                         {"entry": "sonos-pause", "seconds": 1.25, "ok": True})
+        self.assertEqual((second["entry"], second["ok"]), ("open-order", False))
+        self.assertEqual(datetime.fromisoformat(first["at"]).utcoffset(), timedelta(0))
+        self.assertFalse((root / "board.json").exists())
+        (root / "board.json").write_text("{not json")
+        (root / "direct-runs.jsonl").write_bytes(b'{"old": 1}')  # no final newline
+        task_size.record_direct(root, "sonos-next", 2, True)
+        self.assertEqual([r.get("entry") for r in self.lines(root)], [None, "sonos-next"])
+        self.assertEqual((root / "board.json").read_text(), "{not json")
+
+    def test_record_direct_waits_for_the_board_lock(self):
+        import fcntl
+        with open(self.root / ".board.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            writer = threading.Thread(target=task_size.record_direct, args=(self.root, "a", 1, True))
+            writer.start()
+            writer.join(0.5)
+            self.assertTrue(writer.is_alive())
+            self.assertFalse((self.root / "direct-runs.jsonl").exists())
+        writer.join(30)
+        self.assertEqual(len(self.lines(self.root)), 1)
+
+    def test_record_direct_concurrent(self):
+        code = ("import sys\nsys.path.insert(0, sys.argv[1])\nimport task_size\n"
+                "for i in range(40):\n    task_size.record_direct(sys.argv[2], sys.argv[3] + '-' + str(i), 1, True)\n")
+        writers = [subprocess.Popen([sys.executable, "-c", code, str(SKILL), str(self.root), str(n)]) for n in range(6)]
+        self.assertEqual([w.wait(timeout=120) for w in writers], [0] * 6)
+        self.assertEqual(sorted(r["entry"] for r in self.lines(self.root)),
+                         sorted(f"{n}-{i}" for n in range(6) for i in range(40)))
+
+
 if __name__ == "__main__":
     unittest.main()
