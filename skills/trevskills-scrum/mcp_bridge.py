@@ -548,7 +548,8 @@ def t_map(a):
 
 
 def words(s):
-    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in s or "").split() if w not in STOP_WORDS and len(w) > 1}
+    text = str(s or "")  # a query can arrive as a number, such as order 603
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in text).split() if w not in STOP_WORDS and len(w) > 1}
 
 
 def matches(query, text):

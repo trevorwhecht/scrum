@@ -772,6 +772,17 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.call("scrum_find", {"query": "old"})["content"][0]["text"], "No open job or backlog item matches.")
         self.assertTrue(self.call("scrum_find", {"query": "the a"})["isError"])
 
+    def test_find_takes_a_number(self):
+        for query in (603, 0):
+            with self.subTest(query=query):
+                r = self.call("scrum_find", {"query": query})
+                text = r["content"][0]["text"]
+                if query:
+                    self.assertFalse(r["isError"], r)
+                    self.assertEqual(text, "No open job or backlog item matches.")
+                else:
+                    self.assertIn("at least one real word", text)
+
     def test_map(self):
         f = Path(self.tmp.name) / "map.md"
         f.write_text("# Map\nvanguard: ~/Developer/repos/vanguard\n")
