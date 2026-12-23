@@ -8710,7 +8710,8 @@ def watchdog_tick():
     Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then shop_tunnel_tick (each `- Shop database: tunnel <port>` project's ssh -R tunnel and its marker; job 2275),
-    then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then hot_stop_tick once,
+    then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then notes_backup_tick
+    (job 3162: the hourly private GitHub copy of the Claude notes, on its own thread, in its own guard), then hot_stop_tick once,
     before the per-project loop (stops a running UI sweep or full E2E while board.heavy_hold gives a reason, in its own
     guard; job 1312), then hard_stop_tick once (stops every scrum session on an account at board.HARD_STOP_PCT 7d, in
     its own guard; Trevor 2026-11-20). A no-git project (board.no_git, job 1362) runs every pass, and each git or gh
@@ -8766,6 +8767,10 @@ def watchdog_tick():
         agent_links_tick()  # relinks ~/.claude/agents/scrum-*.md or edit-*.md when one dangles, points outside the checkout or is missing
     except Exception as e:
         print(f"watchdog: agent links: {e}", file=sys.stderr, flush=True)
+    try:  # job 3162: the hourly private GitHub copy of the Claude notes, on its own thread
+        notes_backup_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: notes backup: {e}", file=sys.stderr, flush=True)
     try:
         hot_stop_tick()
     except (Exception, SystemExit) as e:
@@ -9588,6 +9593,10 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
     if isinstance(key, tuple):
         for k in key:
             stuck_mark(path, now, k, kind)
+        return
+    if path.name == "notes-backup.json":  # job 3162: notes_backup.py writes this file too, so its own lock is used
+        import notes_backup
+        notes_backup.update_state(lambda s: s.update({key: now}))
         return
     with STUCK_LOCK:
         if path.name == "shop-unready.json":  # job 1629: key is the worker alias; its entry gets sent = now
@@ -12693,6 +12702,94 @@ def agent_links_tick(run=None, now=None) -> bool:
     ok = code == 0 and not bad_agent_links(links, src)
     board.log_process("Agent links", "relinked" if ok else "failed", repo=str(src.parent), links=bad, exit=code)
     return True
+
+
+NOTES_BACKUP_EVERY = 3600  # notes_backup_tick: seconds between two starts of notes_backup.py push (job 3162)
+NOTES_BACKUP_REPORT_S = 86_400  # a run failing this long gets one manual check and one text
+NOTES_BACKUP_RUN_S = 1800  # one push run is stopped after this long
+NOTES_BACKUP_LOCK = threading.Lock()  # held while a push run's thread is alive: never two at once
+NOTES_BACKUP_THREADS = []  # every push thread notes_backup_tick started; tests join them
+
+
+def notes_backup_root() -> Path | None:
+    """The scrum folder notes_backup_report adds its manual check to: the registered project whose repo holds this
+    serve.py, else the first registered project; None when none is registered."""
+    repos = list(board.projects().values())
+    own = [r for r in repos if os.path.realpath(r) == str(HERE.parent.parent)]
+    return (own or repos)[0] / "scrum" if repos else None
+
+
+def notes_backup_report(state: dict, now: float, send=None) -> str | None:
+    """The two texts about the notes backup, at most one a tick, both through alert_dispatch (a failed send is tried
+    again on the next tick). A run failing since NOTES_BACKUP_REPORT_S ago (notes-backup.json failing_since) gets one
+    manual check (board.cmd_manual_add, marked `checked`) and one text (marked `reported`) with the same sentence, once
+    per episode: a mark older than failing_since belongs to an earlier episode. Otherwise, after the first good run
+    (last_ok), the Android and Claude setup steps (notes_backup.ANDROID_TEXT) are texted once (marked `setup_texted`).
+    Returns the text sent inline, else None."""
+    import notes_backup
+    path, since = notes_backup.state_path(), state.get("failing_since")
+    if board.is_num(since):
+        if now - since < NOTES_BACKUP_REPORT_S:
+            return None
+        why = " ".join(str(state.get("reason") or "no reason saved").split())[:200]
+        text = f"Notes backup has not pushed since {datetime.fromtimestamp(since):%a %b %-d %-I:%M %p}: {why}"
+        if not (board.is_num(state.get("checked")) and state["checked"] >= since):
+            root = notes_backup_root()
+            if root is not None:
+                board.cmd_manual_add(root, [text])
+            notes_backup.update_state(lambda s: s.update(checked=now))
+        if board.is_num(state.get("reported")) and state["reported"] >= since:
+            return None
+        return alert_dispatch(path, now, "notes backup failing", text, "reported", send)
+    if board.is_num(state.get("last_ok")) and not state.get("setup_texted"):
+        owner = state.get("owner")
+        text = notes_backup.android_text(owner if isinstance(owner, str) and owner else "your-account")
+        return alert_dispatch(path, now, "notes backup set up", text, "setup_texted", send)
+    return None
+
+
+def notes_backup_tick(now=None, run=None, send=None) -> bool:
+    """Job 3162: the hourly private GitHub copy of Trevor's Claude notes. First notes_backup_report (its two texts),
+    then, when NOTES_BACKUP_EVERY has passed since the last try saved in notes-backup.json beside pulse.log (last_try;
+    a missing or future one counts as due), it saves last_try = now and starts `python3 notes_backup.py push` on one
+    daemon thread, so git and the network never hold the watchdog thread. Never while the last run's thread is still
+    alive (NOTES_BACKUP_LOCK, non-blocking). A Mac asleep for hours runs one catch-up push, not one per missed hour:
+    only the last try is kept. A run that fails or times out prints one `watchdog: notes backup:` line; the script
+    itself writes failing_since and reason. `run` replaces subprocess.run and `send` the text send. False, with nothing
+    read, run or texted, under unittest with no `run`; True when it started a run."""
+    if run is None and "unittest" in sys.modules:
+        return False
+    import notes_backup
+    now = time.time() if now is None else now
+    state = notes_backup.read_state()
+    try:
+        notes_backup_report(state, now, send)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: notes backup: report: {e}", file=sys.stderr, flush=True)
+    last = state.get("last_try")
+    if board.is_num(last) and 0 <= now - last < NOTES_BACKUP_EVERY:
+        return False
+    if not NOTES_BACKUP_LOCK.acquire(blocking=False):
+        return False
+    try:
+        notes_backup.update_state(lambda s: s.update(last_try=now))
+    except BaseException:
+        NOTES_BACKUP_LOCK.release()
+        raise
+    argv = [sys.executable, str(HERE / "notes_backup.py"), "push"]
+
+    def work():
+        try:
+            r = (run or subprocess.run)(argv, capture_output=True, text=True, errors="replace",
+                                        timeout=NOTES_BACKUP_RUN_S, stdin=subprocess.DEVNULL)
+            if r.returncode:
+                lines = [ln.strip() for ln in f"{r.stdout or ''}\n{r.stderr or ''}".splitlines() if ln.strip()]
+                print(f"watchdog: notes backup: exit {r.returncode}: {(lines or [''])[-1][:200]}", file=sys.stderr, flush=True)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: notes backup: {e}", file=sys.stderr, flush=True)
+        finally:
+            NOTES_BACKUP_LOCK.release()
+    return start_bg(NOTES_BACKUP_LOCK, NOTES_BACKUP_THREADS, "notes-backup", work)
 
 
 BOARD_CACHE = {}  # str(scrum root) -> ((st_ino, st_mtime_ns, st_size), parsed board.json); final jobs carry `routed`

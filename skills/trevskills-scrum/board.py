@@ -2841,7 +2841,7 @@ PROCESSES = (
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
-    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick"), ()),
+    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),

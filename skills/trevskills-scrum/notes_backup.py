@@ -122,19 +122,20 @@ def sources() -> dict:
     return out
 
 
-def inside(path: Path, tops: list):
-    """The parts of `path` below the deepest of `tops` that holds it (its own name alone when it is one of them);
-    None when none holds it."""
-    best = None
-    for top in tops:
-        if path == top:
-            return (path.name,)
-        if claude_map.under(path, top) and (best is None or len(top.parts) > len(best.parts)):
-            best = top
-    return None if best is None else path.relative_to(best).parts
+def inside(path: Path, tops: set):
+    """The parts of `path` below the deepest of `tops` (a set of Path.parts tuples) that holds it (its own name alone
+    when it is one of them); None when none holds it. One set lookup per folder level, since a run checks hundreds
+    of notes against hundreds of roots."""
+    parts = path.parts
+    if parts in tops:
+        return (path.name,)
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[:i] in tops:
+            return parts[i:]
+    return None
 
 
-def named_out(source: str, real: Path, tops: list, real_tops: list, scrum: list) -> bool:
+def named_out(source: str, real: Path, tops: set, real_tops: set, scrum: list) -> bool:
     """True for a note left out by its name alone, before it is opened: its own name or a folder name between its
     root and it is a secret, login, dump or export name (notes.NEVER) or a message folder (MESSAGE_DIRS), by the path
     it is listed at and by its real path; its real file is not a .md, is under a project's scrum/, or is outside
@@ -186,7 +187,8 @@ def collect(home=None) -> tuple[dict[str, bytes], list[dict]]:
     with at_home(home):
         files, left, manifest, taken = {}, [], {}, set()
         tops = [p for p, _d in notes.roots()] + memory_folders()
-        real_tops = [claude_map.realpath(p) for p in tops]
+        real_tops = {claude_map.realpath(p).parts for p in tops}
+        tops = {p.parts for p in tops}
         scrum = [claude_map.realpath(p / "scrum") for p in notes.projects()]
         for source, real in sorted(sources().items()):
             if named_out(source, real, tops, real_tops, scrum):

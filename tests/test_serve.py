@@ -28547,3 +28547,202 @@ class ChatOnlyAddTest(_OwnServer, unittest.TestCase):
                                        {"op": "add", "text": "Lane: task. text Nick that the order is ready", "urgency": "now"})
             self.assertEqual(code, 202)
             spawn.assert_called_once()
+
+
+class NotesBackupTickTest(unittest.TestCase):
+    """Job 3162: notes_backup_tick starts `notes_backup.py push` once an hour on its own thread, reports a run that has
+    failed for a day once (a manual check and a text) and texts the Android setup steps once after the first push."""
+    T0 = 1_800_000_000  # Fri Jan 15 2027, 8:00 AM UTC
+
+    def setUp(self):
+        import notes_backup
+        import serve
+        self.serve, self.nb = serve, notes_backup
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        home = self.base / "home"
+        (home / ".claude" / "scripts").mkdir(parents=True)
+        (home / ".claude" / "scripts" / "imsg-send.sh").write_text("#!/bin/bash\n")
+        self.root = self.base / "proj" / "scrum"
+        self.root.mkdir(parents=True)
+        registry = self.base / "projects.json"
+        registry.write_text(json.dumps([str(self.base / "proj")]))
+        self.state_dir = self.base / "state"
+        self.state_dir.mkdir()
+        (self.state_dir / "alert-to.txt").write_text("+15550100\n")
+        self.addCleanup(time.tzset)  # runs after the env is put back
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "SCRUM_REGISTRY": str(registry), "TZ": "UTC",
+                                           "SCRUM_PULSE": str(self.state_dir / "pulse.log")})
+        env.start()
+        self.addCleanup(env.stop)
+        time.tzset()
+        p = mock.patch.object(serve, "restart_notify", lambda text: None)  # never a real osascript
+        p.start()
+        self.addCleanup(p.stop)
+        serve.STUCK_FAILS.clear()
+        self.addCleanup(serve.STUCK_FAILS.clear)
+        self.runs, self.sent, self.send_code = [], [], 0
+
+    def write(self, **state):
+        (self.state_dir / "notes-backup.json").write_text(json.dumps(state))
+
+    def read(self):
+        return json.loads((self.state_dir / "notes-backup.json").read_text())
+
+    def run_push(self, cmd, **kw):
+        self.runs.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "notes-backup: no change\n", "")
+
+    def send(self, argv):
+        self.sent.append(argv[-1])
+        return subprocess.CompletedProcess(argv, self.send_code, "", "send failed" if self.send_code else "")
+
+    def tick(self, now, run=None):
+        out = self.serve.notes_backup_tick(now=now, run=run or self.run_push, send=self.send)
+        for t in list(self.serve.NOTES_BACKUP_THREADS):
+            t.join(30)
+        return out
+
+    def checks(self):
+        f = self.root / "manual-checks.md"
+        return [ln for ln in f.read_text().splitlines() if ln.startswith("- [ ] ")] if f.exists() else []
+
+    def test_runs_once_an_hour(self):
+        self.assertIs(self.serve.notes_backup_tick(now=10_000.0), False)  # under unittest nothing runs without `run`
+        self.assertFalse((self.state_dir / "notes-backup.json").exists())
+        self.assertIs(self.tick(10_000.0), True)
+        script = ROOT / "skills" / "trevskills-scrum" / "notes_backup.py"
+        self.assertEqual(self.runs, [[sys.executable, str(script), "push"]])
+        self.assertEqual(self.read()["last_try"], 10_000.0)
+        self.assertIs(self.tick(10_000.0 + 3599), False)
+        self.assertEqual(len(self.runs), 1)
+        self.assertIs(self.tick(10_000.0 + 3600), True)
+        self.assertEqual(len(self.runs), 2)
+        self.assertEqual(self.serve.NOTES_BACKUP_EVERY, 3600)
+
+    def test_one_catch_up_run_after_sleep(self):
+        now = 500_000.0
+        self.write(last_try=now - 9 * 3600, last_ok=now - 9 * 3600, setup_texted=1.0)
+        self.assertIs(self.tick(now), True)
+        self.assertIs(self.tick(now + 60), False)
+        self.assertIs(self.tick(now + 120), False)
+        self.assertEqual(len(self.runs), 1)  # one run, not one for each of the 9 missed hours
+
+    def test_no_second_run_while_one_is_going(self):
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def slow(cmd, **kw):
+            self.runs.append(cmd)
+            started.set()
+            finish.wait(60)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        self.assertIs(self.serve.notes_backup_tick(now=10_000.0, run=slow, send=self.send), True)
+        self.assertTrue(started.wait(30))
+        self.assertIs(self.serve.notes_backup_tick(now=10_000.0 + 7200, run=slow, send=self.send), False)  # due, still going
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(self.read()["last_try"], 10_000.0)
+        finish.set()
+        self.assertIs(self.tick(10_000.0 + 7260), True)
+        self.assertEqual(len(self.runs), 2)
+
+    def test_run_that_raises_frees_the_next_one(self):
+        def broken(cmd, **kw):
+            self.runs.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 1)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIs(self.tick(10_000.0, run=broken), True)
+        self.assertIn("watchdog: notes backup: ", err.getvalue())
+        self.assertIs(self.tick(10_000.0 + 3600), True)
+        self.assertEqual(len(self.runs), 2)
+
+    def test_day_old_failure_adds_one_manual_check_and_text(self):
+        now = self.T0 + 86_400
+        self.write(last_try=now, failing_since=self.T0, reason="repo is not private")
+        self.tick(now)
+        sentence = "Notes backup has not pushed since Fri Jan 15 8:00 AM: repo is not private"
+        self.assertEqual(self.checks(), [f"- [ ] {sentence}"])
+        self.assertEqual(self.sent, [sentence])
+        self.assertEqual(self.runs, [])
+        self.tick(now + 60)
+        self.write(**{**self.read(), "last_try": now + 3600, "reason": "could not read repo visibility"})
+        self.tick(now + 3600)  # still failing, another reason: the same episode
+        self.assertEqual(self.checks(), [f"- [ ] {sentence}"])
+        self.assertEqual(self.sent, [sentence])
+
+    def test_23_hour_failure_is_silent(self):
+        now = self.T0 + 23 * 3600
+        self.write(last_try=now, failing_since=self.T0, reason="repo is not private")
+        self.tick(now)
+        self.assertEqual((self.checks(), self.sent), ([], []))
+        self.assertNotIn("reported", self.read())
+
+    def test_failed_report_text_is_retried_without_a_second_check(self):
+        now = self.T0 + 86_400
+        self.write(last_try=now, failing_since=self.T0, reason="repo is not private")
+        self.send_code = 1
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(now)
+        self.assertEqual((len(self.checks()), len(self.sent)), (1, 1))
+        self.assertNotIn("reported", self.read())
+        (self.root / "manual-checks.md").write_text("")  # Trevor cleared the check; it is not added again
+        self.send_code = 0
+        self.tick(now + 60)
+        self.assertEqual((self.checks(), len(self.sent)), ([], 2))
+        self.assertEqual(self.read()["reported"], now + 60)
+
+    def test_new_episode_after_a_good_run(self):
+        first, later = self.T0, self.T0 + 10 * 86_400
+        self.write(last_try=first + 86_400, failing_since=first, reason="repo is not private")
+        self.tick(first + 86_400)
+        state = self.read()
+        self.assertEqual(state["reported"], first + 86_400)
+        # a good run clears failing_since and reason; the old episode's marks may outlive it (a text sent mid-run)
+        good = {k: v for k, v in state.items() if k not in ("failing_since", "reason")}
+        self.write(**{**good, "last_ok": first + 90_000, "setup_texted": 1.0})
+        self.tick(first + 90_060)
+        self.assertEqual(len(self.sent), 1)
+        self.write(**{**self.read(), "last_try": later + 86_400, "failing_since": later,
+                      "reason": "could not read repo visibility"})
+        self.tick(later + 86_399)
+        self.assertEqual(len(self.sent), 1)
+        self.tick(later + 86_400)
+        second = "Notes backup has not pushed since Mon Jan 25 8:00 AM: could not read repo visibility"
+        self.assertEqual(self.sent[1:], [second])
+        self.assertEqual(self.checks()[1:], [f"- [ ] {second}"])
+
+    def test_setup_text_sent_once_after_first_push(self):
+        self.write(last_try=5000.0, failing_since=4000.0, reason="could not read repo visibility")
+        self.tick(5000.0)
+        self.assertEqual(self.sent, [])  # no good push yet
+        self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
+        self.tick(9000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith(
+            "Your Claude notes now back up every hour to the private GitHub repo octo/claude-notes. Android tablet: "
+            "1) Install Obsidian."), self.sent[0])
+        self.assertIn("Claude app, Settings, Connectors, GitHub, Connect, pick only claude-notes", self.sent[0])
+        self.assertEqual(self.read()["setup_texted"], 9000.0)
+        self.tick(9060.0)
+        self.tick(9000.0 + 3600)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_failed_setup_text_retried(self):
+        self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
+        self.send_code = 1
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(9000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("setup_texted", self.read())
+        self.send_code = 0
+        self.tick(9060.0)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.read()["setup_texted"], 9060.0)
+        self.tick(9120.0)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_watchdog_tick_calls_it_in_its_own_guard(self):
+        src = inspect.getsource(self.serve.watchdog_tick)
+        self.assertRegex(src, r"try:[^\n]*\n\s+notes_backup_tick\(\)[^\n]*\n\s+except \(Exception, SystemExit\) as e:\n"
+                              r"\s+print\(f\"watchdog: notes backup: \{e\}\"")
