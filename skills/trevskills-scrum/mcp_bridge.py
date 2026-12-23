@@ -55,10 +55,12 @@ contacts_search fuzzy-searches Contacts read-only through messageManager's conta
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
-sonos_rooms, sonos_play, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos speakers through
-SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to install it).
-spotify_devices, spotify_play (search text, a Spotify URI or link), spotify_transfer, spotify_pause, spotify_resume,
-spotify_next, spotify_previous, spotify_volume, spotify_now_playing and spotify_save_current run Trevor's Spotify
+sonos_rooms, sonos_play, sonos_shuffle, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos
+speakers through SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to
+install it). spotify_devices, spotify_play (search text, a Spotify URI or link;
+a named Spotify playlist plays with spotify_play, kind playlist, his own playlists first), spotify_shuffle,
+spotify_transfer, spotify_pause, spotify_resume, spotify_next, spotify_previous, spotify_volume, spotify_now_playing and
+spotify_save_current run Trevor's Spotify
 Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
 return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
 print_ink_label prints One With Arts' ink label for a saved ink or tub through ink_label.py (imported only when it is
@@ -642,7 +644,9 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "and sessions_read show them), and say so instead of filing it again. To find where a Claude "
               'instruction, rule, skill, agent, hook or memory lives, call scrum_map with note "index" and follow its '
               "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. Play a "
-              "song, album or artist with spotify_play, optionally on a Connect device. Print an ink label with "
+              "song, album or artist with spotify_play, optionally on a Connect device; a named Spotify playlist plays "
+              "with spotify_play, kind playlist, device the room. sonos_play and spotify_play take shuffle true or "
+              "false, and sonos_shuffle or spotify_shuffle turns it on or off for what is playing. Print an ink label with "
               "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
               "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
               "the main or shop Mac) and read him its answer as it is. For his live orders in a dashboard column "
@@ -833,7 +837,11 @@ def t_spotify_devices(_a):
 
 
 def t_spotify_play(a):
-    return _spotify("play", a.get("query"), a.get("kind"), a.get("device"))
+    return _spotify("play", a.get("query"), a.get("kind"), a.get("device"), a.get("shuffle"))
+
+
+def t_spotify_shuffle(a):
+    return _spotify("shuffle", a.get("on"), a.get("device"))
 
 
 def t_spotify_transfer(a):
@@ -912,7 +920,11 @@ def t_sonos_rooms(_a):
 
 
 def t_sonos_play(a):
-    return _sonos("play", a.get("room"), a.get("kind"), a.get("name"))
+    return _sonos("play", a.get("room"), a.get("kind"), a.get("name"), a.get("shuffle"))
+
+
+def t_sonos_shuffle(a):
+    return _sonos("shuffle", a.get("room"), a.get("on"))
 
 
 def t_sonos_pause(a):
@@ -935,6 +947,8 @@ PROJECT = {"type": "string", "description": "Project name, as scrum_projects lis
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
 DEVICE = {"type": "string", "description": "Spotify Connect device name, as spotify_devices lists it (optional)"}
 ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
+SHUFFLE = {"type": "boolean", "description": "true turns shuffle on, false off; leave out to keep it as is"}
+ON = {"type": "boolean", "description": "true turns shuffle on, false turns it off"}
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
 MESSAGES_DAYS_MAX = 30
@@ -1415,9 +1429,12 @@ TOOLS = {
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
     "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
     "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
-                   "match case-insensitively; a wrong or ambiguous name returns the choices.",
+                   "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
+                   "a Sonos playlist. A Spotify playlist plays with spotify_play, kind playlist.",
                    {"room": ROOM, "kind": {"type": "string", "enum": ["favorite", "playlist", "station"]},
-                    "name": {"type": "string"}}, ["room", "kind", "name"], RW),
+                    "name": {"type": "string"}, "shuffle": SHUFFLE}, ["room", "kind", "name"], RW),
+    "sonos_shuffle": (t_sonos_shuffle, "Turn shuffle on or off for what a room's group is playing, keeping repeat. "
+                      "While Spotify drives the speaker, use spotify_shuffle.", {"room": ROOM, "on": ON}, ["room", "on"], RW),
     "sonos_pause": (t_sonos_pause, "Pause the music in a room's group.", {"room": ROOM}, ["room"], RW),
     "sonos_resume": (t_sonos_resume, "Resume the music in a room's group.", {"room": ROOM}, ["room"], RW),
     "sonos_next": (t_sonos_next, "Skip to the next track in a room's group.", {"room": ROOM}, ["room"], RW),
@@ -1426,11 +1443,14 @@ TOOLS = {
     "spotify_devices": (t_spotify_devices, "List Spotify Connect devices (such as Sonos speakers) with type, active flag "
                         "and volume.", {}, [], RO),
     "spotify_play": (t_spotify_play, "Play a song, album, playlist or artist on Spotify. query is search text (top hit "
-                     "plays), a spotify: URI or an open.spotify.com link. device names a Connect device; a wrong or "
+                     "plays), a spotify: URI or an open.spotify.com link. With kind playlist a name plays Trevor's own "
+                     "or followed playlist first, else the top public hit. device names a Connect device; a wrong or "
                      "ambiguous name returns the choices.",
                      {"query": {"type": "string"}, "kind": {"type": "string", "enum": ["track", "album", "playlist", "artist"],
                                                            "description": "What to search for; default track"},
-                      "device": DEVICE}, ["query"], RW),
+                      "device": DEVICE, "shuffle": SHUFFLE}, ["query"], RW),
+    "spotify_shuffle": (t_spotify_shuffle, "Turn Spotify shuffle on or off for what is playing.",
+                        {"on": ON, "device": DEVICE}, ["on"], RW),
     "spotify_transfer": (t_spotify_transfer, "Move Spotify playback to a Connect device and keep playing.",
                          {"device": DEVICE}, ["device"], RW),
     "spotify_pause": (t_spotify_pause, "Pause Spotify.", {"device": DEVICE}, [], RW),

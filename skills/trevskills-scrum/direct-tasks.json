@@ -43,6 +43,22 @@
     "timeout": 15
   },
   {
+    "name": "spotify-shuffle-on",
+    "patterns": [
+      "(?:turn on spotify shuffle|turn spotify shuffle on|spotify shuffle on|shuffle spotify)(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_shuffle", "on=true", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-shuffle-off",
+    "patterns": [
+      "(?:turn off spotify shuffle|turn spotify shuffle off|spotify shuffle off|stop shuffling spotify)(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_shuffle", "on=false", "device={device?}"],
+    "timeout": 15
+  },
+  {
     "name": "spotify-transfer",
     "patterns": [
       "(?:move|transfer) spotify(?: playback)?(?: to (?:the )?(?P<device>[^,]+?))?"
@@ -125,6 +141,22 @@
       "play (?:the )?(?P<name>.+?) (?P<kind>favorite|playlist|station)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?"
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "sonos_play", "room={room}", "kind={kind}", "name={name}"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-shuffle-on",
+    "patterns": [
+      "(?:turn on shuffle|turn shuffle on|shuffle the music)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_shuffle", "room={room}", "on=true"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-shuffle-off",
+    "patterns": [
+      "(?:turn off shuffle|turn shuffle off|stop shuffling(?: the music)?)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_shuffle", "room={room}", "on=false"],
     "timeout": 15
   },
   {

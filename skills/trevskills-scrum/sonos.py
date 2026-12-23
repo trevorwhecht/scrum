@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Sonos (S1) control for the phone connector (mcp_bridge.py), through SoCo over the local network.
 
-rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name) plays a Sonos
-favorite, Sonos playlist or radio station on the room's group coordinator; transport(room, action) pauses, resumes or
+rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name, shuffle) plays a
+Sonos favorite, Sonos playlist or radio station on the room's group coordinator (a missed name points to spotify_play);
+shuffle(room, on) turns shuffle on or off there, keeping repeat; transport(room, action) pauses, resumes or
 skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
 import functools
+import random
 import types
 import sys
 from pathlib import Path
@@ -17,6 +19,9 @@ from mcp_bridge import ToolError  # noqa: E402
 INSTALL = "python3 -m pip install --user soco"
 KINDS = {"favorite": "get_sonos_favorites", "playlist": "get_sonos_playlists", "station": "get_favorite_radio_stations"}
 ACTIONS = {"pause": "pause", "resume": "play", "next": "next"}
+# Sonos play modes as (shuffle, repeat), so turning shuffle on or off keeps the repeat setting
+MODES = {"NORMAL": (False, False), "REPEAT_ALL": (False, True), "REPEAT_ONE": (False, "ONE"),
+         "SHUFFLE_NOREPEAT": (True, False), "SHUFFLE": (True, True), "SHUFFLE_REPEAT_ONE": (True, "ONE")}
 
 
 def _tool_errors(fn):
@@ -75,6 +80,17 @@ def _entry(e):
                                  resource_meta_data=e.get("meta", ""))
 
 
+def _need_bool(value, name):
+    if not isinstance(value, bool):
+        raise ToolError(f"{name} must be true or false")
+
+
+def _set_shuffle(coord, on):
+    """Turn shuffle on or off on a group coordinator, keeping its repeat setting."""
+    repeat = MODES[coord.play_mode][1]
+    coord.play_mode = next(m for m, sr in MODES.items() if sr == (on, repeat))
+
+
 def _room(name):
     spk = _speakers()
     return spk[_pick(name, sorted(spk), "room")]
@@ -93,25 +109,38 @@ def rooms():
 
 
 @_tool_errors
-def play(room, kind, name):
+def play(room, kind, name, shuffle=None):
+    if shuffle is not None:
+        _need_bool(shuffle, "shuffle")
     if kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
     spk = _room(room)
     coord = spk.group.coordinator
-    got = getattr(spk.music_library, KINDS[kind])()
+    # SoCo's music_library has no get_sonos_playlists; the speaker object does (SoCo 0.33.0)
+    got = getattr(spk if kind == "playlist" else spk.music_library, KINDS[kind])()
     if isinstance(got, dict):  # get_favorite_radio_stations returns {"favorites": [{"title", "uri"}, ...], ...}
         got = got.get("favorites") or []
     items = [_entry(e) for e in got]
     titles = {}
     for it in items:
         titles.setdefault(it.title, it)
-    title = _pick(name, list(titles), kind)
+    try:
+        title = _pick(name, list(titles), kind)
+    except ToolError as e:
+        if not str(e).startswith(f"no {kind} "):
+            raise  # an ambiguous or missing name keeps its own message
+        raise ToolError(f"{e}. Spotify playlists play with spotify_play, kind playlist, device {spk.player_name}.")
     item = titles[title]
     try:
         if kind == "playlist":
             coord.clear_queue()
             coord.add_to_queue(item)
-            coord.play_from_queue(0)
+            start = 0
+            if shuffle is not None:
+                _set_shuffle(coord, shuffle)
+                if shuffle and coord.queue_size:
+                    start = random.randrange(coord.queue_size)
+            coord.play_from_queue(start)
         else:
             res = getattr(item, "resources", None) or []
             if not res:
@@ -121,7 +150,23 @@ def play(room, kind, name):
         raise
     except Exception as e:
         raise ToolError(f"{spk.player_name} would not play {title!r}: {e}")
-    return f"Playing {title} on {coord.player_name}."
+    done = f"Playing {title} on {coord.player_name}."
+    if shuffle is None:
+        return done
+    if kind != "playlist":
+        return done + " Shuffle was not applied: it works only on a Sonos playlist."
+    return done + (" Shuffle on." if shuffle else " Shuffle off.")
+
+
+@_tool_errors
+def shuffle(room, on):
+    _need_bool(on, "on")
+    coord = _room(room).group.coordinator
+    try:
+        _set_shuffle(coord, on)
+    except Exception as e:
+        raise ToolError(f"{coord.player_name} refused shuffle: {e}. If Spotify is playing there, use spotify_shuffle")
+    return f"Shuffle {'on' if on else 'off'} for {coord.player_name}."
 
 
 @_tool_errors
