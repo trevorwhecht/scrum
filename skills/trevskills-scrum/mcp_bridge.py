@@ -308,21 +308,32 @@ def t_backlog_edit(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
 
 
+NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
+ON_BACKLOG = "On the backlog, not started."
+
+
 def added_summary(reply, urgency):
-    """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item."""
+    """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item, with `say`: the
+    words the chat may use (job 3100: a start serve.py queued is held, never started)."""
     out = {"added": True, "started": False}
     item = None
     if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
         item = reply[0] if urgency == "next" else reply[-1]
         item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
-    elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job started
-        item, out["started"] = {"id": reply.get("id"), "text": reply.get("feature")}, True
+        out["say"] = ON_BACKLOG
+    elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job made, started unless held
+        item = {"id": reply.get("id"), "text": reply.get("feature")}
+        if "held" in reply:
+            out["held"] = held = str(reply["held"])
+            out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
+        else:
+            out["started"], out["say"] = True, "Started."
     elif isinstance(reply, dict) and reply.get("queued"):
-        item = {"id": reply.get("id")}
+        item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
     for key in ("id", "text"):
         if item and item.get(key) is not None:
             out[key] = item[key]
-    return {key: out[key] for key in ("added", "id", "text", "started") if key in out}
+    return {key: out[key] for key in ("added", "id", "text", "started", "held", "say") if key in out}
 
 
 NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)

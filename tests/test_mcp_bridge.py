@@ -561,23 +561,39 @@ class BridgeTest(unittest.TestCase):
         items = [{"id": "i1", "text": "first old SECRET1"}, {"id": "i2", "text": "second old SECRET2"},
                  {"id": "i3", "text": "brand new zebra task"}]
         raw = self.add_with_reply(items)
-        self.assertEqual(json.loads(raw), {"added": True, "id": "i3", "text": "brand new zebra task", "started": False})
+        self.assertEqual(json.loads(raw), {"added": True, "id": "i3", "text": "brand new zebra task", "started": False,
+                                           "say": "On the backlog, not started."})
         self.assertNotIn("SECRET", raw)
 
     def test_add_next_returns_first_item(self):
         items = [{"id": "i1", "text": "brand new zebra task"}, {"id": "i2", "text": "old SECRET2"}]
         raw = self.add_with_reply(items, urgency="next")
-        self.assertEqual(json.loads(raw), {"added": True, "id": "i1", "text": "brand new zebra task", "started": False})
+        self.assertEqual(json.loads(raw), {"added": True, "id": "i1", "text": "brand new zebra task", "started": False,
+                                           "say": "On the backlog, not started."})
 
     def test_add_now_reports_started(self):
         raw = self.add_with_reply({"id": "3060", "feature": "do the zebra thing"}, urgency="now")
-        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "do the zebra thing", "started": True})
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "do the zebra thing", "started": True,
+                                           "say": "Started."})
+
+    def test_add_now_held_reports_held_not_started(self):
+        """Job 3100: a start serve.py queued answers held and the words to say, never started."""
+        raw = self.add_with_reply({"id": "3060", "feature": "x", "held": "hard_stop: owa at 98%"}, urgency="now")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "x", "started": False,
+                                           "held": "hard_stop: owa at 98%",
+                                           "say": "Queued, not started: held by hard_stop: owa at 98%."})
+        raw = self.add_with_reply({"id": "3061", "feature": "y", "held": "queued, not started"}, urgency="now")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3061", "text": "y", "started": False,
+                                           "held": "queued, not started", "say": "Queued, not started."})
+        raw = self.add_with_reply({"id": "3062", "feature": "z", "held": "Hard stop until 9:00 PM."}, urgency="now")
+        self.assertEqual(json.loads(raw)["say"], "Queued, not started: held by Hard stop until 9:00 PM.")
 
     def test_add_unknown_reply_shape(self):
         for reply in (None, [], {"weird": "SECRET"}):
             raw = self.add_with_reply(reply)
             self.assertEqual(json.loads(raw), {"added": True, "started": False})
-        self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})), {"added": True, "id": "q9", "started": False})
+        self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})),
+                         {"added": True, "id": "q9", "started": False, "say": "On the backlog, not started."})
 
     def test_phone_rules_drop_whole_backlog_gap(self):
         rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
