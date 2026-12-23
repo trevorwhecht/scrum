@@ -375,18 +375,18 @@ def mark_ram_hold(project, root, jobs, skip=None, refused=False):
                 live["ram_hold"] = hold
 
 
-def cpu_held(root, job):
+def cpu_held(root, job, memo=None):
     """True for a non-manual queued launch (play_queued + queued_launch still in its stage, no play_queued_manual) that
     spawn's CPU gate held: cpu_load in its jobs/<id>/queue-gates.txt (note_queue_gate)."""
-    return gate_held(root, job, {"cpu_load"})
+    return gate_held(root, job, {"cpu_load"}, memo)
 
 
-def gate_held(root, job, gates):
+def gate_held(root, job, gates, memo=None):
     """cpu_held's test for any of `gates`: a non-manual queued launch whose fresh queue-gates.txt names one."""
     launch = job.get("queued_launch")
     if not (job.get("play_queued") and launch) or job.get("play_queued_manual") or job.get("stage") != launch.get("stage"):
         return False
-    return bool(gate_heads(root, job) & gates)
+    return bool(gate_heads(root, job, memo) & gates)
 
 
 GATE_FRESH_SECS = 900  # a gate last hit this long ago is no current hold (per gate in current-gates.json; else the queue-gates.txt mtime)
@@ -415,12 +415,18 @@ def _read_current_gates(path):
         return seen
 
 
-def gate_entries(root, job):
+def gate_entries(root, job, memo=None):
     """{gate head: why text} for the gates holding a job now: the entries in jobs/<id>/current-gates.json hit within
     GATE_FRESH_SECS (job 1408), each a number (old shape, text is the head) or {"at": epoch, "text": why}. With no
     readable record (an object of those) it falls back to every head in queue-gates.txt (text is the gate string), or
     none when that is unreadable or last noted over GATE_FRESH_SECS ago (the file keeps every gate a job ever hit, so an
-    old line is not a current hold: job 1222)."""
+    old line is not a current hold: job 1222). With a memo dict (one board build's) each job's result is read once
+    and kept under memo["gates"] (job 3085); with none every call reads."""
+    if memo is not None:
+        done = memo.setdefault("gates", {})
+        if job["id"] not in done:
+            done[job["id"]] = gate_entries(root, job)
+        return done[job["id"]]
     folder = Path(root) / "jobs" / str(job["id"])
     seen = _read_current_gates(folder / board.CURRENT_GATES)
     at = lambda v: v.get("at") if isinstance(v, dict) else v
@@ -438,22 +444,22 @@ def gate_entries(root, job):
     return {g.split("(", 1)[0]: g for g in gates}
 
 
-def gate_heads(root, job):
+def gate_heads(root, job, memo=None):
     """The gate names (text before `(`) holding a job now: the keys of gate_entries."""
-    return set(gate_entries(root, job))
+    return set(gate_entries(root, job, memo))
 
 
 NO_HOLD_TEXT = "No hold recorded: the queue has not picked it up yet"
 
 
-def held_by(root, job, stage):
+def held_by(root, job, stage, memo=None):
     """The reasons a waiting job whose depends_on are all done is held by right now (gate_entries' texts, sorted by gate
     head and joined with `; `), NO_HOLD_TEXT when it has no fresh gate (and is not paused, play-queued, overlap-held, setup-pending or shop-tagged), or None for any other job.
     A depends_on:<id> gate whose job is done is dropped: that blocker merged, so it is no longer the cause (job 1406).
     `stage` is {job id: stage}."""
     if job.get("stage") != "waiting" or not all(stage.get(d) == "done" for d in job.get("depends_on") or []):
         return None
-    ents = {g: t for g, t in gate_entries(root, job).items() if not (g.startswith("depends_on:") and stage.get(g[11:]) == "done")}
+    ents = {g: t for g, t in gate_entries(root, job, memo).items() if not (g.startswith("depends_on:") and stage.get(g[11:]) == "done")}
     if not ents and (job.get("paused") or job.get("play_queued") or job.get("overlap_hold")
                      or job.get("setup") == "pending" or board.stored_runs_on(root, job) == "shop"):
         return None  # Trevor's pause, a queued play, an overlap hold, a pending setup or a shop tag is its own reason, not a missing one
@@ -465,13 +471,13 @@ HELD_BY_CACHE: dict[str, tuple[float, dict]] = {}  # str(root) -> (started at, {
 HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 
 
-def held_by_cached(root, job, stage):
+def held_by_cached(root, job, stage, memo=None):
     """held_by(root, job, stage), kept per project root for HELD_BY_TTL seconds (job 2973: 73 board.json requests over 5 s,
     held_by's stats of a waiting job's gate files and project.md read 2-4 s on billmeez). A result stands while the job's
     own state it reads (stage, depends_on and their stages, pause, play queue, overlap hold, setup) is unchanged; a job that
     is not waiting is not cached (held_by returns None for it with no file read)."""
     if job.get("stage") != "waiting":
-        return held_by(root, job, stage)
+        return held_by(root, job, stage, memo)
     deps = job.get("depends_on") or []
     state = (tuple(deps), tuple(stage.get(d) for d in deps), bool(job.get("paused")), bool(job.get("play_queued")),
              bool(job.get("overlap_hold")), job.get("setup"), job.get("runs_on"))
@@ -484,16 +490,16 @@ def held_by_cached(root, job, stage):
         HELD_BY_CACHE[key] = (began, jobs)
         if hit and hit[0] == state:
             return hit[1]
-    result = held_by(root, job, stage)
+    result = held_by(root, job, stage, memo)
     with HELD_BY_LOCK:
         jobs[job.get("id")] = (state, result)
     return result
 
 
-def mem_held(root, job):
+def mem_held(root, job, memo=None):
     """True for a non-manual light job whose queue-gates.txt names vm_pressure or swap; cpu_first lets it lead while held_work."""
     return (not job.get("play_queued_manual") and board.light_job(root, job)
-            and bool(gate_heads(root, job) & {"vm_pressure", "swap"}))
+            and bool(gate_heads(root, job, memo) & {"vm_pressure", "swap"}))
 
 
 def held_order(root, job):
@@ -13062,7 +13068,7 @@ def board_with_activity(root, project):
         if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
             job["costTokens"], job["costUsd"] = cost
         if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
-            job["routed"] = (root / "jobs" / str(job.get("id")) / "routing.log").is_file()
+            job["routed"] = timed("routing_log", (root / "jobs" / str(job.get("id")) / "routing.log").is_file)
             began = time.monotonic()
             over = activity_secs >= ACTIVITY_BUDGET_SECS
             if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
@@ -13083,13 +13089,13 @@ def board_with_activity(root, project):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
-        if resumable(job) and not running(project, job.get("id")):
+        if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
             # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
             # unless Trevor made the click (play_queued_manual)
             refusal = resume_refusal(project, root, job,  # no outer timer: its seconds would always top its steps' (job 2601)
                                      manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
             job["resumeRefusal"] = str(refusal) if refusal else None
-            job["waitingOn"] = waiting_on(getattr(refusal, "blocker", None))
+            job["waitingOn"] = timed("waiting_on", waiting_on, getattr(refusal, "blocker", None))
         if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
             retry = AUTO_RESUME.get(f"{project}/{job.get('id')}")
             job["nextRetryAt"] = retry[1] if retry and retry[0] < AUTO_RESUME_MAX and retry[1] > time.time() \
@@ -13097,17 +13103,17 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if (gates := timed("held_by", held_by_cached, root, job, stage)) and not job.get("waitingOn"):
+        if (gates := timed("held_by", held_by_cached, root, job, stage, gate_memo)) and not job.get("waitingOn"):
             job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
                 ids := [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]):
             job["waitingOn"] = waiting_on(board.Blocker(hold.get("text") or "", ids))  # cmd_ready held it on an overlap
-        if job.get("stage") == "check" and job.get("worktree") and build_lock_waiting(job["worktree"]):
+        if job.get("stage") == "check" and job.get("worktree") and timed("build_lock_waiting", build_lock_waiting, job["worktree"]):
             job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
-        if job.get("stage") == "check" and job.get("worktree") and (wait := e2e_wait_info(job, time.time())):
+        if job.get("stage") == "check" and job.get("worktree") and (wait := timed("e2e_wait_info", e2e_wait_info, job, time.time())):
             job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
-        if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job):  # the dashboard's "Waiting for CPU 2h 10m" line
+        if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job, gate_memo):  # the dashboard's "Waiting for CPU 2h 10m" line
             try:
                 job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
             except ValueError:
@@ -13120,7 +13126,7 @@ def board_with_activity(root, project):
             job["page"] = quote(os.path.relpath(pg[1], os.path.realpath(Path.home())), safe="/")  # the stop box's "Open the page" link (job 2581)
         if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
             job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
-        if job.get("liveCheck") and (info := live_check_info(root, job)):
+        if job.get("liveCheck") and (info := timed("live_check_info", live_check_info, root, job)):
             job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = timed("checkout_alert", checkout_alert, root.parent, data.get("jobs", []))
     data["memAlert"], data["hogAlert"] = machine_alerts(timed)  # machine-wide, so every board carries the same line (kept 15 s); the dashboard shows it once

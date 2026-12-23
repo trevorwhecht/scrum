@@ -1,6 +1,7 @@
 """Job 1429: watchdog_tick times its steps (a slow one is named on stderr), and pulse_tick runs from pulse_loop's own
 60 s timer instead of inside the tick, so a blocked tick step never delays stuck_alert."""
-import contextlib, io, os, sys, threading, time, unittest
+import contextlib, io, os, sys, tempfile, threading, time, unittest
+from pathlib import Path
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_PS, SCRUM_FREE_RAM, ...) apply first
@@ -808,3 +809,60 @@ class IdleClaimReadingsOncePerPassTest(unittest.TestCase):
 
     def test_refused_ready_jobs_read_free_ram_once(self):
         self.assertLessEqual(len(self.run_pass([1000.0])), 1)
+
+class BoardGateMemoTest(unittest.TestCase):
+    """Job 3085: one board.json build reads each job's gate entries once, and times the per-job work that was untimed."""
+
+    def build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        jobs = [{"id": f"90{i}", "stage": "waiting", "play_queued": "2026-01-01T00:00:00+00:00",
+                 "queued_launch": {"stage": "waiting", "action": "start"}} for i in range(3)]
+        for j in jobs:
+            (root / "jobs" / j["id"]).mkdir(parents=True)
+            (root / "jobs" / j["id"] / "current-gates.json").write_text('{"cpu_load": %d}' % int(time.time()))
+        calls, reads = [], []
+        real = serve._read_current_gates
+        patches = [mock.patch.object(serve, "cached_board", return_value={"jobs": jobs}),
+                   mock.patch.object(serve, "job_costs", return_value={}),
+                   mock.patch.object(serve, "activity", return_value=None),
+                   mock.patch.object(serve, "cached_runs_on", return_value=None),
+                   mock.patch.object(serve, "checkout_alert", return_value=None),
+                   mock.patch.object(serve, "machine_alerts", return_value=(None, None)),
+                   mock.patch.object(serve, "digest_alerts", return_value=[]),
+                   mock.patch.object(serve, "reply_alerts", return_value=[]),
+                   mock.patch.object(serve, "e2e_full_record", return_value=None),
+                   mock.patch.object(serve, "ui_sweep_record", return_value=None),
+                   mock.patch.object(serve, "auto_off", return_value=None),
+                   mock.patch.object(serve, "claim_hold_text", return_value=None),
+                   mock.patch.object(serve, "HELD_BY_CACHE", {}),
+                   mock.patch.object(serve, "request_timer", lambda project: serve.step_timer(calls, project)),
+                   mock.patch.object(serve, "_read_current_gates", side_effect=lambda path: reads.append(str(path)) or real(path))]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            data = serve.board_with_activity(root, "app")
+        return data, calls, reads
+
+    def test_each_job_gate_file_is_read_once_per_build(self):
+        data, _, reads = self.build()
+        self.assertEqual(len(reads), 3, reads)
+        self.assertEqual(len(set(reads)), 3)
+        self.assertEqual([j["heldBy"] for j in data["jobs"]], ["cpu_load"] * 3)
+        self.assertTrue(all("cpuHeldSecs" in j for j in data["jobs"]))
+
+    def test_gate_entries_without_a_memo_reads_every_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "jobs" / "901").mkdir(parents=True)
+            (Path(tmp) / "jobs" / "901" / "current-gates.json").write_text('{"cpu_load": %d}' % int(time.time()))
+            with mock.patch.object(serve, "_read_current_gates", wraps=serve._read_current_gates) as read:
+                serve.gate_entries(Path(tmp), {"id": "901"})
+                serve.gate_entries(Path(tmp), {"id": "901"})
+        self.assertEqual(read.call_count, 2)
+
+    def test_untimed_per_job_work_is_named(self):
+        _, calls, _ = self.build()
+        names = {c[1] for c in calls}
+        self.assertTrue({"routing_log", "resumable", "held_by", "cpu_held"} <= names, names)
+
