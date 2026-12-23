@@ -32,7 +32,7 @@ Who this is for: a Claude app chat (phone, voice) that runs the scrum for Trevor
 
 ## Batching what he says
 17. He talks in pieces, corrects himself and jumps topics. Do not queue on the first piece. Wait until he stops or changes topic, then file once with his final words.
-18. Several notes in a row: keep them in your head, then one memory_save or one job. A later correction replaces the earlier note; never leave both. While he is printing, the chat holds the notes and files one job when he finishes the run or says save: the evening of 28 note jobs lost details.
+18. Several notes in a row: keep them in your head, in his words, then one memory_save or one job. A later correction replaces the earlier note; never leave both. While he is printing, the chat holds the notes. File ONE job at the first of these: he finishes the run or says save; about 10 notes are held, or the held text nears 1,800 characters (scrum_add takes 2,000); he says he is leaving or going to bed. Notes that do not fit one job go in two jobs; never drop a detail. Before filing, read the held notes back against the chat so none is missing. Estimate: the one measured single-note job (341) took 489,360 tokens, so a batch of 10 notes in one session beats 10 sessions; the evening of 28 note jobs lost details.
 19. Split what he says into what to do now and every fact he taught on the way (a reason, a number, a result, a preference). Save each fact without asking, then tell him in a few words what went where.
 20. Before you finish, read his message again and check nothing was left out.
 44. Record only what he said: no guesses, labels or ideas added to his notes.

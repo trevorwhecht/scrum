@@ -467,6 +467,17 @@ class BridgeTest(unittest.TestCase):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("cannot be removed", text)
 
+    def test_phone_rules_note_batching(self):
+        """Job 3083: rule 18 says when to file held notes."""
+        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
+        rule = next(l for l in text.splitlines() if l.startswith("18. "))
+        for phrase in ("leaving or going to bed", "about 10 notes", "1,800 characters",
+                       "two jobs", "never drop a detail", "read the held notes back against the chat",
+                       "489,360", "10 notes", "A later correction replaces the earlier note"):
+            self.assertIn(phrase, rule)
+        self.assertLess(len(text.splitlines()), 150)
+        self.assertEqual(text.count("keep them in your head"), 1)
+
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "next"})
