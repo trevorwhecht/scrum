@@ -28649,6 +28649,8 @@ class NotesBackupTickTest(unittest.TestCase):
         self.assertEqual(len(self.runs), 1)
         self.assertEqual(self.read()["last_try"], 10_000.0)
         finish.set()
+        self.assertTrue(self.serve.NOTES_BACKUP_LOCK.acquire(timeout=30))  # the first push thread has freed it
+        self.serve.NOTES_BACKUP_LOCK.release()
         self.assertIs(self.tick(10_000.0 + 7260), True)
         self.assertEqual(len(self.runs), 2)
 
