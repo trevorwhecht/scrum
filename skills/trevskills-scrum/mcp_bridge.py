@@ -83,7 +83,7 @@ scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answe
 requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -390,6 +390,50 @@ def open_note_item(project):
     return None
 
 
+NOTE_LOCK = threading.Lock()  # job 3126: one note merge at a time in this bridge (ThreadingHTTPServer)
+MERGED = "into the open note job, not started yet"
+
+
+def backlog_position(project, item_id):
+    """(index of the open item with this id, index of the first open item) on a fresh backlog read, or None for either."""
+    items = ok_or_raise(*call_dashboard("GET", f"/api/p/{p(project)}/backlog"))
+    items = items if isinstance(items, list) else []
+    mine = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done") and i.get("id") == item_id), None)
+    first = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done")), None)
+    return mine, first
+
+
+def merge_note(a, urgency, approval):
+    """Job 3084/3126: add a note edit to the project's open note item, or None when there is none. Urgency still counts:
+    later only edits it, next also moves it to the top, now starts a job from the merged text and removes the old line
+    (the add runs first, so a refused start (cooldown) leaves the old item and its text as they were)."""
+    if not (open_note := open_note_item(a.get("project"))):
+        return None
+    path = f"/api/p/{p(a.get('project'))}/backlog"
+    merged = f"{open_note['text']} Also: {a['text']}"
+    out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
+    if urgency == "now":
+        reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
+                                                          **({"approved_by_trevor": approval} if approval is not None else {})}))
+        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
+        out["merged"] = ("into the open note job, started now" if out.get("started")
+                         else "into the open note job, queued, not started yet")
+        try:  # the old line is now a job: drop it (an add "now" makes no backlog line, so a fresh read finds its index)
+            idx, _ = backlog_position(a.get("project"), open_note["id"])
+            if idx is not None:
+                ok_or_raise(*call_dashboard("POST", path, {"op": "delete", "index": idx}))
+        except ToolError:
+            out["note"] = "the older queued note line is still on the backlog; delete it"
+        return out
+    ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if urgency == "next":
+        idx, first = backlog_position(a.get("project"), open_note["id"])
+        if idx is not None and idx != first:
+            ok_or_raise(*call_dashboard("POST", path, {"op": "move", "index": idx, "to": first}))
+        out["merged"] = "into the open note job, moved to the top of the backlog, not started yet"
+    return out
+
+
 def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
@@ -423,15 +467,12 @@ def t_add(a):
         text = f"{KNOWLEDGE_SAVE} {a['text']}"
     else:
         text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-    if routed and (open_note := open_note_item(a.get("project"))):  # job 3084: one note job per project until it starts
-        merged = f"{open_note['text']} Also: {a['text']}"
-        ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                    {"op": "edit", "id": open_note["id"], "text": merged}))
-        return {"added": True, "id": open_note["id"], "merged": "into the open note job, not started yet",
-                "routed": "docs-only scrum job"}
-    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                        {"op": "add", "text": text, "urgency": urgency,
-                                         **({"approved_by_trevor": approval} if approval is not None else {})}))
+    with NOTE_LOCK if routed else contextlib.nullcontext():  # job 3126: find, merge and first add are one step, so two phone adds cannot both edit the same old text or both make the first note
+        if routed and (merged := merge_note(a, urgency, approval)):
+            return merged
+        reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
+                                            {"op": "add", "text": text, "urgency": urgency,
+                                             **({"approved_by_trevor": approval} if approval is not None else {})}))
     out = added_summary(reply, urgency)
     return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
 

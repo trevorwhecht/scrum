@@ -620,12 +620,71 @@ class BridgeTest(unittest.TestCase):
             self.assertIn(lane, init.lower(), lane)
         self.assertIn("never a little guy", init)
         with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value={"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}):
-            out = json.loads(self.call("scrum_add", {"project": "vanguard", "lane": "lilguy",
+            out = json.loads(self.call("scrum_add", {"project": "vanguard", "lane": "lilguy", "urgency": "later",
                                                      "text": "add a line to docs/b.md saying B"})["content"][0]["text"])
         self.assertEqual(out["id"], "n7")
         self.assertEqual(FakeDashboard.seen[-1][3]["op"], "edit")
         self.assertEqual(FakeDashboard.seen[-1][3]["text"],
                          "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B")
+
+    def test_note_merge_respects_urgency(self):
+        """Job 3126: a note edit merged into the open note line still starts it (now) or moves it to the top (next)."""
+        item = {"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}
+        posts = lambda: [s[3] for s in FakeDashboard.seen if s[0] == "POST"]
+        listing = [{"text": "x", "done": True, "id": "d1"}, {"text": "y", "done": False, "id": "o1"},
+                   {"text": item["text"], "done": False, "id": "n7"}]
+        args = {"project": "vanguard", "lane": "lilguy", "text": "add a line to docs/b.md saying B"}
+        merged = "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B"
+        real = mcp_bridge.call_dashboard
+
+        def fake(method, path, body=None):
+            return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=item), \
+                unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
+            FakeDashboard.add_reply = {"id": "9", "feature": merged}
+            try:
+                start = len(posts())
+                out = json.loads(self.call("scrum_add", {**args, "urgency": "now"})["content"][0]["text"])
+            finally:
+                FakeDashboard.add_reply = None
+            self.assertEqual(posts()[start:], [{"op": "add", "text": merged, "urgency": "now"}, {"op": "delete", "index": 2}])
+            self.assertEqual((out["started"], out["id"], out["merged"]), (True, "9", "into the open note job, started now"))
+            FakeDashboard.add_reply = {"id": "10", "feature": merged, "held": "hard_stop: owa at 98%"}
+            try:
+                out = json.loads(self.call("scrum_add", {**args, "urgency": "now"})["content"][0]["text"])
+            finally:
+                FakeDashboard.add_reply = None
+            self.assertFalse(out["started"])
+            self.assertEqual(out["merged"], "into the open note job, queued, not started yet")
+            self.assertIn("Queued, not started", out["say"])
+            start = len(posts())
+            out = json.loads(self.call("scrum_add", {**args, "urgency": "next"})["content"][0]["text"])
+            self.assertEqual(posts()[start:], [{"op": "edit", "id": "n7", "text": merged}, {"op": "move", "index": 2, "to": 1}])
+            self.assertIn("top of the backlog", out["merged"])
+
+    def test_note_merges_do_not_overwrite_each_other(self):
+        """Job 3126: two note edits sent at once both land in the open note line."""
+        state = {"text": "Lane: simple \u2014 knowledge save. A."}
+
+        def item(project):
+            text = state["text"]
+            time.sleep(0.05)  # the read-to-edit gap two simultaneous calls would both sit in
+            return {"id": "n7", "text": text}
+
+        def fake(method, path, body=None):
+            if method == "POST" and body["op"] == "edit":
+                state["text"] = body["text"]
+            return 200, []
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", item), \
+                unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
+            threads = [threading.Thread(target=mcp_bridge.t_add, args=({"project": "vanguard", "lane": "lilguy", "urgency": "later", "force": True,
+                                                                           "text": f"add a line to docs/{n}.md saying X"},)) for n in "bc"]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertIn("docs/b.md", state["text"])
+        self.assertIn("docs/c.md", state["text"])
 
     def test_add_lilguy_repo_note_routes_to_docs_job(self):
         """Job 3064: a lilguy repo note edit is queued as a docs-only scrum job, keeping urgency, dupe check and the read refusal."""
