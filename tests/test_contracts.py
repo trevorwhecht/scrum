@@ -1677,6 +1677,18 @@ class ContractTest(unittest.TestCase):
         self.assertIn("Any other block is a `B ask` with `--title BUILDER_BLOCKED`, never a silent stop.", task)
         self.assertLess(task.index("**Mac permission.**"), task.index("Any other block is a"))
 
+    def test_task_lane_sends_only_through_message_helper(self):
+        """Job 3130: a Lilguy job sends only a Message Helper draft Trevor approved."""
+        send = next(l for l in self.lane("task").splitlines() if "**Send approval.**" in l)
+        for phrase in ("The only send to anyone but Trevor is", "--person=<person> --channel=<channel> "
+                       "--text=<the draft's text> --yes", "~/Developer/repos/python/messageManager",
+                       "never gmail-send.py, imsg-send.sh or another tool", "even when feature.md or a skill names one",
+                       "calls `message_helper draft`", "never writes the wording itself",
+                       "quoted the draft's exact words, person and channel", "drafted again and asked again",
+                       "A new email, or a channel Message Helper lacks, stops for Trevor",
+                       "to Trevor himself needs no draft or approval"):
+            self.assertIn(phrase, send, phrase)
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()
