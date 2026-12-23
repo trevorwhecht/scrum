@@ -23055,6 +23055,7 @@ class ConfirmTagTest(unittest.TestCase):
         self.assertEqual(out, {"new": [card["id"]], "updated": []})
         self.assertEqual(card["title"], "Confirm: Which spatulas do we own?")
         self.assertEqual((card["stage"], card["stopTitle"]), ("needs-human", "CONFIRM"))
+        self.assertEqual(card["files"], ["stop.md"])  # the dashboard's stop.md tab
         stop = self.stop_md(card["id"])
         self.assertIn("- backlog.md {#ab12}", stop)
         self.assertIn("- jobs/050-order-spatulas/feature.md", stop)

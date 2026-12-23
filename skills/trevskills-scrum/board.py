@@ -12401,6 +12401,7 @@ def cmd_confirm_scan(root):
                 labels = labels + [CONFIRM_TYPED]
             (Path(root) / "jobs" / job_id / "stop.md").write_text(_confirm_stop_md(g["question"], choices, g["places"]))
             card = find(board, job_id)
+            card["files"] = job_files(Path(root) / "jobs" / job_id)  # the dashboard's stop.md tab
             card["confirm"] = {"key": key, "question": g["question"], "choices": choices, "places": g["places"], "answers": answers}
             parsed = [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"}
                       for k, label in zip("abc", labels)]
