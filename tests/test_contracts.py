@@ -2043,8 +2043,8 @@ class Cross:
               "the parent row with `SELECT ... FOR UPDATE`.")
         b9 = ("   - An update matches an existing row by its id, never by a display field such as a "
               "description or a name.")
-        code_map = ("   - When the change touches `skills/trevskills-scrum/board.py`, `serve.py` or "
-                    "`dashboard.html`, read `/Users/trevorhecht/Developer/repos/trevskills-scrum/.claude/"
+        code_map = ("   - When the change touches `skills/trevskills-scrum/board.py`, `serve.py`, "
+                    "`mcp_bridge.py` or `dashboard.html`, read `/Users/trevorhecht/Developer/repos/trevskills-scrum/.claude/"
                     "skills/scrum-code-map/SKILL.md` first.")
         bad_json = "never a 500 from `req.json()` or Prisma; add a route test for it."
         for line in (b1, b2, b3, b4, b5, b6, b8, b9, code_map, step2, must_fail, handoff):
