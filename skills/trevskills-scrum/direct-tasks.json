@@ -1,0 +1,164 @@
+[
+  {
+    "name": "print-ink-label-tub",
+    "patterns": [
+      "print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?(?:ink )?labels? (?:for )?tub #?(?P<tub>[0-9]+)(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "print_ink_label", "tub={tub}", "copies={copies?}", "printer={printer?}"],
+    "timeout": 15
+  },
+  {
+    "name": "print-ink-label",
+    "patterns": [
+      "print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?ink labels?(?: (?:for )?(?P<ink>(?!(?:for|on|to|tub)\\b)[^,]+?))?(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "print_ink_label", "ink={ink}", "copies={copies?}", "printer={printer?}"],
+    "timeout": 15
+  },
+  {
+    "name": "open-order",
+    "patterns": [
+      "(?:open|pull up|bring up) (?:the )?order(?: (?:for |number |#)?(?P<order>(?!on\\b)[^,]+?))?(?: on (?:the )?(?P<mac>main|shop) mac)?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "open_order", "order={order}", "mac={mac}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-devices",
+    "patterns": [
+      "(?:(?:list|show) )?(?:(?:the|my) )?spotify devices",
+      "what spotify devices are there"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_devices"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-play",
+    "patterns": [
+      "play (?:the )?(?:(?P<kind>track|album|playlist|artist)|song) (?P<query>.+?) on spotify(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?",
+      "play (?P<query>.+?) on spotify(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_play", "query={query}", "kind={kind?}", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-transfer",
+    "patterns": [
+      "(?:move|transfer) spotify(?: playback)?(?: to (?:the )?(?P<device>[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_transfer", "device={device}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-pause",
+    "patterns": [
+      "(?:pause|stop) spotify(?: on (?:the )?(?P<device>[^,]+?))?",
+      "(?:pause|stop) (?:the )?music on spotify"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_pause", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-resume",
+    "patterns": [
+      "(?:resume|unpause|play) spotify(?: on (?:the )?(?P<device>[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_resume", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-next",
+    "patterns": [
+      "(?:skip|next)(?: (?:this|the))?(?: (?:song|track))? on spotify(?: on (?:the )?(?P<device>[^,]+?))?",
+      "(?:skip|next) spotify(?: (?:song|track))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_next", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-previous",
+    "patterns": [
+      "(?:previous|back|go back(?: a)?)(?: (?:song|track))? on spotify(?: on (?:the )?(?P<device>[^,]+?))?",
+      "previous spotify (?:song|track)"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_previous", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-volume",
+    "patterns": [
+      "set (?:the )?spotify volume(?: on (?:the )?(?P<device>[^,]+?))? to (?:(?P<level>100|[1-9]?[0-9])|[0-9]+)%?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_volume", "level={level}", "device={device?}"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-now-playing",
+    "patterns": [
+      "what(?:['’]s| is) (?:playing )?on spotify"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_now_playing"],
+    "timeout": 15
+  },
+  {
+    "name": "spotify-save-current",
+    "patterns": [
+      "save (?:this|the current) (?:song|track)(?: (?:on|to) (?:spotify|my library))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "spotify_save_current"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-rooms",
+    "patterns": [
+      "(?:(?:list|show) )?(?:(?:the|my) )?sonos rooms",
+      "what sonos rooms are there"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_rooms"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-play",
+    "patterns": [
+      "play (?:the )?(?:sonos )?(?P<kind>favorite|playlist|station) (?P<name>.+?)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?",
+      "play (?:the )?(?P<name>.+?) (?P<kind>favorite|playlist|station)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_play", "room={room}", "kind={kind}", "name={name}"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-pause",
+    "patterns": [
+      "(?:pause|stop) (?:the )?(?:music|sonos)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?",
+      "(?:pause|stop) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?) music"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_pause", "room={room}"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-resume",
+    "patterns": [
+      "(?:resume|unpause) (?:the )?(?:music|sonos)(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?",
+      "(?:resume|unpause) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?) music"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_resume", "room={room}"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-next",
+    "patterns": [
+      "(?:skip (?:this |the )?(?:song|track)|next (?:song|track))(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_next", "room={room}"],
+    "timeout": 15
+  },
+  {
+    "name": "sonos-volume",
+    "patterns": [
+      "set (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?) volume to (?:(?P<level>100|[1-9]?[0-9])|[0-9]+)%?",
+      "set (?:the )?volume(?: (?:in|on) (?:the )?(?P<room>(?!(?:the|my|spotify)\\b)[^,]+?))? to (?:(?P<level>100|[1-9]?[0-9])|[0-9]+)%?"
+    ],
+    "command": ["{python}", "{here}/task_size.py", "tool", "sonos_volume", "room={room}", "level={level}"],
+    "timeout": 15
+  }
+]
