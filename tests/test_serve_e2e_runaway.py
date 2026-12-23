@@ -607,6 +607,7 @@ class FreeResetAlertTest(AlertBase):
         self.assertIn("Claude main is at 99% for the week", text)
         self.assertIn("Click Reset for free now", text)
         self.assertIn("https://claude.ai/settings/usage", text)
+        self.assertIn("type /limit-reset in a chat on that account", text)
         self.assertIsNone(self.tick())
         self.assertEqual(self.sent, [text])
 

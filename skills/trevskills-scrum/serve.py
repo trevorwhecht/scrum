@@ -2897,6 +2897,62 @@ def usage_refresh_tick() -> list[str]:
     return started
 
 
+FREE_RESET_SCAN_SECS = 1800  # free_reset_scan_tick: one read of Claude's usage endpoint per account this often
+FREE_RESET_SCANNING = set()  # accounts with a scan thread running
+FREE_RESET_SCANNED = {}  # account -> time of its last scan start (in memory: a serve restart scans once more)
+
+
+def free_reset_scan_one(acc, now):
+    """One account's scan: board.held_free_reset, then free-resets.json follows it. A held epoch whose ISO differs from the
+    stored expiry goes through set_free_reset; 0 with an entry stored clears it (set_free_reset None) and refreshes usage;
+    None changes nothing. Appends one line (time, account, `unknown: <why>` / `none` / ISO) to free-reset-scan.log
+    beside pulse.log, never a token."""
+    held = board.held_free_reset(acc, now)
+    path = board.free_resets_path()
+    entry = board._health_file(path, dict).get(acc.name) if path else None
+    stored = board.free_reset_epoch(entry.get("expires_at")) if isinstance(entry, dict) else None
+    if held is None:
+        result = "unknown: " + board.FREE_RESET_WHY.get(acc.name, "no answer")
+    elif held == 0:
+        result = "none"
+        if isinstance(entry, dict):
+            set_free_reset(acc.name, None)
+            board.refresh_usage(acc)
+    else:
+        result = datetime.fromtimestamp(held, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if stored is None or int(stored) != int(held):
+            set_free_reset(acc.name, result)
+    try:
+        with open(board.pulse_path().with_name("free-reset-scan.log"), "a", encoding="utf-8") as f:
+            f.write(f"{datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {acc.name} {result}\n")
+    except OSError:
+        pass
+
+
+def free_reset_scan_tick() -> list[str]:
+    """Start free_reset_scan_one in one daemon thread for each account not scanned within FREE_RESET_SCAN_SECS, never a
+    second for an account still scanning; returns at once. Returns the account names started."""
+    now, started = time.time(), []
+    for acc in board.accounts():
+        with USAGE_REFRESH_LOCK:
+            if acc.name in FREE_RESET_SCANNING or now - FREE_RESET_SCANNED.get(acc.name, 0) < FREE_RESET_SCAN_SECS:
+                continue
+            FREE_RESET_SCANNING.add(acc.name)
+            FREE_RESET_SCANNED[acc.name] = now
+
+        def work(acc=acc):
+            try:
+                free_reset_scan_one(acc, now)
+            except Exception as e:
+                print(f"watchdog: free reset scan {acc.name}: {type(e).__name__}", file=sys.stderr, flush=True)
+            finally:
+                with USAGE_REFRESH_LOCK:
+                    FREE_RESET_SCANNING.discard(acc.name)
+        threading.Thread(target=work, daemon=True).start()
+        started.append(acc.name)
+    return started
+
+
 def hard_stop_tick() -> list[str]:
     """Trevor 2026-11-20: stop every scrum session on an account board.hard_stop holds. A board job whose recorded pid
     is a live claude process naming the job is held first (hold_limited, fixed at that 7d window's reset, which also writes the limit
@@ -8660,6 +8716,10 @@ def watchdog_tick():
     except (Exception, SystemExit) as e:
         print(f"watchdog: usage refresh: {e}", file=sys.stderr, flush=True)
     try:
+        free_reset_scan_tick()  # finds held free weekly resets from Claude's usage endpoint, every 30 min per account
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: free reset scan: {e}", file=sys.stderr, flush=True)
+    try:
         hard_stop_tick()  # Trevor 2026-11-20: 98% weekly stops every scrum session on that account
     except (Exception, SystemExit) as e:
         print(f"watchdog: hard stop: {e}", file=sys.stderr, flush=True)
@@ -10112,7 +10172,7 @@ def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
     """Text Trevor once per account and free weekly reset (board.free_reset_at) that ends the week early (its expiry before
     claude_usage's weekly_resets_at; a passed window reads null) when that weekly used % reaches
     FREE_RESET_ALERT_PCT, so he clicks Reset for free at once (Trevor 2026-12-07: burn it first, then reset). Only he can
-    click it: Claude in Chrome is refused on claude.ai Settings. Sent texts are keyed `<account> <expiry epoch>` in
+    click the web page's button (Claude in Chrome is refused on claude.ai Settings); a chat on that account can run /limit-reset. Sent texts are keyed `<account> <expiry epoch>` in
     free-reset-alert.json beside pulse.log (stuck_mark). Returns the text sent inline, else None (one text a pulse)."""
     path = board.pulse_path().with_name("free-reset-alert.json")
     try:
@@ -10128,7 +10188,8 @@ def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
                 or not board.is_num(week) or end >= week:
             continue
         text = (f"Claude {acc.name} is at {round(pct)}% for the week. Click Reset for free now, before"
-                f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage")
+                f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage"
+                f" or type /limit-reset in a chat on that account")
         return alert_dispatch(path, now, f"{acc.name} free reset ready", text, key, send, background)
     return None
 

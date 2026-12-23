@@ -24469,6 +24469,104 @@ class DigestQueueRepoEditTest(unittest.TestCase):
         self.assertEqual(self.queued("uncommitted changes"), "Apply digest 258 p1 to agents/a.md: because")
 
 
+
+class FreeResetScanTickTest(unittest.TestCase):
+    """free_reset_scan_tick / free_reset_scan_one: Claude's usage endpoint keeps free-resets.json right (job 3095)."""
+    NOW = 1_798_000_000.0
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        for n in ("main", "owa"):
+            (self.base / n).mkdir()
+        self.resets = self.base / "free-resets.json"
+        p = mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", str(self.base / "main"), None], ["owa", str(self.base / "owa"), None]]),
+                            SCRUM_FREE_RESETS=str(self.resets), SCRUM_PULSE=str(self.base / "pulse.log"))
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("SCRUM_USAGE", None)
+        self.main = serve.board.accounts()[0]
+        for d in (serve.FREE_RESET_SCANNING, serve.FREE_RESET_SCANNED):
+            self.addCleanup(d.clear)
+
+    def one(self, held, stored=None):
+        if stored:
+            self.resets.write_text(json.dumps({"main": {"expires_at": stored}}))
+        with mock.patch.object(self.serve.board, "held_free_reset", return_value=held), \
+                mock.patch.object(self.serve, "set_free_reset", return_value=(200, {})) as setter, \
+                mock.patch.object(self.serve.board, "refresh_usage") as refresh:
+            self.serve.free_reset_scan_one(self.main, self.NOW)
+        return setter, refresh
+
+    def test_new_or_changed_epoch_is_written_the_same_one_is_not(self):
+        held = self.NOW + 86400
+        iso = datetime.fromtimestamp(held, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        setter, _ = self.one(held)
+        setter.assert_called_once_with("main", iso)
+        setter, _ = self.one(held, stored="2020-01-01T00:00:00Z")
+        setter.assert_called_once_with("main", iso)
+        setter, _ = self.one(held, stored=iso)
+        setter.assert_not_called()
+
+    def test_none_held_clears_a_stored_entry_and_refreshes(self):
+        setter, refresh = self.one(0)
+        setter.assert_not_called()
+        refresh.assert_not_called()
+        setter, refresh = self.one(0, stored="2030-01-01T00:00:00Z")
+        setter.assert_called_once_with("main", None)
+        refresh.assert_called_once_with(self.main)
+
+    def test_unknown_changes_nothing(self):
+        setter, refresh = self.one(None, stored="2030-01-01T00:00:00Z")
+        setter.assert_not_called()
+        refresh.assert_not_called()
+        self.assertIn("2030", self.resets.read_text())
+
+    def test_log_line_per_scan(self):
+        iso = datetime.fromtimestamp(self.NOW + 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.one(self.NOW + 86400)
+        self.one(0)
+        with mock.patch.dict(self.serve.board.FREE_RESET_WHY, {"main": "token expired"}):
+            self.one(None)
+        stamp = datetime.fromtimestamp(self.NOW, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = (self.base / "free-reset-scan.log").read_text().splitlines()
+        self.assertEqual(lines, [f"{stamp} main {iso}", f"{stamp} main none", f"{stamp} main unknown: token expired"])
+
+    def test_one_thread_per_account_every_1800_s_and_only_the_one_get(self):
+        urls = []
+
+        def fetch(url, headers):
+            urls.append(url)
+            return 200, {"cedar_ember": {"eligible": True, "grants": []}}
+        creds = lambda acc: json.dumps({"claudeAiOauth": {"accessToken": "tok", "expiresAt": (time.time() + 3600) * 1000}})
+        with mock.patch.object(self.serve.board, "_fetch_usage", fetch), mock.patch.object(self.serve.board, "_read_keychain", creds), \
+                mock.patch.object(self.serve.board, "_REAL_READ", None), mock.patch.object(self.serve.board, "_REAL_FETCH", None):
+            self.assertEqual(self.serve.free_reset_scan_tick(), ["main", "owa"])
+            self.assertEqual(self.serve.free_reset_scan_tick(), [])  # scanned within 1800 s
+            self.wait_idle()
+            self.assertEqual(self.serve.free_reset_scan_tick(), [])
+            for k in self.serve.FREE_RESET_SCANNED:
+                self.serve.FREE_RESET_SCANNED[k] -= 1801
+            self.assertEqual(self.serve.free_reset_scan_tick(), ["main", "owa"])
+            self.wait_idle()
+        self.assertEqual(urls, ["https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"] * 4)
+
+    def test_account_still_scanning_is_skipped(self):
+        self.serve.FREE_RESET_SCANNING.add("main")
+        with mock.patch.object(self.serve, "free_reset_scan_one"):
+            self.assertEqual(self.serve.free_reset_scan_tick(), ["owa"])
+            self.wait_idle(only_main=True)
+
+    def wait_idle(self, only_main=False):
+        deadline = time.time() + 30
+        while (self.serve.FREE_RESET_SCANNING - ({"main"} if only_main else set())) and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.serve.FREE_RESET_SCANNING - ({"main"} if only_main else set()))
+
+
 if __name__ == "__main__":
     unittest.main()
 

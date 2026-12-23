@@ -8913,6 +8913,99 @@ def free_reset_epoch(value):
     return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
 
 
+FREE_RESET_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+FREE_RESET_WHY = {}  # account -> why the last held_free_reset read was unknown (never holds a token)
+_CLAUDE_VERSION = []  # claude --version's first word, read once
+
+
+def keychain_service(acc):
+    """The Keychain service holding the account's Claude Code login: the default one for accounts()[0], else
+    `Claude Code-credentials-` + the first 8 hex of sha256(str(acc.dir))."""
+    if acc.name == accounts()[0].name:
+        return "Claude Code-credentials"
+    return "Claude Code-credentials-" + hashlib.sha256(str(acc.dir).encode()).hexdigest()[:8]
+
+
+def keychain_argv(acc):
+    """The `security` argv that prints the account's credential JSON: -a is the login user, never a token."""
+    import getpass
+    return ["security", "find-generic-password", "-s", keychain_service(acc), "-a", getpass.getuser(), "-w"]
+
+
+def _read_keychain(acc):
+    """The credential JSON text, None when the entry is missing or security fails."""
+    r = subprocess.run(keychain_argv(acc), capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _claude_version():
+    if not _CLAUDE_VERSION:
+        try:
+            out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=10).stdout.split()
+        except Exception:
+            out = []
+        _CLAUDE_VERSION.append(out[0] if out else "2.0.0")
+    return _CLAUDE_VERSION[0]
+
+
+def _fetch_usage(url, headers):
+    """(status, parsed JSON) of one GET; an HTTP error is its (status, {}). Other failures raise (the caller maps them to unknown)."""
+    import urllib.error, urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=10) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+_REAL_READ, _REAL_FETCH = _read_keychain, _fetch_usage
+
+
+def held_free_reset(acc, now, fetch=None, read=None):
+    """The account's held free weekly reset from Claude's /api/oauth/usage?cedar_ember=1: None (unknown), 0 (none held)
+    or the earliest ends_at epoch after now among grants with resets_left > 0, "seven_day" in clears and
+    gives_back_weekly false. Only `eligible` true is an answer. Reads the account's Keychain token (read only: no
+    refreshToken use) and keeps it in memory: never logged, written, put in an error text or an argv. Expired token,
+    missing entry, no claudeAiOauth, 401/403 or any error is None, with the reason in FREE_RESET_WHY[acc.name].
+    Under unittest the real Keychain and network are refused (None) unless `read` / `fetch` are passed."""
+    def unknown(why):
+        FREE_RESET_WHY[acc.name] = why
+        return None
+    read, fetch = read or _read_keychain, fetch or _fetch_usage
+    if "unittest" in sys.modules and (read is _REAL_READ or fetch is _REAL_FETCH):
+        return unknown("refused under unittest")
+    try:
+        raw = read(acc)
+        if not raw:
+            return unknown("no Keychain entry")
+        oauth = json.loads(raw).get("claudeAiOauth")
+        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+        if not token:
+            return unknown("no claudeAiOauth token")
+        exp = oauth.get("expiresAt")
+        if is_num(exp) and exp / 1000 <= now:
+            return unknown("token expired")
+        headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+                   "User-Agent": f"claude-cli/{_claude_version() if fetch is _REAL_FETCH else '0'} (external, cli)", "x-app": "cli"}
+        status, body = fetch(FREE_RESET_URL, headers)
+        if status != 200:
+            return unknown(f"HTTP {status}")
+        ce = body.get("cedar_ember") if isinstance(body, dict) else None
+        if not isinstance(ce, dict) or ce.get("eligible") is not True:
+            return unknown("not eligible")
+        ends = []
+        for g in ce.get("grants") or []:
+            end = free_reset_epoch(g.get("ends_at"))
+            left = g.get("resets_left")
+            if (is_num(left) and left > 0 and end is not None and end > now and not g.get("gives_back_weekly")
+                    and "seven_day" in (g.get("clears") or [])):
+                ends.append(end)
+        FREE_RESET_WHY.pop(acc.name, None)
+        return min(ends) if ends else 0
+    except Exception as e:  # the message names the error class only: a token never reaches it
+        return unknown(f"error {type(e).__name__}")
+
+
 def free_reset_at(account, now):
     """Epoch seconds the account's free weekly reset expires at (free-resets.json {account: {"expires_at": ISO}}), None
     with no entry, a malformed one or one already expired. Self-clearing under FREE_RESETS_LOCK: the entry is deleted

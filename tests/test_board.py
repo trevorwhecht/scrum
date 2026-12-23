@@ -21004,6 +21004,84 @@ class StuckClearTest(_StuckBase):
         self.assertEqual(self.items(), [])
 
 
+
+class HeldFreeResetTest(unittest.TestCase):
+    """board.held_free_reset: Claude's cedar_ember answer to the held free weekly reset epoch (jobs 3095)."""
+    NOW = 1_798_000_000.0  # 2026-12-23
+    TOKEN = "sk-ant-oat01-FAKETOKEN"
+    MAIN = {"cedar_ember": {"eligible": True, "grants": [
+        {"id": "full-reset-2612", "resets_left": 1, "ends_at": "2026-12-25T07:59:00+00:00",
+         "clears": ["seven_day", "seven_day_overage_included"], "type": "weekly", "gives_back_weekly": False},
+        {"id": "launch-2610-fable", "resets_left": 1, "ends_at": "2027-03-09T07:59:00+00:00",
+         "clears": ["seven_day_overage_included"], "type": "full", "gives_back_weekly": True}]}}
+
+    def setUp(self):
+        self.acc = board.Account("main", Path("/x/.claude"), None)
+        self.calls = []
+
+    def cred(self, **kw):
+        return json.dumps({"claudeAiOauth": {"accessToken": self.TOKEN, "expiresAt": (self.NOW + 3600) * 1000, **kw}})
+
+    def run_it(self, body, status=200, raw="", fetch_raises=None):
+        def fetch(url, headers):
+            self.calls.append((url, headers))
+            if fetch_raises:
+                raise fetch_raises
+            return status, body
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None]])):
+            return board.held_free_reset(self.acc, self.NOW, fetch=fetch, read=lambda a: raw or self.cred())
+
+    def test_main_answer_gives_the_weekly_grant_epoch(self):
+        self.assertEqual(self.run_it(self.MAIN), datetime(2026, 12, 25, 7, 59, tzinfo=timezone.utc).timestamp())
+        url, h = self.calls[0]
+        self.assertEqual(url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
+        self.assertEqual((h["anthropic-beta"], h["x-app"]), ("oauth-2025-04-20", "cli"))
+        self.assertTrue(h["User-Agent"].startswith("claude-cli/") and h["User-Agent"].endswith(" (external, cli)"))
+
+    def test_used_grant_is_none_held(self):
+        body = json.loads(json.dumps(self.MAIN))
+        body["cedar_ember"]["grants"][0]["resets_left"] = 0
+        self.assertEqual(self.run_it(body), 0)
+
+    def test_model_only_grants_are_none_held(self):
+        body = {"cedar_ember": {"eligible": True, "grants": [self.MAIN["cedar_ember"]["grants"][1]]}}
+        self.assertEqual(self.run_it(body), 0)
+
+    def test_unknown_cases(self):
+        self.assertIsNone(self.run_it({"cedar_ember": {"eligible": False, "grants": []}}))
+        self.assertIsNone(self.run_it(self.MAIN, fetch_raises=OSError("down")))
+        for code in (401, 403):
+            self.assertIsNone(self.run_it({}, status=code))
+        self.assertIsNone(self.run_it(self.MAIN, raw=self.cred(expiresAt=(self.NOW - 1) * 1000)))
+        self.assertIsNone(self.run_it(self.MAIN, raw=json.dumps({"mcpOAuth": {}})))
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None]])):
+            self.assertIsNone(board.held_free_reset(self.acc, self.NOW, fetch=lambda u, h: (200, self.MAIN), read=lambda a: None))
+
+    def test_real_keychain_and_network_refused_under_unittest(self):
+        with mock.patch.object(board.subprocess, "run") as run:
+            self.assertIsNone(board.held_free_reset(self.acc, self.NOW))
+        run.assert_not_called()
+
+    def test_keychain_service_and_argv_hold_no_token(self):
+        import getpass, hashlib
+        other = board.Account("owa", Path("/x/.claude-owa"), None)
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None], ["owa", "/x/.claude-owa", None]])), \
+                mock.patch.object(board.Path, "is_dir", return_value=True):
+            self.assertEqual(board.keychain_service(self.acc), "Claude Code-credentials")
+            self.assertEqual(board.keychain_service(other), "Claude Code-credentials-" + hashlib.sha256(b"/x/.claude-owa").hexdigest()[:8])
+            argv = board.keychain_argv(other)
+        self.assertEqual(argv, ["security", "find-generic-password", "-s", "Claude Code-credentials-" + hashlib.sha256(b"/x/.claude-owa").hexdigest()[:8],
+                                "-a", getpass.getuser(), "-w"])
+        self.assertNotIn(self.TOKEN, " ".join(argv))
+
+    def test_token_never_in_error_or_log(self):
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(err):
+            self.assertIsNone(self.run_it(self.MAIN, fetch_raises=RuntimeError("bad Bearer " + self.TOKEN)))
+        self.assertNotIn(self.TOKEN, err.getvalue())
+        self.assertNotIn(self.TOKEN, board.FREE_RESET_WHY["main"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
