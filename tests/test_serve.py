@@ -28571,12 +28571,12 @@ class NotesBackupTickTest(unittest.TestCase):
         self.state_dir = self.base / "state"
         self.state_dir.mkdir()
         (self.state_dir / "alert-to.txt").write_text("+15550100\n")
-        self.addCleanup(time.tzset)  # runs after the env is put back
+        self.addCleanup(getattr(time, "tzset", lambda: None))  # runs after the env is put back
         env = mock.patch.dict(os.environ, {"HOME": str(home), "SCRUM_REGISTRY": str(registry), "TZ": "UTC",
                                            "SCRUM_PULSE": str(self.state_dir / "pulse.log")})
         env.start()
         self.addCleanup(env.stop)
-        time.tzset()
+        getattr(time, "tzset", lambda: None)()  # this Python build may lack tzset
         p = mock.patch.object(serve, "restart_notify", lambda text: None)  # never a real osascript
         p.start()
         self.addCleanup(p.stop)
@@ -28688,7 +28688,7 @@ class NotesBackupTickTest(unittest.TestCase):
         for at, shown in ((datetime(2027, 3, 14, 8, 30, tzinfo=timezone.utc), "Sun Mar 14 1:30 AM"),  # 23 hour day
                           (datetime(2027, 11, 7, 7, 30, tzinfo=timezone.utc), "Sun Nov 7 1:30 AM")):  # 25 hour day
             with self.subTest(shown), mock.patch.dict(os.environ, TZ="America/Boise"):
-                time.tzset()
+                getattr(time, "tzset", lambda: None)()
                 since = at.timestamp()
                 self.sent.clear()
                 self.write(last_try=since + 86_400, failing_since=since, reason="git push failed: timeout")
@@ -28696,7 +28696,7 @@ class NotesBackupTickTest(unittest.TestCase):
                 self.assertEqual(self.sent, [])
                 self.tick(since + 86_400)
                 self.assertEqual(self.sent, [f"Notes backup has not pushed since {shown}: git push failed: timeout"])
-        time.tzset()
+        getattr(time, "tzset", lambda: None)()
 
     def test_failed_report_text_is_retried_without_a_second_check(self):
         now = self.T0 + 86_400
