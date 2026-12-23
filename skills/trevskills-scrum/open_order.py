@@ -177,9 +177,11 @@ def _read_cache(path):
 
 
 def _refresh_digest(path):
-    """Run the digest lookup and write its orders, or its failure with the time and first error line, to `path`."""
+    """Run the digest lookup and write its orders, or its failure with the time and first error line, to `path`.
+    Returns what this read got, written or not, or None when another refresh is running."""
     if not _refresh_lock.acquire(blocking=False):
-        return  # one lookup at a time
+        return None  # one lookup at a time
+    data = None
     try:
         try:
             data = {"at": time.time(), "ok": True, "orders": _lookup("--digest")}
@@ -190,10 +192,13 @@ def _refresh_digest(path):
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data))
         os.replace(tmp, path)
-    except Exception:  # noqa: BLE001 - a background refresh never takes the connector down
-        pass
+    except Exception as e:  # noqa: BLE001 - a background refresh never takes the connector down
+        if data is None:  # the lookup itself broke; with data read, only the cache write did
+            said = DB_URL.sub("[redacted]", (str(e).splitlines() or [e.__class__.__name__])[0])
+            data = {"at": time.time(), "ok": False, "error": said}
     finally:
         _refresh_lock.release()
+    return data
 
 
 def _pacific(at):
@@ -269,17 +274,38 @@ def _count(number, noun):
     return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
-def orders_by_column():
-    """The open orders under the dashboard's column titles (COLUMNS), soonest due first."""
+def _wanted_columns(column):
+    """COLUMNS, or only the one `column` names, whatever its case, spaces or punctuation."""
+    refused = f"column must be one of {', '.join(COLUMNS.values())}"
+    if column is not None and not isinstance(column, str):
+        raise OrderError(f"{refused}, as text.")
+    if column is None or not column.strip():
+        return COLUMNS
+    for state, title in COLUMNS.items():
+        if "".join(words(column)) == "".join(words(title)):
+            return {state: title}
+    raise OrderError(f"{refused}, not {column!r}.")
+
+
+def orders_by_column(column=None):
+    """The open orders under the dashboard's column titles (COLUMNS), or under the one `column` names, soonest due
+    first. Raises OrderError for a `column` that names none."""
+    wanted = _wanted_columns(column)
     path = _digest_cache()
     data = _read_cache(path) if path else None
-    if path and data is None:
-        _refresh_digest(path)
-        data = _read_cache(path)
-    head = f"Open orders by column, read at {_pacific(data['at'])} (Pacific)"
+    if path and (data is None or time.time() - data["at"] > DIGEST_REFRESH):
+        data = _refresh_digest(path) or _read_cache(path)
+    if data is None:
+        return "Open orders: not loaded yet. Say so, and try again in a minute; never guess at an order."
+    when = _pacific(data["at"])
+    if not data.get("ok"):
+        return f"Open orders could not be read at {when} (Pacific): {data.get('error') or 'unknown error'}"
+    old = ", may be out of date" if time.time() - data["at"] > DIGEST_STALE else ""
+    lines = [f"Open orders by column, read at {when} (Pacific){old}. Archived and completed orders are not listed."]
     orders = data.get("orders") or []
-    lines = [f"{head}. Archived and completed orders are not listed."]
-    for state, title in COLUMNS.items():
+    if not any(o.get("stateId") in COLUMNS for o in orders):
+        return "\n".join([*lines, "No open orders."])
+    for state, title in wanted.items():
         inside = sorted((o for o in orders if o.get("stateId") == state), key=_due_order)
         if not inside:
             lines.append(f"{title}: no orders.")
