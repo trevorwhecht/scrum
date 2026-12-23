@@ -289,6 +289,8 @@ class PaceLineTest(unittest.TestCase):
         cases = {"no pace_pct": {"hours_left": 9.4},
                  "pace_pct null": {**good, "pace_pct": None},
                  "pace_pct text": {**good, "pace_pct": "94"},
+                 "pace_pct NaN": {**good, "pace_pct": float("nan")},  # json.dumps writes NaN, which node reads as a number
+                 "hours_left NaN": {**good, "hours_left": float("nan")},
                  "hours_left missing": {"pace_pct": 94.3},
                  "hours_left null": {**good, "hours_left": None},
                  "hours_left text": {**good, "hours_left": "9"},
