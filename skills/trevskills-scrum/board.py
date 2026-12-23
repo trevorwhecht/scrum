@@ -14,6 +14,11 @@
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
                                    {"unblock": true, "n": N} is printed; else it parks and prints {"unblock": false}
                                    (lanes/unblock.md)
+  board.py confirm-scan             raise one CONFIRM needs-human card per {confirm: <question> | <safe> | <other>} question
+                                   in backlog.md, jobs/*/feature.md and project.md, adding new places to an open card;
+                                   print {"new","updated"} (job 3087)
+  board.py confirm-answer <id> <answer>  fill the card's question in every tagged place with <answer> (or the text of
+                                   option key a/b/c), close the card and log the pick; print {"id","answer","places"}
   board.py wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]
                                    park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
                                    number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
@@ -14887,6 +14892,10 @@ def main(argv=None):
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
     sub.add_parser("project-note").add_argument("line")
+    sub.add_parser("confirm-scan")
+    ca = sub.add_parser("confirm-answer")
+    ca.add_argument("id")
+    ca.add_argument("answer")
     sub.add_parser("project-line").add_argument("line")
     fu = sub.add_parser("followup")
     fu.add_argument("id")
@@ -15119,6 +15128,10 @@ def main(argv=None):
         cmd_followup(a.dir, a.id, a.fix)
     elif a.cmd == "project-note":
         print(json.dumps(cmd_project_note(a.dir, a.line)))
+    elif a.cmd == "confirm-scan":
+        print(json.dumps(cmd_confirm_scan(a.dir)))
+    elif a.cmd == "confirm-answer":
+        print(json.dumps(cmd_confirm_answer(a.dir, a.id, a.answer)))
     elif a.cmd == "project-line":
         print(json.dumps(cmd_project_line(a.dir, a.line)))
     elif a.cmd == "next":
