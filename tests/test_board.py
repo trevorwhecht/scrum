@@ -10268,6 +10268,31 @@ class CurrentGateTextTest(unittest.TestCase):
             hit(1500.0, "sweep_turn")  # no other head since 1400: counted again
             self.assertEqual(read()["sweep_turn"]["held"], 200.0)
 
+    def test_note_current_gate_repeat_inside_restamp_writes_nothing(self):
+        """Job 3203: the same head and text under GATE_RESTAMP_SECS after the last write leaves the file alone and the
+        next write still adds the whole gap; new text, or a sweep_turn with another head in between, writes."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+
+            def hit(at, gate="swap", reason=None):
+                with mock.patch("time.time", return_value=at):
+                    board.note_current_gate(t, "002-x", gate, reason)
+            hit(1000.0)
+            with mock.patch.object(board, "_write_json") as write:
+                hit(1030.0)
+                hit(1000.0 + board.GATE_RESTAMP_SECS - 1)
+            write.assert_not_called()
+            hit(1120.0)
+            self.assertEqual(read()["swap"], {"at": 1120.0, "text": "swap", "held": 120.0, "spans": [[1000.0, 1120.0]]})
+            hit(1130.0, reason="swap 3GB")
+            self.assertEqual((read()["swap"]["text"], read()["swap"]["held"]), ("swap 3GB", 130.0))
+            hit(1200.0, "sweep_turn")
+            hit(1210.0, "disk")
+            hit(1220.0, "sweep_turn")
+            self.assertEqual(read()["sweep_turn"]["at"], 1220.0)
+
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
