@@ -884,9 +884,9 @@ class DigestTextTest(unittest.TestCase):
     def test_digest_puts_orders_being_printed_first(self):
         """Job 3100: in queue (3) and ready (4) first, soonest due first, undated last, ties by number, with their
         Garments and Prints lines; then review, quoted and picked up (1, 2, 5), one line each."""
-        self.write(orders=[self.order(19, 2, "Dec 20, 2026"), self.order(20, 1, "Dec 25, 2026"),
-                           self.order(21, 3, "Jan 5, 2027"), self.order(22, 4, "Dec 28, 2026"), self.order(23, 3, None),
-                           self.order(24, 5, "Dec 24, 2026"), self.order(25, 3, "Dec 28, 2026")])
+        self.write(orders=[self.order(25, 3, "Dec 28, 2026"), self.order(24, 5, "Dec 24, 2026"), self.order(23, 3, None),
+                           self.order(22, 4, "Dec 28, 2026"), self.order(21, 3, "Jan 5, 2027"),
+                           self.order(20, 1, "Dec 25, 2026"), self.order(19, 2, "Dec 20, 2026")])  # newest first
         lines = open_order.orders_digest_text().splitlines()
         self.assertEqual([ln.split(" ", 1)[0] for ln in lines if ln.startswith("#")],
                          ["#22", "#25", "#21", "#23", "#19", "#20", "#24"])
@@ -904,11 +904,12 @@ class DigestTextTest(unittest.TestCase):
 
     def test_digest_sort_survives_missing_and_bad_due(self):
         """Job 3100: an undated or unparsable due sorts after the dated ones, by number, and never raises."""
-        self.write(orders=[self.order(30, 3, None), self.order(31, 3, "soon-ish"), self.order(32, 4, 20261231),
-                           self.order(33, 3, "Dec 31, 2026"), self.order(34, 4, "")])
+        self.write(orders=[self.order(34, 4, ""), self.order(31, 3, "soon-ish"), self.order(33, 3, "Dec 31, 2026"),
+                           self.order(30, 3, None), self.order(32, 4, 20261231)])
         lines = open_order.orders_digest_text().splitlines()
         self.assertEqual([ln.split(" ", 1)[0] for ln in lines if ln.startswith("#")], ["#33", "#30", "#31", "#32", "#34"])
         self.assertIn('#31 "Run 31" Ann Lee: Step 3, due soon-ish, 31 pieces', lines)
+        self.assertNotIn("Also open", "\n".join(lines))  # only in queue and ready orders: no empty label line
         self.write(orders=[])
         self.assertIn("No open orders.", open_order.orders_digest_text())
         self.cache.write_text(json.dumps({"at": time.time(), "ok": False, "error": "boom"}))
