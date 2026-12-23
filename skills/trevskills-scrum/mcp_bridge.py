@@ -45,6 +45,11 @@ Code sessions open in Trevor's terminals, or active in the last 24 hours, on thi
 over shop.run; an unreachable shop Mac is a line in the reply, never a tool error), so a chat sees an agent already on
 a problem before it files a second job. Only user and assistant text comes back, redacted, with the connector's own
 address as [redacted]; tool results and customer messages never do. They never type into, answer or stop a session.
+message_draft and message_send are how a chat messages anyone but Trevor, with no scrum job: message_draft has
+message_helper (messageManager, uv run) write the draft and returns its exact words, redrafting with every fact given so
+far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
+showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
+projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
@@ -72,7 +77,7 @@ scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answe
 requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -389,11 +394,12 @@ def t_add(a):
         raise ToolError("text is required")
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
     if approval is not None:
-        if not isinstance(approval, dict):
-            raise ToolError("approved_by_trevor must be an object with recipient and message")
-        for key in ("recipient", "message"):
-            if not isinstance(approval.get(key), str) or not approval[key].strip():
-                raise ToolError(f"approved_by_trevor.{key} must be a non-blank string")
+        import board  # beside this file
+        try:
+            record = board.approval_record(approval)
+        except SystemExit as e:
+            raise ToolError(str(e))
+        approval = {k: record[k] for k in ("draft_id", "person", "channel", "message")}
         if urgency != "now":
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
@@ -416,8 +422,7 @@ def t_add(a):
                 "routed": "docs-only scrum job"}
     reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                         {"op": "add", "text": text, "urgency": urgency,
-                                         **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
-                                            if approval is not None else {})}))
+                                         **({"approved_by_trevor": approval} if approval is not None else {})}))
     out = added_summary(reply, urgency)
     return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
 
@@ -548,7 +553,8 @@ def t_map(a):
 
 
 def words(s):
-    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in s or "").split() if w not in STOP_WORDS and len(w) > 1}
+    text = str(s or "")  # a query can arrive as a number, such as order 603
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in text).split() if w not in STOP_WORDS and len(w) > 1}
 
 
 def matches(query, text):
@@ -759,6 +765,7 @@ ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists 
 CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
 CONTACTS_QUERY_MAX = 200
 MESSAGES_DAYS_MAX = 30
+MESSAGE_CHANNELS = ("text", "instagram", "gmail")
 MESSAGE_FIND_LIMIT_MAX = 50
 MESSAGES_READ_DAYS_MAX = 365
 UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
@@ -807,17 +814,19 @@ def t_scrum_messages(a):
     return out or "{}"
 
 
-def _message_helper(name, args):
+def _message_helper(name, args, after=""):
+    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing."""
     argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
     try:
         r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
     except (OSError, subprocess.SubprocessError) as e:
-        raise ToolError(f"could not run {name} ({e.__class__.__name__}); this tool only works on the Mac")
+        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
     out = (r.stdout or "").strip()
     if r.returncode != 0:
-        raise ToolError(f"{name} failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+        said = (out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"
+        raise ToolError(f"{name} failed: {said}" + (f"; {after}" if after else ""))
     return out or "{}"
 
 
@@ -845,6 +854,129 @@ def t_message_find(a):
 def t_message_read(a):
     q, days = _message_query(a), _whole(a, "days", 30, MESSAGES_READ_DAYS_MAX)
     return _message_helper("scrum_message_read", ["read", "--days", str(days), "--", q])
+
+
+MAYBE_SENT = "it may have gone out: check the thread before trying again"
+SEND_AT_ONCE = ("right away", "just send")
+
+
+def _helper_json(name, args, after=""):
+    try:
+        out = json.loads(_message_helper(name, args, after))
+    except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        raise ToolError(f"{name} gave no result" + (f"; {after}" if after else ""))
+    return out
+
+
+def _draft_state(change=None):
+    """Each draft id's query, channel, about list and the words last shown, kept beside projects.json under one lock."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "message-drafts.json"
+    with open(folder / "message-drafts.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
+        except (OSError, ValueError):
+            state = None
+        if not isinstance(state, dict):
+            print(f"{path.name} is unreadable; the facts and words shown before are lost", file=sys.stderr, flush=True)
+            state = {}
+        if change is not None:
+            change(state)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, path)
+    return state
+
+
+def _shown(draft_id, record, note="", **entry):
+    """The reply holding a draft's exact words, recorded as the words read."""
+    read = {k: record[k] for k in ("person", "channel", "text")}
+    _draft_state(lambda state: state.setdefault(draft_id, {}).update(entry, read=read))
+    out = {"draft_id": draft_id, "person": read["person"], "channel": read["channel"], "message": read["text"]}
+    return json.dumps({**out, "note": note} if note else out, ensure_ascii=False)
+
+
+def _new_draft(query, channel, about):
+    """(Message Helper's new draft record, its connector state entry)."""
+    text = "\n".join(about)
+    out = _helper_json("message_draft", ["draft", f"--channel={channel}", f"--about={text}", "--", query])
+    if out.get("status") != "drafted":
+        names = out.get("matches") or out.get("closest")
+        raise ToolError(f"no draft: {out.get('reason') or out.get('status')}" + (f" {names}" if names else ""))
+    return out, {"query": query, "channel": channel, "about": about}
+
+
+def _retire(old_id, new_id):
+    """Marks the old draft replaced under message_helper's own file lock, so it can be neither sent nor approved."""
+    import board  # beside this file
+    with open(board.drafts_dir() / f"{old_id}.json", "r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        record = json.load(f)
+        if record.get("superseded"):
+            raise ToolError(f"that draft was already replaced by {record['superseded']}")
+        if record.get("sent") is not None:
+            raise ToolError("the old draft was sent while the new one was being written; check the thread")
+        record.update(sent=time.time(), superseded=new_id)
+        f.seek(0)
+        f.truncate()
+        json.dump(record, f, ensure_ascii=False)
+
+
+def t_message_draft(a):
+    import board  # beside this file
+    draft_id, about, channel = (str(a.get(k) or "").strip() for k in ("draft_id", "about", "channel"))
+    if not draft_id:
+        if channel not in MESSAGE_CHANNELS or not about:
+            raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
+        out, entry = _new_draft(_message_query(a), channel, [about])
+        return _shown(out["id"], out, **entry)
+    if a.get("query") or channel:
+        raise ToolError("pass draft_id alone, or with about to redraft it; query and channel start a new draft")
+    record, why = board.read_draft(draft_id)
+    if record is None:
+        raise ToolError(why)
+    replaced = record.get("superseded")
+    if not about:
+        note = (f"replaced by draft {replaced}" if replaced else "already sent" if record.get("sent") is not None
+                else "expired: redraft it with about" if time.time() - record["created"] >= board.DRAFT_TTL_S else "")
+        return _shown(draft_id, record, note)
+    if replaced:
+        raise ToolError(f"that draft was already replaced by {replaced}")
+    if record.get("sent") is not None:
+        raise ToolError("that draft was sent, so it is not redrafted; a follow-up is a new draft")
+    was = _draft_state().get(draft_id, {})
+    if not was.get("about"):
+        raise ToolError("the connector does not know the facts behind that draft; draft it again with all the facts "
+                        "(message_draft with query, channel and about)")
+    out, entry = _new_draft(was["query"], was["channel"], [*was["about"], about])
+    _retire(draft_id, out["id"])
+    return _shown(out["id"], out, **entry)
+
+
+def t_message_send(a):
+    import board  # beside this file
+    draft_id, person, channel, message = (str(a.get(k) or "") for k in ("draft_id", "person", "channel", "message"))
+    record, why = board.draft_check(draft_id, person, channel, message)
+    if record is None:
+        raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
+    words = str(a.get("send_right_away") or "")
+    if any(p in words.lower() for p in SEND_AT_ONCE):
+        print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
+    elif _draft_state().get(draft_id, {}).get("read") != {k: record[k] for k in ("person", "channel", "text")}:
+        raise ToolError("not sent: these words were not shown here. Run message_draft with this draft_id, read them "
+                        "to him and get his yes")
+    out = _helper_json("message_send", ["send", draft_id, f"--person={record['person']}",
+                                        f"--channel={record['channel']}", f"--text={record['text']}", "--yes"], MAYBE_SENT)
+    if out.get("status") != "sent":
+        raise ToolError(f"not sent: {out.get('reason') or out.get('status')}")
+    return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
+                       "message": record["text"], "note": out.get("reason") or ""}, ensure_ascii=False)
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -996,18 +1128,21 @@ TOOLS = {
                   "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
                   "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
                   "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
-                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
-                  "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "
-                  "a draft he has not seen), with urgency now; the job's send step sends only that, else it asks him.",
+                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. A message to someone "
+                  "else is message_draft then message_send, not a job. Fill approved_by_trevor with "
+                  "only the id of a Message Helper draft (message_draft) Trevor heard and said yes to, with its person, "
+                  "channel and exact words, and urgency now; the job's send step sends only that, else it asks him.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
                    "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
-                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now",
-                                          "properties": {"recipient": {"type": "string"}, "message": {"type": "string"}},
-                                          "required": ["recipient", "message"], "additionalProperties": False}},
+                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now. A Message "
+                                          "Helper draft Trevor heard: its draft_id, person, channel and exact words",
+                                          "properties": {k: {"type": "string"} for k in ("draft_id", "person", "channel", "message")},
+                                          "required": ["draft_id", "person", "channel", "message"],
+                                          "additionalProperties": False}},
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
@@ -1064,6 +1199,23 @@ TOOLS = {
                             "days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_READ_DAYS_MAX,
                                      "description": "How many days back, default 30"}},
                            ["query"], RO),
+    "message_draft": (t_message_draft, "Message Helper writes the message (message_helper draft); you never write its "
+                      "words. query, channel and about make a draft; draft_id with about redrafts it with the new facts "
+                      "added and retires the old one; draft_id alone shows its stored words. Read the returned words "
+                      "aloud to him.",
+                      {"query": {"type": "string", "description": f"Who: a name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                       "about": {"type": "string", "description": "The facts and how he wants them to feel, not the wording"},
+                       "draft_id": {"type": "string"}},
+                      [], RW),
+    "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
+                     "message_draft showed. Pass its draft_id, person, channel and exact words. send_right_away is his "
+                     "own words, only when he said to send that one right away; then tell him what went out.",
+                     {"draft_id": {"type": "string"}, "person": {"type": "string"},
+                      "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                      "message": {"type": "string", "description": "The draft's exact words"},
+                      "send_right_away": {"type": "string", "description": "His words, e.g. just send it"}},
+                     ["draft_id", "person", "channel", "message"], RW),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
@@ -1143,8 +1295,8 @@ TOOL_GROUPS = ("read", "act", "decide")
 TOOL_RULES = {
     "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
             "(it ends with the open orders) often hold the answer.",
-    "act": "Every message to anyone but Trevor goes through Message Helper, a scrum job that writes it too; "
-           "say queued, held, started or sent only as this tool's reply says it.",
+    "act": "Every message to anyone but Trevor goes through Message Helper (message_draft, message_send), "
+           "which writes it too; say queued, held, started or sent only as this tool's reply says it.",
     "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
 }
 
