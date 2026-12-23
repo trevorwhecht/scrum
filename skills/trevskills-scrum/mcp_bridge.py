@@ -879,7 +879,12 @@ def _draft_state(change=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
         except (OSError, ValueError):
+            state = None
+        if not isinstance(state, dict):
+            print(f"{path.name} is unreadable; the facts and words shown before are lost", file=sys.stderr, flush=True)
             state = {}
         if change is not None:
             change(state)

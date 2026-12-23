@@ -922,6 +922,23 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("all the facts", self.refused("message_draft", {"draft_id": "abcdefabcdefabcd", "about": "x"}))
         self.assertEqual(len(fake.calls), calls)
 
+    def test_message_draft_bad_state_is_logged_and_mixed_args_refused(self):
+        fake = self.helper()
+        state = Path(os.environ["SCRUM_REGISTRY"]).parent / "message-drafts.json"
+        for text in ("{half", "[]"):
+            with self.subTest(text):
+                state.write_text(text)
+                with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+                    draft = self.new_draft()
+                self.assertIn("message-drafts.json is unreadable", log.getvalue())
+                self.assertIn(draft["draft_id"], json.loads(state.read_text()))
+        calls = len(fake.calls)
+        for bad in ({"query": "nick"}, {"channel": "text"}):
+            with self.subTest(bad=bad):
+                self.assertIn("draft_id alone", self.refused("message_draft", {"draft_id": draft["draft_id"],
+                                                                               "about": "x", **bad}))
+        self.assertEqual(len(fake.calls), calls)
+
     def test_message_send_needs_read_or_right_away(self):
         fake = self.helper()
         self.job_draft(fake)  # the connector never showed it
