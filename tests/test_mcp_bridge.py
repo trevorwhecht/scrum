@@ -533,6 +533,18 @@ class BridgeTest(unittest.TestCase):
         self.assertLess(len(text.splitlines()), 150)
         self.assertEqual(text.count("keep them in your head"), 1)
 
+    def test_phone_rules_notes_copy(self):
+        """Job 3162: rule 58, under Who does what, says when a chat reads the GitHub copy of the notes."""
+        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
+        lines = text.splitlines()
+        rule = next(l for l in lines if l.startswith("58. "))
+        for phrase in ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"):
+            self.assertIn(phrase, rule)
+        at = lines.index(rule)
+        self.assertLess(lines.index("## Who does what"), at)
+        self.assertLess(at, lines.index("## Act or ask"))
+        self.assertLess(len(lines), 150)
+
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "next"})
@@ -1009,6 +1021,20 @@ class BridgeTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         return root, home, scrum_map
+
+    def test_map_memory_note_hides_a_secret_named_notes_description(self):
+        """Job 3162: scrum_map still returns a memory note, with a note the name filter leaves out shown by name only."""
+        from test_claude_map import enc
+        root, home, scrum_map = self.map_home()
+        mem = home / ".claude" / "projects" / enc((home / "Developer" / "repos" / "acme").resolve()) / "memory"
+        (mem / "reference_site_logins.md").write_text("---\nname: logins\ndescription: NAMED OUT CANARY\n---\nbody\n")
+        r = self.call("scrum_map", {"note": "memory (acme)"})
+        self.assertFalse(r["isError"], r)
+        text = r["content"][0]["text"]
+        self.assertIn("- `reference_site_logins.md` (", text)
+        self.assertIn("- `pref.md` (", text)
+        self.assertIn("Prefers short answers.", text)
+        self.assertNotIn("NAMED OUT CANARY", text)
 
     def test_map_note(self):
         import claude_map

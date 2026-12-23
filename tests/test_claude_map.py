@@ -238,6 +238,26 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual(sorted(k for k in n if k.startswith("skill dup")),
                          ["skill dup", "skill dup (acme)", "skill dup (acme) 2"])
 
+    def test_memory_note_with_a_secret_name_shows_no_description(self):
+        """Job 3162: a memory note the name filter (notes.blocked) leaves out is listed by name only, by its own name
+        or by the name of the real file a link leads to."""
+        mem = self.home / ".claude" / "projects" / enc((self.dev / "repos" / "acme").resolve()) / "memory"
+        put(mem / "reference_site_logins.md", "---\nname: logins\ndescription: NAMED OUT CANARY\n---\nbody\n")
+        put(self.home / "vault" / "api_token_notes.md", "---\nname: t\ndescription: LINKED OUT CANARY\n---\nbody\n")
+        link(mem / "plain.md", self.home / "vault" / "api_token_notes.md")
+        put(self.home / "vault" / "hint.md", "---\nname: h\ndescription: LINK NAME CANARY\n---\nbody\n")
+        link(mem / "wifi_password.md", self.home / "vault" / "hint.md")
+        n = self.build()
+        note = n["memory (acme)"]
+        self.assertIn("- `wifi_password.md` (", note)
+        self.assertNotIn("LINK NAME CANARY", "\n".join(n.values()))
+        self.assertIn("- `reference_site_logins.md` (", note)
+        self.assertIn("- `plain.md` (", note)
+        self.assertIn("Prefers short answers.", note)
+        every = "\n".join(n.values())
+        self.assertNotIn("NAMED OUT CANARY", every)
+        self.assertNotIn("LINKED OUT CANARY", every)
+
     def test_symlinks_listed_once(self):
         put(self.dev / "home" / "claude" / "CLAUDE.md", f"# Global\n\n{PARA}\n")  # reached by three paths, one file
         hr, acme, zeta = self.dev / "home", self.dev / "repos" / "acme", self.dev / "repos" / "zeta"

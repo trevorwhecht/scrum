@@ -735,8 +735,11 @@ class Builder:
                 lines = (self.text(index) or "").count("\n")
                 self.add(item.note, None, f"- `MEMORY.md`: {count(lines, 'line')} (Claude Code loads the first "
                                           f"{MEMORY_INDEX_MAX_LINES} lines)")
+            import notes as names  # here, not at the top: notes.py imports this file
             for f in notes:
-                desc = describe(frontmatter(self.text(f)).get("description", ""))
+                # job 3162: a note the name filter leaves out (its own name or its real file's) is never opened here
+                named_out = names.blocked(f.name) or names.blocked(realpath(f).name)
+                desc = "" if named_out else describe(frontmatter(self.text(f)).get("description", ""))
                 gap = " (not listed in MEMORY.md)" if f.name in self.unlisted(item) else ""
                 self.add(item.note, "Notes", f"- `{plain(f.name)}` ({fsize(f)}){gap}"
                                              + (f": {desc}" if desc else ""))
