@@ -1144,6 +1144,16 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages()["1-a"], "spec")
         self.assertIn("queued_launch", [j for j in self.jobs() if j["id"] == "1-a"][0])
 
+    def test_skip_reason_names_each_held_job_left_and_why(self):  # job 3086
+        root = self.setup_project([("1-a", "swap", {}), ("2-run", "swap", {"stage": "cloud", "queued_launch": None}),
+                                   ("3-b", "vm_pressure", {})], items=())
+        (root / "jobs" / "2-run" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        (root / "jobs" / "3-b" / "spec.md").write_text("# Spec\n\nNothing named.\n")
+        (root / "jobs" / "3-b" / "feature.md").write_text("Fix the thing\n")
+        self.tick()
+        line, = [l for l in self.logs() if l["result"] == "offload skipped"]
+        self.assertEqual(line["reason"], "nothing claimable; held jobs left: 1-a: busy files, 3-b: names no file")
+
     def test_runs_on_main_and_credit_and_cap_checks_keep_it_held(self):
         root = self.setup_project([("1-a", "swap", {})])
         (root / "jobs" / "1-a" / "feature.md").write_text("Held thing\nRuns on: main\n")
