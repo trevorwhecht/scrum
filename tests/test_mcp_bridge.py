@@ -1022,6 +1022,20 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(env.stop)
         return root, home, scrum_map
 
+    def test_map_memory_note_hides_a_secret_named_notes_description(self):
+        """Job 3162: scrum_map still returns a memory note, with a note the name filter leaves out shown by name only."""
+        from test_claude_map import enc
+        root, home, scrum_map = self.map_home()
+        mem = home / ".claude" / "projects" / enc((home / "Developer" / "repos" / "acme").resolve()) / "memory"
+        (mem / "reference_site_logins.md").write_text("---\nname: logins\ndescription: NAMED OUT CANARY\n---\nbody\n")
+        r = self.call("scrum_map", {"note": "memory (acme)"})
+        self.assertFalse(r["isError"], r)
+        text = r["content"][0]["text"]
+        self.assertIn("- `reference_site_logins.md` (", text)
+        self.assertIn("- `pref.md` (", text)
+        self.assertIn("Prefers short answers.", text)
+        self.assertNotIn("NAMED OUT CANARY", text)
+
     def test_map_note(self):
         import claude_map
         root, home, scrum_map = self.map_home()

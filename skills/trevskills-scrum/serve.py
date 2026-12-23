@@ -12755,7 +12755,8 @@ def notes_backup_tick(now=None, run=None, send=None) -> bool:
     daemon thread, so git and the network never hold the watchdog thread. Never while the last run's thread is still
     alive (NOTES_BACKUP_LOCK, non-blocking). A Mac asleep for hours runs one catch-up push, not one per missed hour:
     only the last try is kept. A run that fails or times out prints one `watchdog: notes backup:` line; the script
-    itself writes failing_since and reason. `run` replaces subprocess.run and `send` the text send. False, with nothing
+    itself writes failing_since and reason, and when it could not (it hung past NOTES_BACKUP_RUN_S, could not start, or
+    ended non-zero with no failure saved) the thread writes them, so notes_backup_report still sees the episode. `run` replaces subprocess.run and `send` the text send. False, with nothing
     read, run or texted, under unittest with no `run`; True when it started a run."""
     if run is None and "unittest" in sys.modules:
         return False
@@ -12778,13 +12779,30 @@ def notes_backup_tick(now=None, run=None, send=None) -> bool:
         raise
     argv = [sys.executable, str(HERE / "notes_backup.py"), "push"]
 
+    def failed(reason, always):
+        """Save a failure the script could not save itself: failing_since keeps an episode's first time, and the reason
+        is written when `always`, or when no episode is saved yet (else the script's own reason stays)."""
+        def change(s):
+            if always or "failing_since" not in s:
+                s["reason"] = " ".join(str(reason).split())[:200]
+            s.setdefault("failing_since", now)
+        notes_backup.update_state(change)
+
     def work():
         try:
-            r = (run or subprocess.run)(argv, capture_output=True, text=True, errors="replace",
-                                        timeout=NOTES_BACKUP_RUN_S, stdin=subprocess.DEVNULL)
+            try:
+                r = (run or subprocess.run)(argv, capture_output=True, text=True, errors="replace",
+                                            timeout=NOTES_BACKUP_RUN_S, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                failed(f"timed out after {NOTES_BACKUP_RUN_S // 60} minutes", True)
+                raise
+            except (Exception, SystemExit) as e:
+                failed(e, True)
+                raise
             if r.returncode:
                 lines = [ln.strip() for ln in f"{r.stdout or ''}\n{r.stderr or ''}".splitlines() if ln.strip()]
                 print(f"watchdog: notes backup: exit {r.returncode}: {(lines or [''])[-1][:200]}", file=sys.stderr, flush=True)
+                failed(f"exit {r.returncode}: {(lines or [''])[-1]}", False)
         except (Exception, SystemExit) as e:
             print(f"watchdog: notes backup: {e}", file=sys.stderr, flush=True)
         finally:

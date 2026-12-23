@@ -28609,7 +28609,12 @@ class NotesBackupTickTest(unittest.TestCase):
         return [ln for ln in f.read_text().splitlines() if ln.startswith("- [ ] ")] if f.exists() else []
 
     def test_runs_once_an_hour(self):
-        self.assertIs(self.serve.notes_backup_tick(now=10_000.0), False)  # under unittest nothing runs without `run`
+        calls = []
+        with mock.patch.object(self.serve.subprocess, "run", lambda *a, **kw: calls.append(a)):  # never a real push
+            self.assertIs(self.serve.notes_backup_tick(now=10_000.0), False)  # under unittest nothing runs without `run`
+            for t in list(self.serve.NOTES_BACKUP_THREADS):
+                t.join(30)
+        self.assertEqual(calls, [])
         self.assertFalse((self.state_dir / "notes-backup.json").exists())
         self.assertIs(self.tick(10_000.0), True)
         script = ROOT / "skills" / "trevskills-scrum" / "notes_backup.py"
@@ -28771,6 +28776,57 @@ class NotesBackupTickTest(unittest.TestCase):
             for t in list(self.serve.NOTES_BACKUP_THREADS):
                 t.join(30)
         self.assertEqual((out, calls, self.read()), (False, [], {"last_try": 1000.0}))
+
+    def test_timed_out_run_is_recorded_and_reported_after_a_day(self):
+        """A push that hangs never reaches the script's own handler, so the tick records the failure itself."""
+        def hung(cmd, **kw):
+            self.runs.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        self.write(last_ok=self.T0 - 3600, setup_texted=1.0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIs(self.tick(self.T0, run=hung), True)
+            self.assertEqual((self.read()["failing_since"], self.read()["reason"]),
+                             (self.T0, "timed out after 30 minutes"))
+            self.tick(self.T0 + 3600, run=hung)  # the next hour hangs too: the same episode keeps its start
+            self.assertEqual(self.read()["failing_since"], self.T0)
+            self.assertEqual((self.checks(), self.sent), ([], []))
+            self.tick(self.T0 + 86_400, run=hung)
+        sentence = "Notes backup has not pushed since Fri Jan 15 8:00 AM: timed out after 30 minutes"
+        self.assertEqual(self.checks(), [f"- [ ] {sentence}"])
+        self.assertEqual(self.sent, [sentence])
+        self.assertEqual(len(self.runs), 3)
+
+    def test_run_that_dies_without_saving_a_failure_is_recorded(self):
+        def dead(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, -9, "", "Traceback\nImportError: no module named fcntl\n")
+        self.write(last_ok=1.0, setup_texted=1.0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(50_000.0, run=dead)
+        self.assertEqual((self.read()["failing_since"], self.read()["reason"]),
+                         (50_000.0, "exit -9: ImportError: no module named fcntl"))
+
+    def test_run_that_cannot_start_is_recorded(self):
+        def missing(cmd, **kw):
+            raise FileNotFoundError(2, "No such file or directory")
+        self.write(last_ok=1.0, setup_texted=1.0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(50_000.0, run=missing)
+        self.assertEqual((self.read()["failing_since"], self.read()["reason"]),
+                         (50_000.0, "[Errno 2] No such file or directory"))
+
+    def test_failed_run_that_saved_its_own_reason_keeps_it(self):
+        def failed(cmd, **kw):  # the script's own handler wrote failing_since and reason before exit 1
+            self.nb.update_state(lambda s: s.update(failing_since=49_000.0, reason="repo is not private"))
+            return subprocess.CompletedProcess(cmd, 1, "", "notes-backup: failed: repo is not private\n")
+        self.write(last_ok=1.0, setup_texted=1.0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.tick(50_000.0, run=failed)
+        self.assertEqual((self.read()["failing_since"], self.read()["reason"]), (49_000.0, "repo is not private"))
+
+    def test_good_run_records_no_failure(self):
+        self.write(last_ok=1.0, setup_texted=1.0)
+        self.tick(50_000.0)
+        self.assertEqual(self.read(), {"last_ok": 1.0, "setup_texted": 1.0, "last_try": 50_000.0})
 
     def test_failed_setup_text_retried(self):
         self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
