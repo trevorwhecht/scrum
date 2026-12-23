@@ -55,6 +55,8 @@ class ShopTickTest(unittest.TestCase):
         self.addCleanup(serve.SHOP_JOB_HOLD.clear)
         serve.SHOP_NOTES.clear()
         self.addCleanup(serve.SHOP_NOTES.clear)
+        serve.SHOP_LIMIT_VIEW = {}  # job 3098: a refresh's shop_limit_tick replaces it whole; no later test meets it
+        self.addCleanup(setattr, serve, "SHOP_LIMIT_VIEW", {})
         serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
         self.addCleanup(serve.SHOP_SETUP_AT.clear)
         for s in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST, serve.RUNS, serve.IDLE_SINCE):
@@ -458,7 +460,8 @@ class ShopTickTest(unittest.TestCase):
         outs = {"shopmac": "{ 6.00 5.00 4.00 }\n4\n{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026\n" + ram + df,
                 "mac2": "{ 6.00 5.00 4.00 }\n4\nkern.boottime: garbled\n" + ram + df}
         self.sh.run.side_effect = lambda cmd, timeout, alias: subprocess.CompletedProcess([], 0, outs[alias], "")
-        s.refresh_shop_stats()
+        with contextlib.redirect_stdout(io.StringIO()):  # job 3098: shop_limit_tick's `shop limit:` start lines
+            s.refresh_shop_stats()
         cmd = self.sh.run.call_args_list[0].args[0]
         self.assertEqual(cmd.split(";")[0].split()[:2], ["sysctl", "-n"], cmd)
         self.assertIn("kern.boottime", cmd.split(";")[0].split(), "the first sysctl call reads kern.boottime")
@@ -469,6 +472,111 @@ class ShopTickTest(unittest.TestCase):
         for name in ("shopmac", "mac2"):
             self.assertEqual([got[name][k] for k in ("free_disk_gb", "cpu_load_pct", "cpu_cores", "free_ram_pct")],
                              [12.5, 150.0, 4, 41.0], name)
+
+    DF = ("Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n"
+          "/dev/disk1s5   488245288 470000000  12207031    98%  500000 4882452720    0%   /System/Volumes/Data\n")
+    LOAD = "{ 2.00 2.00 2.00 }\n8\n{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026\n"  # 25% of 8 cores
+
+    def stats_state(self):
+        s = self.serve
+        saved = dict(s.SHOP_STATS)
+        self.addCleanup(lambda: (s.SHOP_STATS.clear(), s.SHOP_STATS.update(saved)))
+        s.SHOP_STATS.update(at=None, busy=False, value=[])
+
+    def refresh(self, outs):
+        """refresh_shop_stats with each worker's shop.run stdout from outs ({alias: (code, stdout)}); (stdout, stderr)."""
+        self.sh.run.side_effect = lambda cmd, timeout, alias: subprocess.CompletedProcess([], *outs[alias], "")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.serve.refresh_shop_stats()
+        return out.getvalue(), err.getvalue()
+
+    def test_stats_parse_swap_and_pressure(self):
+        """Job 3098: SHOP_STATS_CMD's second sysctl call reads vm.swapusage, hw.memsize and
+        kern.memorystatus_vm_pressure_level, so each entry carries swap_pct (swap used as a % of RAM, 1 place, as
+        board.swap_used_pct) and vm_pressure (1 normal, 2 warn, 4 critical); a missing line is null, and the other
+        readings parse as before. The refresh then runs shop_limit_tick: shop-limit.json gets each worker's start."""
+        s = self.serve
+        self.workers("shopmac 4 owa,main\nmac2 1 main\nmac3 2 main\nmac4 1 main\n")
+        self.stats_state()
+        ram = "System-wide memory free percentage: 41%\n"
+        outs = {"shopmac": (0, self.LOAD + "total = 2048.00M  used = 555.56M  free = 1492.44M  (encrypted)\n17179869184\n2\n"
+                            + ram + self.DF),
+                "mac2": (0, self.LOAD + "total = 2048.00M  used = 1638.40M  free = 409.60M  (encrypted)\n8589934592\n"
+                         + ram + self.DF),  # no pressure line
+                "mac3": (0, self.LOAD + ram + self.DF),  # no swap lines
+                "mac4": (0, self.LOAD + "total = 0.00M  used = 0.00M  free = 0.00M\n0\n1\n" + ram + self.DF)}  # a 0 RAM size
+        out, err = self.refresh(outs)
+        cmd = self.sh.run.call_args_list[0].args[0]
+        self.assertEqual([p.strip() for p in cmd.split(";")],
+                         ["sysctl -n vm.loadavg hw.ncpu kern.boottime",
+                          "sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level",
+                          "memory_pressure -Q", 'df -k "$HOME"'])
+        got = {e["name"]: e for e in s.SHOP_STATS["value"]}
+        self.assertEqual({n: (e["swap_pct"], e["vm_pressure"]) for n, e in got.items()},
+                         {"shopmac": (3.4, 2), "mac2": (20.0, None), "mac3": (None, None), "mac4": (None, 1)})
+        for name in got:
+            self.assertEqual([got[name][k] for k in ("free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb")],
+                             [41.0, 25.0, 8, 12.5], name)
+            self.assertAlmostEqual(got[name]["boot_at"], 1794958309.184855, places=5)
+        self.assertEqual(err, "")
+        self.assertEqual(out.splitlines(), ["shop limit: shopmac - -> 2: started at 2", "shop limit: mac2 - -> 1: started at 1",
+                                            "shop limit: mac3 - -> 2: started at 2", "shop limit: mac4 - -> 1: started at 1"])
+        self.assertEqual({a: r["limit"] for a, r in json.loads((self.base / "shop-limit.json").read_text()).items()},
+                         {"shopmac": 2, "mac2": 1, "mac3": 2, "mac4": 1})
+
+    def test_unreachable_shop_holds_limit(self):
+        """Job 3098: a shop that answers nothing (every reading null) is unreachable and its limit holds, its record
+        untouched, also while shop.DOWN_TTL reuses that entry; a reachable worker beside it with two tight readings
+        drops one step. A failing limit step never stops the refresh, and under unittest with no SCRUM_REGISTRY it
+        never touches the real file."""
+        s = self.serve
+        self.workers("shopmac 8 owa,main\nmac2 4 main\n")
+        self.stats_state()
+        self.limit(limit=4, why="raised to 4: 10 min with room", since=time.time() - 3600, at=time.time() - 3600)
+        self.limit("mac2", limit=3, why="raised to 3: 10 min with room", since=time.time() - 3600, at=time.time() - 3600)
+        path = self.base / "shop-limit.json"
+        before = json.loads(path.read_text())["shopmac"]
+        tight = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
+                 "System-wide memory free percentage: 10%\n" + self.DF)
+        outs = {"shopmac": (255, ""), "mac2": tight}
+        t0 = time.time()
+        with mock.patch.object(s.time, "time", return_value=t0):
+            self.assertEqual(self.refresh(outs), ("", ""))
+        down = s.SHOP_STATS["value"][0]
+        self.assertEqual([down[k] for k in ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")], [None] * 4)
+        with mock.patch.object(s.time, "time", return_value=t0 + 30):
+            self.assertEqual(self.refresh(outs), ("shop limit: mac2 3 -> 2: lowered to 2: free RAM 10% (under 20%)\n", ""))
+        self.assertEqual([c.kwargs["alias"] for c in self.sh.run.call_args_list], ["shopmac", "mac2", "mac2"],
+                         "the down shop is reused, not re-read, inside DOWN_TTL")
+        stored = json.loads(path.read_text())
+        self.assertEqual(stored["shopmac"], before)
+        self.assertEqual(stored["mac2"]["limit"], 2)
+        with self.subTest("a failing limit step: the readings still land and the next refresh is not blocked"):
+            with mock.patch.object(s.shoplimit, "update", side_effect=OSError("disk full")), \
+                    mock.patch.object(s.time, "time", return_value=t0 + 400):
+                self.assertEqual(self.refresh(outs), ("", "watchdog: shop limit: disk full\n"))
+            self.assertEqual([e["at"] for e in s.SHOP_STATS["value"]], [t0 + 400, t0 + 400])
+            self.assertFalse(s.SHOP_STATS["busy"])
+        with self.subTest("a reachable worker in use with room for SETTLE_S, past its block, goes up one; the down shop holds"):
+            outs["mac2"] = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
+                            "System-wide memory free percentage: 78%\n" + self.DF)
+            on_mac2 = lambda n: [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast",
+                                  "worker": "mac2"} for i in range(n)]
+            self.project("aa", on_mac2(1))
+            for now in (t0 + 1300, t0 + 1900):  # the block on 3 ends at t0 + 1830
+                with mock.patch.object(s.time, "time", return_value=now):
+                    self.assertEqual(self.refresh(outs), ("", ""), "1 running under a limit of 2: not in use, no raise")
+            self.project("aa", on_mac2(2))
+            with mock.patch.object(s.time, "time", return_value=t0 + 1930):
+                self.assertEqual(self.refresh(outs), (
+                    "shop limit: mac2 2 -> 3: raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
+            self.assertEqual(json.loads(path.read_text())["shopmac"], before)
+        with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never touched"), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(s.shoplimit, "update", side_effect=AssertionError("touched the real file")):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.assertIsNone(s.shop_limit_tick(s.SHOP_STATS["value"]))
 
     PARK = "parked for cool down; resumes when cool down ends"  # board.COOLDOWN_PARK, written out
 
@@ -689,7 +797,9 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(hj.mock_calls[0].kwargs["parent_lane"], "runall")
 
     def test_two_job_cap_across_boards(self):
-        self.assertEqual(self.serve.shop.workers(), [("shopmac", 2, ("owa", "main"))])
+        # job 3098: no workers.txt gives a ceiling of shop.AUTO_CEILING (8), and no shop-limit.json starts the limit at 2
+        self.assertEqual(self.serve.shop.workers(), [("shopmac", 8, ("owa", "main"))])
+        self.assertFalse((self.base / "shop-limit.json").exists())
         root = self.project("mm", self.runall({"id": "043-a"}))
         self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}])
         self.project("bb", [{"id": "020-y", "stage": "cloud", "shop": "12", "account": "owa", "lane": "fast"}])  # fast: job 1314's heavy limit never applies
@@ -700,6 +810,121 @@ class ShopTickTest(unittest.TestCase):
         self.project("bb", [{"id": "020-y", "stage": "done"}])
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.job(root, "043-a")["shop"], "4242")
+
+    def limit(self, alias="shopmac", **state):
+        """This test's shop-limit.json record for alias (job 3098), beside setUp's SCRUM_REGISTRY."""
+        path = self.base / "shop-limit.json"
+        data = json.loads(path.read_text()) if path.exists() else {}
+        data[alias] = {"since": time.time() - 60, "at": time.time() - 60, "peak": state.get("limit"), "blocked": {}, **state}
+        path.write_text(json.dumps(data))
+
+    def busy(self, n, name="aa"):
+        """n fast (never heavy) shop jobs running on shopmac in repo `name`; its root."""
+        return self.project(name, [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast"}
+                                   for i in range(n)])
+
+    def test_worker_uses_adaptive_limit(self):
+        """Job 3098: shop_worker and shop_full cap shopmac at its shop-limit.json limit under the ceiling (no
+        workers.txt: shop.AUTO_CEILING, 8). With limit 3, 2 running leave room for a third job (the old fixed 2 had none);
+        3 running is `at limit 3 of 8 (<why>)`, a shop_full gate and no probe."""
+        why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
+        self.limit(limit=3, why=why)
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.busy(2)
+        self.assertEqual(self.serve.shop_full(), [])
+        got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+        self.sh.reset_mock()
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "at its limit: never probed")
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 3 of 8 ({why})")
+        self.assertIn("shop_full:shopmac", (root / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
+        self.assertEqual(self.job(root, "044-b")["stage"], "waiting")
+        with self.subTest("a workers.txt max under the stored limit caps it"):
+            self.workers("shopmac 2 owa,main\n")
+            self.busy(2)
+            self.project("mm", self.runall({"id": "044-b"}))
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 2 (held at the ceiling 2 (workers.txt))")
+            self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        with self.subTest("no record yet: the start limit, 2"):
+            (self.base / "workers.txt").unlink()
+            (self.base / "shop-limit.json").unlink()
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 8 (started at 2)")
+        with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never read"), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(self.serve.shoplimit, "load", side_effect=AssertionError("read the real file")):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.assertEqual(self.serve.shop_limits(), {})
+
+    def test_lowered_limit_stops_starts_only(self):
+        """Job 3098: a limit lowered to 1 under 3 running shop jobs only stops new starts: no job starts, nothing on
+        the shop is stopped or killed, and the 3 stay in stage cloud on the shop."""
+        why = "lowered to 1: free RAM 15% (under 20%)"
+        self.limit(limit=1, why=why, blocked={"2": time.time() + 1800})
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        aa = self.busy(3)
+        with mock.patch("os.kill") as kill, mock.patch("os.killpg") as killpg:
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "no shop.stop, no probe")
+        self.assertEqual((kill.call_args_list, killpg.call_args_list), ([], []))
+        self.assertEqual([(self.job(aa, f"01{i}-x")["stage"], self.job(aa, f"01{i}-x")["shop"]) for i in range(3)],
+                         [("cloud", "10"), ("cloud", "11"), ("cloud", "12")])
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 1 of 8 ({why})")
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+
+    def test_machine_status_shop_limit(self):
+        """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is
+        in it carries "limit": {"limit", "ceiling", "running", "why", "since"} (the dashboard's jobs <running>/<limit>):
+        shoplimit.current's limit and why under the workers.txt max, that worker's running shop jobs and when the limit
+        last moved (None when unreadable). The 2 s poll itself reads no file and no board (one read of every board.json
+        took 330 ms here). Before the first tick, and for an entry whose name left workers.txt, there is no "limit"."""
+        s = self.serve
+        self.workers("shopmac 8 owa,main\nmac2 2 main\nmac3 4 main\nmac4 1 main\n")  # mac4: no record; gone: not a worker
+        self.stats_state()
+        why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
+        self.limit(limit=3, why=why, since=1000.0)
+        self.limit("mac2", limit=4, why="raised to 4: 10 min with room (RAM 70% free, CPU 20%, swap 0%)", since=2000.0)
+        self.limit("mac3", limit=1, why="lowered to 1: free RAM 15% (under 20%)", since="x")
+        self.limit("gone", limit=2, why="started at 2")
+        self.busy(2)
+        bb = [{"id": "020-y", "stage": "cloud", "shop": "20", "account": "main", "worker": "mac2"},
+              {"id": "021-y", "stage": "done", "shop": "21", "account": "main"}]
+        self.project("bb", bb)
+        entry = lambda name: {"name": name, "free_ram_pct": 40.0, "cpu_load_pct": 10.0, "cpu_cores": 4, "at": 1000.0}
+        stats = [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")]
+
+        def status():
+            with mock.patch.object(s, "shop_stats", return_value=stats), \
+                    mock.patch.object(s, "machine_history", return_value={}), \
+                    mock.patch.object(s.board, "shop_jobs_by_worker", side_effect=AssertionError("read the boards")), \
+                    mock.patch.object(s.shoplimit, "load", side_effect=AssertionError("read shop-limit.json")):
+                return [(e["name"], e.get("limit"), "limit" in e) for e in s.machine_status()["shop"]]
+
+        self.assertEqual(status(), [(n, None, False) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")],
+                         "before the first tick")
+        t0 = time.time()
+        down = {a: (255, "") for a in ("shopmac", "mac2", "mac3", "mac4")}  # unreachable: every limit holds
+        with mock.patch.object(s.time, "time", return_value=t0):
+            self.assertEqual(self.refresh(down), ("shop limit: mac2 4 -> 2: held at the ceiling 2 (workers.txt)\n"
+                                                  "shop limit: mac4 - -> 1: started at 1\n", ""))
+        self.assertEqual(status(), [
+            ("shopmac", {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": 1000.0}, True),
+            ("mac2", {"limit": 2, "ceiling": 2, "running": 1, "why": "held at the ceiling 2 (workers.txt)", "since": t0}, True),
+            ("mac3", {"limit": 1, "ceiling": 4, "running": 0, "why": "lowered to 1: free RAM 15% (under 20%)", "since": None},
+             True),
+            ("mac4", {"limit": 1, "ceiling": 1, "running": 0, "why": "started at 1", "since": t0}, True),
+            ("gone", None, False)])
+        self.assertEqual(stats, [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")], "the cached list is never edited")
+        with self.subTest("the next tick's running counts land"):
+            self.project("bb", bb + [{"id": "022-y", "stage": "cloud", "shop": "22", "account": "main", "worker": "mac3"}])
+            with mock.patch.object(s.time, "time", return_value=t0 + 30):
+                self.assertEqual(self.refresh(down), ("", ""))
+            self.assertEqual([(n, lim and lim["running"]) for n, lim, _ in status()],
+                             [("shopmac", 2), ("mac2", 1), ("mac3", 1), ("mac4", 0), ("gone", None)])
 
     def test_second_worker_when_first_full(self):
         self.workers("shopmac 2 owa,main\nnewmac 1 main\n")
@@ -3086,6 +3311,32 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.tick(), (False, "", ""))
             self.assertEqual(self.job(root, "060-h")["stage"], "spec")
             self.assertNotIn("start", self.calls())
+
+    def test_heavy_slots_follow_limit(self):
+        """Job 3098: a worker runs max(1, limit // 2) heavy jobs (shoplimit.heavy_slots of its shop limit): limit 1 or 2
+        keeps today's one, limit 4 allows two, and with two heavy jobs on it a third heavy one is held with
+        `shop_heavy:<alias>` though the worker has room."""
+        self.assertEqual([self.serve.shoplimit.heavy_slots(n) for n in (1, 2, 3, 4, 5, 8)], [1, 1, 1, 2, 2, 4])
+        heavy_on = lambda n: [{"id": f"01{i}-c", "stage": "cloud", "shop": f"1{i}", "worker": "shopmac", "account": "main",
+                               "likely": [f"src/z{i}.py"]} for i in range(n)]  # files known: a cloud job with none holds every launch
+        gates = lambda root: (root / "jobs" / "060-h" / "queue-gates.txt").read_text().split()
+        for limit, running, sent in ((4, 1, True), (4, 2, False), (2, 1, False), (None, 1, False), (8, 3, True)):
+            with self.subTest(limit=limit, heavy_running=running):
+                self.sh.reset_mock()
+                (self.base / "shop-limit.json").unlink(missing_ok=True)
+                if limit is not None:
+                    self.limit(limit=limit, why=f"raised to {limit}: 10 min with room")
+                root = self.project("mm", [*heavy_on(running), self.queued("060-h", likely=["src/a.py"])])
+                self.assertEqual(self.board.shop_heavy_by_worker()["shopmac"], running)
+                got, out, err = self.tick()
+                if sent:
+                    self.assertEqual((got, out, err), (True, "shop: mm: 060-h: started on shopmac (pid 4242, account owa)\n", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "cloud")
+                else:
+                    self.assertEqual((got, out, err), (False, "", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "spec")
+                    self.assertIn("shop_heavy:shopmac", gates(root))
+                    self.assertNotIn("start", self.calls())
 
     def test_heavy_cap_serve_launches_hold_heavy_and_start_light(self):
         self.two_live()

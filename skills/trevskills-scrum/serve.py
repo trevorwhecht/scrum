@@ -49,6 +49,7 @@ import render  # noqa: E402
 import replay  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
+import shoplimit  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -4826,11 +4827,39 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
     return alert_dispatch(path, now, f"shop {alias} {part}", text, alias, send, background)
 
 
+def shop_limits() -> dict:
+    """{alias: state} from board.shop_limit_path() (shop-limit.json, shoplimit.load; job 3098). Under unittest it reads
+    only with SCRUM_REGISTRY set, so no test reads the real file."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return {}
+    return shoplimit.load(board.shop_limit_path())
+
+
+# job 3098: shop_limit_tick's last shop_limit_view, replaced whole (never edited in place), so machine_status's 2 s poll
+# reads it with no file or board read (one read of every board.json takes 300+ ms); {} until the first tick
+SHOP_LIMIT_VIEW: dict = {}
+
+
+def shop_limit_view(states, workers, on) -> dict:
+    """machine_status's per-shop "limit" (job 3098; the dashboard's jobs <running>/<limit>), which shop_limit_tick
+    keeps in SHOP_LIMIT_VIEW: {alias: {"limit", "ceiling", "running", "why", "since"}} for each of `workers` (its
+    shoplimit.update `states` hold one record per worker): shoplimit.current's limit and why under the worker's
+    workers.txt max (its "ceiling"), its running shop jobs in `on` (board.shop_jobs_by_worker) and when the stored
+    limit took its value (None when unreadable)."""
+    out = {}
+    for w in workers:
+        limit, why = shoplimit.current(state := states[w.alias], w.max)
+        out[w.alias] = {"limit": limit, "ceiling": w.max, "running": on[w.alias], "why": why,
+                        "since": state["since"] if board.is_num(state.get("since")) else None}
+    return out
+
+
 def shop_worker(why=None):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
-    SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer than its max
-    stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
+    SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer
+    than its limit (job 3098: shoplimit.current of its shop_limits() record under its workers.txt max; a lowered limit
+    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
     and has an account: pick_account's own order (soonest seven-day reset), then prefer= each of the worker's accounts
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all.
@@ -4855,9 +4884,11 @@ def shop_worker(why=None):
     if not workers:
         return
     on = board.shop_jobs_by_worker()  # each worker's shop jobs, every board
+    limits = shop_limits()
     for w in workers:
-        if on[w.alias] >= w.max:
-            why[w.alias] = f"at max {w.max} shop jobs"
+        limit, limit_why = shoplimit.current(limits.get(w.alias), w.max)
+        if on[w.alias] >= limit:
+            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})"
             continue
         if not (ready := shop.ready(alias=w.alias))["ready"]:
             why[w.alias] = part = shop_unready_part(ready)
@@ -4880,10 +4911,11 @@ def shop_worker(why=None):
 
 
 def shop_full():
-    """The alias of every shop.workers() worker already running its max stage-cloud shop jobs on every board
-    (board.shop_jobs_by_worker, shop_worker's own count), in file order: shop_tick's shop_full:<alias> gates (job 1558)."""
-    on = board.shop_jobs_by_worker()
-    return [w.alias for w in shop.workers() if on[w.alias] >= w.max]
+    """The alias of every shop.workers() worker already running its limit (job 3098: shoplimit.effective under its max,
+    as shop_worker) of stage-cloud shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in
+    file order: shop_tick's shop_full:<alias> gates (job 1558)."""
+    on, limits = board.shop_jobs_by_worker(), shop_limits()
+    return [w.alias for w in shop.workers() if on[w.alias] >= shoplimit.effective(limits.get(w.alias), w.max)]
 
 
 def write_shop_room():
@@ -5197,8 +5229,10 @@ def shop_tick(project, repo, root) -> bool:
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
-    first, then fast, then lowest id. A worker runs at most board.SHOP_HEAVY_PER_WORKER heavy jobs (board.shop_heavy_by_worker):
-    with one on it, heavy jobs in the pool are skipped, the first light one is sent, and new work claims only a light line.
+    first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
+    half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
+    jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
+    claims only a light line.
     A job tagged Runs on main (board.tag_runs_on; Jev is asked, if at all, only here, with a worker free) is never sent: it is skipped and the next one is tried (job 1155). A child is claimed (cmd_ready shop=), then md_sync, setup, clone, env_copy,
     profile_copy and start run on that worker (setup is skipped while SHOP_SETUP_AT says it passed there within
     SHOP_SETUP_TTL and shop.ready still says ready with the account true; job 1464); a failed step puts a claimed child
@@ -5286,7 +5320,8 @@ def shop_tick(project, repo, root) -> bool:
         return False
     alias, mains = w.alias, 0
     pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
-    full = board.shop_heavy_by_worker()[alias] >= board.SHOP_HEAVY_PER_WORKER  # this worker already runs its heavy job
+    # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
+    full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
     heavy_held = []
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
         if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker
@@ -11454,9 +11489,14 @@ def cached_machine_status():
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
-# shop.PROBE_CMD's load lines and the last boot (kern.boottime, job 1994), free RAM, then the shop home volume's free
-# disk (df's last line, column 4: KiB available)
-SHOP_STATS_CMD = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'
+# shop.PROBE_CMD's load lines and the last boot (kern.boottime, job 1994), swap, RAM size and vm pressure (job 3098: its
+# own sysctl call, so the load lines keep their place), free RAM, then the shop home volume's free disk (df's last line,
+# column 4: KiB available)
+SHOP_STATS_CMD = ('sysctl -n vm.loadavg hw.ncpu kern.boottime; '
+                  'sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level; memory_pressure -Q; df -k "$HOME"')
+# vm.swapusage's `used = <MiB>M` line, then hw.memsize (bytes) and the pressure level (1, 2 or 4), each on its own line:
+# board.swap_used_pct's and board.vm_pressure_level's readings, from the shop
+SHOP_SWAP_RE = re.compile(r"used = ([\d.]+)M[^\n]*\n(\d+)[ \t]*$(?:\n(\d+)[ \t]*$)?", re.M)
 SHOP_STATS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last refresh ended
 SHOP_STATS_LOCK = threading.Lock()
 
@@ -11472,12 +11512,15 @@ def shop_stats():
 
 
 def refresh_shop_stats():
-    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb", "boot_at", "at"} per shop.workers() worker
-    from one shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all cores (board.cpu_load_pct's
-    unit), the core count, the shop home volume's free GB (the Available column of df -k's last line, after its
+    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "swap_pct", "vm_pressure", "free_disk_gb", "boot_at", "at"}
+    per shop.workers() worker from one shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all
+    cores (board.cpu_load_pct's unit), the core count, swap in use as a % of RAM (1 place) and the kernel vm pressure
+    level (SHOP_SWAP_RE; job 3098), the shop home volume's free GB (the Available column of df -k's last line, after its
     Filesystem header, x 1024 / 1e9, 1 place; job 1550), its last boot in epoch seconds (board.parse_boottime of
     kern.boottime's line; cooldown_boot_end reads it, job 1994) and time.time() of the read. An unreadable value is null; a worker with neither a
-    RAM nor a CPU reading is unreachable and is re-read only after shop.DOWN_TTL, as shop.probe backs off a sleeping Mac."""
+    RAM nor a CPU reading is unreachable and is re-read only after shop.DOWN_TTL, as shop.probe backs off a sleeping Mac.
+    Each refresh that reads its workers ends with shop_limit_tick (job 3098); a failing one prints
+    `watchdog: shop limit: <error>` and the readings still land."""
     try:
         old, value = {e["name"]: e for e in SHOP_STATS["value"]}, []
         for w in shop.workers():
@@ -11497,15 +11540,40 @@ def refresh_shop_stats():
                 disk = round(int(lines[-1].split()[3]) * 1024 / 1e9, 1) if head is not None and head < len(lines) - 1 else None
             except (IndexError, ValueError):
                 disk = None
+            swap = SHOP_SWAP_RE.search(out)
             value.append({"name": w.alias, "free_ram_pct": float(ram.group(1)) if ram else None,
                           "cpu_load_pct": round(load / cores * 100, 1) if load is not None and cores else None,
-                          "cpu_cores": cores, "free_disk_gb": disk, "boot_at": board.parse_boottime(out),
-                          "at": time.time()})
+                          "cpu_cores": cores,
+                          "swap_pct": round(float(swap[1]) * 1048576 / int(swap[2]) * 100, 1) if swap and int(swap[2]) else None,
+                          "vm_pressure": int(swap[3]) if swap and swap[3] else None,
+                          "free_disk_gb": disk, "boot_at": board.parse_boottime(out), "at": time.time()})
         with SHOP_STATS_LOCK:
             SHOP_STATS["value"] = value
+        try:
+            shop_limit_tick(value)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: shop limit: {e}", file=sys.stderr, flush=True)
     finally:
         with SHOP_STATS_LOCK:
             SHOP_STATS.update(at=time.monotonic(), busy=False)
+
+
+def shop_limit_tick(value):
+    """Job 3098: one shoplimit.update step per shop.workers() worker from refresh_shop_stats' `value` entries (a worker
+    with no entry, or an unreachable one whose readings are null, holds its limit), its workers.txt max as the ceiling
+    and board.shop_jobs_by_worker's count as running. Writes board.shop_limit_path() only on a change, leaves
+    shop_limit_view of the result in SHOP_LIMIT_VIEW for machine_status and prints one
+    `shop limit: <alias> <old or -> -> <new>: <why>` line per start or move. Under unittest it runs only with
+    SCRUM_REGISTRY set, so no test writes the real file."""
+    global SHOP_LIMIT_VIEW
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    workers, on = shop.workers(), board.shop_jobs_by_worker()
+    states, moves = shoplimit.update(board.shop_limit_path(), {e["name"]: e for e in value}, time.time(),
+                                     {w.alias: w.max for w in workers}, {w.alias: on[w.alias] for w in workers})
+    SHOP_LIMIT_VIEW = shop_limit_view(states, workers, on)
+    for alias, old, new, why in moves:
+        print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
 
 HISTORY_EVERY = 60  # seconds between two sparkline samples of one machine
@@ -11531,7 +11599,8 @@ def machine_status():
     file's volume (the dashboard spans every project, and they share one disk). machine_ok re-reads each value (a few
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
-    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one. "eta_at", here and on each
+    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one, and "limit" (its adaptive job limit,
+    job 3098) only when its worker is in SHOP_LIMIT_VIEW, shop_limit_tick's last view (never read here). "eta_at", here and on each
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
@@ -11540,6 +11609,7 @@ def machine_status():
     r = lambda v: None if v is None else round(v, 1)
     timed = request_timer("machine")
     now, ram, cpu = time.time(), r(timed("free_ram_pct", board.free_ram_pct)), r(timed("cpu_load_pct", board.cpu_load_pct))
+    limits = SHOP_LIMIT_VIEW  # one tick's view for every entry; no file or board read on this poll
     return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(timed("swap_used_pct", board.swap_used_pct)),
             "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
@@ -11554,7 +11624,8 @@ def machine_status():
                       "eta_at": COOLDOWN_ETA.get(s["name"]),
                       "restart_waiting": timed("restart_blockers_cached", restart_blockers_cached, s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
-                      **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
+                      **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {}),
+                      **({"limit": limits[s["name"]]} if s["name"] in limits else {})}
                      for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
             "memory_holders": timed("memory_holders_cached", memory_holders_cached),
             "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status)})
