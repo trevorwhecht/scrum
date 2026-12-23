@@ -23033,3 +23033,71 @@ class ConfirmTagTest(unittest.TestCase):
         self.assertEqual(board.format_item(tagged), self.LINE)
         self.assertIsNone(other["confirm"])
         self.assertEqual(board.format_item(other), plain)
+
+    def feature(self, job_id, text):
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(text)
+
+    def cards(self):
+        return [j for j in board.read_board(self.root)["jobs"] if j.get("stopTitle") == "CONFIRM"]
+
+    def stop_md(self, job_id):
+        return (self.root / "jobs" / job_id / "stop.md").read_text()
+
+    def test_unknown_product_makes_one_card(self):
+        self.backlog(self.LINE)
+        self.feature("050-order-spatulas", "Order spatulas.\nWe own {confirm:  which SPATULAS   do we own? | the 3 in the photo | none}.\n")
+        out = board.cmd_confirm_scan(self.root)
+        cards = self.cards()
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertEqual(out, {"new": [card["id"]], "updated": []})
+        self.assertEqual(card["title"], "Confirm: Which spatulas do we own?")
+        self.assertEqual((card["stage"], card["stopTitle"]), ("needs-human", "CONFIRM"))
+        stop = self.stop_md(card["id"])
+        self.assertIn("- backlog.md {#ab12}", stop)
+        self.assertIn("- jobs/050-order-spatulas/feature.md", stop)
+        before = board.read_board(self.root)["jobs"]
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})
+        self.assertEqual(board.read_board(self.root)["jobs"], before)  # nothing new, nothing rewritten
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?}\n")
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": [card["id"]]})
+        self.assertEqual(len(self.cards()), 1)
+        self.assertIn("- project.md", self.stop_md(card["id"]))
+        self.assertEqual(self.cards()[0]["confirm"]["places"],
+                         ["backlog.md {#ab12}", "jobs/050-order-spatulas/feature.md", "project.md"])
+
+    def test_scan_tells_questions_and_closed_cards_apart(self):
+        self.backlog(self.LINE, "- [ ] Order spoons {#ef56} {confirm: Which spoons do we own?}")
+        board.cmd_confirm_scan(self.root)
+        self.assertEqual(sorted(c["title"] for c in self.cards()),
+                         ["Confirm: Which spatulas do we own?", "Confirm: Which spoons do we own?"])
+        first = next(c for c in self.cards() if c["title"].endswith("spatulas do we own?"))
+        with board.locked_board(self.root) as b:  # a card Trevor removed by hand no longer holds its question
+            board.find(b, first["id"]).update(stage="aborted")
+        out = board.cmd_confirm_scan(self.root)
+        self.assertEqual(len(out["new"]), 1)
+        self.assertNotEqual(out["new"][0], first["id"])
+
+    def test_card_choices_and_recommend(self):
+        self.backlog(self.LINE, "- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}",
+                     "- [ ] Buy pans {#ij90} {confirm: Which pans? | small | medium | large | huge}")
+        long_q = " ".join(f"word{n}" for n in range(50)) + "?"
+        (self.root / "project.md").write_text(f"# Project\n- Note: {{confirm: {long_q} | yes | no}}\n")
+        board.cmd_confirm_scan(self.root)
+        by_title = {c["title"]: c for c in self.cards()}
+        spat = by_title["Confirm: Which spatulas do we own?"]
+        self.assertEqual([o["label"] for o in spat["options"]], ["the 3 in the photo", "none", "Type my own answer"])
+        self.assertEqual(spat["recommend"]["key"], "a")
+        self.assertEqual(spat["confirm"]["answers"], {"a": "the 3 in the photo", "b": "none", "c": None})
+        bare = by_title["Confirm: What colour is the sign?"]
+        self.assertEqual([o["label"] for o in bare["options"]], ["Keep the safe option", "Type my own answer"])
+        self.assertEqual(bare["recommend"]["key"], "a")
+        pans = by_title["Confirm: Which pans?"]
+        self.assertEqual([o["label"] for o in pans["options"]], ["small", "medium", "large"])  # no room for a typed answer
+        self.assertIn("- huge", self.stop_md(pans["id"]))  # the 4th choice is still listed, and a typed note can pick it
+        for card in self.cards():
+            self.assertLessEqual(len(card["question"].split()), 40, card["question"])
+        long_card = next(c for c in self.cards() if c["title"].startswith("Confirm: word0"))
+        self.assertIn(long_q, self.stop_md(long_card["id"]))
