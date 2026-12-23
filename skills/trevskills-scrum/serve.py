@@ -5290,7 +5290,8 @@ def shop_tick(project, repo, root) -> bool:
     Mac's gates have held it over board.SHOP_SIMPLE_HELD_SECS, or board.SHOP_SIMPLE_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
     nor any job of a board.shop_project_excluded project (a `- Git: none` line, or docker in
-    project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
+    project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files) (a quick job: only a shared path holds it,
+    job 3106), checked only when the pool holds a
     launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed); for a
     `- Shop database: tunnel <port>` project, the first whose own board.shop_tunnel_fresh(port, alias) marker is fresh, each
     one passed over getting `no shop tunnel <port>` in SHOP_WHY (job 2278).
@@ -5358,7 +5359,13 @@ def shop_tick(project, repo, root) -> bool:
         busy = busy_jobs(project, root, jobs)
         kept = []
         for j in pool:
-            blocker = None if is_child(j) else busy_blocker(board.child_files(jobs_dir, j["id"]), busy)
+            files = None if is_child(j) else board.child_files(jobs_dir, j["id"])
+            if is_child(j):
+                blocker = None
+            elif board.quick_job(root, j):  # job 3106: only a shared path holds a quick job, never unknown files
+                blocker = next((i for i, b in busy if files and b and board.shared_files(files, b)), None)
+            else:
+                blocker = busy_blocker(files, busy)
             if blocker is None:
                 kept.append(j)
             else:  # job 1593: held on a running job's files; job 1958: the gate names that job
@@ -16187,6 +16194,11 @@ class Handler(BaseHTTPRequestHandler):
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
                         ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
+                        if board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
+                            try:
+                                shop_tick_bg([(project, root.parent, root)])  # none while one runs: the tick sends it
+                            except (Exception, SystemExit) as e:
+                                print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
                         return 202, {"id": job_id, "feature": text,
                                      "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
                     return 202, {"id": job_id, "feature": text}

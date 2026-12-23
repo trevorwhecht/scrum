@@ -7712,7 +7712,8 @@ def simple_item_held(now=None) -> bool:
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json, or a task job (job_lane task:
-    the Lilguy lane), always; or simple as the local
+    the Lilguy lane), always; or, unless it is a
+    quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
     head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
@@ -7729,6 +7730,8 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         feature = ""  # dispatched, then failed as a step: the claim is put back
     if DIGEST_PROPOSALS_RE.search(feature) or job_lane(root, job) == "task":  # job 2976: a Lilguy lane task runs on this Mac only
         return True
+    if quick_job(root, job):  # job 3106: the shop's reserved slot takes it at once, with no hold on this Mac first
+        return False
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
     if not (job_lane(root, job) == "simple" or re.search(r"\bLane:\s*(?:simple|lilguy)\b", feature, re.I)  # legacy lilguy = simple
             or runall and _health_file(fit_file(folder), dict).get("fit") is True):

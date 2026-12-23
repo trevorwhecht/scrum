@@ -1016,6 +1016,51 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.job(root, "060-q")["stage"], "spec")
         self.assertEqual(self.tick(), self.started("060-q"))
 
+    def add_now(self, root, text):
+        """A dashboard or phone add with urgency Now on project mm, with this Mac out of RAM (setUp), joined to its pass."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, reply = self.serve.Handler.route(None, "mm", root, "/backlog",
+                                                   {"op": "add", "text": text, "urgency": "now", "cooldown_bypass": True})
+            self.join_shop_ticks()
+        return code, reply, out.getvalue()
+
+    def test_urgent_add_sends_quick_job_on_full_of_builds_shop(self):
+        self.running_builds(1)  # limit 2: every slot a build may take is filled
+        root = self.project("mm", [self.fast("040-b")])
+        for lane in ("standard", None):
+            with self.subTest("an add that is not quick runs no pass", lane=lane):
+                self.add_now(root, "Rebuild the whole label page" + (f"\nLane: {lane}" if lane else ""))
+                self.assertEqual(self.calls(), [])
+        code, reply, out = self.add_now(root, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertIn("held", reply)
+        self.assertEqual(out, f"shop: mm: {reply['id']}: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(root, reply["id"])["stage"], "cloud")
+        self.assertEqual(self.job(root, "040-b")["stage"], "spec")
+
+    def test_quick_job_skips_simple_hold_and_unknown_files(self):
+        unknown = {"id": "010-u", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}  # names no file
+        self.project("aa", [unknown])
+        root = self.project("mm", [self.queued("050-b", lane="fast")])
+        self.assertEqual(self.tick(), (False, "", ""), "a build with unknown files waits on a running job")
+        root = self.project("mm", [self.queued("060-q", lane="simple", urgent=True)])  # no gate held 900 s, no spec.md
+        self.assertEqual(self.tick(), self.started("060-q"))
+        with self.subTest("its files known, the running job's unknown"):
+            root = self.project("mm", [self.queued("061-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), self.started("061-q"))
+        with self.subTest("its files unknown, the running job's known"):
+            self.project("aa", [{**unknown, "likely": ["src/a.py"]}])
+            self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                self.queued("062-q", lane="fast", urgent=True)])
+            self.assertEqual(self.tick(), self.started("062-q"))
+        with self.subTest("a shared path still holds it"):
+            self.project("aa", [])
+            root = self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                       self.queued("063-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "063-q" / "queue-gates.txt").read_text(), "shop_busy_files:010-h\n")
+
     def test_machine_status_shop_limit(self):
         """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is
         in it carries "limit": {"limit", "ceiling", "running", "why", "since"} (the dashboard's jobs <running>/<limit>):
