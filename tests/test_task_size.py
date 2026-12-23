@@ -138,6 +138,11 @@ class ToolRunnerTest(Base):
                 self.assertEqual(self.run_tool(name, "message=hi", stub=lambda a: sent.append(a) or "")[0], 2)
                 self.assertEqual(sent, [])
         self.assertEqual(self.run_tool("sonos_nope")[0], 2)
+        self.assertEqual(self.run_tool("sonos_pause", "Kitchen", stub=stub)[0], 2)  # not key=value
+        for argv in ([], ["tool"], ["run", "sonos_rooms"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(task_size.main(argv), 2)
+                self.assertIn("usage", err.getvalue())
 
     def test_tool_runner_as_a_script(self):
         def run(*args):
@@ -185,7 +190,8 @@ class DirectTest(Base):
 
     def test_direct_missing_argument_is_quick(self):
         for text in ("pause the music", "open order 560", "set OWA volume to 500", "set the volume to 20",
-                     "print an ink label", "print an ink label on the upstairs printer", "move spotify"):
+                     "print an ink label", "print an ink label on the upstairs printer", "move spotify",
+                     "play   on spotify"):
             with self.subTest(text=text):
                 self.assertEqual(task_size.sort_ask(self.root, text), ("quick", None, {}))
         self.assertEqual(self.asked, [])
