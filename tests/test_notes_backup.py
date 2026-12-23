@@ -447,6 +447,39 @@ class PushTest(Base):
         self.assertEqual(self.reason(), "remote has commits this Mac did not write")
         self.assertEqual(self.git(self.clone, "log", "--format=%s").count("foreign"), 0)  # never pulled or merged
 
+    def foreign_commit(self):
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "--branch", "main", str(self.bare), str(other)], check=True,
+                       capture_output=True)
+        put(other / "foreign.md", "written elsewhere\n")
+        self.git(other, "add", "-A")
+        self.git(other, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "foreign")
+        self.git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        put(self.acme / "docs" / "logic" / "pricing.md", "pricing v3\n")
+
+    def test_foreign_remote_commit_is_never_pushed_at(self):
+        self.push()
+        self.foreign_commit()
+        real, pushes = notes_backup.net, []
+
+        def net(clone, *args, **kw):
+            if args[0] == "push":
+                pushes.append(args)
+            return real(clone, *args, **kw)
+
+        with mock.patch.object(notes_backup, "net", net):
+            self.assertEqual(self.reason(), "remote has commits this Mac did not write")
+        self.assertEqual(pushes, [])  # seen before the push: git is never asked to send over it
+
+    def test_commit_landing_between_the_check_and_the_push_is_not_forced_over(self):
+        self.push()
+        self.foreign_commit()
+        foreign = self.head(self.bare, "main")
+        seen_before = self.head(self.clone, "refs/remotes/origin/main")
+        with mock.patch.object(notes_backup, "remote_head", lambda clone, url: seen_before):  # the check ran too early
+            self.assertEqual(self.reason(), "remote has commits this Mac did not write")
+        self.assertEqual(self.head(self.bare, "main"), foreign)
+
     def test_fresh_clone_never_overwrites_a_remote_with_history(self):
         self.push()
         put(self.acme / "docs" / "logic" / "pricing.md", "pricing v2\n")

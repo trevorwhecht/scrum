@@ -28736,6 +28736,9 @@ class NotesBackupTickTest(unittest.TestCase):
         self.write(last_try=5000.0, failing_since=4000.0, reason="could not read repo visibility")
         self.tick(5000.0)
         self.assertEqual(self.sent, [])  # no good push yet
+        self.write(last_try=6000.0)
+        self.tick(6000.0)
+        self.assertEqual(self.sent, [])  # a state with no good run and no failure: still nothing to announce
         self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
         self.tick(9000.0)
         self.assertEqual(len(self.sent), 1)
@@ -28747,6 +28750,18 @@ class NotesBackupTickTest(unittest.TestCase):
         self.tick(9060.0)
         self.tick(9000.0 + 3600)
         self.assertEqual(len(self.sent), 1)
+
+    def test_report_that_raises_never_stops_the_run(self):
+        self.write(last_try=1000.0)
+
+        def boom(state, now, send=None):
+            raise RuntimeError("report broke")
+
+        err = io.StringIO()
+        with mock.patch.object(self.serve, "notes_backup_report", boom), contextlib.redirect_stderr(err):
+            self.assertIs(self.tick(1000.0 + 3600), True)
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(err.getvalue(), "watchdog: notes backup: report: report broke\n")
 
     def test_failed_setup_text_retried(self):
         self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
