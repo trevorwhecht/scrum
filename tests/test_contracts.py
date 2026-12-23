@@ -2281,11 +2281,20 @@ class ContractTest(unittest.TestCase):
         found += list(by_variable)
         tokens = {re.split(r"[:(]", s)[0] for s in found}
         self.assertLessEqual({"ram", "other", "tick_budget", "overlap_skipped", "hard_stop", "spec_not_home"}, tokens)
+        # job 3147: Queue cells with no gate token (`auto off <m>`) are appended by name in _timing_row
+        row = next(n for n in ast.walk(ast.parse((SKILL_DIR / "board.py").read_text()))
+                   if isinstance(n, ast.FunctionDef) and n.name == "_timing_row")
+        cells = {s.strip() for n in ast.walk(row)
+                 if isinstance(n, ast.Call) and ast.unparse(n.func) == "cells_g.append" for s in literals(n.args[0])}
+        self.assertLessEqual({"auto off", "asleep"}, cells)
+        self.assertNotIn("", cells)  # `{g} <minutes>` cells have no literal name
+        tokens |= cells
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         block = reader[reader.index("For `## Time sinks`"):]
         block = block[:block.index("For `## Trevor asked`")]
         rules = "\n".join(l for l in block.splitlines() if l.startswith("- Leave out"))
-        kept = {"other", "unnamed", "hard_stop", "spec_not_home", "net_down", "shop_step_failed"}  # real waits (an outage, a failed shop step) the reader reports on purpose
+        # real waits (an outage, a failed shop step) the reader reports on purpose; `setup` is a Human setup wait, still reported
+        kept = {"other", "unnamed", "hard_stop", "spec_not_home", "net_down", "shop_step_failed", "setup"}
         missing = sorted(t for t in tokens - kept if not re.search(rf"`{t}(?=[`:(<])", rules))
         self.assertEqual(missing, [])
         self.assertIn("with a `held:` prefix", rules)
