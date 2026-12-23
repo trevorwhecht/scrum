@@ -10243,7 +10243,7 @@ def light_job(root, job: dict) -> bool:
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
-SHOP_HEAVY_PER_WORKER = 1  # heavy jobs one shop worker runs at once (serve.py shop_tick)
+SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once: shoplimit.heavy_slots' floor (job 3098)
 
 
 def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
@@ -10339,7 +10339,8 @@ def heavy_cap_reason(root, job=None) -> str | None:
 
 def shop_heavy_by_worker():
     """Counter of the heavy (heavy_job) stage-cloud `shop` jobs per worker alias, every registered board (shop_jobs_by_worker's
-    alias rule); serve.py shop_tick keeps a worker at SHOP_HEAVY_PER_WORKER."""
+    alias rule); serve.py shop_tick keeps a worker at shoplimit.heavy_slots of its shop limit (job 3098), never under
+    SHOP_HEAVY_PER_WORKER."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values()
                    for j in read_board(r / "scrum")["jobs"]
                    if j.get("stage") == "cloud" and j.get("shop") and heavy_job(r / "scrum", j))

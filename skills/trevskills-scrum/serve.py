@@ -5210,8 +5210,10 @@ def shop_tick(project, repo, root) -> bool:
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
-    first, then fast, then lowest id. A worker runs at most board.SHOP_HEAVY_PER_WORKER heavy jobs (board.shop_heavy_by_worker):
-    with one on it, heavy jobs in the pool are skipped, the first light one is sent, and new work claims only a light line.
+    first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
+    half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
+    jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
+    claims only a light line.
     A job tagged Runs on main (board.tag_runs_on; Jev is asked, if at all, only here, with a worker free) is never sent: it is skipped and the next one is tried (job 1155). A child is claimed (cmd_ready shop=), then md_sync, setup, clone, env_copy,
     profile_copy and start run on that worker (setup is skipped while SHOP_SETUP_AT says it passed there within
     SHOP_SETUP_TTL and shop.ready still says ready with the account true; job 1464); a failed step puts a claimed child
@@ -5299,7 +5301,8 @@ def shop_tick(project, repo, root) -> bool:
         return False
     alias, mains = w.alias, 0
     pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
-    full = board.shop_heavy_by_worker()[alias] >= board.SHOP_HEAVY_PER_WORKER  # this worker already runs its heavy job
+    # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
+    full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
     heavy_held = []
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
         if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker

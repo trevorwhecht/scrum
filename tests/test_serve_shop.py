@@ -3154,6 +3154,32 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.job(root, "060-h")["stage"], "spec")
             self.assertNotIn("start", self.calls())
 
+    def test_heavy_slots_follow_limit(self):
+        """Job 3098: a worker runs max(1, limit // 2) heavy jobs (shoplimit.heavy_slots of its shop limit): limit 1 or 2
+        keeps today's one, limit 4 allows two, and with two heavy jobs on it a third heavy one is held with
+        `shop_heavy:<alias>` though the worker has room."""
+        self.assertEqual([self.serve.shoplimit.heavy_slots(n) for n in (1, 2, 3, 4, 5, 8)], [1, 1, 1, 2, 2, 4])
+        heavy_on = lambda n: [{"id": f"01{i}-c", "stage": "cloud", "shop": f"1{i}", "worker": "shopmac", "account": "main",
+                               "likely": [f"src/z{i}.py"]} for i in range(n)]  # files known: a cloud job with none holds every launch
+        gates = lambda root: (root / "jobs" / "060-h" / "queue-gates.txt").read_text().split()
+        for limit, running, sent in ((4, 1, True), (4, 2, False), (2, 1, False), (None, 1, False), (8, 3, True)):
+            with self.subTest(limit=limit, heavy_running=running):
+                self.sh.reset_mock()
+                (self.base / "shop-limit.json").unlink(missing_ok=True)
+                if limit is not None:
+                    self.limit(limit=limit, why=f"raised to {limit}: 10 min with room")
+                root = self.project("mm", [*heavy_on(running), self.queued("060-h", likely=["src/a.py"])])
+                self.assertEqual(self.board.shop_heavy_by_worker()["shopmac"], running)
+                got, out, err = self.tick()
+                if sent:
+                    self.assertEqual((got, out, err), (True, "shop: mm: 060-h: started on shopmac (pid 4242, account owa)\n", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "cloud")
+                else:
+                    self.assertEqual((got, out, err), (False, "", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "spec")
+                    self.assertIn("shop_heavy:shopmac", gates(root))
+                    self.assertNotIn("start", self.calls())
+
     def test_heavy_cap_serve_launches_hold_heavy_and_start_light(self):
         self.two_live()
         os.environ["SCRUM_FREE_RAM"] = "100"

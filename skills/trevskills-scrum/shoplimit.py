@@ -42,6 +42,12 @@ def effective(state, ceiling) -> int:
     return max(1, min(_limit(state) or start(ceiling), int(ceiling)))
 
 
+def heavy_slots(limit) -> int:
+    """Heavy jobs one worker runs at once (serve.py shop_tick): half its limit, never under board.SHOP_HEAVY_PER_WORKER,
+    so limit 1 or 2 keeps the one heavy job of before job 3098 and at least half the slots stay light."""
+    return max(board.SHOP_HEAVY_PER_WORKER, int(limit) // 2)
+
+
 def current(state, ceiling):
     """(effective limit, why) for shop_worker's `at limit <n> of <ceiling> (<why>)`: the stored move's text, `held at the
     ceiling` when the stored limit is over the ceiling, `started at <n>` with no stored limit."""
