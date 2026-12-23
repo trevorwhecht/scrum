@@ -12262,6 +12262,16 @@ def _skipped_unrendered(d, round_dir):
     return b.is_file() and bool(BUILD_NO_RENDER_RE.search(b.read_text(encoding="utf-8", errors="replace")))
 
 
+def _promoted_lane(folder) -> str | None:
+    """The lane folder's promoted.md says the job ended on: standard on any line starting `Promoted to standard` (it can
+    follow a fast promotion), else fast on a `Promoted to fast` line; None for a missing or unreadable file or neither."""
+    try:
+        lines = (folder / "promoted.md").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    return next((lane for lane in ("standard", "fast") if any(l.startswith(f"Promoted to {lane}") for l in lines)), None)
+
+
 def cmd_sync(root, job_id):
     d = Path(root) / "jobs" / check_id(job_id)
     if not d.is_dir():
@@ -12280,6 +12290,10 @@ def cmd_sync(root, job_id):
     with locked_board(root) as board:
         job = live(board, job_id)
         job.update(rounds=rounds, files=files, diverged=diverged(d), reviews=reviews, round=max(job["round"], last_n), updatedAt=now())
+        if not job.get("lane"):  # job 3135: a cloud PR body can miss its `Scrum lane:` line
+            lane = _promoted_lane(d)
+            if lane:
+                job["lane"] = lane
     complete = bool(last) and "pending" not in reviews.values()
     # Optional e2e review: counts toward verdict and invalid when present, never reported missing.
     e2e = first_word(round_dirs[-1] / "review-e2e.md", ("PASS", "CHANGES")) if round_dirs else None

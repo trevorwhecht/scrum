@@ -22799,3 +22799,31 @@ class FeatureLaneClauseTest(unittest.TestCase):
                      "Sort checks Lane: fast \u2014 x Complex: no and then rename.",
                      "Sort the Lane: simple \u2014 kind\nThen rename it"):
             self.assertEqual(self.lanes(item), [], item)
+
+
+class SyncLaneHealTest(unittest.TestCase):
+    """Job 3135: cmd_sync fills a missing board `lane` (a cloud PR body with no `Scrum lane:` line, jobs 2428, 3084)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+
+    def job(self, feature="Do it\n", promoted=None):
+        job_id = board.cmd_new(self.root, "Cloud thing")
+        d = self.root / "jobs" / job_id
+        (d / "feature.md").write_text(feature)
+        if promoted is not None:
+            (d / "promoted.md").write_bytes(promoted if isinstance(promoted, bytes) else promoted.encode())
+        return job_id
+
+    def synced_lane(self, job_id):
+        board.cmd_sync(self.root, job_id)
+        return board.find(board.read_board(self.root), job_id).get("lane")
+
+    def test_promoted_md_sets_lane(self):
+        feature = "Do it\nLane: simple\n"
+        fast = self.job(feature, "Promoted to fast: more than 30 added lines\n")
+        self.assertEqual(self.synced_lane(fast), "fast")
+        twice = self.job(feature, "Promoted to fast: binary file\nPromoted to standard: sensitive path\n")
+        self.assertEqual(self.synced_lane(twice), "standard")
