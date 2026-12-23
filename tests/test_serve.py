@@ -28763,6 +28763,15 @@ class NotesBackupTickTest(unittest.TestCase):
         self.assertEqual(len(self.runs), 1)
         self.assertEqual(err.getvalue(), "watchdog: notes backup: report: report broke\n")
 
+    def test_no_run_under_unittest_unless_one_is_passed(self):
+        self.write(last_try=1000.0)
+        calls = []
+        with mock.patch.object(self.serve.subprocess, "run", lambda *a, **kw: calls.append(a)):
+            out = self.serve.notes_backup_tick(now=1000.0 + 3600)
+            for t in list(self.serve.NOTES_BACKUP_THREADS):
+                t.join(30)
+        self.assertEqual((out, calls, self.read()), (False, [], {"last_try": 1000.0}))
+
     def test_failed_setup_text_retried(self):
         self.write(last_try=9000.0, last_ok=9000.0, owner="octo")
         self.send_code = 1
