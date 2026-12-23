@@ -20,6 +20,11 @@ RISK_RE = re.compile(r"\b(?:" + "|".join((
 BUILD = ("build", None, {})
 QUICK = ("quick", None, {})
 QUICK_MAX = 300
+SIZES = ("direct", "quick", "build")
+# a feature.md header line: a key and one word (a Lane may add ` — why`), or the free text of the spec-style keys, so a
+# `Kind: ops. Move the items` line, which is the ask itself, stays
+HEADER_LINE_RE = re.compile(r"^(?:(?:Size|Lane|Complex|Runs on|Points|Kind|For later|UI surface):[ \t]*[\w-]*"
+                            r"(?:[ \t]*—[^\n]*)?[ \t]*$|(?:Hard stops|Human setup):[^\n]*$)\n?", re.M | re.I)
 LOOKUP_RE = re.compile(r"(?:check|find|look up|list|show|count|tell me|what|which|when|where|who|how many|is|are|did|"
                        r"text me|send me|remind me)\b", re.I)
 EDIT_RE = re.compile(r"\b(?:fix(?:es)?|add|change|update|edit|build|implement|refactor|remove|delete|rename|create|"
@@ -121,6 +126,22 @@ def run_direct(entry: dict, args: dict) -> tuple[bool, str, float]:
     """Run entry's command with no shell: (exit was 0, what it printed, seconds)."""
     done = subprocess.run(command_of(entry, args), capture_output=True, text=True, timeout=entry["timeout"])
     return done.returncode == 0, done.stdout, 0.0
+
+
+def job_size(root, job: str) -> str:
+    """The `Size:` header of the job's feature.md; with none, its text sorted by the plain rules alone."""
+    try:
+        text = (Path(root) / "jobs" / job / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "build"
+    if size := board.header_in(text, "Size", SIZES):
+        return size
+    head, heading, rest = re.split(r"(^## )", text, maxsplit=1, flags=re.M) if re.search(r"^## ", text, re.M) \
+        else (text, "", "")
+    body = re.sub(r"\A#\s+", "", (HEADER_LINE_RE.sub("", head) + heading + rest).strip())
+    if lane := board.header_in(text, "Lane", board.LANES):  # its own pin still counts once the header lines are gone
+        body = f"Lane: {lane}\n{body}" if body else ""
+    return sort_ask(root, body, ask_jev=False)[0]
 
 
 def run_tool(name: str, pairs: list[str]) -> int:

@@ -348,5 +348,29 @@ class JevTest(Base):
         self.assertEqual(self.asked, [])
 
 
+class JobSizeTest(Base):
+    def job(self, text):
+        d = self.root / "jobs" / "001-x"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(text)
+        return task_size.job_size(self.root, "001-x")
+
+    def test_job_size(self):
+        self.score = 0.99
+        for text, want in (("x\nSize: direct\n", "direct"), ("x\nSize: Quick\n", "quick"),
+                           ("check the queue\nSize: build\n", "build"), ("check the refund\nSize: quick\n", "quick"),
+                           ("pause spotify\n", "direct"), ("# pause spotify\n", "direct"),
+                           ("pause spotify\nPoints: 1\nComplex: no\nRuns on: main\n", "direct"),
+                           ("check the queue\n", "quick"), ("pause spotify\nSize: huge\n", "direct"),
+                           ("pause spotify\n\n## Notes\nSize: quick\n", "build"),
+                           ("tidy the desk\nLane: task\n", "quick"), ("pause spotify\nLane: fast\n", "build"),
+                           ("tidy the desk notes\n", "build"), ("check the refund\n", "build"), ("", "build"),
+                           ("Kind: ops. Move the items\nPoints: 2\n", "build")):
+            with self.subTest(text=text):
+                self.assertEqual(self.job(text), want)
+        self.assertEqual(task_size.job_size(self.root, "002-none"), "build")
+        self.assertEqual(self.asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()
