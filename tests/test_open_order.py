@@ -1023,6 +1023,10 @@ class OrdersByColumnTest(MacCase):
         self.assertIn("no-such-command", text)
         self.assertNotIn("#99", text)
 
+    def test_orders_by_column_failure_with_no_message_names_the_error(self):
+        with unittest.mock.patch.object(open_order, "_lookup", side_effect=OSError()):
+            self.assertIn("(Pacific): OSError", open_order.orders_by_column())
+
     def test_orders_by_column_keeps_a_good_read_the_cache_cannot_hold(self):
         self.rows([digest_row(31, nickname="Fresh")])
         with unittest.mock.patch.object(open_order.os, "replace", side_effect=OSError("disk full")):
