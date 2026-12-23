@@ -26,9 +26,9 @@ Shared by `scrum-builder` (checks its diff against each before hand-off) and `sc
 - a lookup the diff adds or changes that finds an existing row to update (an `OR` of match clauses, an upsert `where`, a `findFirst` before an update) must scope every clause to the owner of the row being written (the supplier `source`, the account); one unscoped clause returns another owner's row and the update overwrites it: `[blocking]` (job 1586)
 - logic duplicated where something existing could be reused, and a diff that changes one copy of a UI block other files copy or one caller of a shared component (grep its heading text, column names and component name, such as `SELECT QUANTITIES`, `<QuantityTable`): the change lands in every copy and caller, built inside the shared component, unless feature.md quotes Trevor saying that page should differ. A copy or caller left behind is `[blocking]` even with an `## Out of scope` bullet, and so is a feature built in one caller's slot content (`total`, `footer`, `children`) that the other callers don't pass (job 2054 gave only the blank modal's quantity table its break price, so Trevor found the two quote builder copies without it, job 2499; the spread Total lived in one caller's `total` slot for seven weeks, job 2626)
 - unrequested abstractions and over-engineering
-- the repo's conventions: file naming, file size, the Result pattern if used, the TODO format
-- fetching only what is needed: no `SELECT *`, no over-fetching
-- dead code
+- the repo's conventions: file naming, file size, Result pattern if used, TODO format
+- no `SELECT *` or over-fetching
+- dead code, even a flag every caller passes alike
 - a command the diff adds (a shell line in a `.md` file or a subprocess): `find "$X"` on a symlink needs a trailing `/`, an allow-rule command matches its rule exactly, as its own Bash call, passing heredoc-guard, and each failure (git's error in `/dev/null`, a non-zero `git apply` or `B wait-on`, a pass dying pre-verdict) is handled, never read as success or none found: `[blocking]` (jobs 2580, 2758, 2760, 2761)
 - a file the diff has a headless `claude -p` session or agent write (Write or Edit tool) under `~/.claude/`: the tool refuses it as sensitive, so the session ends file-less and unreported: `[blocking]` (job 1733, from 465, 775 and 1547)
 - a basic security pass: injection (SQL, command, path), authorization on new routes and actions, secrets in code or logs, and unsafe HTML sinks (`dangerouslySetInnerHTML`, `innerHTML`)
