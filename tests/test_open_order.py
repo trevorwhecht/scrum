@@ -875,6 +875,45 @@ class DigestTextTest(unittest.TestCase):
             open_order.orders_digest_text()
             thread.assert_called_once()
 
+    def order(self, oid, state, due):
+        return {"id": oid, "stateId": state, "stateName": f"Step {state}", "nickname": f"Run {oid}", "firstName": "Ann",
+                "lastName": "Lee", "company": None, "due": due, "totalQty": oid,
+                "items": [{"style": "Gildan 5000", "color": "Black", "qty": oid}],
+                "prints": [{"location": "front", "colorCount": 1, "inkType": "plastisol"}]}
+
+    def test_digest_puts_orders_being_printed_first(self):
+        """Job 3100: in queue (3) and ready (4) first, soonest due first, undated last, ties by number, with their
+        Garments and Prints lines; then review, quoted and picked up (1, 2, 5), one line each."""
+        self.write(orders=[self.order(19, 2, "Dec 20, 2026"), self.order(20, 1, "Dec 25, 2026"),
+                           self.order(21, 3, "Jan 5, 2027"), self.order(22, 4, "Dec 28, 2026"), self.order(23, 3, None),
+                           self.order(24, 5, "Dec 24, 2026"), self.order(25, 3, "Dec 28, 2026")])
+        lines = open_order.orders_digest_text().splitlines()
+        self.assertEqual([ln.split(" ", 1)[0] for ln in lines if ln.startswith("#")],
+                         ["#22", "#25", "#21", "#23", "#19", "#20", "#24"])
+        self.assertEqual(lines[lines.index('#23 "Run 23" Ann Lee: Step 3, no due date, 23 pieces') + 3],
+                         "Also open (in review, quoted or picked up):")
+        first = lines.index('#22 "Run 22" Ann Lee: Step 4, due Dec 28, 2026, 22 pieces')
+        self.assertEqual(lines[first + 1:first + 3], ["  Garments: 22 Gildan 5000 Black", "  Prints: front, 1 color, plastisol"])
+        undated = lines.index('#23 "Run 23" Ann Lee: Step 3, no due date, 23 pieces')
+        self.assertEqual(lines[undated + 1], "  Garments: 23 Gildan 5000 Black")
+        review = lines.index('#20 "Run 20" Ann Lee: 20 pieces')
+        self.assertFalse(lines[review + 1].startswith("  "), lines[review + 1])
+        self.assertIn('#24 "Run 24" Ann Lee: 24 pieces', lines)
+        self.assertEqual(sum(ln.startswith("  Garments: ") for ln in lines), 4)
+        self.assertRegex(lines[0], r"^Open orders, read at .* \(Pacific\)")
+
+    def test_digest_sort_survives_missing_and_bad_due(self):
+        """Job 3100: an undated or unparsable due sorts after the dated ones, by number, and never raises."""
+        self.write(orders=[self.order(30, 3, None), self.order(31, 3, "soon-ish"), self.order(32, 4, 20261231),
+                           self.order(33, 3, "Dec 31, 2026"), self.order(34, 4, "")])
+        lines = open_order.orders_digest_text().splitlines()
+        self.assertEqual([ln.split(" ", 1)[0] for ln in lines if ln.startswith("#")], ["#33", "#30", "#31", "#32", "#34"])
+        self.assertIn('#31 "Run 31" Ann Lee: Step 3, due soon-ish, 31 pieces', lines)
+        self.write(orders=[])
+        self.assertIn("No open orders.", open_order.orders_digest_text())
+        self.cache.write_text(json.dumps({"at": time.time(), "ok": False, "error": "boom"}))
+        self.assertIn("could not be read", open_order.orders_digest_text())
+
     def test_a_test_run_with_no_cache_path_reads_nothing(self):
         del os.environ["SCRUM_ORDERS_DIGEST_CACHE"]
         with unittest.mock.patch.object(open_order.threading, "Thread") as thread:

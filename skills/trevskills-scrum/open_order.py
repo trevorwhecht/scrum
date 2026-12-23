@@ -148,6 +148,9 @@ def _lookup(*args):
 
 DIGEST_REFRESH = 300  # s: the cache is refilled in the background once it is older than this
 DIGEST_STALE = 900  # s: a cache older than this is labeled as possibly out of date
+PRINTING_STATES = (3, 4)  # in queue and ready for pickup: the orders on the press or the shelf, listed first
+DUE_FORMAT = "%b %d, %Y"  # open-order-lookup.mjs writes due as `Dec 30, 2026`
+OTHERS_HEAD = "Also open (in review, quoted or picked up):"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 _refresh_lock = threading.Lock()
 
@@ -194,13 +197,19 @@ def _pacific(at):
     return datetime.fromtimestamp(at, PACIFIC).strftime("%b %-d, %Y %-I:%M %p %Z")
 
 
-def _digest_order(o):
+def _digest_name(o):
     nick = (o.get("nickname") or "").strip()
     who = customer(o)
-    head = [f"#{o['id']}"] + ([f'"{nick}"'] if nick and nick != who else []) + [who]
+    return " ".join([f"#{o['id']}"] + ([f'"{nick}"'] if nick and nick != who else []) + [who])
+
+
+def _pieces(o):
+    return f"{o.get('totalQty') if o.get('totalQty') is not None else '?'} pieces"
+
+
+def _digest_order(o):
     state = o.get("stateName") or f"state {o.get('stateId')}"
-    lines = [" ".join(head) + f": {state}, " + (f"due {o['due']}" if o.get("due") else "no due date")
-             + f", {o.get('totalQty') if o.get('totalQty') is not None else '?'} pieces"]
+    lines = [_digest_name(o) + f": {state}, " + (f"due {o['due']}" if o.get("due") else "no due date") + f", {_pieces(o)}"]
     items = [f"{i.get('qty') or 0} {i.get('style') or 'garment'}" + (f" {i['color']}" if i.get("color") else "")
              for i in o.get("items") or []]
     if items:
@@ -212,25 +221,45 @@ def _digest_order(o):
     return "\n".join(lines)
 
 
-def orders_digest_text():
-    """The "Open orders" block every chat starts with: Trevor's open orders (states 1 to 5) as short plain text, from the
-    cache file only, so it returns at once. A cache missing or older than DIGEST_REFRESH s starts a background refresh."""
+def _due_order(o):
+    """Soonest due first; no due date, or one that does not read as `Dec 30, 2026`, after the dated ones; ties by number."""
+    try:
+        due = datetime.strptime(o.get("due"), DUE_FORMAT)
+    except (TypeError, ValueError):
+        due = None
+    return due is None, due or datetime.min, o["id"]
+
+
+def orders_digest_parts():
+    """The "Open orders" block every chat starts with, in three parts: its head line (the whole answer when the cache is
+    missing, failed or empty), the in queue and ready orders (states 3 and 4) soonest due first with their Garments and
+    Prints lines, and one line (number, name, pieces) for each other open order. From the cache file only, so it returns
+    at once; a cache missing or older than DIGEST_REFRESH s starts a background refresh."""
     path = _digest_cache()
     data = _read_cache(path) if path else None
     if path and (data is None or time.time() - data["at"] > DIGEST_REFRESH):
         threading.Thread(target=_refresh_digest, args=(path,), daemon=True).start()
     if data is None:
-        return "Open orders: not loaded yet. Say so, and try again in a minute; never guess at an order."
+        return "Open orders: not loaded yet. Say so, and try again in a minute; never guess at an order.", [], []
     when = _pacific(data["at"])
     old = ", may be out of date" if time.time() - data["at"] > DIGEST_STALE else ""
     head = f"Open orders, read at {when} (Pacific){old}"
     if not data.get("ok"):
-        return f"{head}\nopen orders could not be read at {when}: {data.get('error') or 'unknown error'}"
+        return f"{head}\nopen orders could not be read at {when}: {data.get('error') or 'unknown error'}", [], []
     orders = data.get("orders") or []
     note = "Completed and archived orders are not listed; look one up when he asks."
     if not orders:
-        return f"{head}\nNo open orders. {note}"
-    return "\n".join([f"{head}, states 1 to 5. {note}", *(_digest_order(o) for o in orders)])
+        return f"{head}\nNo open orders. {note}", [], []
+    printing = sorted((o for o in orders if o.get("stateId") in PRINTING_STATES), key=_due_order)
+    others = sorted((o for o in orders if o.get("stateId") not in PRINTING_STATES), key=lambda o: o["id"])
+    return (f"{head}, states 1 to 5, in queue and ready first, soonest due first. {note}",
+            [_digest_order(o) for o in printing], [f"{_digest_name(o)}: {_pieces(o)}" for o in others])
+
+
+def orders_digest_text():
+    """The whole "Open orders" block, uncapped: the phone rules note ends with it (mcp_bridge.opening_text caps it)."""
+    head, printing, others = orders_digest_parts()
+    return "\n".join([head, *printing, *([OTHERS_HEAD, *others] if others else [])])
 
 
 def customer(o):
