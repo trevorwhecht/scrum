@@ -16272,6 +16272,8 @@ class Handler(BaseHTTPRequestHandler):
                     board.check_item_length(body.get("text") or "")
                     if not board.clean(body.get("text") or "", board.ITEM_MAX):
                         raise SystemExit("backlog item text is empty")
+                    if "points" in body:
+                        board.check_points(body["points"])  # a bad value is refused before the old job stops
                     replaced = replace_job(project, root, body["replaces"])
 
                 def replied(code, out):  # a `replaced` key only when the body had `replaces`; a list reply is wrapped
@@ -16414,6 +16416,7 @@ class Handler(BaseHTTPRequestHandler):
             with board.locked_board(root) as b:
                 if board.replaced_hold(live := board.find(b, job_id)):
                     live.pop("paused", None)
+                    live.pop("holdPause", None)
                     live["updatedAt"] = board.now()
             return 200, {"id": job_id, "action": action, "released": True}
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)

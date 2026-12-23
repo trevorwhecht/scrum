@@ -14324,9 +14324,14 @@ def cmd_replace(root, job_id) -> dict:
         held = job["stage"] in ("needs-human", "waiting")
         if held:
             job.update(paused=True, updatedAt=now())
+            for k in ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold"):
+                job.pop(k, None)  # a queued Play would start it past the hold (play_queue_tick)
             ids = []
         else:
             ids = [] if job.get("paused") else pause_in_progress(board, job)
+        job["holdPause"] = True  # the watchdog's auto-play and the weekly reset leave a replaced job paused until Trevor's Play
+        for k in ids:
+            find(board, k)["holdPause"] = True
         return {"id": job["id"], "title": job.get("title"), "stage": job["stage"], "held": held, "paused": ids}
 
 

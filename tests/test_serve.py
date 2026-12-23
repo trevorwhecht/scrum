@@ -875,11 +875,17 @@ class ServeTest(unittest.TestCase):
                           {"key": "b", "label": "Rework", "command": f'rework {i} "x"'},
                           {"key": "c", "label": "Remove", "command": f"abort {i}"}]
         old = self.old_job("Parked", stage="needs-human", reason="Which?", question="Which?", stopTitle="ASK")
-        self.edit_job(old, options=opts(old))
+        self.edit_job(old, options=opts(old), play_queued="2026-01-01T00:00:00", play_queued_manual="2026-01-01T00:00:00",
+                      ram_hold="x")
         with mock.patch.object(s, "spawn") as spawn, mock.patch.object(s, "kill_session") as kill, mock.patch.object(s, "estimate"):
             code, out = self.add_replacing(old, urgency="later", **{"async": True})
             self.assertEqual((code, out["replaced"]["held"]), (202, True), out)
             held = self.stage_of(old)
+            self.assertTrue(held["holdPause"])  # auto_play and weekly_reset_play skip a holdPause job
+            for key in ("play_queued", "play_queued_manual", "ram_hold"):
+                self.assertNotIn(key, held)  # play_queue_tick would resume it past the hold
+            s.weekly_reset_play("repo", self.root, s.board.read_board(self.root)["jobs"])
+            self.assertNotIn("play_queued", self.stage_of(old))
             self.assertEqual((held["stage"], held["paused"], held["question"]), ("needs-human", True, "Which?"))
             kill.assert_not_called()
             for key in ("a", "b"):
@@ -899,7 +905,16 @@ class ServeTest(unittest.TestCase):
             self.assertEqual((code, out.get("released")), (200, True), out)
             freed = self.stage_of(old)
             self.assertEqual((freed["stage"], freed.get("paused"), freed["question"]), ("needs-human", None, "Which?"))
+            self.assertNotIn("holdPause", freed)
             spawn.assert_not_called()
+
+    def test_backlog_add_replaces_bad_points_leaves_old_job(self):
+        self.keep_backlog()
+        old = self.old_job("Running")
+        with mock.patch.object(self.serve, "estimate"), mock.patch.object(self.serve, "kill_session"):
+            code, out = self.add_replacing(old, urgency="later", points=4)
+        self.assertEqual(code, 400)
+        self.assertFalse(self.stage_of(old).get("paused"))
 
     def test_add_with_points_skips_estimate(self):
         self.keep_backlog()
