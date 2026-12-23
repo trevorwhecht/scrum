@@ -23004,3 +23004,32 @@ class SyncLaneHealTest(unittest.TestCase):
         self.assertEqual(self.synced_lane(healed), "fast")
         (self.root / "jobs" / healed / "promoted.md").write_text("Promoted to standard: later\n")
         self.assertEqual(self.synced_lane(healed), "fast")
+
+
+class ConfirmTagTest(unittest.TestCase):
+    """Job 3087: a `{confirm: <question> | <safe choice> | <other>}` tag on a backlog line, a job's feature.md or
+    project.md raises one CONFIRM needs-human card per question, lets work go on, and its answer fills every place."""
+
+    LINE = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo | none} {by:t}"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        no_claude_pid(self)
+
+    def backlog(self, *lines):
+        (self.root / "backlog.md").write_text("# Backlog\n\n" + "\n".join(lines) + "\n")
+
+    def test_marker_round_trip(self):
+        plain = "- [ ] Plain item {#cd34} {by:t}"
+        self.backlog(self.LINE, plain)
+        _, items = board.read_backlog(self.root)
+        tagged, other = items
+        self.assertEqual(tagged["confirm"], "Which spatulas do we own? | the 3 in the photo | none")
+        self.assertEqual(tagged["text"], "Order spatulas")
+        self.assertEqual((tagged["id"], tagged["by"]), ("ab12", "t"))
+        self.assertEqual(board.format_item(tagged), self.LINE)
+        self.assertIsNone(other["confirm"])
+        self.assertEqual(board.format_item(other), plain)
