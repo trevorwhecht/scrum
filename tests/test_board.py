@@ -22749,3 +22749,24 @@ class ChatOnlyTest(unittest.TestCase):
                      "Lane: fast. summarize the Gmail threads the sync code reads",
                      "summarize the Gmail threads the sync code reads", ""):
             self.assertIsNone(board.chat_only_reason(text), text)
+
+
+class FeatureLaneClauseTest(unittest.TestCase):
+    """Job 3135: only a `Lane:` clause of its own pins a header line, never a mention inside a sentence."""
+
+    @staticmethod
+    def lanes(text):
+        """The `Lane:` header lines feature_text adds to text."""
+        return [ln for ln in board.feature_text(text).splitlines()
+                if ln.startswith("Lane:") and ln not in text.splitlines()]
+
+    def test_prose_mention_pins_nothing(self):
+        for item in ("Board reads the feature.md Lane: task line, not only the board lane.",
+                     "A lane mentioned mid-sentence (Lane: task in prose) is not a pin.",
+                     "It was pinned Lane: simple, then ran elsewhere."):
+            self.assertEqual(board.feature_text(item), item + "\n", item)
+
+    def test_prose_never_overrides_real_clause(self):
+        for item in ("Read the Lane: task line in board.py. Lane: fast.",
+                     "Lane: fast. Then read the Lane: task line in board.py."):
+            self.assertEqual(self.lanes(item + "\nmore"), ["Lane: fast"], item)

@@ -7282,6 +7282,9 @@ def chat_only_reason(text: str) -> str | None:
             "scrum_messages plus the chat's own Gmail connector), not as a background job.")
 
 
+LANE_START_RE = re.compile(r"(?:(?:\A|[\n.!?;])[ \t]*|\A\s*Critical:\s*)\Z")  # what stands before a `Lane:` clause that opens the text, a line or a sentence
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
@@ -7302,6 +7305,8 @@ def feature_text(text: str, points: int | None = None) -> str:
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
+        if key == "Lane" and not LANE_START_RE.search(text[:m.start()]):
+            continue  # job 3135: `the feature.md Lane: task line` is prose, not a clause
         if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
             continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
