@@ -270,6 +270,14 @@ class ScanTest(Base):
         self.assertIn(("~/.claude/projects/-other-proj/memory/job.md", 0, "name"), listed)
         self.assertIn(("~/.claude/projects/-other-proj/memory/cfg.md", 0, "name"), listed)
 
+    def test_memory_link_out_of_every_note_root_never_copied(self):
+        outside = put(self.home / "private" / "plan.md", "not a note root\n")
+        link(self.other / "plan.md", outside)
+        files, left = notes_backup.collect()
+        self.assertNotIn(b"not a note root\n", files.values())
+        self.assertIn({"source": "~/.claude/projects/-other-proj/memory/plan.md", "line": 0, "kind": "name"}, left)
+        self.assertEqual(files["notes/claude/projects/-other-proj/memory/fact.md"], b"other project fact\n")
+
     def test_flagged_file_never_reaches_the_remote(self):
         self.flagged()
         self.assertEqual(self.push(), "pushed")
@@ -385,7 +393,7 @@ class PushTest(Base):
         for visibility, reason in (("PUBLIC", "repo is not private"), ("INTERNAL", "repo is not private"),
                                    (None, "could not read repo visibility")):
             self.gh.visibility = visibility
-            self.assertEqual(self.reason(now=5000.0), reason)
+            self.assertEqual(self.reason(now=5000.0 + (visibility is None) * 300), reason)
             self.assertEqual(self.count(self.bare), 0, visibility)
         self.assertIn(["repo", "view", "octo/claude-notes", "--json", "visibility"], self.gh.calls)
         self.assertEqual([c for c in self.gh.calls if c[:2] == ["repo", "create"]], [])
@@ -404,6 +412,11 @@ class PushTest(Base):
             self.assertEqual(self.main("push"), (1, "notes-backup: failed: repo is not private\n"))
             self.gh.visibility = "PRIVATE"
             self.assertEqual(self.main("push"), (0, "notes-backup: pushed\n"))
+
+    def test_state_file_a_crash_left_empty_is_read_as_new(self):
+        put(self.state_dir / "notes-backup.json", "")
+        self.assertEqual(self.push(now=700.0), "pushed")
+        self.assertEqual(notes_backup.read_state()["last_ok"], 700.0)
 
     def test_missing_repo_created_private(self):
         self.gh = FakeGh(exists=False)
@@ -525,6 +538,10 @@ class RestoreTest(Base):
                        capture_output=True)
         manifest = json.loads((other / ".notes-manifest.json").read_text())
         manifest[PRICING] = "~/../escaped.md"
+        manifest["notes/../../outside.md"] = "~/from-outside.md"  # a mirror path that leaves the clone
+        put(self.root / "outside.md", "outside the clone\n")
+        manifest["notes/link.md"] = "~/linked.md"  # a link in the repo is never followed
+        os.symlink(self.root / "outside.md", other / "notes" / "link.md")
         put(other / ".notes-manifest.json", json.dumps(manifest))
         self.git(other, "add", "-A")
         self.git(other, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "tampered")
@@ -532,6 +549,8 @@ class RestoreTest(Base):
         out = self.root / "deep" / "restored"
         self.assertEqual(notes_backup.restore(out, remote=str(self.bare)), self.SOURCES - 1)
         self.assertFalse((self.root / "deep" / "escaped.md").exists())
+        self.assertFalse((out / "from-outside.md").exists())
+        self.assertFalse((out / "linked.md").exists())
 
     def test_verify_reports_a_changed_source(self):
         import contextlib, io  # noqa: E401
@@ -578,6 +597,7 @@ class DocsTest(unittest.TestCase):
         self.assertLess(len(text), 1000)
         self.assertEqual(text, text.encode("ascii", "ignore").decode().replace("\n", " ").replace('"', ""))
         self.assertIsNone(re.match(r"\w+: ", text))  # never the look of a channel message
+        self.assertNotIn("http", text)  # a link inside a longer text loses its preview card
         for part in ("octo/claude-notes", "Install Obsidian", "Obsidian Git plugin", "read-only token",
                      "GitHub Settings, Developer settings, Fine-grained tokens", "only this repo", "Contents: Read-only",
                      "clone", "pull on open", "Claude app, Settings, Connectors, GitHub, Connect",

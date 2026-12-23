@@ -29,13 +29,14 @@ LIVE_S = 7200  # live-check: the last good run must be younger than this
 OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")  # a GitHub account name, never something git or gh reads as a flag
 FOREIGN = "remote has commits this Mac did not write"
 # The one-time setup text serve.py sends after the first good push ({owner} is the GitHub account): one line of
-# plain ASCII with no double quote, since the iMessage step flattens anything else. docs/notes-backup.md has it in full.
+# plain ASCII with no double quote, since the iMessage step flattens anything else, and no http link, since a link
+# inside a longer text loses its preview card. docs/notes-backup.md has the steps in full.
 ANDROID_TEXT = (
     "Your Claude notes now back up every hour to the private GitHub repo {owner}/claude-notes. "
     "Android tablet: 1) Install Obsidian. 2) At GitHub Settings, Developer settings, Fine-grained tokens, make a "
     "read-only token with only this repo and Contents: Read-only. 3) In Obsidian make a vault, turn on community "
-    "plugins and install the Obsidian Git plugin. 4) Paste the token in the plugin, clone "
-    "https://github.com/{owner}/claude-notes and turn on pull on open. Start at index.md. "
+    "plugins and install the Obsidian Git plugin. 4) Paste the token in the plugin, clone the repo "
+    "{owner}/claude-notes and turn on pull on open. Start at index.md. "
     "Claude chats: Claude app, Settings, Connectors, GitHub, Connect, pick only claude-notes. "
     "Full steps: docs/notes-backup.md in trevskills-scrum.")
 # Folder names whose notes are message threads: left out by name, in any case, never opened.
@@ -458,7 +459,8 @@ def restore(out, remote=None) -> int:
     url = origin(remote)
     with tempfile.TemporaryDirectory() as tmp:
         got = Path(tmp) / "clone"
-        net(None, "clone", "--quiet", "-c", "core.symlinks=false", "--branch", BRANCH, "--", url, str(got))
+        net(None, "clone", "--quiet", "--branch", BRANCH, "--", url, str(got))
+        top = claude_map.realpath(got)
         try:
             manifest = json.loads((got / MANIFEST).read_bytes())
         except (OSError, ValueError):
@@ -469,7 +471,8 @@ def restore(out, remote=None) -> int:
         for path, source in sorted(manifest.items()):
             rel = restore_rel(source) if isinstance(source, str) else ""
             f = got / path
-            if not rel or not path.startswith("notes/") or ".." in path.split("/") or f.is_symlink() or not f.is_file():
+            if (not rel or not path.startswith("notes/") or f.is_symlink() or not f.is_file()
+                    or not claude_map.under(claude_map.realpath(f), top)):  # a link, or a path through one, is not read
                 continue
             target = out / rel
             target.parent.mkdir(parents=True, exist_ok=True)

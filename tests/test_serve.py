@@ -28678,6 +28678,26 @@ class NotesBackupTickTest(unittest.TestCase):
         self.assertEqual((self.checks(), self.sent), ([], []))
         self.assertNotIn("reported", self.read())
 
+    def test_last_try_in_the_future_counts_as_due(self):
+        self.write(last_try=90_000.0, last_ok=1.0, setup_texted=1.0)  # the clock was set back since
+        self.assertIs(self.tick(10_000.0), True)
+        self.assertEqual((len(self.runs), self.read()["last_try"]), (1, 10_000.0))
+
+    def test_report_time_is_local_across_a_clock_change(self):
+        """The day is 86,400 elapsed seconds whether the local day had 23 or 25 hours; the text shows local time."""
+        for at, shown in ((datetime(2027, 3, 14, 8, 30, tzinfo=timezone.utc), "Sun Mar 14 1:30 AM"),  # 23 hour day
+                          (datetime(2027, 11, 7, 7, 30, tzinfo=timezone.utc), "Sun Nov 7 1:30 AM")):  # 25 hour day
+            with self.subTest(shown), mock.patch.dict(os.environ, TZ="America/Boise"):
+                time.tzset()
+                since = at.timestamp()
+                self.sent.clear()
+                self.write(last_try=since + 86_400, failing_since=since, reason="git push failed: timeout")
+                self.tick(since + 86_399)
+                self.assertEqual(self.sent, [])
+                self.tick(since + 86_400)
+                self.assertEqual(self.sent, [f"Notes backup has not pushed since {shown}: git push failed: timeout"])
+        time.tzset()
+
     def test_failed_report_text_is_retried_without_a_second_check(self):
         now = self.T0 + 86_400
         self.write(last_try=now, failing_since=self.T0, reason="repo is not private")

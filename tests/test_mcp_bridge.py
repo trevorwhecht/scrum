@@ -533,6 +533,18 @@ class BridgeTest(unittest.TestCase):
         self.assertLess(len(text.splitlines()), 150)
         self.assertEqual(text.count("keep them in your head"), 1)
 
+    def test_phone_rules_notes_copy(self):
+        """Job 3162: rule 58, under Who does what, says when a chat reads the GitHub copy of the notes."""
+        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
+        lines = text.splitlines()
+        rule = next(l for l in lines if l.startswith("58. "))
+        for phrase in ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"):
+            self.assertIn(phrase, rule)
+        at = lines.index(rule)
+        self.assertLess(lines.index("## Who does what"), at)
+        self.assertLess(at, lines.index("## Act or ask"))
+        self.assertLess(len(lines), 150)
+
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "next"})
