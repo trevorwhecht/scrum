@@ -20,6 +20,25 @@ class Spk:
         self.group = types.SimpleNamespace(coordinator=self)
         self.music_library = types.SimpleNamespace(**(lib or {}))
         self.refuse = None
+        self.playlists = []
+        self.mode = "NORMAL"
+        self.queue_size = 0
+
+    def get_sonos_playlists(self):
+        return self.playlists
+
+    @property
+    def play_mode(self):
+        if self.refuse == "play_mode":
+            raise RuntimeError("UPnP Error 800")
+        return self.mode
+
+    @play_mode.setter
+    def play_mode(self, mode):
+        if self.refuse == "play_mode":
+            raise RuntimeError("UPnP Error 800")
+        self.calls.append(("play_mode", (mode,), {}))
+        self.mode = mode
 
     def get_current_transport_info(self):
         return {"current_transport_state": "PLAYING"}
@@ -42,10 +61,10 @@ class SonosTest(unittest.TestCase):
         self.stations = {"favorites": [{"title": "KBSU", "uri": "x-sonosapi:kbsu"}, {"title": "KBSX", "uri": "x-sonosapi:kbsx"}],
                          "returned": 2, "total": 2}
         self.fav = [Item("Morning Jazz"), Item("Morning Rock"), Item("Dinner")]
-        self.lib = {"get_sonos_favorites": lambda: self.fav, "get_sonos_playlists": lambda: [Item("Mix", None)],
-                    "get_favorite_radio_stations": lambda: self.stations}
+        self.lib = {"get_sonos_favorites": lambda: self.fav, "get_favorite_radio_stations": lambda: self.stations}
         self.kitchen = Spk("Kitchen", 15, self.lib)
         self.den = Spk("Den", 30, self.lib)
+        self.kitchen.playlists = self.den.playlists = [Item("Mix", None)]
         self.den.group = types.SimpleNamespace(coordinator=self.kitchen)
         self.found = {self.kitchen, self.den}
         fake = types.SimpleNamespace(discover=lambda timeout=5: self.found)
@@ -74,6 +93,33 @@ class SonosTest(unittest.TestCase):
         self.assertEqual(self.kitchen.calls[-1][1][0], "x-sonosapi:1")
         sonos.play("Kitchen", "playlist", "Mix")
         self.assertEqual([c[0] for c in self.kitchen.calls[-3:]], ["clear_queue", "add_to_queue", "play_from_queue"])
+
+    def test_sonos_play_playlist_uses_speaker_call(self):
+        self.den.playlists = [Item("Beam Me Up", None), Item("Dinner Mix", None)]
+        self.assertFalse(hasattr(self.den.music_library, "get_sonos_playlists"))
+        self.assertEqual(sonos.play("Den", "playlist", "beam me up"), "Playing Beam Me Up on Kitchen.")
+        self.assertEqual([(c[0], c[1][0].title if c[0] == "add_to_queue" else c[1]) for c in self.kitchen.calls],
+                         [("clear_queue", ()), ("add_to_queue", "Beam Me Up"), ("play_from_queue", (0,))])
+        self.assertEqual(self.den.calls, [])
+
+    def test_sonos_play_no_match_points_to_spotify(self):
+        hint = "Spotify playlists play with spotify_play, kind playlist, device Den"
+        for kind, name, choices in [("playlist", "beam me up", "choices: Mix"), ("favorite", "Opera", "choices: Morning Jazz"),
+                                    ("station", "npr", "choices: KBSU, KBSX")]:
+            with self.assertRaises(mcp_bridge.ToolError) as cm:
+                sonos.play("Den", kind, name)
+            self.assertIn(choices, str(cm.exception), kind)
+            self.assertIn(hint, str(cm.exception), kind)
+        self.den.playlists = []
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            sonos.play("Den", "playlist", "beam me up")
+        self.assertEqual(str(cm.exception), "no playlist 'beam me up'; choices: none. " + hint + ".")
+        for room, name, msg in [("Garage", "Dinner", "no room 'Garage'; choices: Den, Kitchen"),
+                                ("Den", "Morning", "favorite 'Morning' matches more than one: Morning Jazz, Morning Rock")]:
+            with self.assertRaises(mcp_bridge.ToolError) as cm:
+                sonos.play(room, "favorite", name)
+            self.assertEqual(str(cm.exception), msg)
+        self.assertEqual(self.kitchen.calls + self.den.calls, [])
 
     def test_sonos_play_unknown_and_ambiguous(self):
         for room, name, msg in [("Garage", "Dinner", "Den, Kitchen"), ("Den", "Morning", "Morning Jazz, Morning Rock"),

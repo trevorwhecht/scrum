@@ -98,14 +98,20 @@ def play(room, kind, name):
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
     spk = _room(room)
     coord = spk.group.coordinator
-    got = getattr(spk.music_library, KINDS[kind])()
+    # SoCo's music_library has no get_sonos_playlists; the speaker object does (SoCo 0.33.0)
+    got = getattr(spk if kind == "playlist" else spk.music_library, KINDS[kind])()
     if isinstance(got, dict):  # get_favorite_radio_stations returns {"favorites": [{"title", "uri"}, ...], ...}
         got = got.get("favorites") or []
     items = [_entry(e) for e in got]
     titles = {}
     for it in items:
         titles.setdefault(it.title, it)
-    title = _pick(name, list(titles), kind)
+    try:
+        title = _pick(name, list(titles), kind)
+    except ToolError as e:
+        if not str(e).startswith(f"no {kind} "):
+            raise  # an ambiguous or missing name keeps its own message
+        raise ToolError(f"{e}. Spotify playlists play with spotify_play, kind playlist, device {spk.player_name}.")
     item = titles[title]
     try:
         if kind == "playlist":
