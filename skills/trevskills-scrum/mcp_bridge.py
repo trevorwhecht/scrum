@@ -83,7 +83,7 @@ scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answe
 requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -232,11 +232,11 @@ def t_projects(_a):
 BOARDS_WAIT = 20  # seconds for the whole answer when a tool reads every project at once
 
 
-def each_board(names, fn):
-    """(results of fn(name) for each board that answered within BOARDS_WAIT, a line for each that did not)."""
+def each_board(names, fn, wait=None):
+    """(results of fn(name) for each board that answered within `wait` seconds, a line for each that did not)."""
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
     futs = {ex.submit(fn, n): n for n in names}
-    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT)
+    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT if wait is None else wait)
     ex.shutdown(wait=False, cancel_futures=True)
     got, missed = [], []
     for f, n in futs.items():
@@ -258,10 +258,64 @@ def with_missed(found, missed, empty):
     return {"found": found, "not answered": missed}
 
 
+def waiting_on_you(names, wait=None):
+    """(the needs-human jobs that are not paused, as brief() with their project, across `names`; a line for each board
+    that did not answer). A paused job is one a replace holds (job 3134). scrum_waiting and the opening text share it."""
+    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n)
+                                               if j.get("stage") == "needs-human" and not j.get("paused")], wait)
+    return [j for jobs in got for j in jobs], missed
+
+
 def t_waiting(a):
-    names = [a["project"]] if a.get("project") else project_names()
-    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n) if j.get("stage") == "needs-human"])
-    return with_missed([j for jobs in got for j in jobs], missed, "Nothing is waiting on Trevor.")
+    jobs, missed = waiting_on_you([a["project"]] if a.get("project") else project_names())
+    return with_missed(jobs, missed, "Nothing is waiting on Trevor.")
+
+
+WAITING_TTL = 60  # seconds the opening text's waiting line is kept
+WAITING_WAIT = 3  # seconds the opening text waits for the boards
+WAITING_MAX = 300  # characters of the line
+WAITING_WHAT = 40  # characters of a job title in it
+WAITING_CACHE = {"at": None, "line": ""}  # job 3134: {monotonic time read, line}
+WAITING_LOCK = threading.Lock()
+
+
+def waiting_line_read():
+    """One read of every board within WAITING_WAIT seconds, as the line, or "" when nothing waits or the dashboard
+    does not answer."""
+    deadline = time.monotonic() + WAITING_WAIT
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        names = ex.submit(project_names).result(timeout=WAITING_WAIT)
+        jobs, missed = waiting_on_you(names, max(0.05, deadline - time.monotonic()))
+    except Exception:  # noqa: BLE001 - a chat still starts without the line (a timeout, a dashboard that is down)
+        return ""
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    if not jobs:
+        return ""
+    entries = []
+    for j in jobs:
+        what = " ".join(str(j.get("title") or j.get("id") or "").split())
+        entries.append(f"{j['project']} {what if len(what) <= WAITING_WHAT else what[:WAITING_WHAT - 1].rstrip() + chr(0x2026)}")
+    tail = "; some boards unread" if missed else ""
+
+    def line(kept):
+        more = [f"+{len(entries) - kept} more"] if kept < len(entries) else []
+        return f"Waiting on you: {len(jobs)} ({', '.join([*entries[:kept], *more])}){tail}"
+    kept = len(entries)
+    while kept and len(line(kept)) > WAITING_MAX:
+        kept -= 1
+    return line(kept)
+
+
+def waiting_line():
+    """The opening text's "Waiting on you" line, cached WAITING_TTL seconds (a failed read too), "" when absent."""
+    with WAITING_LOCK:
+        at = WAITING_CACHE["at"]
+        if at is not None and time.monotonic() - at < WAITING_TTL:
+            return WAITING_CACHE["line"]
+        WAITING_CACHE.update(at=time.monotonic(), line=waiting_line_read())
+        return WAITING_CACHE["line"]
 
 
 def t_board(a):
@@ -327,7 +381,11 @@ def added_summary(reply, urgency):
     """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item, with `say`: the
     words the chat may use (job 3100: a start serve.py queued is held, never started)."""
     out = {"added": True, "started": False}
-    item = None
+    item = replaced = None
+    if isinstance(reply, dict) and "items" in reply and "replaced" in reply:  # job 3134: serve.py wraps a list reply
+        reply, replaced = reply["items"], reply["replaced"]
+    elif isinstance(reply, dict) and isinstance(reply.get("replaced"), dict):
+        replaced = reply["replaced"]
     if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
         item = reply[0] if urgency == "next" else reply[-1]
         item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
@@ -346,7 +404,15 @@ def added_summary(reply, urgency):
     for key in ("id", "text"):
         if item and item.get(key) is not None:
             out[key] = item[key]
-    return {key: out[key] for key in ("added", "id", "text", "started", "held", "say", "note")
+    if isinstance(replaced, dict):  # the old job: named with the new one, and the words to say about it
+        old, new = replaced.get("id"), out.get("id")
+        out["replaced"] = old
+        if replaced.get("aborted"):
+            out["say"] = f"{out.get('say', '')} Old job {old} was already aborted, so nothing else was stopped.".strip()
+        else:
+            how = "on hold" if replaced.get("held") else "paused"
+            out["say"] = f"{out.get('say', '')} Old job {old} is {how} and replaced by {new}.".strip()
+    return {key: out[key] for key in ("added", "id", "text", "started", "held", "replaced", "say", "note")
             if key in out}
 
 
@@ -390,17 +456,101 @@ def open_note_item(project):
     return None
 
 
+SEND_QUOTED = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|(?<!\w)'[^']*'(?!\w)")
+SEND_LEAD = re.compile(r"^\s*(?:(?:task\s*,|run right away\s*:)\s*)+", re.I)
+SEND_RECIPIENT = r"(?:[A-Z][a-z]+|\+?\d[\d ().-]{6,}\d|[\w.+-]+@[\w-]+\.[\w.-]+|@\w+)"
+SEND_START = re.compile(rf"(?i:(?:text|email|imessage|dm)|send an? (?:text|email|imessage|dm) to)\s+{SEND_RECIPIENT}(?![\w])")
+SEND_CHANGE = re.compile(r"\b(?:fix|add|change|update|build|make|remove|create)\b|\bwhen an\b|\bwhenever\b|\bevery time\b"
+                         r"|\bautomatically\b|\bshould\b", re.I)
+SEND_PATH = re.compile(r"(?:~|\.{1,2})?/[\w.-]+/|\b[\w-]+\.(?:py|md|json|js|jsx|ts|tsx|html|css|sh|ya?ml|toml|txt|swift)\b", re.I)
+MESSAGE_HELPER_PROJECT = "messageManager"
+MESSAGE_HELPER_TASK = "Message Helper task in messageManager"
+
+
+def send_only(text: str) -> bool:
+    """Job 3134: true for a text that only asks for one message to be sent: after the quoted spans and a leading
+    `Task,` or `run right away:` are dropped it starts `text|email|imessage|dm <recipient>` or `send a|an text|email|
+    imessage|dm to <recipient>`, names no repo file or path, and asks for no change or behaviour. The caller still
+    asks board.chat_only_reason."""
+    bare = SEND_LEAD.sub("", SEND_QUOTED.sub(" ", text or "")).strip()
+    return bool(SEND_START.match(bare)) and not SEND_PATH.search(bare) and not SEND_CHANGE.search(bare)
+
+
+def replaced_id(project, ref):
+    """The full id of the job `ref` names on `project` (its id, or its leading number when only one job has it), else
+    None. serve.py repeats the lookup and does the refusing."""
+    ref = str(ref).strip()
+    ids = [str(j.get("id")) for j in jobs_of(project)]
+    if ref in ids:
+        return ref
+    near = [i for i in ids if ref.isdigit() and i.split("-", 1)[0].isdigit() and int(i.split("-", 1)[0]) == int(ref)]
+    return near[0] if len(near) == 1 else None
+
+
+NOTE_LOCK = threading.Lock()  # job 3126: one note merge at a time in this bridge (ThreadingHTTPServer)
+MERGED = "into the open note job, not started yet"
+
+
+def backlog_position(project, item_id):
+    """(index of the open item with this id, index of the first open item) on a fresh backlog read, or None for either."""
+    items = ok_or_raise(*call_dashboard("GET", f"/api/p/{p(project)}/backlog"))
+    items = items if isinstance(items, list) else []
+    mine = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done") and i.get("id") == item_id), None)
+    first = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done")), None)
+    return mine, first
+
+
+def merge_note(a, urgency, approval):
+    """Job 3084/3126: add a note edit to the project's open note item, or None when there is none. Urgency still counts:
+    later only edits it, next also moves it to the top, now starts a job from the merged text and removes the old line
+    (the add runs first, so a refused start (cooldown) leaves the old item and its text as they were)."""
+    if not (open_note := open_note_item(a.get("project"))):
+        return None
+    path = f"/api/p/{p(a.get('project'))}/backlog"
+    merged = f"{open_note['text']} Also: {a['text']}"
+    out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
+    if urgency == "now":
+        reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
+                                                          **({"approved_by_trevor": approval} if approval is not None else {})}))
+        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
+        out["merged"] = ("into the open note job, started now" if out.get("started")
+                         else "into the open note job, queued, not started yet")
+        try:  # the old line is now a job: drop it (an add "now" makes no backlog line, so a fresh read finds its index)
+            idx, _ = backlog_position(a.get("project"), open_note["id"])
+            if idx is not None:
+                ok_or_raise(*call_dashboard("POST", path, {"op": "delete", "index": idx}))
+        except ToolError:
+            out["note"] = "the older queued note line is still on the backlog; delete it"
+        return out
+    ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if urgency == "next":
+        idx, first = backlog_position(a.get("project"), open_note["id"])
+        if idx is not None and idx != first:
+            ok_or_raise(*call_dashboard("POST", path, {"op": "move", "index": idx, "to": first}))
+        out["merged"] = "into the open note job, moved to the top of the backlog, not started yet"
+    return out
+
+
 def t_add(a):
     lane = a.get("lane")
     if lane is not None and lane not in ("lilguy", "scrum"):
         raise ToolError("lane must be lilguy or scrum")
     if a.get("for_later") and lane != "lilguy":  # job 2987: only a Lilguy task has a prep-now, finish-on-approval flow
         raise ToolError("for_later needs lane=lilguy")
+    if not (a.get("text") or "").strip():
+        raise ToolError("text is required")
+    project, replaces = a.get("project"), a.get("replaces")
+    if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
+        raise ToolError("replaces must be a job id")
+    send = False  # job 3134: a send-only text with no lane is a Message Helper task, not a scrum job with nothing to build
+    if lane is None and not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
+        import board  # beside this file
+        send = board.chat_only_reason(f"Lane: task. {a['text']}") is None and MESSAGE_HELPER_PROJECT in project_names()
+    if send:
+        project, lane = MESSAGE_HELPER_PROJECT, "lilguy"
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
-    if not (a.get("text") or "").strip():
-        raise ToolError("text is required")
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
     if approval is not None:
         import board  # beside this file
@@ -411,11 +561,12 @@ def t_add(a):
         approval = {k: record[k] for k in ("draft_id", "person", "channel", "message")}
         if urgency != "now":
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
-    if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
+    old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
+    if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
     marker = "{for-later} " if a.get("for_later") else ""
-    routed = lane == "lilguy" and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
+    routed = lane == "lilguy" and not send and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
     if routed:
         import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
@@ -423,17 +574,17 @@ def t_add(a):
         text = f"{KNOWLEDGE_SAVE} {a['text']}"
     else:
         text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-    if routed and (open_note := open_note_item(a.get("project"))):  # job 3084: one note job per project until it starts
-        merged = f"{open_note['text']} Also: {a['text']}"
-        ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                    {"op": "edit", "id": open_note["id"], "text": merged}))
-        return {"added": True, "id": open_note["id"], "merged": "into the open note job, not started yet",
-                "routed": "docs-only scrum job"}
-    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                        {"op": "add", "text": text, "urgency": urgency,
-                                         **({"approved_by_trevor": approval} if approval is not None else {})}))
+    with NOTE_LOCK if routed else contextlib.nullcontext():  # job 3126: find, merge and first add are one step, so two phone adds cannot both edit the same old text or both make the first note
+        if routed and replaces is None and (merged := merge_note(a, urgency, approval)):  # job 3084: one note job per project until it starts; a replace is its own item
+            return merged
+        reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/backlog",
+                                            {"op": "add", "text": text, "urgency": urgency,
+                                             **({"approved_by_trevor": approval} if approval is not None else {}),
+                                             **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
     out = added_summary(reply, urgency)
-    return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
+    if routed and isinstance(out, dict):
+        return {**out, "routed": "docs-only scrum job"}
+    return {**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
@@ -513,9 +664,11 @@ def opening_text():
     other open orders. The phone rules note ends with the whole block, uncut."""
     head, printing, others = orders_parts()
     printing = list(printing)
+    waiting = waiting_line()  # its own paragraph after KNOW_THIS, counted in OPENING_KEEP (job 3134)
+    lead = len(KNOW_THIS) + 2 + (len(waiting) + 2 if waiting else 0)
 
     def fits(lines):
-        return len(KNOW_THIS) + 2 + len("\n".join([head, *lines])) <= OPENING_KEEP
+        return lead + len("\n".join([head, *lines])) <= OPENING_KEEP
     for i in reversed(range(len(printing))):
         if fits(printing):
             break
@@ -524,7 +677,7 @@ def opening_text():
         while printing and not fits([*printing, MORE_ORDERS]):
             printing.pop()
         printing.append(MORE_ORDERS)
-    return "\n\n".join([KNOW_THIS, "\n".join([head, *printing]), TOOL_HINTS, action_index(),
+    return "\n\n".join([KNOW_THIS, *([waiting] if waiting else []), "\n".join([head, *printing]), TOOL_HINTS, action_index(),
                         *(["\n".join(others)] if others else [])])
 
 
@@ -574,10 +727,11 @@ def matches(query, text):
     return bool(q) and len(q & t) >= (len(q) if len(q) <= 2 else len(q) - 1)
 
 
-def open_work(project, query):
+def open_work(project, query, skip=None):
+    """The open jobs and backlog items of `project` that look like `query`, leaving out job id `skip` (a job being replaced)."""
     out = []
     for j in jobs_of(project):
-        if j.get("stage") not in ("done", "aborted") and matches(query, j.get("title", "")):
+        if j.get("stage") not in ("done", "aborted") and j.get("id") != skip and matches(query, j.get("title", "")):
             out.append({"project": project, "kind": "job", **brief(j)})
     status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
     for i in items if status < 400 and isinstance(items, list) else []:
@@ -1153,13 +1307,19 @@ TOOLS = {
                   "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. A message to someone "
                   "else is message_draft then message_send, not a job. Fill approved_by_trevor with "
                   "only the id of a Message Helper draft (message_draft) Trevor heard and said yes to, with its person, "
-                  "channel and exact words, and urgency now; the job's send step sends only that, else it asks him.",
+                  "channel and exact words, and urgency now; the job's send step sends only that, else it asks him. "
+                  "A text that only says to send one message (text Nick ..., email Dana ...) with no lane is filed as a "
+                  "Message Helper task in messageManager.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
                    "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
+                   "replaces": {"type": "string", "description": "A job id on this project (or its leading number) "
+                                "this item replaces: the old job is paused (a needs-human one is put on hold) before "
+                                "the new one is made. Refused for a job merging, deploying, done or that already sent "
+                                "a message. Say the old one is paused and replaced only as the reply says"},
                    "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now. A Message "
                                           "Helper draft Trevor heard: its draft_id, person, channel and exact words",
                                           "properties": {k: {"type": "string"} for k in ("draft_id", "person", "channel", "message")},

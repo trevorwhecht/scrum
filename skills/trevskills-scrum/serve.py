@@ -1913,6 +1913,20 @@ def rework_job(project, root, job_id, feedback):
     return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}")
 
 
+REPLACED_MSG = "job was replaced by a newer job and is on hold; click Play to release it first"
+
+
+def replace_job(project, root, ref):
+    """The old job a phone `scrum_add replaces=<id>` supersedes (job 3134): board.cmd_replace pauses it (or holds a
+    needs-human or waiting one) under the board lock, then its data run and session are stopped as the Pause action
+    does. Returns {"id", "title", "stage", "held", "paused": ids, "aborted": bool}; SystemExit when refused."""
+    out = board.cmd_replace(root, ref)
+    for i in out["paused"]:
+        stop_data_run(root, i)
+        kill_session(project, root, i)
+    return {**out, "aborted": out["stage"] == "aborted"}
+
+
 def abort_job(project, root, job_id, requeue, cascade=False):
     """The Abort job button, and an `abort` answer: stop its run, then mark it aborted. With cascade, its waiting
     dependents are aborted too (board.cmd_abort) and each one's run is stopped. Every aborted job's worktree dev
@@ -2186,6 +2200,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     option's text, into every tagged place and closes the card; the typed-answer option with no note is a 400."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
+    if board.replaced_hold(job) and not (opt and (option_command(opt.get("command")) or ("",))[0] == "abort"):
+        return 409, {"error": REPLACED_MSG}  # job 3134: only an abort option still works on a replaced job
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
         return 409, {"error": "job isn't waiting on that answer, or is already running"}
     if job.get("stopTitle") == "CONFIRM" and job.get("confirm"):
@@ -4262,6 +4278,15 @@ def shop_closed(tail):
     return board.clean(f"{m.group(1).lower()}: {m.group(2).rstrip(' *_')}", 300)
 
 
+SHOP_HOME_LEFT = "shop session ended leaving"  # board._cloud_home_plan's reason: the sync brought an ended session's PR or branch home
+
+
+def shop_requeued(tail) -> bool:
+    """Job 3137: True when an ended shop session's last non-empty log line starts `requeue:` (it closed its job on purpose)."""
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].lower().startswith("requeue:")
+
+
 def shop_parked(job) -> bool:
     """Job 1994: True for a shop job whose ended session is not cloud_tick's to judge: shop_park_ended marked it
     reason=board.COOLDOWN_PARK, or its worker (`worker`, else shop.ALIAS) cools down now (board.cooling_down(alias):
@@ -4370,7 +4395,10 @@ def cloud_tick(project, root, jobs, now=None):
                     reset = limit_in(tail, datetime.now())[1]
                     board.note_limit(job.get("account") or board.accounts()[0].name,
                                      reset if reset and reset > now else now + AUTO_RESUME_EVERY)
+                unfinished = not (LIMIT_RE.search(tail) or billing_in(tail) or shop_parked(job) or shop_requeued(tail) or shop_closed(tail))
                 if job.get("stage") != "cloud":  # a PR or branch the sync just moved wins
+                    if unfinished and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
+                        shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock
@@ -4381,6 +4409,8 @@ def cloud_tick(project, root, jobs, now=None):
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
                     continue
+                if unfinished and not closed:  # job 3137: aborted with SHOP_ENDED: its session ended unfinished
+                    shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                 if closed and closed.startswith("moved to "):  # its followups hold the move: bring the folder home
                     board.cloud_pending_mark(root, job_id)
                 timed("shop_pr_close", shop_pr_close, project, root, job_id)
@@ -5539,7 +5569,15 @@ def shop_tick(project, repo, root) -> bool:
         print(f"shop: {text}", file=sys.stderr, flush=True)
         SHOP_NOTES[alias] = {"text": text, "kind": kind, "at": time.time()}
 
+    def timed_out_under_load():  # job 3137: an ssh timeout on this worker during this pass while other shop jobs run there
+        try:
+            return shop.TIMED_OUT.get(alias, -1) >= t0 and board.shop_jobs_by_worker()[alias] >= 1
+        except SystemExit:
+            return False
+
     def fail(step, why=""):
+        if timed_out_under_load():
+            shop_over_limit(alias, f"{project} job {job_id}: {step} timed out")
         if child:
             try:
                 board.cmd_set(root, job_id, ["stage=waiting"], expect="spec")
@@ -11735,6 +11773,27 @@ def shop_limit_tick(value):
         print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
 
+def shop_over_limit(alias: str, text: str) -> None:
+    """Job 3137: report a failure on worker `alias` (cloud_tick: a shop session ended unfinished; shop_tick: a dispatch step
+    timed out while other shop jobs ran there) to shoplimit.report, which lowers its limit by one (see shoplimit.over_limit).
+    Prints `shop limit: <alias> <old> -> <new>: <why>` on a move. An alias not in shop.workers() or a failing write prints
+    one error line and never raises. Under unittest it runs only with SCRUM_REGISTRY set, as shop_limit_tick."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    try:
+        w = next((w for w in shop.workers() if w.alias == alias), None)
+        if w is None:
+            print(f"shop limit: {alias}: not a worker in workers.txt, failure not counted: {text}", file=sys.stderr, flush=True)
+            return
+        moved = shoplimit.report(board.shop_limit_path(), alias, w.max, text, time.time())
+    except (Exception, SystemExit) as e:
+        print(f"shop limit: {alias}: failure not counted ({text}): {e}", file=sys.stderr, flush=True)
+        return
+    if moved:
+        old, new, why = moved
+        print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
+
+
 HISTORY_EVERY = 60  # seconds between two sparkline samples of one machine
 HISTORY_LEN = 30  # samples kept per machine: the meter's sparklines span the last 30 min
 HISTORY = {}  # "mac" or ("shop", alias) -> deque of (time.time(), free_ram_pct, cpu_load_pct)
@@ -16249,6 +16308,21 @@ class Handler(BaseHTTPRequestHandler):
                     approval = board.approval_record(body["approved_by_trevor"])
                     if urgency != "now":
                         raise SystemExit("approved_by_trevor needs urgency now")
+                replaced = None
+                if body.get("replaces") is not None:  # job 3134: every check that can refuse the add runs first, then the old job stops
+                    if urgency == "now" and (why := cooldown_refusal(body)):
+                        return 409, {"error": why}
+                    board.check_item_length(body.get("text") or "")
+                    if not board.clean(body.get("text") or "", board.ITEM_MAX):
+                        raise SystemExit("backlog item text is empty")
+                    if "points" in body:
+                        board.check_points(body["points"])  # a bad value is refused before the old job stops
+                    replaced = replace_job(project, root, body["replaces"])
+
+                def replied(code, out):  # a `replaced` key only when the body had `replaces`; a list reply is wrapped
+                    if replaced is None:
+                        return code, out
+                    return code, ({"items": out, "replaced": replaced} if isinstance(out, list) else {**out, "replaced": replaced})
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
                     if why := cooldown_refusal(body):
                         return 409, {"error": why}
@@ -16277,8 +16351,8 @@ class Handler(BaseHTTPRequestHandler):
                         if only:
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
-                        return 202, out
-                    return 202, {"id": job_id, "feature": text}
+                        return replied(202, out)
+                    return replied(202, {"id": job_id, "feature": text})
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
                     board.check_item_length(body.get("text") or "")
@@ -16290,13 +16364,13 @@ class Handler(BaseHTTPRequestHandler):
                         board.check_points(body["points"])
                         entry["points"] = body["points"]
                     spool_backlog_add(root, entry)
-                    return 202, {"queued": True, "id": entry["id"]}
+                    return replied(202, {"queued": True, "id": entry["id"]})
                 items = board.backlog_op(root, "add", text=body.get("text"), top=top, by="t",  # Trevor's own item
                                          **({"points": body["points"]} if "points" in body else {}))
                 new = items[0] if top else items[-1]
                 if new["points"] is None:
                     threading.Thread(target=estimate, args=(root, new["text"]), daemon=True).start()
-                return 200, items
+                return replied(200, items)
             kwargs = {"index": body.get("index")}
             if op == "priority":  # by {#id}, so a list that changed since the client read it cannot hit the wrong item
                 kwargs = {"id": body.get("id"), "priority": body.get("priority")}
@@ -16381,6 +16455,13 @@ class Handler(BaseHTTPRequestHandler):
         if action == "answer":
             return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
                               cooldown_bypass=body.get("cooldown_bypass") is True)
+        if action == "resume" and board.replaced_hold(job):  # job 3134: Play on a replaced needs-human or waiting job only clears the hold
+            with board.locked_board(root) as b:
+                if board.replaced_hold(live := board.find(b, job_id)):
+                    live.pop("paused", None)
+                    live.pop("holdPause", None)
+                    live["updatedAt"] = board.now()
+            return 200, {"id": job_id, "action": action, "released": True}
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):
@@ -16422,6 +16503,8 @@ class Handler(BaseHTTPRequestHandler):
             return 202, {"id": job_id, "action": action, **queued(started)}
         if not job or job["stage"] != "needs-human" or running(project, job_id):
             return 409, {"error": "job isn't waiting on you, or is already running"}
+        if board.replaced_hold(job):  # job 3134: approve, rework and discuss wait for Play
+            return 409, {"error": REPLACED_MSG}
         if action == "approve":
             started = approve_job(project, root, job_id, bool(body.get("migrated")))
         elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS

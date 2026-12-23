@@ -2,9 +2,12 @@
 """Shop limit (job 3098): each shop worker's own job limit, found from its RAM, CPU, swap and vm pressure readings and
 held near the edge, under its workers.txt max (the ceiling; shop.AUTO_CEILING with no file). Stdlib only, and pure:
 next_limit decides, and only load() and save() touch a file. serve.py's shop_limit_tick runs it after each shop
-stats refresh; shop_worker, shop_full and shop_tick read the limit back. See lanes/shop.md **Limit**."""
+stats refresh; shop_worker, shop_full and shop_tick read the limit back. Job 3137: report (over_limit) also lowers a
+limit by one on a failure serve.py sees (a shop session that ended unfinished, a dispatch step that timed out while
+other jobs ran there), under the same LOCK as update. See lanes/shop.md **Limit**."""
 import json
 import sys
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +30,7 @@ LOWER_CPU_LOAD_PCT = 200  # too tight: CPU load over this, free RAM under board.
 LOWER_VM_PRESSURE = 2  # or vm pressure at least this
 OLD_SWAP_FREE_RAM_PCT = 50  # swap counts for neither band with this much RAM free and no growth: macOS keeps it long
 SWAP_GROW_PCT = 3  # growth: more than this many points over the baseline, the lowest swap seen in the last SETTLE_S or so
+LOCK = threading.Lock()  # job 3137: update and report each hold it across load, decide and save, so neither overwrites the other
 KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
 
 
@@ -175,6 +179,46 @@ def next_limit(state, reading, now, ceiling, running):
     return new, why
 
 
+def over_limit(state, now, ceiling, text):
+    """Job 3137: one worker's next state after a failure report `text` (serve.py: a session ended unfinished, a dispatch
+    step timed out under load), and its why: the effective limit N (the stored limit, start(ceiling) when none, never above
+    ceiling) goes to N-1 with a raise back to N kept off for BLOCK_S, since = now, healthy_since dropped and why
+    `lowered to <N-1>: <text>`. At N = 1 it stays 1 (a raise to 2 is still kept off, why None). A report within LOWER_S of
+    the last lower changes nothing (why None), so sessions dying together cost one step. The input is never changed."""
+    ceiling = max(1, int(ceiling))
+    if _limit(state) is None:
+        n = start(ceiling)
+        new = {"limit": n, "since": now, "why": f"started at {n}", "at": now, "raised_at": None, "peak": n, "blocked": {}}
+    else:
+        new = dict(state)
+    if now - (_num(new.get("lowered_at")) or -LOWER_S) < LOWER_S:
+        return state, None
+    n = min(new["limit"], ceiling)
+    blocked = new.get("blocked") if isinstance(new.get("blocked"), dict) else {}
+    blocked = {**{k: v for k, v in blocked.items() if (_num(v) or 0) > now}, str(n): now + BLOCK_S}
+    why = None
+    if n > 1:
+        why = f"lowered to {n - 1}: {text}"
+        new.update(limit=n - 1, since=now, why=why, lowered_at=now)
+        new.pop("healthy_since", None)
+    new["blocked"] = blocked
+    if new != state:
+        new["at"] = now
+    return new, why
+
+
+def report(path, alias, ceiling, text, now):
+    """Job 3137: over_limit for `alias` against the state in path, under LOCK (load, decide, save). Returns (old limit or
+    None, new limit, why) when the limit moved, else None; saves when the state changed, a block at limit 1 included."""
+    with LOCK:
+        states = load(path)
+        old = states.get(alias)
+        state, why = over_limit(old, now, ceiling, text)
+        if state != old:
+            save(path, {**states, alias: state})
+        return (_limit(old), state["limit"], why) if why is not None else None
+
+
 def load(path) -> dict:
     """{alias: state} from shop-limit.json at path; {} when it is missing, unreadable or not a JSON object, and a
     record that is not an object is left out (next_limit then starts that worker at start(ceiling))."""
@@ -195,18 +239,19 @@ def update(path, readings, now, ceilings, running):
     reading}; a missing one holds) and `running` ({alias: shop jobs on it}), against the states in path. Saves only
     when a state changed; a worker no longer in `ceilings` keeps its record. Returns (states, moves): moves lists
     (alias, old limit or None, new limit, why) for each worker whose limit started or moved."""
-    old = load(path)
-    states = dict(old)
-    moves = []
-    for alias, ceiling in ceilings.items():
-        state, why = next_limit(old.get(alias), (readings or {}).get(alias) or {}, now, ceiling,
-                                (running or {}).get(alias, 0))
-        states[alias] = state
-        if why is not None:
-            moves.append((alias, _limit(old.get(alias)), state["limit"], why))
-    if states != old:
-        save(path, states)
-    return states, moves
+    with LOCK:
+        old = load(path)
+        states = dict(old)
+        moves = []
+        for alias, ceiling in ceilings.items():
+            state, why = next_limit(old.get(alias), (readings or {}).get(alias) or {}, now, ceiling,
+                                    (running or {}).get(alias, 0))
+            states[alias] = state
+            if why is not None:
+                moves.append((alias, _limit(old.get(alias)), state["limit"], why))
+        if states != old:
+            save(path, states)
+        return states, moves
 
 
 def check(path) -> int:

@@ -1717,6 +1717,16 @@ class BoardTest(unittest.TestCase):
         self.raw_set(parent, childSpecs="not a time")
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
+    def test_ready_never_claims_a_held_child(self):
+        """Job 3134: a waiting child a replace holds (`paused`) is left in waiting, and claimed again once Play clears it."""
+        parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
+        c1, _ = board.cmd_plan_apply(self.root, parent)["children"]
+        self.raw_set(parent, childSpecs=None)
+        self.raw_set(c1, stage="waiting", paused=True)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [])
+        self.raw_set(c1, paused=None)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
+
     def test_runall_start_marks_child_specs_until_ready_specs_done(self):
         """runall-start marks its parent too, and the CLI's `ready <id> --specs-done` (BigBoy step 3) drops the mark."""
         self.root.mkdir(parents=True)
@@ -10257,6 +10267,31 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual(read()["sweep_turn"]["held"], 100.0)
             hit(1500.0, "sweep_turn")  # no other head since 1400: counted again
             self.assertEqual(read()["sweep_turn"]["held"], 200.0)
+
+    def test_note_current_gate_repeat_inside_restamp_writes_nothing(self):
+        """Job 3203: the same head and text under GATE_RESTAMP_SECS after the last write leaves the file alone and the
+        next write still adds the whole gap; new text, or a sweep_turn with another head in between, writes."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+
+            def hit(at, gate="swap", reason=None):
+                with mock.patch("time.time", return_value=at):
+                    board.note_current_gate(t, "002-x", gate, reason)
+            hit(1000.0)
+            with mock.patch.object(board, "_write_json") as write:
+                hit(1030.0)
+                hit(1000.0 + board.GATE_RESTAMP_SECS - 1)
+            write.assert_not_called()
+            hit(1120.0)
+            self.assertEqual(read()["swap"], {"at": 1120.0, "text": "swap", "held": 120.0, "spans": [[1000.0, 1120.0]]})
+            hit(1130.0, reason="swap 3GB")
+            self.assertEqual((read()["swap"]["text"], read()["swap"]["held"]), ("swap 3GB", 130.0))
+            hit(1200.0, "sweep_turn")
+            hit(1210.0, "disk")
+            hit(1220.0, "sweep_turn")
+            self.assertEqual(read()["sweep_turn"]["at"], 1220.0)
 
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
@@ -23012,10 +23047,18 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
         self.assertFalse((self.jd / "lilguy-fit.json").exists())
 
-    def test_shop_excluded_reads_lilguy_anywhere_in_feature(self):
-        self.feature("Tweak the label\n\n## Notes\nLane: lilguy\n")
-        self.assertIsNone(board.job_lane(self.root, {"id": self.id}))
+    def test_shop_excluded_reads_a_pinned_lilguy_header(self):
+        self.feature("Tweak the label\nLane: lilguy\n\n## Notes\nbody\n")
         self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_shop_excluded_ignores_prose_lane_mention(self):  # job 3150
+        for text in ("Tweak the label\n\n## Notes\nLane: lilguy\n", "Tweak the label, the feature.md Lane: simple line\n"):
+            self.feature(text)
+            self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), text)
+
+    def test_heavy_job_item_ignores_prose_lane_mention(self):  # job 3150
+        self.assertTrue(board.heavy_job(self.root, {"text": "Fix the feature.md Lane: simple line in board.py"}), "prose: no lane")
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: simple, fix the typo in a.md"}), "pinned")
 
     def test_backlog_item_lane_lilguy_is_light(self):
         self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy, fix the typo in a.md"}))

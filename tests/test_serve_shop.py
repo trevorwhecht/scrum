@@ -2843,6 +2843,180 @@ class ShopTickTest(unittest.TestCase):
                 job = self.job(root, "050-x")
                 self.assertEqual((job["stage"], job["reason"]), ("aborted", "requeue: shop session ended without a PR"))
 
+    # --- job 3137: a failed shop session or a timed-out dispatch step lowers the worker's limit ---
+    def seed_limit(self, alias="shopmac", limit=3):
+        """shop-limit.json (beside SCRUM_REGISTRY) holding `alias` at `limit`, last lowered long ago."""
+        path = self.board.shop_limit_path()
+        path.write_text(json.dumps({alias: {"limit": limit, "since": 1.0, "why": "seed", "at": 1.0, "peak": limit,
+                                            "blocked": {}}}))
+        return path
+
+    def stored(self, alias="shopmac"):
+        return json.loads(self.board.shop_limit_path().read_text()).get(alias, {})
+
+    def cloud_out(self, **kw):
+        """cloud(): (stderr, stdout)."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            err = self.cloud(**kw)
+        return err, out.getvalue()
+
+    def test_unfinished_shop_session_lowers_the_limit(self):
+        self.workers("shopmac 4 owa,main\nmac2 4 main\n")
+        for why in ("abort", "brought home"):
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                path = self.seed_limit("mac2", 3)
+                root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa",
+                                           "worker": "mac2"}])
+                self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+                prs = [self.pr("050-x", 11)] if why == "brought home" else []
+                with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
+                        mock.patch.object(self.board, "cloud_worktree", return_value="/wt"), \
+                        mock.patch.object(self.board, "artifacts_pushed", return_value=True):
+                    err, out = self.cloud_out(project="mmproj")
+                self.assertEqual(err, "")
+                if why == "abort":
+                    self.assertEqual(self.job(root, "050-x")["stage"], "aborted")
+                else:
+                    self.assertEqual(self.job(root, "050-x")["stage"], "spec")
+                self.assertRegex(out, r"^shop limit: mac2 3 -> 2: lowered to 2: mmproj job 050-x ended unfinished\n$")
+                state = self.stored("mac2")
+                self.assertEqual((state["limit"], state["why"]), (2, "lowered to 2: mmproj job 050-x ended unfinished"))
+                self.assertEqual(list(state["blocked"]), ["3"])
+                with mock.patch.object(self.board, "gh_api", return_value=[]):
+                    err, out = self.cloud_out(now=time.time() + 400)  # a later tick: the job is not stage cloud
+                self.assertEqual((err, out, self.stored("mac2")["limit"]), ("", "", 2))
+
+    def test_unfinished_job_without_a_worker_counts_against_the_default_alias(self):
+        self.seed_limit("shopmac", 3)
+        self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
+        self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+        with mock.patch.object(self.board, "gh_api", return_value=[]):
+            err, out = self.cloud_out()
+        self.assertEqual(out, "shop limit: shopmac 3 -> 2: lowered to 2: mm job 050-x ended unfinished\n")
+
+    def test_deliberate_and_account_ends_keep_the_limit(self):
+        cases = [
+            ("merged PR", "Done\n", [], {"sync": "done"}),
+            ("needs-human PR", "Done\n", [], {"sync": "needs-human"}),
+            ("usage limit", "Working\nYou've hit your limit\n", [], {}),
+            ("subscription refusal", "Working\nClaude Code can't use your Claude subscription, usually because x\n", [], {}),
+            ("brought home on a usage limit", "Working\nYou've hit your limit\n", [], {"sync": "spec"}),
+            ("closed on purpose", "obsolete: nothing left to do\n", [], {}),
+            ("requeue line", "Stopping\nrequeue: needs the main Mac\n\n", [], {}),
+            ("still running", None, [], {}),
+            ("parked", "Session over\n", [], {"reason": "parked for cool down; resumes when cool down ends"}),
+        ]
+        for why, tail, prs, extra in cases:
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                self.seed_limit("shopmac", 3)
+                extra = dict(extra)
+                stage = extra.pop("sync", None)
+                self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa", **extra}])
+                self.sh.ended.side_effect = lambda *a, **kw: tail
+
+                def sync(r, ended=(), stage=stage):  # the sync moved it: a merged or needs-human PR
+                    with self.board.locked_board(r) as b:
+                        self.board.find(b, "050-x").update(stage=stage, pr="https://github.com/trevorwhecht/mm/pull/7",
+                                                           **({"reason": "stalled: shop session ended leaving PR x open"}
+                                                              if stage == "spec" else {}))
+                    return {"moved": [], "arrived": [], "error": None}
+                with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
+                        mock.patch.object(self.board, "cmd_cloud_sync", side_effect=sync if stage else self.board.cmd_cloud_sync):
+                    err, out = self.cloud_out()
+                self.assertNotIn("shop limit", out)
+                self.assertEqual(self.stored()["limit"], 3)
+        with self.subTest("abort raised SystemExit"):
+            self.serve.CLOUD_LAST.clear()
+            self.seed_limit("shopmac", 3)
+            self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
+            self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+            with mock.patch.object(self.board, "gh_api", return_value=[]), \
+                    mock.patch.object(self.board, "_cloud_abort", side_effect=SystemExit("moved meanwhile")):
+                err, out = self.cloud_out()
+            self.assertIn("moved meanwhile", err)
+            self.assertEqual((out, self.stored()["limit"]), ("", 3))
+
+    def test_timed_out_dispatch_step_lowers_the_limit(self):
+        self.workers("shopmac 4 owa,main\n")
+        running = {"id": "049-r", "stage": "cloud", "shop": "1", "account": "owa", "worker": "shopmac",
+                   "lane": "fast", "likely": ["src/a.py"]}
+        shop = self.serve.shop
+        old = dict(shop.TIMED_OUT)
+        self.addCleanup(lambda: (shop.TIMED_OUT.clear(), shop.TIMED_OUT.update(old)))
+        cases = [  # name, jobs, md_sync result, timeout stamped during the pass (None: none, "old": before it)
+            ("timeout, job running", [running], "timeout", True),
+            ("timeout, nothing running", [], "timeout", False),
+            ("no timeout (refused)", [running], "plain", False),
+            ("old timeout only", [running], "old", False),
+        ]
+        for why, jobs, how, lowered in cases:
+            with self.subTest(why):
+                self.clear_holds()
+                self.seed_limit("shopmac", 3)
+                root = self.project("mm", [*jobs, self.queued(likely=["src/b.py"])])
+                shop.TIMED_OUT.clear()
+                if how == "old":
+                    shop.TIMED_OUT["shopmac"] = time.monotonic() - 50
+
+                def md_sync(alias=None):
+                    if how == "timeout":
+                        shop.TIMED_OUT[alias] = time.monotonic()
+                    return False
+                self.sh.md_sync.side_effect = md_sync
+                t0 = time.time()
+                got, out, err = self.tick()
+                self.assertFalse(got)
+                self.assertEqual(err, "shop: mm: 050-q: md-sync failed on shopmac\n")
+                self.backed_off(t0)  # the worker backoff is as before
+                if lowered:
+                    self.assertEqual(out, "shop limit: shopmac 3 -> 2: lowered to 2: mm job 050-q: md-sync timed out\n")
+                    self.assertEqual(self.stored()["limit"], 2)
+                else:
+                    self.assertEqual((out, self.stored()["limit"]), ("", 3))
+                self.assertEqual(self.job(root, "050-q")["stage"], "spec")
+        self.sh.md_sync.side_effect = None
+
+    def test_shop_over_limit_never_breaks_the_tick(self):
+        self.workers("shopmac 4 owa,main\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.shop_over_limit("ghost", "t")  # not in workers.txt
+        self.assertIn("ghost", err.getvalue())
+        self.assertFalse(self.board.shop_limit_path().exists())
+        with mock.patch.dict(os.environ):  # unittest without SCRUM_REGISTRY: nothing written
+            os.environ.pop("SCRUM_REGISTRY")
+            with mock.patch.object(self.serve.shoplimit, "report") as rep:
+                self.serve.shop_over_limit("shopmac", "t")
+            rep.assert_not_called()
+        # a failing write: cloud_tick still aborts and the pass goes on
+        self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"},
+                            {"id": "051-y", "stage": "cloud", "shop": "4243", "account": "owa"}])
+        self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+        with mock.patch.object(self.board, "gh_api", return_value=[]), \
+                mock.patch.object(self.serve.shoplimit, "report", side_effect=OSError("disk full")) as rep:
+            cerr, out = self.cloud_out()
+        self.assertEqual(rep.call_count, 2, "the second job is still handled")
+        self.assertEqual(cerr.count("disk full"), 2)
+        self.assertEqual(out, "")
+        root = self.projects["mm"] / "scrum"
+        self.assertEqual([self.job(root, i)["stage"] for i in ("050-x", "051-y")], ["aborted", "aborted"])
+        # the same for a dispatch step
+        self.clear_holds()
+        self.project("mm", [{"id": "049-r", "stage": "cloud", "shop": "1", "account": "owa", "worker": "shopmac",
+                             "lane": "fast", "likely": ["src/a.py"]}, self.queued(likely=["src/b.py"])])
+        self.seed_limit("shopmac", 3)
+        self.sh.md_sync.side_effect = lambda alias=None: (self.serve.shop.TIMED_OUT.__setitem__(alias, time.monotonic()), False)[1]
+        self.addCleanup(self.serve.shop.TIMED_OUT.clear)
+        with mock.patch.object(self.serve.shoplimit, "report", side_effect=OSError("disk full")):
+            got, out, terr = self.tick()
+        self.assertFalse(got)
+        self.assertIn("md-sync failed on shopmac", terr)
+        self.assertIn("disk full", terr)
+        self.sh.md_sync.side_effect = None
+
     def test_no_close_when_abort_refused(self):
         root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
         self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
