@@ -21368,6 +21368,108 @@ class TopCpuStepsTest(unittest.TestCase):
         self.assertEqual((self.root / "digests" / "002" / "waste.md").read_text(), "No catches since the last digest\n")
 
 
+class WeeklyStopsTest(unittest.TestCase):
+    """board.py weekly-stops: weekly/<NNN>/stops.md counts recommended-option answers per stop type."""
+
+    RESETS = 1_800_000_000  # window = [RESETS - 7 days, now]
+    NOW = RESETS - 3600
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.reg = base / "projects.json"
+        self.repos = []
+        for name in ("alpha", "beta"):
+            (base / name / "scrum").mkdir(parents=True)
+            self.repos.append(base / name)
+        self.reg.write_text(json.dumps([str(r) for r in self.repos]))
+        self.w = base / "weekly" / "001"
+        self.w.mkdir(parents=True)
+        (self.w / "window").write_text(f"{self.RESETS}\n")
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.n = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def iso(self, secs):
+        return datetime.fromtimestamp(secs, timezone.utc).isoformat()
+
+    def stamp(self):
+        self.n += 1
+        return self.iso(self.RESETS - 86400 + self.n)
+
+    def ask(self, job, title="Stop A", recommend="a", date=None, kind="ask", **extra):
+        q = {"date": date or self.stamp(), "job": job, "kind": kind, "question": "q", "stopTitle": title,
+             "options": [{"key": "a", "label": "Build it"}, {"key": "b", "label": "Skip it"}], **extra}
+        if title is None:
+            q.pop("stopTitle")
+        if recommend:
+            q["recommend"] = {"key": recommend, "why": "w"}
+        return q
+
+    def pick(self, job, label, date=None, **extra):
+        return {"date": date or self.stamp(), "job": job, "pick": label, **extra}
+
+    def log(self, repo, *lines):
+        (self.repos[repo] / "scrum" / "questions.log").write_text("".join(json.dumps(l) + "\n" for l in lines))
+
+    def rows(self):
+        out = board.weekly_stops("001", now=self.NOW)
+        text = (self.w / "stops.md").read_text()
+        return out, [[c.strip() for c in l.strip("|").split("|")] for l in text.splitlines()[6:] if l.startswith("|")], text
+
+    def test_counts_per_stop_type(self):
+        self.log(0, self.ask("001-x"), self.pick("001-x", "Build it"), self.ask("002-x"), self.pick("002-x", "Skip it"),
+                 self.ask("003-x", title=None), self.pick("003-x", "Build it"))
+        self.log(1, self.ask("001-x"), self.pick("001-x", "Build it"))
+        out, rows, _ = self.rows()
+        self.assertEqual(out, {"id": "001", "stops": 2})
+        self.assertEqual(rows, [["Stop A", "3", "3", "2", "no"], ["(none)", "1", "1", "1", "no"]])
+
+    def test_excludes_auto_and_unrecommended(self):
+        self.log(0, self.ask("001-x"), self.pick("001-x", "Build it", auto=True),
+                 self.ask("002-x"), self.pick("002-x", "Build it", by="auto-answer"),
+                 self.ask("003-x", auto=True), self.pick("003-x", "Build it"),
+                 self.ask("004-x", recommend=None), self.pick("004-x", "Build it"),
+                 self.ask("005-x"),
+                 *[self.ask(f"00{i}-y", kind=k) for i, k in enumerate(("stall", "machine", "refused", "bigboy", "note"), 6)],
+                 *[self.pick(f"00{i}-y", "Build it") for i in range(6, 11)])
+        _, rows, _ = self.rows()
+        self.assertEqual(rows, [["Stop A", "5", "1", "0", "no"]])
+
+    def test_window_and_project_join(self):
+        old = self.iso(self.RESETS - 7 * 86400 - 60)
+        self.log(0, self.ask("001-x", date=old), self.pick("001-x", "Build it", date=old), self.ask("002-x"))
+        self.log(1, self.pick("002-x", "Build it"))
+        _, rows, _ = self.rows()
+        self.assertEqual(rows, [["Stop A", "1", "0", "0", "no"]])
+
+    def test_candidate_rule_and_empty(self):
+        self.log(0, *[l for i in range(3) for l in (self.ask(f"00{i}-x"), self.pick(f"00{i}-x", "Build it"))],
+                 *[l for i in range(3, 5) for l in (self.ask(f"00{i}-x", title="B"), self.pick(f"00{i}-x", "Build it"))],
+                 *[l for i in range(5, 9) for l in (self.ask(f"00{i}-x", title="C"), self.pick(f"00{i}-x", "Build it" if i < 8 else "Skip it"))])
+        _, rows, text = self.rows()
+        self.assertEqual(rows, [["C", "4", "4", "3", "no"], ["Stop A", "3", "3", "3", "yes"], ["B", "2", "2", "2", "no"]])
+        self.assertEqual(board.weekly_stops("001", now=self.NOW), {"id": "001", "stops": 3})
+        self.assertEqual((self.w / "stops.md").read_text(), text)
+        self.log(0)
+        self.assertEqual(board.weekly_stops("001", now=self.NOW)["stops"], 0)
+        self.assertTrue((self.w / "stops.md").read_text().endswith("## Stops by type\n\nNone\n"))
+        out = run_board("weekly-stops", "001")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_unknown_digest(self):
+        (self.w / "window").unlink()
+        out = run_board("weekly-stops", "001")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("no weekly digest", out.stderr)
+        self.assertFalse((self.w / "stops.md").exists())
+        self.assertNotEqual(run_board("weekly-stops", "999").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

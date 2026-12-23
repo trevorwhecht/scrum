@@ -158,6 +158,8 @@
                                    jobs in any registered project whose feature.md quotes it, feature.md quotes,
                                    new (Trevor …) backlog tags, answer notes since the last digest), print
                                    {"id","chat","quotes","backlog","notes"}; a failed source is a one-line note
+  board.py weekly-stops <NNN>      write weekly/<NNN>/stops.md: per stop type, asks, Trevor's answers, answers that took
+                                   the recommended option, Candidate (>= 3 and all of Trevor's); print {"id","stops"}
   board.py digest-questions <NNN>  write digests/<NNN>/questions.md: the ## Repeated questions lines and ## Stops table
                                    computed from questions.log's last 7 days, runs/ names and trevor.md's Since: line
                                    (run after digest-trevor; a Stops row needs a stop after Since), print
@@ -3546,6 +3548,59 @@ def cmd_weekly_start(resets_at, now):
         (d / digest_id / "window").write_text(f"{int(resets_at)}\n")
         (d / digest_id / "jobs.txt").write_text("".join(f"{j}\n" for j in jobs))
     return {"id": digest_id if jobs else None, "jobs": jobs}
+
+
+def weekly_stops(digest_id, now=None) -> dict:
+    """Write weekly/<NNN>/stops.md: per stopTitle ((none) when absent) the `kind: ask` lines of every registered project's
+    questions.log dated in [window - 7 days, now] (window = weekly/<NNN>/window), how many Trevor answered (a joined pick
+    with no auto and no by), how many of those took the recommended option (the pick equals the label of the option whose
+    key is recommend.key; an auto ask or one without recommend never does), and Candidate yes when took recommended is at
+    least 3 and equals Trevor's answers. Asks join to picks per project and job (_join_picks). Same inputs, same bytes.
+    Returns {"id", "stops": rows}."""
+    d = weekly_dir() / str(digest_id)
+    if not DIGEST_RE.fullmatch(str(digest_id)) or not (d / "window").is_file():
+        raise SystemExit(f"no weekly digest {digest_id!r}")
+    try:
+        resets_at = int((d / "window").read_text().strip())
+    except ValueError:
+        raise SystemExit(f"weekly digest {digest_id!r}: window is not a number")
+    now = time.time() if now is None else now
+    since, rows = resets_at - 7 * 86400, {}
+    for repo in projects().values():
+        log = [(at, q) for q in _json_lines(repo / "scrum" / "questions.log")
+               if (at := _epoch(q.get("date"))) is not None and since <= at <= now]
+        jobs = [str(q.get("job")) for _, q in log]
+        asks = {i: i for i, (_, q) in enumerate(log) if q.get("kind") == "ask"}
+        picks = [i for i, (_, q) in enumerate(log) if q.get("pick") is not None]
+        joined = _join_picks(asks, picks, jobs)
+        for i in asks:
+            q = log[i][1]
+            row = rows.setdefault(str(q.get("stopTitle") or "(none)"), [0, 0, 0])
+            row[0] += 1
+            if i not in joined or q.get("auto") is True:
+                continue
+            pick = log[joined[i]][1]
+            if pick.get("auto") or pick.get("by"):
+                continue
+            row[1] += 1
+            rec = q.get("recommend")
+            opts = q.get("options") if isinstance(q.get("options"), list) else []
+            want = next((o.get("label") for o in opts if isinstance(o, dict) and isinstance(rec, dict)
+                         and o.get("key") == rec.get("key")), None)
+            if want is not None and pick["pick"] == want:
+                row[2] += 1
+    lines = [f"# Weekly stops: digest {digest_id}", "", "## Stops by type", ""]
+    if rows:
+        lines += ["| Stop type | Asked | Answered by Trevor | Took recommended | Candidate |", "|---|---|---|---|---|"]
+        for title, (asked, trevor, took) in sorted(rows.items(), key=lambda r: (-r[1][0], r[0])):
+            lines.append(f"| {title.replace('|', '/')} | {asked} | {trevor} | {took} | "
+                         f"{'yes' if took >= 3 and took == trevor else 'no'} |")
+    else:
+        lines.append("None")
+    tmp = d / "stops.md.tmp"
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, d / "stops.md")
+    return {"id": str(digest_id), "stops": len(rows)}
 
 
 def cmd_digest_trim(root, digest_id):
@@ -15117,6 +15172,7 @@ def main(argv=None):
     sub.add_parser("pipeline-fit").add_argument("digest")
     sub.add_parser("digest-trevor").add_argument("digest")
     sub.add_parser("digest-questions").add_argument("digest")
+    sub.add_parser("weekly-stops").add_argument("digest")
     sub.add_parser("process-health").add_argument("digest")
     sub.add_parser("e2e-weekly").add_argument("--live", action="store_true")
     sub.add_parser("window-report")
@@ -15337,6 +15393,8 @@ def main(argv=None):
         print(json.dumps(cmd_pipeline_fit(a.dir, a.digest)))
     elif a.cmd == "digest-trevor":
         print(json.dumps(cmd_digest_trevor(a.dir, a.digest)))
+    elif a.cmd == "weekly-stops":
+        print(json.dumps(weekly_stops(a.digest)))
     elif a.cmd == "digest-questions":
         print(json.dumps(cmd_digest_questions(a.dir, a.digest)))
     elif a.cmd == "process-health":
