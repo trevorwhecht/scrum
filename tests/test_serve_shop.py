@@ -1606,20 +1606,25 @@ class ShopTickTest(unittest.TestCase):
     def test_clone_failure_holds_the_job_not_the_worker(self):
         """Job 2195: job A's clone fails on shopmac every pass; A waits there with a shop_step_failed gate, B goes to
         the worker the next tick, and A is tried again once SHOP_RETRY_EVERY has passed."""
-        # a loaded run can take over SHOP_SLOW_TICK for a pass, and the slow pass's extra `steps` stderr line breaks the exact stderr checks
+        # a loaded run can take over SHOP_SLOW_TICK for a pass, and the slow pass's extra `steps` line is a shop: mm: line too
         slow = mock.patch.object(self.serve, "SHOP_SLOW_TICK", float("inf"))
         slow.start()
         self.addCleanup(slow.stop)
         root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
         self.sh.clone.side_effect = lambda project, url, alias: (False, "not a fast-forward")
+
+        def tick():  # redirected streams are process-wide: another thread's output can land in them, so compare only shop: mm: lines
+            got, *streams = self.tick()
+            return (got, *("".join(l for l in s.splitlines(True) if l.startswith("shop: mm:")) for s in streams))
+
         t0 = time.time()
-        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac: not a fast-forward\n"))
+        self.assertEqual(tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac: not a fast-forward\n"))
         self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "the worker is not backed off")
         self.backed_off(t0, job="043-a")
         self.sh.reset_mock()
         self.sh.clone.side_effect = None
         self.sh.clone.return_value = (True, "")
-        self.assertEqual(self.tick(), (True, "shop: mm: 044-b: started on shopmac (pid 4242, account owa)\n", ""))
+        self.assertEqual(tick(), (True, "shop: mm: 044-b: started on shopmac (pid 4242, account owa)\n", ""))
         self.assertEqual(self.job(root, "044-b")["worker"], "shopmac")
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         gates = (root / "jobs" / "043-a" / "queue-gates.txt").read_text()
@@ -1632,7 +1637,7 @@ class ShopTickTest(unittest.TestCase):
             board = json.loads((root / "board.json").read_text())
             next(j for j in board["jobs"] if j["id"] == "044-b")["stage"] = "done"  # B finished: no overlap holds A
             (root / "board.json").write_text(json.dumps(board))
-            self.assertEqual(self.tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+            self.assertEqual(tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
             self.assertEqual(self.serve.SHOP_JOB_HOLD, {})
 
     def test_setup_failure_still_backs_off_the_worker(self):

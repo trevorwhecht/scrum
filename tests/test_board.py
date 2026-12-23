@@ -39,6 +39,7 @@ def tearDownModule():
 
 BOARD_PY = ROOT / "skills" / "trevskills-scrum" / "board.py"
 CALLER_CLAUDE_PID = board.caller_claude_pid  # the real one; fixtures patch it so the test runner's claude is never recorded
+SESSION_ALIVE_FN = board.session_alive_fn  # the real one; SpawnTest patches it, its liveness tests put it back over a fake ps
 
 
 def run_board(*argv, env=None, input=None):
@@ -10351,6 +10352,7 @@ class QuickJobTest(unittest.TestCase):
 
 class SpawnTest(unittest.TestCase):
     """B spawn: the one headless `claude -p` launcher. SCRUM_CLAUDE / board.CLAUDE point at a stub that records how it ran."""
+    WAIT_S = 60  # every wait on the stub or its output: it starts at nice 10, so a loaded run can take far longer than alone
     STUB = """import json, os, sys
 st, null = os.fstat(0), os.stat(os.devnull)
 rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "notifier": os.environ.get("CLAUDE_NOTIFIER_DISABLE"),
@@ -10381,9 +10383,19 @@ print("stub err", file=sys.stderr)
             patch.start()
             self.addCleanup(patch.stop)
         no_claude_pid(self)
+        # no session reads alive: a real `ps` that times out under load reads every job alive and spawn then refuses
+        dead = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)
+        dead.start()
+        self.addCleanup(dead.stop)
+
+    def real_liveness(self):
+        """The real session_alive_fn for the rest of this test, which must fake its `ps`."""
+        real = mock.patch.object(board, "session_alive_fn", SESSION_ALIVE_FN)
+        real.start()
+        self.addCleanup(real.stop)
 
     def records(self, n=1):
-        end = time.time() + 30
+        end = time.time() + self.WAIT_S
         lines = []
         while time.time() < end:
             lines = self.out.read_text().splitlines() if self.out.exists() else []
@@ -10404,7 +10416,7 @@ print("stub err", file=sys.stderr)
         """The stub's argv (after the binary) for one in-process spawn."""
         self.out.unlink(missing_ok=True)
         proc, _ = board.spawn(self.root, "999-not-a-job", action, prompt, model=model)
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         return self.records()[0]["argv"]
 
     def mcp_run(self, job_id, home, fields=None, feature=None, flags=None, env=None):
@@ -10415,10 +10427,9 @@ print("stub err", file=sys.stderr)
             (self.root / "jobs" / job_id / "feature.md").write_text(feature)
         self.out.unlink(missing_ok=True)
         extra = {"flags": flags} if flags else {}
-        with mock.patch.dict(os.environ, {"HOME": str(home), **(env or {})}), \
-                mock.patch.object(board, "session_alive_fn", return_value=lambda job: False):
+        with mock.patch.dict(os.environ, {"HOME": str(home), **(env or {})}):
             proc, _ = board.spawn(self.root, job_id, "approve", "/p", model="sonnet", **extra)
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         argv = self.records()[0]["argv"]
         cfg = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text()) if "--mcp-config" in argv and not flags else None
         return argv, cfg
@@ -10492,15 +10503,11 @@ print("stub err", file=sys.stderr)
             default, _ = board.spawn(self.root, "999-not-a-job", "approve", "/p", model="sonnet")
             low, _ = board.spawn(self.root, "999-not-a-job", "ui-sweep", "/p", model="sonnet", nice=19)
         for p in (default, low):
-            p.wait(timeout=10)
+            p.wait(timeout=self.WAIT_S)
         self.assertEqual([c.args for c in prio.call_args_list],
                          [(os.PRIO_PROCESS, default.pid, 10), (os.PRIO_PROCESS, low.pid, 19)])
 
     def hot_job(self, job_id="912-hand", **fields):
-        if not getattr(self, "_dead", None):  # no live session reads alive for these ids
-            self._dead = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)
-            self._dead.start()
-            self.addCleanup(self._dead.stop)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", **fields}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
         return job_id
@@ -10617,7 +10624,7 @@ print("stub err", file=sys.stderr)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec"}]}))
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), mock.patch.object(board, "queue_start", return_value=False):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
 
     def test_spawn_hold_only_spec_starts(self):
@@ -10638,13 +10645,13 @@ print("stub err", file=sys.stderr)
                     (self.root / "board.json").write_text(json.dumps({"jobs": []}))
                 with hot:
                     proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet", **kw)
-                proc.wait(timeout=10)
+                proc.wait(timeout=self.WAIT_S)
                 self.assertEqual(len(self.records()), 1)
         job_id = self.hot_job("914-calm")
         self.out.unlink(missing_ok=True)
         with mock.patch.object(board, "hand_hold", return_value=None):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
         self.assertNotIn("queued_launch", self.job_row(job_id))
 
@@ -10675,14 +10682,14 @@ print("stub err", file=sys.stderr)
                 job_id = self.heavy_board(job_lane=lane)
                 with mock.patch.object(board, "projects", return_value={}):
                     proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet")
-                proc.wait(timeout=10)
+                proc.wait(timeout=self.WAIT_S)
                 self.assertEqual(len(self.records()), 1)
 
     def test_heavy_cap_below_cap_starts_heavy(self):
         job_id = self.hot_job("916-solo", lane="standard")
         with mock.patch.object(board, "projects", return_value={}):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
 
     def test_spawn_cli_never_holds(self):
@@ -10691,7 +10698,7 @@ print("stub err", file=sys.stderr)
         # hold the launch, so only the hot CPU is under test.
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400", SCRUM_FREE_RAM="90", SCRUM_SWAP_PCT="0",
                              SCRUM_VM_PRESSURE="1"):
-            # The CLI child scans real `ps` (hot_job's mock does not reach it): under full-suite load that scan times out
+            # The CLI child scans real `ps` (setUp's mock does not reach it): under full-suite load that scan times out
             # (every job then reads alive) or sees another test's process line holding the id. Only the hold is under
             # test, so the child runs with no live session, not on a ps reading that load can change.
             shim = (f"import sys; sys.path.insert(0, {str(BOARD_PY.parent)!r}); import board; "
@@ -10723,7 +10730,7 @@ print("stub err", file=sys.stderr)
         getattr(time, "tzset", lambda: None)()
         with mock.patch.object(board, "datetime", FrozenDatetime):
             proc, log = board.spawn(self.root, "999-not-a-job", "start", "/p")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(str(log), "runs/20261206-174605-start-999-not-a-job.log")
 
     def test_spawn_that_never_started_leaves_no_log(self):
@@ -10747,8 +10754,9 @@ print("stub err", file=sys.stderr)
         self.assertTrue(rec["new_session"])
         self.assertTrue(rec["stdin_devnull"])
         log = self.root / line["log"]
-        for _ in range(200):
-            if "stub err" in log.read_text():
+        end = time.time() + self.WAIT_S
+        while time.time() < end:
+            if all(s in log.read_text() for s in ("stub out", "stub err")):  # stdout flushes only at exit
                 break
             time.sleep(0.05)
         self.assertIn("stub out", log.read_text())
@@ -10840,15 +10848,15 @@ print("stub err", file=sys.stderr)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "build", "lane": "standard"}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True)
         proc, _ = board.spawn(self.root, job_id, "start", "/trevskills-scrum start 1274")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         job = board.find(board.read_board(self.root), job_id)
         self.assertEqual(job.get("pid"), proc.pid)
         ps = subprocess.CompletedProcess([], 0, stdout=f"{proc.pid} ?? claude -p /trevskills-scrum start 1274\n", stderr="")
         with mock.patch.object(board.subprocess, "run", return_value=ps):
-            self.assertTrue(board.session_alive_fn()(job))
+            self.assertTrue(SESSION_ALIVE_FN()(job))
         # a later spawn replaces the pid with the new session's
         proc2, _ = board.spawn(self.root, job_id, "resume", "/trevskills-scrum resume 1274")
-        proc2.wait(timeout=10)
+        proc2.wait(timeout=self.WAIT_S)
         self.assertEqual(board.find(board.read_board(self.root), job_id).get("pid"), proc2.pid)
 
     def test_spawn_lean_start(self):
@@ -10870,7 +10878,7 @@ print("stub err", file=sys.stderr)
         def run(job_id):
             self.out.unlink(missing_ok=True)
             proc, _ = board.spawn(self.root, job_id, "approve", "/p")
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
             rec = self.records()[0]
             settings = json.loads(rec["argv"][rec["argv"].index("--settings") + 1])
             return rec, settings
@@ -10915,11 +10923,11 @@ print("stub err", file=sys.stderr)
             self.assertFalse(self.out.exists(), "nothing launched: the stub never ran")
             self.assertEqual(board.find(board.read_board(self.root), job_id), {"id": job_id, "stage": "spec", "pid": 4242})
             proc, _ = board.spawn(self.root, "run-all", "run-all", "/trevskills-scrum run-all")  # not on the board
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
         self.assertEqual(self.records()[0]["argv"][:2], ["-p", "/trevskills-scrum run-all"])
         with mock.patch.object(board, "session_alive_fn", return_value=lambda job: False):
             proc, log = board.spawn(self.root, job_id, "start")
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
         self.assertEqual(self.records(2)[1]["argv"][:2], ["-p", f"/trevskills-scrum start {job_id}"])
         job = board.find(board.read_board(self.root), job_id)
         self.assertEqual((job["runlog"], job["pid"]), (log, proc.pid))
@@ -10927,6 +10935,7 @@ print("stub err", file=sys.stderr)
     def test_spawn_lets_the_jobs_own_session_hand_off(self):
         """Job 1275: `B spawn <id> start` run from the job's own session (a simple hand-off from Trevor's chat, a
         cloud-home schema auto-migrate) is not refused for that session; any other live claude line for it still is."""
+        self.real_liveness()
         job_id = "912-handoff"
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", "pid": 5151}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True)
@@ -10954,6 +10963,7 @@ print("stub err", file=sys.stderr)
 
     def test_spawn_skips_the_callers_whole_process_tree(self):
         """Job 1329: the chat's `zsh -c` line holding the job id (a child of its claude caller) is not a live session."""
+        self.real_liveness()
         job_id = "913-chat-shell"
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec"}]}))
         ps = lambda out: mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=out, returncode=0))
@@ -10962,16 +10972,13 @@ print("stub err", file=sys.stderr)
             with ps(chat + f"6161 ?? claude -p /trevskills-scrum start {job_id}\n"), self.assertRaises(SystemExit):
                 board.spawn(self.root, job_id, "start", caller=5151)
             with ps(chat):
-                board.spawn(self.root, job_id, "start", caller=5151)[0].wait(timeout=10)
+                board.spawn(self.root, job_id, "start", caller=5151)[0].wait(timeout=self.WAIT_S)
 
     def test_spawn_sets_runlog(self):
         job_id = board.cmd_new(self.root, "x")
         board.cmd_set(self.root, job_id, ["tty=ttys004"])
-        alive = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)  # never this Mac's ttys004
-        alive.start()
-        self.addCleanup(alive.stop)
         proc, log = board.spawn(self.root, job_id, "resume")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         job = json.loads((self.root / "board.json").read_text())["jobs"][0]
         self.assertEqual(job["runlog"], log)
         self.assertRegex(log, rf"^runs/\d{{8}}-\d{{6}}-resume-{job_id}\.log$")
@@ -21316,7 +21323,7 @@ class TopCpuStepsTest(unittest.TestCase):
 
     def test_skips_old_and_bad_lines(self):
         S = self.S
-        old = f"2023-11-14T22:13:20Z check w wait=1.0s run=2.0s load5=1.00 cores=8"
+        old = "2023-11-14T22:13:20Z check w wait=1.0s run=2.0s load5=1.00 cores=8"
         out = self.waste(old, "garbage", self.line(S, cwd="ok", cpu="1.0").replace("2023-11-14T22:13:20Z", "not-a-time"),
                          self.line(S, cwd="bad", cpu="x"))
         self.assertEqual(out, "No catches since the last digest\n")
