@@ -10090,6 +10090,13 @@ def shop_jobs_by_worker(clone=None):
                                for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop"))
 
 
+def shop_quick_by_worker():
+    """shop_jobs_by_worker's count of only the quick jobs (quick_job), so the rest of each worker's count is its builds
+    against the reserved quick slot (serve.shop_slot_refusal)."""
+    return Counter(j.get("worker") or "shopmac" for r in projects().values() for j in read_board(r / "scrum")["jobs"]
+                   if j.get("stage") == "cloud" and j.get("shop") and quick_job(r / "scrum", j))
+
+
 def swap_grew(swap):
     """True when swap is more than 1 point of RAM above the oldest reading of the last SWAP_GROWTH_SECS, or more than
     5 points above the lowest reading in that window (a large rebound after a fall). Records swap

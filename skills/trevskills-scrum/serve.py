@@ -4874,12 +4874,23 @@ def shop_limit_view(states, workers, on) -> dict:
     return out
 
 
-def shop_worker(why=None):
+def shop_slot_refusal(limit, on, quick_on, quick) -> str | None:
+    """Why a shop worker whose limit is `limit`, running `on` shop jobs (`quick_on` of them quick, board.quick_job),
+    takes no job now: "full" with `limit` or more on it; "reserved" for a job that is not quick once the others already
+    fill limit - 1 (job 3106: one slot of a limit of 2 or more is a quick job's; a limit of 1 reserves none). None when
+    it has room."""
+    if on >= limit:
+        return "full"
+    return "reserved" if not quick and limit >= 2 and on - quick_on >= limit - 1 else None
+
+
+def shop_worker(why=None, quick=False):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
     SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer
     than its limit (job 3098: shoplimit.current of its shop_limits() record under its workers.txt max; a lowered limit
-    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
+    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac) and, unless `quick` (for a
+    board.quick_job), has room beside its reserved quick slot (shop_slot_refusal), is shop.ready(alias)
     and has an account: pick_account's own order (soonest seven-day reset), then prefer= each of the worker's accounts
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all.
@@ -4904,11 +4915,13 @@ def shop_worker(why=None):
     if not workers:
         return
     on = board.shop_jobs_by_worker()  # each worker's shop jobs, every board
+    quick_on = board.shop_quick_by_worker()
     limits = shop_limits()
     for w in workers:
         limit, limit_why = shoplimit.current(limits.get(w.alias), w.max)
-        if on[w.alias] >= limit:
-            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})"
+        if refusal := shop_slot_refusal(limit, on[w.alias], quick_on[w.alias], quick):
+            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})" if refusal == "full" \
+                else f"one slot of limit {limit} of {w.max} is reserved for a quick job ({limit_why})"
             continue
         if not (ready := shop.ready(alias=w.alias))["ready"]:
             why[w.alias] = part = shop_unready_part(ready)
@@ -4930,12 +4943,14 @@ def shop_worker(why=None):
             why[w.alias] = "no ready account"
 
 
-def shop_full():
-    """The alias of every shop.workers() worker already running its limit (job 3098: shoplimit.effective under its max,
-    as shop_worker) of stage-cloud shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in
-    file order: shop_tick's shop_full:<alias> gates (job 1558)."""
-    on, limits = board.shop_jobs_by_worker(), shop_limits()
-    return [w.alias for w in shop.workers() if on[w.alias] >= shoplimit.effective(limits.get(w.alias), w.max)]
+def shop_full(quick=False):
+    """The alias of every shop.workers() worker with no slot for a job (a board.quick_job with `quick`), by
+    shop_slot_refusal on its limit (job 3098: shoplimit.effective under its max, as shop_worker) and the stage-cloud
+    shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in file order: shop_tick's
+    shop_full:<alias> gates (job 1558)."""
+    on, quick_on, limits = board.shop_jobs_by_worker(), board.shop_quick_by_worker(), shop_limits()
+    return [w.alias for w in shop.workers()
+            if shop_slot_refusal(shoplimit.effective(limits.get(w.alias), w.max), on[w.alias], quick_on[w.alias], quick)]
 
 
 def write_shop_room():
@@ -5131,6 +5146,24 @@ def passed_over(root, pool, gates, why=None):
             board.note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
 
 
+def reserved_text(alias) -> str:
+    """The reason text of a shop_full:<alias> gate on a worker whose only free slot is a quick job's (job 3106)."""
+    return f"shop_full:{alias} (its free slot is reserved for a quick job)"
+
+
+def passed_full(root, held, otherwise, why=None):
+    """passed_over for shop_tick jobs no worker has room for: a shop_full:<alias> gate for each shop_full worker of the
+    job's kind (quick or not, board.quick_job), else the `otherwise` gates (with their `why` texts); a worker full only
+    because of its reserved quick slot says so (reserved_text)."""
+    if not held:
+        return
+    full, full_quick = shop_full(), shop_full(quick=True)
+    quick = [j for j in held if board.quick_job(root, j)]
+    reserved = {f"shop_full:{a}": reserved_text(a) for a in full if a not in full_quick}
+    for group, maxed, texts in ((quick, full_quick, {}), ([j for j in held if j not in quick], full, reserved)):
+        passed_over(root, group, [f"shop_full:{a}" for a in maxed] or otherwise, {**(why or {}), **texts})
+
+
 SHOP_TICK_LOCK = threading.Lock()  # job 1794: held while shop_tick_bg's thread runs its passes; one at a time, every project
 SHOP_TICK_THREADS = []  # every shop_tick thread shop_tick_bg started; tests join them
 # job 1794: the project whose shop_tick pass shop_tick_bg's thread runs now, and the job that pass took (shop_tick sets it)
@@ -5285,8 +5318,7 @@ def shop_tick(project, repo, root) -> bool:
         if not board.shop_project_excluded(root, shop=True, tunnel=True):  # job 2924: only the tunnel marker refuses
             jobs = board.read_board(root)["jobs"]
             held = shop_held_pool(project, root, jobs)
-            maxed = shop_full() if held else []
-            passed_over(root, held, [f"shop_full:{a}" for a in maxed] or [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
+            passed_full(root, held, [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
         return False
     jobs_dir = Path(root) / "jobs"
     is_child = lambda j: j["stage"] == "waiting" and bool(j.get("parent"))  # held_work's other kind is a launch
@@ -5324,26 +5356,31 @@ def shop_tick(project, repo, root) -> bool:
         except (Exception, SystemExit) as e:
             print(f"shop: {project}: {job_id}: simple-fit failed: {e}", file=sys.stderr, flush=True)
 
-    port, w, account = board.shop_tunnel_port(root), None, None
-    for w, account in shop_worker():  # the first with room, ready and an account
+    port, w, account, plain = board.shop_tunnel_port(root), None, None, True
+    quick = [j for j in pool if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"]
+    for w, account in shop_worker(quick=bool(quick)):  # the first with room, ready and an account
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
-            break
-        SHOP_WHY[w.alias] = f"no shop tunnel {port}"
+            plain = not quick or w.alias not in shop_full()  # job 3106: room beside the reserved quick slot
+            if plain or shop_unheld(root, quick, w.alias):
+                break
+        else:
+            SHOP_WHY[w.alias] = f"no shop tunnel {port}"
     else:
         w, account = None, None
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
-        maxed = shop_full() if pool else []
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
-        passed_over(root, pool, [f"shop_full:{a}" for a in maxed] or unready,
-                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
+        passed_full(root, pool, unready, {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
         return False
     alias, mains = w.alias, 0
     pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
     # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
     full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
-    heavy_held = []
+    heavy_held, reserved = [], []
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
+        if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
+            reserved.append(job)
+            continue
         if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker
             mains += 1
             heavy_held.append(job)
@@ -5356,7 +5393,8 @@ def shop_tick(project, repo, root) -> bool:
             break
     else:
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
-        if not (new or mains == len(pool) and new_ok()):  # a pool of main jobs only holds no new work
+        passed_over(root, reserved, [f"shop_full:{alias}"], {f"shop_full:{alias}": reserved_text(alias)})
+        if not (plain and (new or mains == len(pool) and new_ok())):  # new work is never quick  # a pool of main jobs only holds no new work
             return False
         new, busy = True, None
         terms = board.main_only_terms()  # read before cmd_next's lock; fits never asks Jev
