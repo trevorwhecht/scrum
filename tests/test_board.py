@@ -8588,8 +8588,9 @@ class BoardTest(unittest.TestCase):
         queued = self.aged("Queued", 25 * 60, stage="check", reason="waiting: E2E queue")
         live = self.aged("Live", 25 * 60, stage="build", lane="simple")
         got = board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live)
-        self.assertEqual(sorted(got), sorted([by_hand, ops, past]))
-        for jid in (future, paused, shop, queued, live):
+        self.assertEqual(sorted(got), sorted([by_hand, ops, past, queued]))
+        self.assertIn("queue for over 24 h", self.get(queued)["reason"])
+        for jid in (future, paused, shop, live):
             self.assertNotIn("stalled", self.get(jid), jid)
 
     def test_watchdog_net_play_queued_job_is_held_by_the_queue(self):
@@ -8597,26 +8598,30 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertNotIn("stalled", self.get(queued))
 
-    def test_watchdog_net_asks_once_for_a_waiting_job_whose_parent_is_done(self):
-        """onewitharts 177: waiting since 10/25 under a parent that is done."""
-        parent = self.aged("Parent", 1, stage="done")
-        kid = self.aged("Kid", 25 * 60, stage="waiting", parent=parent)
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
-        got = self.get(kid)
-        self.assertEqual((got["stage"], got["stopTitle"]), ("needs-human", "DEPENDENCY"))
-        self.assertEqual([(o["label"], o["command"]) for o in got["options"]],
-                         [("Put it back on the backlog", f"abort {kid} --requeue"), ("Remove it", f"abort {kid}")])
-        self.assertEqual(got["recommend"]["key"], "a")
-        before = self.jobs()
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
-        self.assertEqual(self.jobs(), before, "the second pass asks nothing")
+    def log_lines(self):
+        path = self.root / "questions.log"
+        return [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
 
-    def test_watchdog_net_asks_for_a_waiting_job_whose_dependency_is_aborted_or_missing(self):
+    def test_watchdog_dead_wait_requeues_with_no_ask(self):
+        """onewitharts 177: waiting since 10/25 under a parent that is done; a dependency aborted or missing."""
+        parent = self.aged("Parent", 1, stage="done")
         gone = self.aged("Gone dep", 1, stage="aborted")
+        kid = self.aged("Kid", 25 * 60, stage="waiting", parent=parent)
         a = self.aged("On aborted", 25 * 60, stage="waiting", depends_on=[gone])
         b = self.aged("On missing", 25 * 60, stage="waiting", depends_on=["999-nothing"])
-        board.cmd_watchdog(self.root, alive=lambda job: False)
-        self.assertEqual([self.get(j)["stage"] for j in (a, b)], ["needs-human", "needs-human"])
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
+        for jid, cause in ((kid, f"its parent {parent} is done"), (a, f"{gone} was aborted or removed"),
+                           (b, "999-nothing was aborted or removed")):
+            got = self.get(jid)
+            self.assertEqual(got["stage"], "aborted", jid)
+            self.assertIn(cause, got["reason"])
+            for key in ("question", "stopTitle", "options"):
+                self.assertNotIn(key, got)
+        lines = [x for x in self.log_lines() if x["job"] in (kid, a, b)]
+        self.assertEqual([(x["kind"], x.get("auto")) for x in lines], [("stall", True)] * 3)
+        before = self.jobs()
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
+        self.assertEqual(self.jobs(), before, "the second pass changes nothing")
 
     def test_watchdog_net_leaves_a_job_waiting_behind_a_closed_done_aborted_dependency(self):
         """Job 1717: an obsolete: or looks already fixed: aborted sibling satisfies depends_on, as dep_met says."""
@@ -8642,33 +8647,33 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.jobs(), before)
         self.assertEqual(len(shapes), 5)
 
-    def test_watchdog_asks_once_for_a_day_old_queue_wait_with_no_session(self):
+    def test_watchdog_stale_queue_wait_stalls_with_no_ask(self):
         """Job 1519: a Check, Build or E2E queue wait held for days was skipped by every watchdog net."""
         parent = self.aged("Parent", 1, stage="running", lane="runall")
-        old = self.aged("Old E2E wait", 25 * 60, stage="check", reason="waiting: E2E queue")
-        kid = self.aged("Old Build wait", 25 * 60, stage="check", reason="waiting: Build queue", parent=parent)
+        e2e = self.aged("Old E2E wait", 25 * 60, stage="check", reason="waiting: E2E queue")
+        build = self.aged("Old Build wait", 25 * 60, stage="check", reason="waiting: Build queue", parent=parent)
+        chk = self.aged("Old Check wait", 25 * 60, stage="check", reason="waiting: Check queue")
         fresh = self.aged("Fresh wait", 23 * 60, stage="check", reason="waiting: Check queue")
         live = self.aged("Live wait", 25 * 60, stage="check", reason="waiting: Check queue")
         other = self.aged("Not queued", 25 * 60, stage="waiting", depends_on=[parent])
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live), [])
-        got = self.get(old)
-        self.assertEqual((got["stage"], got["stopTitle"]), ("needs-human", "CHECKS_FAILING"))
-        self.assertTrue(got["question"].startswith("blocked: waited on the E2E queue for over 24 h"), got["question"])
-        self.assertIn("dead process", got["question"])
-        self.assertLess(len(got["question"].split()), 40)
-        self.assertEqual([(o["label"], o["command"]) for o in got["options"]],
-                         [("Try again", f"resume {old}"), ("Put it back on the backlog", f"abort {old} --requeue")])
-        self.assertEqual(got["recommend"]["key"], "a")
-        got = self.get(kid)
-        self.assertEqual(got["stage"], "needs-human")
-        self.assertTrue(got["question"].startswith("blocked: waited on the Build queue for over 24 h"), got["question"])
-        self.assertEqual([o["command"] for o in got["options"]], [f"resume {kid}", f"abort {kid}"])
+        self.assertEqual(sorted(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live)),
+                         sorted([e2e, build, chk]))
+        for jid, name in ((e2e, "E2E"), (build, "Build"), (chk, "Check")):
+            got = self.get(jid)
+            self.assertEqual((got["stage"], got["stalled"]), ("check", True), jid)
+            self.assertTrue(got["reason"].startswith("stalled: "), got["reason"])
+            self.assertIn(f"waited on the {name} queue for over 24 h", got["reason"])
+            for key in ("question", "stopTitle", "options"):
+                self.assertNotIn(key, got)
+        lines = [x for x in self.log_lines() if x["job"] in (e2e, build, chk)]
+        self.assertEqual([(x["kind"], x.get("auto")) for x in lines], [("stall", True)] * 3)
         for jid, stage, reason in ((fresh, "check", "waiting: Check queue"), (live, "check", "waiting: Check queue"),
                                    (other, "waiting", None)):
             self.assertEqual((self.get(jid)["stage"], self.get(jid).get("reason")), (stage, reason), jid)
+            self.assertNotIn("stalled", self.get(jid))
         before = self.jobs()
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live), [])
-        self.assertEqual(self.jobs(), before, "the second pass asks nothing")
+        self.assertEqual(self.jobs(), before, "the second pass flags nothing")
 
     def test_watchdog_net_runs_ps_only_for_a_candidate(self):
         self.aged("Fresh", 1, stage="build")
