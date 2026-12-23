@@ -220,6 +220,24 @@ class ControlTest(Base):
         s = [c for c in self.api_calls() if c[1].endswith("/search")][0]
         self.assertEqual((s[2]["q"], s[2]["type"]), ("opera", "playlist"))
 
+    def test_play_own_playlist_list_end_and_direct_uri(self):
+        """An empty page ends the list even with a next link, and a spotify: URI never reads the list."""
+        real = self.fake_http
+
+        def http(method, url, headers=None, data=None):
+            if urllib.parse.urlparse(url).path == "/v1/me/playlists":
+                real(method, url, headers, data)
+                return 200, json.dumps({"items": [], "next": "more"}).encode()
+            return real(method, url, headers, data)
+        self.routes["GET /search"] = (200, {"playlists": {"items": [{"uri": "spotify:playlist:PUB", "name": "Beam Me Up!"}]}})
+        with unittest.mock.patch.object(spotify, "_http", side_effect=http):
+            spotify.play("beam me up", "playlist")
+            self.assertEqual(len([c for c in self.api_calls() if c[1] == "/v1/me/playlists"]), 1)
+            self.calls.clear()
+            spotify.play("spotify:playlist:P1", "playlist")
+        self.assertFalse([c for c in self.api_calls() if c[1] == "/v1/me/playlists"])
+        self.assertEqual(json.loads(self.play_call()[3]), {"context_uri": "spotify:playlist:P1"})
+
     def test_play_own_playlist_missing_scope(self):
         self.own_pages(403)
         with self.assertRaises(mcp_bridge.ToolError) as cm:
