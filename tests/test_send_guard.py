@@ -53,6 +53,8 @@ class SendGuardTest(unittest.TestCase):
             f"G={GMAIL}; python3 \"$G\" send --to bob@x.com --body-file b",
             f"cat <<EOF | python3 {GMAIL} send --to bob@x.com --body-file -\nhello\nEOF",
             f"uv run {GMAIL} send --to bob@x.com --body-file b",
+            f"echo --cc=bob@x.com | xargs python3 {GMAIL} send --to me@example.com --body-file b",
+            f"{IMSG} chat6195550111 hi",
         ):
             with self.subTest(command=command):
                 reason = self.run_guard(command)
