@@ -19106,6 +19106,27 @@ class UsageAllowanceTest(unittest.TestCase):
         a = board.usage_allowance(usage(five=(20, 5 * 3600 + 600)), USAGE_NOW, 0)  # reset past a full window: 0 % elapsed
         self.assertEqual((int(a), a.reason[:8]), (0, "pace 5h "))
 
+    def test_elapsed_pct_clamps_and_spans(self):
+        """Job 3129: the share of a window already gone, 0 to 100, which the pace hold and the dashboard pace line share."""
+        now = USAGE_NOW
+        self.assertEqual(board.elapsed_pct("seven_day", now + 3.5 * 86400, now), 50.0)
+        self.assertEqual(board.elapsed_pct("seven_day", now + 86400, now), 600 / 7)  # 6 of 7 days gone: 85.71...
+        self.assertEqual(round(board.elapsed_pct("seven_day", now + 86400, now), 1), 85.7)
+        self.assertEqual(board.elapsed_pct("seven_day", now, now), 100)
+        self.assertEqual(board.elapsed_pct("seven_day", now - 3600, now), 100, "a reset already past never reads over 100")
+        self.assertEqual(board.elapsed_pct("seven_day", now + 8 * 86400, now), 0, "a reset over a week away never reads under 0")
+        self.assertEqual(board.elapsed_pct("five_hour", now + 2.5 * 3600, now), 50.0)
+        self.assertEqual(board.elapsed_pct("five_hour", now + 3600, now), 80.0)
+        self.assertEqual(board.elapsed_pct("five_hour", now + 3.5 * 86400, now), 0, "the 5-hour span, not the week's")
+
+    def test_usage_allowance_pace_hold_reads_elapsed_pct(self):
+        """Job 3129: the pace hold takes its elapsed % from board.elapsed_pct, so the dashboard's number is the gate's."""
+        u = usage(seven=(60, 5 * 86400))  # 2 of 7 days gone (29 %): 60 % used leads by 31 points
+        self.assertEqual(str(board.usage_allowance(u, USAGE_NOW, 0).reason)[:36], "pace 7d 60% used at 29% elapsed, res")
+        with mock.patch.object(board, "elapsed_pct", return_value=55) as shared:
+            self.assertIsNone(board.usage_allowance(u, USAGE_NOW, 0), "60 % used at 55 % elapsed is under the lead")
+        shared.assert_called_once_with("seven_day", USAGE_NOW + 5 * 86400, USAGE_NOW)
+
     def test_pace_lead_holds_seven_day(self):
         a = board.usage_allowance(usage(seven=(90, 78 * 3600)), USAGE_NOW, 0)
         self.assertEqual(int(a), 0)
