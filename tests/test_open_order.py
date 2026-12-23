@@ -935,6 +935,9 @@ class OrdersByColumnTest(MacCase):
         patcher = unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(self.cache)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # an earlier test's background refresh may still hold the lock, and orders_by_column would then read nothing
+        self.assertTrue(open_order._refresh_lock.acquire(timeout=60))
+        open_order._refresh_lock.release()
 
     def write(self, age=0, **data):
         self.cache.write_text(json.dumps({"at": time.time() - age, "ok": True, "orders": [], **data}))
