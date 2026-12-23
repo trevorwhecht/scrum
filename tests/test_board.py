@@ -10265,6 +10265,39 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual((read()["cpu_load"]["held"], read()["swap"]["held"]), (30.0, 60.0))
 
 
+class QuickJobTest(unittest.TestCase):
+    """Job 3106: a quick job is one added with urgency Now whose lane is fast, simple or task."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, job_id, lane=None, **extra):
+        folder = self.root / "jobs" / job_id
+        folder.mkdir()
+        (folder / "feature.md").write_text("Do it\n" + (f"Lane: {lane}\n" if lane else ""))
+        return {"id": job_id, **extra}
+
+    def test_quick_job_needs_urgent_and_short_lane(self):
+        # a project with no build or UI lowers no lane
+        (self.root / "project.md").write_text("# Project\n- Build: none\n- Has UI: no\n")
+        cases = [("fast", True, True), ("simple", True, True), ("task", True, True), ("standard", True, False),
+                 ("debug", True, False), ("bigboy", True, False), (None, True, False), ("fast", False, False)]
+        for n, (lane, urgent, want) in enumerate(cases):
+            with self.subTest(lane=lane, urgent=urgent):
+                job = self.job(f"{n + 1:03d}-a", lane, **({"urgent": True} if urgent else {}))
+                self.assertIs(board.quick_job(self.root, job), want)
+
+    def test_cmd_new_stores_urgent_only_when_asked(self):
+        first = board.cmd_new(self.root, "One", urgent=True)
+        second = board.cmd_new(self.root, "Two")
+        jobs = {j["id"]: j for j in board.read_board(self.root)["jobs"]}
+        self.assertIs(jobs[first]["urgent"], True)
+        self.assertNotIn("urgent", jobs[second])
+
+
 class SpawnTest(unittest.TestCase):
     """B spawn: the one headless `claude -p` launcher. SCRUM_CLAUDE / board.CLAUDE point at a stub that records how it ran."""
     STUB = """import json, os, sys

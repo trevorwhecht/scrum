@@ -16124,7 +16124,7 @@ class Handler(BaseHTTPRequestHandler):
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
-                    job_id = board.cmd_new(root, board.short_title(text))
+                    job_id = board.cmd_new(root, board.short_title(text), urgent=True)
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")

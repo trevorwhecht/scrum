@@ -602,6 +602,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(spawn.call_args.args[2:], (job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(path.read_text(), before)
 
+    def test_backlog_add_urgency_now_marks_urgent(self):
+        """Job 3106: only an add with urgency Now stores urgent on the job; next, later and Run now do not."""
+        self.keep_backlog()
+        jobs = lambda: {j["id"]: j for j in self.serve.board.read_board(self.root)["jobs"]}
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"), mock.patch.object(self.serve, "estimate"):
+            out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Urgent one", "urgency": "now"})[1]
+            self.assertIs(jobs()[out["id"]].get("urgent"), True)
+            before = set(jobs())
+            for urgency in ("next", "later"):
+                self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": f"Item {urgency}", "urgency": urgency})
+            self.assertEqual(set(jobs()), before)
+            items = self.req("GET", "/api/p/repo/backlog")[1]
+            code, run = self.req("POST", "/api/p/repo/backlog/run", {"index": items[-1]["index"]})
+        self.assertEqual(code, 202)
+        self.assertNotIn("urgent", jobs()[run["id"]])
+
     def test_backlog_add_now_held_start_says_so(self):
         """Job 3100: an add-now start that spawn queued (None) answers held with the job's current gate text, else
         "queued, not started"; a start that ran answers no held."""

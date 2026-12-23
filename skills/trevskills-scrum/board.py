@@ -530,9 +530,9 @@ def this_host() -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().removesuffix(".local"))[:60].lstrip("-._") or "unknown"
 
 
-def add_job(root, board, title, job_id=None, started_by="hand"):
+def add_job(root, board, title, job_id=None, started_by="hand", urgent=False):
     """Caller must hold the board lock. job_id keeps an id given elsewhere (a cloud job keeps its local board's id).
-    started_by (STARTED_BY) records who started the job."""
+    started_by (STARTED_BY) records who started the job. urgent (job 3106): added with urgency Now (quick_job)."""
     jobs_dir = Path(root) / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     names = [p.name for p in jobs_dir.iterdir()] + [j.get("id", "") for j in board["jobs"]]
@@ -547,11 +547,12 @@ def add_job(root, board, title, job_id=None, started_by="hand"):
         "reviews": {r: "pending" for r in REVIEWERS}, "rounds": [], "files": [],
         "pr": None, "reason": None, "worktree": None, "builder": None, "base": None, "updatedAt": now(),
         "started_by": started_by, "host": this_host(),
+        **({"urgent": True} if urgent else {}),
     })
     return job_id
 
 
-def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False):
+def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False, urgent=False):
     """unique: return None, adding nothing, while a job with this exact title is neither done nor aborted. refuse (the
     CLI `new` without --id, job 1414): raise SystemExit naming that open job's id and stage instead, writing nothing."""
     with locked_board(root) as board:
@@ -562,7 +563,7 @@ def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=Fa
                              "work on that job, or give this one a different title")
         if twin and unique:
             return None
-        return add_job(root, board, title, job_id, started_by)
+        return add_job(root, board, title, job_id, started_by, urgent)
 
 
 # --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {by:t} → 003-id <!-- why -->";
@@ -10237,6 +10238,15 @@ def job_lane(root, job: dict):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
     return legacy_lane(lane)
+
+
+QUICK_LANES = ("fast", "simple", "task")  # job 3106: the lanes an urgent job may take a shop worker's reserved slot in
+
+
+def quick_job(root, job: dict) -> bool:
+    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES: it may take a shop worker's
+    reserved quick slot."""
+    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES
 
 
 def _has_ui_no(text) -> bool:
