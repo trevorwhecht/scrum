@@ -21701,6 +21701,34 @@ class TestDbUp(unittest.TestCase):
         self.assertEqual(seen[1:], [["docker", "info"], ["open", "-a", "Docker"], ["docker", "info"],
                                     ["docker", "compose", "up", "-d"]])
 
+    def test_npm_db_up_script_runs_before_compose_check(self):
+        """A package.json with a db:up script starts the database with `npm run db:up` in cwd, even with no compose file."""
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "docker compose up -d"}}))
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append((argv, kw.get("cwd")))
+            return subprocess.CompletedProcess(argv, 0, "Name Status\nredis none\n" if argv[0] == "brew" else "", "")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertIsNone(board.start_local_db(cwd=self.dir, sleep=lambda s: None))
+        self.assertEqual(seen[1:], [(["npm", "run", "db:up"], self.dir)])
+
+    def test_npm_db_up_failure_is_reported(self):
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "x"}}))
+
+        def fake_run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 3 if argv[0] == "npm" else 0, "Name Status\n", "boom")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(board.start_local_db(cwd=self.dir, sleep=lambda s: None),
+                             "npm run db:up exited 3: boom")
+
+    def test_package_json_without_db_up_script_falls_through(self):
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"dev": "next dev"}}))
+        with mock.patch.object(board.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "Name Status\n", "")):
+            self.assertEqual(board.start_local_db(cwd=self.dir, sleep=lambda s: None),
+                             "no postgres brew service and no compose file")
+
 
 class HeavyCapBase(unittest.TestCase):
     """Job 1314: this Mac runs at most HEAVY_PER_MAC heavy jobs; a root with a board of hand-written jobs."""
