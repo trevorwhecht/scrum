@@ -2653,6 +2653,18 @@ class Cross:
         self.assertLess(weekly, never)
         self.assertIn("quote its `line` in the digest report", step1[weekly:never])
 
+    def test_weekly_digest_counts_recommended_stops(self):
+        """Job 3090: Weekly step 1 runs `B weekly-stops <NNN>` before the digester spawn; the digester's Weekly mode reads stops.md."""
+        weekly = self.lane("digest")
+        weekly = weekly[weekly.index("## Weekly"):]
+        run, spawn = weekly.index("B weekly-stops <NNN>"), weekly.index("2. Spawn `scrum-digester`")
+        self.assertLess(run, spawn)
+        self.assertIn("never stops the weekly digest", weekly[run:spawn])
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        mode = digester[digester.index("**Weekly mode**"):digester.index("**Hard limits:**")]
+        for phrase in ("`WEEKLY_DIR/stops.md`", "`Stops:`", "at-most-8 cap", "Candidate is `yes`"):
+            self.assertIn(phrase, mode, phrase)
+
     def test_digest_reads_questions(self):
         """Job 1279: `B digest-questions` computes ## Repeated questions and ## Stops; the reader copies both."""
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
