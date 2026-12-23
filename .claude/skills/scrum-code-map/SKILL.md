@@ -1,11 +1,11 @@
 ---
 name: scrum-code-map
-description: Load before speccing or building a change to skills/trevskills-scrum/board.py, serve.py or dashboard.html. Names the functions and tests the scrum keeps re-tracing, so you start from them.
+description: Load before speccing or building a change to skills/trevskills-scrum/board.py, serve.py, mcp_bridge.py or dashboard.html. Names the functions and tests the scrum keeps re-tracing, so you start from them.
 ---
 
 # Scrum code map
 
-Find each name with `grep -n 'def <name>'`; never trust a line number. Every function below has a docstring: read it first.
+Find a function with `grep -n 'def <name>'`, a constant or class with `grep -n '<name>'`; never trust a line number. Read a function's docstring first, where it has one.
 
 ## board.py (`skills/trevskills-scrum/board.py`)
 - Subcommands are `cmd_<name>` functions (`cmd_ask`, `cmd_abort`, `cmd_hook`, `cmd_register`, `cmd_backlog_add`, ...).
@@ -40,6 +40,17 @@ Find each name with `grep -n 'def <name>'`; never trust a line number. Every fun
 - `rework_job(project, root, job_id, feedback)`, `abort_job(project, root, job_id, requeue, cascade=False)`, `auto_resume(project, root, jobs)`.
 - `running(project, job_id)` only sees sessions serve.py started (its `RUNS` table); a liveness test also checks `board.session_alive_fn()`, as `parked_tree` does.
 - `board_busy(project, root, jobs, by_id, alive)`: work in flight for auto-continue; it skips `finished_bigboy`, `parked_parent` and `parked_tree` parents.
+
+## mcp_bridge.py (`skills/trevskills-scrum/mcp_bridge.py`)
+- The phone connector: an MCP server that calls serve.py's JSON API.
+- `TOOLS`: action name -> (handler `t_<...>`, description, params, required, `RO` or `RW`). A new action is one entry here.
+- `TOOL_GROUPS` (`read`, `act`, `decide`) are the only tools listed to a chat. `group_of(action)` picks one: `decide` for `DECIDE_ACTIONS`, `read` for `RO`, else `act`.
+- `tool_list()` builds the three grouped tools from `TOOLS`; a param named `action` is public as `job_action`.
+- `call_tool(name, args)` takes a group name plus `action`, or a bare action name; a `ToolError` becomes an `isError` result.
+- `rpc(msg)` answers one JSON-RPC message (`initialize` with the chat's `instructions`, `ping`, `tools/list`, `scrum/inflight`, `tools/call`).
+- `Handler` is the HTTP side (secret and origin check in `gate`, POST body to `rpc`); `make_server(port, secret)` builds it.
+- `PHONE_RULES` is `phone-chat-rules.md` beside the file, served by `map_note` as the `scrum_map` note "phone rules" (names in `PHONE_RULES_NOTES`).
+- Tests: `tests/test_mcp_bridge.py` imports `mcp_bridge`. `BridgeTest` runs `make_server` (so `Handler`) against `FakeDashboard` and sends messages with `post`; `by_action(tools)` splits the grouped `tools/list` back into actions. `tool_list`, `call_tool`, `rpc` and `TOOLS` are also used directly. `PHONE_RULES` is tested through the "phone rules" note (`grep -n 'phone rules'`), not by name; `TOOL_GROUPS` and `group_of` are not referenced by name, so their behaviour shows in the `tools/list` tests.
 
 ## Tests
 - `tests/test_board.py` covers board.py; `tests/test_serve.py` covers serve.py (`AutoResumeTest` covers `auto_resume`).
