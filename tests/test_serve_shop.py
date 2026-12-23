@@ -689,7 +689,9 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(hj.mock_calls[0].kwargs["parent_lane"], "runall")
 
     def test_two_job_cap_across_boards(self):
-        self.assertEqual(self.serve.shop.workers(), [("shopmac", 2, ("owa", "main"))])
+        # job 3098: no workers.txt gives a ceiling of shop.AUTO_CEILING, and no shop-limit.json starts the limit at 2
+        self.assertEqual(self.serve.shop.workers(), [("shopmac", self.serve.shop.AUTO_CEILING, ("owa", "main"))])
+        self.assertFalse((self.base / "shop-limit.json").exists())
         root = self.project("mm", self.runall({"id": "043-a"}))
         self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}])
         self.project("bb", [{"id": "020-y", "stage": "cloud", "shop": "12", "account": "owa", "lane": "fast"}])  # fast: job 1314's heavy limit never applies
@@ -700,6 +702,71 @@ class ShopTickTest(unittest.TestCase):
         self.project("bb", [{"id": "020-y", "stage": "done"}])
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.job(root, "043-a")["shop"], "4242")
+
+    def limit(self, alias="shopmac", **state):
+        """This test's shop-limit.json record for alias (job 3098), beside setUp's SCRUM_REGISTRY."""
+        path = self.base / "shop-limit.json"
+        data = json.loads(path.read_text()) if path.exists() else {}
+        data[alias] = {"since": time.time() - 60, "at": time.time() - 60, "peak": state.get("limit"), "blocked": {}, **state}
+        path.write_text(json.dumps(data))
+
+    def busy(self, n, name="aa"):
+        """n fast (never heavy) shop jobs running on shopmac in repo `name`; its root."""
+        return self.project(name, [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast"}
+                                   for i in range(n)])
+
+    def test_worker_uses_adaptive_limit(self):
+        """Job 3098: shop_worker and shop_full cap shopmac at its shop-limit.json limit under the ceiling (no
+        workers.txt: shop.AUTO_CEILING, 8). With limit 3, 2 running leave room for a third job (the old fixed 2 had none);
+        3 running is `at limit 3 of 8 (<why>)`, a shop_full gate and no probe."""
+        why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
+        self.limit(limit=3, why=why)
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.busy(2)
+        self.assertEqual(self.serve.shop_full(), [])
+        got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+        self.sh.reset_mock()
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "at its limit: never probed")
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 3 of 8 ({why})")
+        self.assertIn("shop_full:shopmac", (root / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
+        self.assertEqual(self.job(root, "044-b")["stage"], "waiting")
+        with self.subTest("a workers.txt max under the stored limit caps it"):
+            self.workers("shopmac 2 owa,main\n")
+            self.busy(2)
+            self.project("mm", self.runall({"id": "044-b"}))
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 2 (held at the ceiling 2 (workers.txt))")
+            self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        with self.subTest("no record yet: the start limit, 2"):
+            (self.base / "workers.txt").unlink()
+            (self.base / "shop-limit.json").unlink()
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 8 (started at 2)")
+        with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never read"), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(self.serve.shoplimit, "load", side_effect=AssertionError("read the real file")):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.assertEqual(self.serve.shop_limits(), {})
+
+    def test_lowered_limit_stops_starts_only(self):
+        """Job 3098: a limit lowered to 1 under 3 running shop jobs only stops new starts: no job starts, nothing on
+        the shop is stopped or killed, and the 3 stay in stage cloud on the shop."""
+        why = "lowered to 1: free RAM 15% (under 20%)"
+        self.limit(limit=1, why=why, blocked={"2": time.time() + 1800})
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        aa = self.busy(3)
+        with mock.patch("os.kill") as kill, mock.patch("os.killpg") as killpg:
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "no shop.stop, no probe")
+        self.assertEqual((kill.call_args_list, killpg.call_args_list), ([], []))
+        self.assertEqual([(self.job(aa, f"01{i}-x")["stage"], self.job(aa, f"01{i}-x")["shop"]) for i in range(3)],
+                         [("cloud", "10"), ("cloud", "11"), ("cloud", "12")])
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 1 of 8 ({why})")
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
 
     def test_second_worker_when_first_full(self):
         self.workers("shopmac 2 owa,main\nnewmac 1 main\n")

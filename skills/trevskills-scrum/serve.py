@@ -49,6 +49,7 @@ import render  # noqa: E402
 import replay  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
+import shoplimit  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -4826,11 +4827,20 @@ def shop_unready_tick(alias: str, part: str | None, now: float, send=None, backg
     return alert_dispatch(path, now, f"shop {alias} {part}", text, alias, send, background)
 
 
+def shop_limits() -> dict:
+    """{alias: state} from board.shop_limit_path() (shop-limit.json, shoplimit.load; job 3098). Under unittest it reads
+    only with SCRUM_REGISTRY set, so no test reads the real file."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return {}
+    return shoplimit.load(board.shop_limit_path())
+
+
 def shop_worker(why=None):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
-    SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer than its max
-    stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
+    SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer
+    than its limit (job 3098: shoplimit.current of its shop_limits() record under its workers.txt max; a lowered limit
+    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
     and has an account: pick_account's own order (soonest seven-day reset), then prefer= each of the worker's accounts
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all.
@@ -4855,9 +4865,11 @@ def shop_worker(why=None):
     if not workers:
         return
     on = board.shop_jobs_by_worker()  # each worker's shop jobs, every board
+    limits = shop_limits()
     for w in workers:
-        if on[w.alias] >= w.max:
-            why[w.alias] = f"at max {w.max} shop jobs"
+        limit, limit_why = shoplimit.current(limits.get(w.alias), w.max)
+        if on[w.alias] >= limit:
+            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})"
             continue
         if not (ready := shop.ready(alias=w.alias))["ready"]:
             why[w.alias] = part = shop_unready_part(ready)
@@ -4880,10 +4892,11 @@ def shop_worker(why=None):
 
 
 def shop_full():
-    """The alias of every shop.workers() worker already running its max stage-cloud shop jobs on every board
-    (board.shop_jobs_by_worker, shop_worker's own count), in file order: shop_tick's shop_full:<alias> gates (job 1558)."""
-    on = board.shop_jobs_by_worker()
-    return [w.alias for w in shop.workers() if on[w.alias] >= w.max]
+    """The alias of every shop.workers() worker already running its limit (job 3098: shoplimit.effective under its max,
+    as shop_worker) of stage-cloud shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in
+    file order: shop_tick's shop_full:<alias> gates (job 1558)."""
+    on, limits = board.shop_jobs_by_worker(), shop_limits()
+    return [w.alias for w in shop.workers() if on[w.alias] >= shoplimit.effective(limits.get(w.alias), w.max)]
 
 
 def write_shop_room():

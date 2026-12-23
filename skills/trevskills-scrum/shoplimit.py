@@ -42,6 +42,17 @@ def effective(state, ceiling) -> int:
     return max(1, min(_limit(state) or start(ceiling), int(ceiling)))
 
 
+def current(state, ceiling):
+    """(effective limit, why) for shop_worker's `at limit <n> of <ceiling> (<why>)`: the stored move's text, `held at the
+    ceiling` when the stored limit is over the ceiling, `started at <n>` with no stored limit."""
+    n = effective(state, ceiling)
+    if _limit(state) is None:
+        return n, f"started at {n}"
+    if _limit(state) > n:
+        return n, f"held at the ceiling {n} (workers.txt)"
+    return n, state.get("why") or f"limit {n}"
+
+
 def _num(v):
     """v when it is a number (never a bool), else None."""
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
