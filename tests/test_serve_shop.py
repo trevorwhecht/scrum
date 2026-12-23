@@ -513,6 +513,7 @@ class ShopTickTest(unittest.TestCase):
                           "sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level",
                           "memory_pressure -Q", 'df -k "$HOME"'])
         got = {e["name"]: e for e in s.SHOP_STATS["value"]}
+        self.assertIsNotNone(got["shopmac"]["load5_pct"])  # job 3131: the limit judges the 5 min load
         self.assertEqual({n: (e["swap_pct"], e["vm_pressure"]) for n, e in got.items()},
                          {"shopmac": (3.4, 2), "mac2": (20.0, None), "mac3": (None, None), "mac4": (None, 1)})
         for name in got:

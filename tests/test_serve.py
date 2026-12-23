@@ -3387,9 +3387,9 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(s.time, "time", return_value=1000.0) as clock:
             s.refresh_shop_stats()
             self.assertEqual(s.SHOP_STATS["value"], [  # job 3098: swap_pct and vm_pressure, null with no swap lines
-                {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "swap_pct": None,
+                {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "load5_pct": 125.0, "cpu_cores": 4, "swap_pct": None,
                  "vm_pressure": None, "free_disk_gb": 12.5, "boot_at": None, "at": 1000.0},
-                {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "swap_pct": None,
+                {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "load5_pct": None, "cpu_cores": None, "swap_pct": None,
                  "vm_pressure": None, "free_disk_gb": None, "boot_at": None, "at": 1000.0}])
             cmd = ('sysctl -n vm.loadavg hw.ncpu kern.boottime; '  # job 1994: kern.boottime
                    'sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level; '  # job 3098
@@ -3407,7 +3407,7 @@ class ServeTest(unittest.TestCase):
             s.refresh_shop_stats()
             self.assertEqual([c[2] for c in calls], ["shopmac", "mac2"])
             self.assertEqual(s.SHOP_STATS["value"][1],
-                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "swap_pct": None,
+                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "load5_pct": 12.5, "cpu_cores": 8, "swap_pct": None,
                               "vm_pressure": None, "free_disk_gb": None, "boot_at": None, "at": 1300.0})
         with mock.patch.object(s.shop, "workers", return_value=workers), \
                 mock.patch.object(s.shop, "run", side_effect=KeyError("boom")):
