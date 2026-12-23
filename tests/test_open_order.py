@@ -926,7 +926,6 @@ class DigestTextTest(unittest.TestCase):
             thread.assert_not_called()
 
 
-@unittest.skipUnless(NODE, "node is not installed")
 class OrdersByColumnTest(MacCase):
     """orders_by_column, the owa_orders action: live orders under the dashboard's column titles."""
 
