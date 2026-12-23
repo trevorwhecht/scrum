@@ -68,6 +68,7 @@ class RiskTest(Base):
     def test_risk_whole_words_only(self):
         self.score = 0.99
         self.assertEqual(self.size("list the books by that author"), "quick")
+        self.assertEqual(self.size("list the spay clinics near me"), "quick")
 
 
 REGISTRY = SKILL / "direct-tasks.json"
@@ -210,6 +211,9 @@ class CompoundTest(Base):
         for text in ("play Animals\non spotify", "play Animals on spotify; pause spotify",
                      "play Animals on spotify then pause spotify", "play Animals and also Meddle on spotify",
                      "pause the music in the Kitchen. Turn it up", "pause the music in the Kitchen? Turn it up",
+                     # one pattern takes each of these whole, so only the compound rule refuses it
+                     "play Animals; Meddle on spotify", "play Animals then Meddle on spotify",
+                     "play Animals\rMeddle on spotify", "play Animals on spotify on the Kitchen\nstop the music",
                      "play " + "x" * 200 + " on spotify"):
             with self.subTest(text=text[:60]):
                 self.assertNotEqual(self.size(text), "direct")
