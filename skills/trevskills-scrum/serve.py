@@ -9393,7 +9393,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     try:
         with PULSE_STARTS_LOCK:
             began = list(PULSE_STARTS)  # this interval's starts: pulse_tick clears them when it writes the line
-        starved_alert(now, projects, began, board.cooling_down())
+        starved_alert(now, projects, began, board.cooling_down() or str(guard or '').startswith('no account has room'))  # a usage hold is like cool down
     except (Exception, SystemExit) as e:
         print(f"watchdog: pulse: starved alert: {e}", file=sys.stderr, flush=True)
     for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end

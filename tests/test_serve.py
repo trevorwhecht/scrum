@@ -22266,6 +22266,17 @@ class PulseTest(unittest.TestCase):
             s.pulse_tick({}, now=self.NOW + 2)
         self.assertIsNone(self.lines()[-1]["guard"])
 
+    def test_pulse_passes_usage_hold_to_starved_alert_as_cooling(self):
+        """Job 3124: a pick_account hold ('no account has room ...') is cooling for starved_alert; no hold is not."""
+        s = self.serve
+        for guard, want in (("no account has room: main pace 5h 90% used", True), (None, False)):
+            acc, allow = (None, mock.Mock(reason=guard)) if guard else ("main", None)
+            with mock.patch.dict(os.environ, self.HEALTHY), mock.patch.object(s.board, "cooling_down", return_value=False), \
+                    mock.patch.object(s.board, "pick_account", return_value=(acc, allow)), \
+                    mock.patch.object(s, "starved_alert") as spy:
+                s.pulse_tick({}, now=self.NOW)
+            self.assertEqual(spy.call_args.args[3], want, guard)
+
     def test_pulse_gates_name_noted_hold(self):
         """Job 1215: a hold note_held or note_hold recorded for a project is its `held:<token>` gate for
         PULSE_HOLD_TTL_S seconds, then gone."""
@@ -22587,6 +22598,16 @@ class StuckAlertTest(unittest.TestCase):
         self.assertIn("stvsent:box", state)
         self.starved(2 * 3600 + 2 * step, claimable=0)  # idle: episode over
         self.assertFalse([k for k in json.loads((self.base / "stuck-alert.json").read_text()) if k.startswith("stv") and not k.startswith("stvlast:")])  # job 3045: the last text time stays
+
+    def test_starved_under_usage_hold_texts_nothing(self):
+        """Job 3124: pulse_tick passes a 'no account has room' hold as cooling, so 2 h starved sends no text; no hold still sends."""
+        e = {"box": {"claimable": 3, "busy": False, "auto": True, "gates": []}}
+        for t in range(0, 2 * 3600 + 1, 600):
+            self.serve.starved_alert(self.NOW + t, e, [], cooling=True, send=self.sent.append)
+        self.assertEqual(self.sent, [])
+        for t in range(3 * 3600, 5 * 3600 + 1, 600):
+            self.serve.starved_alert(self.NOW + t, e, [], cooling=False, send=self.sent.append)
+        self.assertEqual(len(self.sent), 1)
 
     def test_new_starved_episode_texts_only_after_the_repeat_window(self):
         """Job 3045: a one pulse break and 2 more starved hours send no second text before 3 h after the first."""
