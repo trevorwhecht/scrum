@@ -80,7 +80,59 @@ def parse_stops(notes: str) -> list[tuple[str, int, list[str], dict[str, int], b
     return rows
 
 
+def duplicate_methods(source):
+    """(class, method) for each method name one class body of `source` defines twice, sync or async, nested classes
+    included. A `@<name>.setter`, `@<name>.deleter` or `@overload` definition is not a repeat."""
+    def allowed(fn, deco):
+        if isinstance(deco, ast.Attribute) and deco.attr in ("setter", "deleter"):
+            return isinstance(deco.value, ast.Name) and deco.value.id == fn.name
+        return getattr(deco, "id", getattr(deco, "attr", None)) == "overload"
+
+    found = []
+    for cls in (n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ClassDef)):
+        seen = set()
+        for fn in cls.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or any(allowed(fn, d) for d in fn.decorator_list):
+                continue
+            if fn.name in seen:
+                found.append((cls.name, fn.name))
+            seen.add(fn.name)
+    return found
+
+
 class ContractTest(unittest.TestCase):
+    def test_no_class_defines_a_method_twice(self):
+        """A second `def` of one name silently replaces the first (BoardTest.log_lines, jobs 3127, 3130, 3135)."""
+        sample = """
+class Twice:
+    def a(self): pass
+    async def a(self): pass
+    class Inner:
+        def b(self): pass
+        def b(self): pass
+class Prop:
+    @property
+    def c(self): pass
+    @c.setter
+    def c(self, v): pass
+    @c.deleter
+    def c(self): pass
+class Over:
+    @overload
+    def d(self, x: int): pass
+    @typing.overload
+    def d(self, x: str): pass
+    def d(self, x): pass
+class One:
+    def e(self): pass
+class Two:
+    def e(self): pass
+"""
+        self.assertEqual(duplicate_methods(sample), [("Twice", "a"), ("Inner", "b")])
+        files = sorted((ROOT / "tests").glob("*.py"))
+        self.assertIn("test_board.py", [f.name for f in files])
+        self.assertEqual([f"{f.name}: {cls}.{name}" for f in files for cls, name in duplicate_methods(f.read_text())], [])
+
     def test_exactly_the_expected_agents_exist(self):
         self.assertEqual({p.stem for p in (ROOT / "agents").glob("*.md")}, set(AGENTS))
 

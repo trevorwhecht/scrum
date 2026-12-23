@@ -438,10 +438,6 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "board.json").read_text(), before)
 
     # --- ask / answer ---
-    def log_lines(self):
-        p = self.root / "questions.log"
-        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
-
     def test_guard_ask_logged_auto(self):
         job_id = board.cmd_new(self.root, "x")
         opts = [f"Carry on=resume {job_id}", f"Remove=abort {job_id}"]
