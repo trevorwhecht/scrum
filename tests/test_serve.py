@@ -637,6 +637,25 @@ class ServeTest(unittest.TestCase):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
         self.assertEqual(set(out), {"id", "feature"})
 
+    def test_backlog_add_now_says_main_mac_only(self):
+        """Job 3106: a queued add-now job only this Mac can run answers a note and records the same main_only reason;
+        a started one and one the shop can take answer none."""
+        self.keep_backlog()
+
+        def add(text, started):
+            with mock.patch.object(self.serve, "spawn", return_value=started):
+                return self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now"})[1]
+        with mock.patch.object(self.serve, "shop_tick_bg"):  # no real shop pass
+            out = add("Look up the order\nLane: task", None)
+            self.assertEqual(out.get("note"),
+                             "Main Mac only: task jobs run only here. It starts when this Mac has room.")
+            gates = self.serve.gate_entries(self.root, {"id": out["id"]})
+            self.assertEqual(gates.get("main_only"), "task jobs run only here")
+            for text, started in (("Look up the invoice\nLane: task", "runs/x.log"), ("Fix the label typo", None)):
+                out = add(text, started)
+                self.assertNotIn("note", out)
+                self.assertNotIn("main_only", self.serve.gate_entries(self.root, {"id": out["id"]}))
+
     def draft_approval(self):
         """A live Message Helper draft in a temp dir, and the approved_by_trevor that names it."""
         tmp = tempfile.TemporaryDirectory()

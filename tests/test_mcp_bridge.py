@@ -662,6 +662,12 @@ class BridgeTest(unittest.TestCase):
         raw = self.add_with_reply({"id": "3062", "feature": "z", "held": "Hard stop until 9:00 PM."}, urgency="now")
         self.assertEqual(json.loads(raw)["say"], "Queued, not started: held by Hard stop until 9:00 PM.")
 
+    def test_add_now_passes_main_only_note(self):
+        """Job 3106: the dashboard's main-only note reaches the chat."""
+        note = "Main Mac only: task jobs run only here. It starts when this Mac has room."
+        raw = self.add_with_reply({"id": "3070", "feature": "x", "held": "hot_mac", "note": note}, urgency="now")
+        self.assertEqual(json.loads(raw).get("note"), note)
+
     def test_add_unknown_reply_shape(self):
         for reply in (None, [], {"weird": "SECRET"}):
             raw = self.add_with_reply(reply)

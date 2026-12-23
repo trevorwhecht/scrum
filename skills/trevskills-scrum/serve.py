@@ -16199,8 +16199,13 @@ class Handler(BaseHTTPRequestHandler):
                                 shop_tick_bg([(project, root.parent, root)])  # none while one runs: the tick sends it
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
-                        return 202, {"id": job_id, "feature": text,
-                                     "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
+                        out = {"id": job_id, "feature": text,
+                               "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
+                        only = board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps
+                        if only:
+                            out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
+                            board.note_queue_gate(root, job_id, "main_only", reason=only)
+                        return 202, out
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
