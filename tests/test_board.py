@@ -19681,11 +19681,11 @@ class FableTest(unittest.TestCase):
         self.assertEqual(board.fable_state(usage(five=(10, 3600), seven=(10, 86400), written_at=USAGE_NOW - 300),
                                            USAGE_NOW), "ok", "exactly 300 s old is still fresh")
 
-    def write_usage(self, five, seven):
+    def write_usage(self, five, seven, week_left=86400):
         now = time.time()
         self.usage_file.write_text(json.dumps({"written_at": now, "rate_limits": {
             "five_hour": {"used_percentage": five, "resets_at": now + 3600},
-            "seven_day": {"used_percentage": seven, "resets_at": now + 86400}}}))
+            "seven_day": {"used_percentage": seven, "resets_at": now + week_left}}}))
 
     def setup_jobs(self):
         lanes = {"001-std": None, "002-empty": "", "003-standard": "standard", "004-fast": "fast", "005-debug": "debug",
@@ -19736,10 +19736,16 @@ class FableTest(unittest.TestCase):
         (self.root / "jobs" / "018-offboard").mkdir()
         (self.root / "jobs" / "018-offboard" / "feature.md").write_text("# Off\nComplex: yes\n")
         self.assertEqual(self.cli("018-offboard", "planner").stdout, "none\n", "not on the board")
-        for bad in ("builder", "approver", "", "Planner"):
+        for bad in ("approver", "", "Planner"):
             out = self.cli("001-std", bad)
             self.assertNotEqual(out.returncode, 0, bad)
             self.assertEqual(out.stdout, "", bad)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "weekly reset a day away: Opus")
+        self.write_usage(10, 10, week_left=3600)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "fable\n", "complex, any lane, reset within 12 h")
+        self.assertEqual(self.cli("012-simple", "builder").stdout, "none\n", "not complex")
+        self.write_usage(10, 10, week_left=-3600)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "stale reset (a shop Mac): Opus")
         self.write_usage(70, 10)
         self.assertEqual(self.cli("008-bigboy", "planner").stdout, "none\n", "warn: Opus")
         self.assertEqual(self.cli("001-std", "spec-writer").stdout, "none\n", "warn: Opus")

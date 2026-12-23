@@ -273,7 +273,7 @@
   board.py hook                    Claude Code hook: read one event from stdin, set or clear `waiting` on this tty's job
   board.py ops-kind <id>           print ops-data, ops-content or none: feature.md's `Kind:` line, else a stored ops kind, else
                                    Jev's one cached sort (tag_kind); New job step 1d routes an ops kind to lanes/ops.md
-  board.py fable-ok <id> <planner|spec-writer>  print the Agent model override (fable) or none: the planner, or
+  board.py fable-ok <id> <planner|spec-writer|builder>  print the Agent model override (fable) or none: the planner, or
                                    the spec-writer on lane standard (or unset), of a complex job (header `Complex: yes`
                                    in feature.md, else spec.md) gets Fable only while fable_state is ok; each such call
                                    appends a line to jobs/<id>/fable.log
@@ -305,6 +305,8 @@ FABLE_WARN_5H_PCT = 65  # used % at which Fable is near its limit: fable-ok answ
 FABLE_WARN_7D_PCT = 75
 FABLE_SWITCH_5H_PCT = 80  # used % at which fable-ok answers none (frontmatter Opus) until the window resets
 FABLE_SWITCH_7D_PCT = 85
+FABLE_BUILDER_RESET_H = 12  # a complex job's builder gets Fable only this close to the account's 7-day reset: weekly
+# usage that would expire unused (Trevor 2026-12-22: "allow their agents to use fabel"); a stale or past reset reads none
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
@@ -15164,13 +15166,14 @@ def _spec_model_score(root: Path, job_id: str) -> float:
 
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
-    """fable-ok: FABLE_AGENT or "none" for a new planner or spec-writer spawn. Only a job_complex job on the board is
+    """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
+    within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job_complex job on the board is
     eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
     not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
-    if role not in ("planner", "spec-writer"):
-        raise SystemExit(f"fable-ok: role must be planner or spec-writer, not {role!r}")
+    if role not in ("planner", "spec-writer", "builder"):
+        raise SystemExit(f"fable-ok: role must be planner, spec-writer or builder, not {role!r}")
     check_id(job_id)
     try:
         lane = find(read_board(root), job_id).get("lane")
@@ -15187,6 +15190,13 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         # a reset window reads 0 (fable_used) and a live one is a lower bound. ponytail: a stale 7d reading can undercount.
         usage = {**usage, "written_at": now}
     state = fable_state(usage, now)
+    if role == "builder":
+        try:
+            left = usage["rate_limits"]["seven_day"]["resets_at"] - now
+        except (KeyError, TypeError):
+            left = 0
+        if not 0 < left <= FABLE_BUILDER_RESET_H * 3600:
+            return "none"
     model = FABLE_AGENT if state == "ok" else "none"
     job = Path(root) / "jobs" / job_id
     if job.is_dir():
