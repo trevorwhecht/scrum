@@ -6,7 +6,8 @@ collect() lists what is copied: every note notes.note_files() returns and every 
 ~/.claude/projects/*/memory folder, at notes/<its ~/ path, each part's leading dot dropped>, plus every
 claude_map.build() note as <name>.md at the root (index.md is the hub), a README.md for a chat, a .gitignore and
 .notes-manifest.json (mirror path -> ~/ source path). push() writes that tree into a local clone (clone_dir()), makes
-one commit when something changed and pushes it, never an amend, reset, pull, merge or force push. serve.py
+one commit when something changed and pushes it, never an amend, reset, pull, merge or force push. A clone with no
+commit of its own first takes the history a private remote already has (adopt()), so its commit lands on top. serve.py
 notes_backup_tick runs `push` once an hour; docs/notes-backup.md has the restore and device setup steps.
 Stdlib only.
 """
@@ -365,25 +366,52 @@ def remote_head(clone, url: str) -> str:
     return out[0] if out else ""
 
 
-def build(home, remote, gh):
-    """One run under the lock: (result, GitHub account or None when nothing went out)."""
-    files, left = collect(home)
-    update_state(lambda s: s.update(left_out=left))
-    clone = clone_dir()
-    prepare(clone)
-    sync(clone, files)
-    committed = commit(clone)
-    head = rev(clone, "HEAD")
-    if not committed and head and rev(clone, f"refs/remotes/origin/{BRANCH}") == head:
-        return "no change", None
-    owner = account(gh)
-    ensure_private(gh, owner)
-    url = remote or remote_url(owner)
+def set_origin(clone: Path, url: str) -> None:
+    """Point the clone's `origin` at `url`."""
     had = git(clone, "remote", "get-url", "origin", check=False)
     if had.returncode:
         git(clone, "remote", "add", "--", "origin", url)
     elif had.stdout.strip() != url:
         git(clone, "remote", "set-url", "--", "origin", url)
+
+
+def adopt(clone: Path, remote, gh) -> str:
+    """For a clone with no commit of its own (a Mac's first run, a lost clone, a run killed before its first commit):
+    when the repo exists, GitHub says it is PRIVATE right now and it has a BRANCH, fetch that branch and start the
+    clone's BRANCH at it, so this run's commit lands on top of the history already there and nothing is forced over.
+    A repo that is not private, or whose visibility cannot be read, is a BackupError before anything is fetched; a
+    missing or empty repo changes nothing. Returns the GitHub account."""
+    owner = account(gh)
+    found = visibility(gh, owner)
+    if not found:
+        return owner
+    if found != "PRIVATE":
+        raise BackupError("repo is not private")
+    url = remote or remote_url(owner)
+    set_origin(clone, url)
+    if remote_head(clone, url):
+        net(clone, "fetch", "--quiet", "origin", f"refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
+        git(clone, "symbolic-ref", "HEAD", f"refs/heads/{BRANCH}")  # a clone made by hand may sit on another branch
+        git(clone, "update-ref", f"refs/heads/{BRANCH}", f"refs/remotes/origin/{BRANCH}")
+    return owner
+
+
+def build(home, remote, gh):
+    """One run under the lock: (result, GitHub account or None when gh was never asked)."""
+    files, left = collect(home)
+    update_state(lambda s: s.update(left_out=left))
+    clone = clone_dir()
+    prepare(clone)
+    owner = None if rev(clone, "HEAD") else adopt(clone, remote, gh)
+    sync(clone, files)
+    committed = commit(clone)
+    head = rev(clone, "HEAD")
+    if not committed and head and rev(clone, f"refs/remotes/origin/{BRANCH}") == head:
+        return "no change", owner
+    owner = owner or account(gh)
+    ensure_private(gh, owner)
+    url = remote or remote_url(owner)
+    set_origin(clone, url)
     theirs = remote_head(clone, url)
     if theirs and theirs != head and git(clone, "merge-base", "--is-ancestor", theirs, head, check=False).returncode:
         raise BackupError(FOREIGN)

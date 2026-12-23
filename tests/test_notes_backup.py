@@ -381,8 +381,17 @@ class PushTest(Base):
         self.assertEqual(self.git(self.bare, "show", f"main:{PRICING}"), "pricing v2\n")
 
     def test_unpushed_commit_goes_next_run(self):
-        self.gh.visibility = None
-        self.assertEqual(self.reason(), "could not read repo visibility")
+        answer, views = self.gh.__call__, []
+
+        def gh(args):  # the first visibility read (before the commit) answers, the one before the push does not
+            if args[:2] == ["repo", "view"]:
+                views.append(args)
+                self.gh.visibility = "PRIVATE" if len(views) == 1 else None
+            return answer(args)
+
+        with self.assertRaises(notes_backup.BackupError) as caught:
+            notes_backup.push(remote=str(self.bare), gh=gh)
+        self.assertEqual(str(caught.exception), "could not read repo visibility")
         self.assertEqual((self.count(self.clone), self.count(self.bare)), (1, 0))
         self.gh.visibility = "PRIVATE"
         self.assertEqual(self.push(), "pushed")
@@ -480,15 +489,97 @@ class PushTest(Base):
             self.assertEqual(self.reason(), "remote has commits this Mac did not write")
         self.assertEqual(self.head(self.bare, "main"), foreign)
 
-    def test_fresh_clone_never_overwrites_a_remote_with_history(self):
+    def lose_the_clone(self):
+        """A remote with two commits and a Mac with no clone and no state, as after a lost disk."""
+        import shutil
         self.push()
         put(self.acme / "docs" / "logic" / "pricing.md", "pricing v2\n")
         self.push()
-        head = self.head(self.bare, "main")
-        import shutil
         shutil.rmtree(self.clone)
-        self.assertEqual(self.reason(), "remote has commits this Mac did not write")
-        self.assertEqual(self.head(self.bare, "main"), head)
+        (self.state_dir / "notes-backup.json").unlink()
+        self.gh.calls.clear()
+        return self.head(self.bare, "main")
+
+    def test_no_clone_adopts_an_existing_private_remote(self):
+        old = self.lose_the_clone()
+        real, sent = notes_backup.net, []
+
+        def net(clone, *args, **kw):
+            sent.append(args)
+            return real(clone, *args, **kw)
+
+        with mock.patch.object(notes_backup, "net", net):
+            self.assertEqual(self.push(), "no change")  # the same notes: the remote's history is taken as it is
+            self.assertEqual((self.head(self.clone), self.head(self.bare, "main"), self.count(self.bare)), (old, old, 2))
+            self.assertEqual(self.git(self.clone, "status", "--porcelain"), "")
+            put(self.acme / "docs" / "logic" / "pricing.md", "pricing v3\n")
+            self.assertEqual(self.push(), "pushed")
+        self.assertEqual(self.git(self.bare, "rev-parse", "main^").strip(), old)  # one commit on top, nothing rewritten
+        self.assertEqual(self.count(self.bare), 3)
+        self.assertEqual(self.git(self.bare, "log", "-1", "--format=%s", "main").strip(), "Notes backup: 1 files changed")
+        self.assertEqual(self.git(self.bare, "show", f"main:{PRICING}"), "pricing v3\n")
+        self.assertEqual(self.git(self.bare, "show", f"{old}:{PRICING}"), "pricing v2\n")
+        self.assertEqual([c for c in self.gh.calls if c[:2] == ["repo", "create"]], [])
+        self.assertIn(["repo", "view", "octo/claude-notes", "--json", "visibility"], self.gh.calls)
+        self.assertEqual([a for a in sent if any(w.startswith(("-f", "--force", "+")) for w in a if a[0] == "push")], [])
+        self.assertEqual(notes_backup.read_state()["owner"], "octo")
+
+    def test_adopted_remote_loses_what_the_mac_no_longer_has(self):
+        self.lose_the_clone()
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "--quiet", "--branch", "main", str(self.bare), str(other)], check=True,
+                       capture_output=True)
+        put(other / "notes" / "stale.md", "not on this Mac\n")
+        self.git(other, "add", "-A")
+        self.git(other, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "an older run")
+        self.git(other, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        older = self.head(self.bare, "main")
+        put(self.acme / "docs" / "leak.md", f"{TOKEN}\n")
+        self.assertEqual(self.push(), "pushed")
+        self.assertEqual(self.git(self.bare, "rev-parse", "main^").strip(), older)
+        names = self.git(self.bare, "ls-tree", "-r", "--name-only", "main").splitlines()
+        self.assertNotIn("notes/stale.md", names)  # the copy is the Mac's notes, nothing more
+        self.assertNotIn("notes/Developer/repos/acme/docs/leak.md", names)  # the scan still runs
+        self.assertEqual(self.git(self.bare, "show", f"{older}:notes/stale.md"), "not on this Mac\n")  # history kept
+
+    def test_no_clone_never_adopts_a_remote_that_is_not_private(self):
+        old = self.lose_the_clone()
+        real, sent = notes_backup.net, []
+
+        def net(clone, *args, **kw):
+            sent.append(args[0])
+            return real(clone, *args, **kw)
+
+        for visibility, reason in (("PUBLIC", "repo is not private"), (None, "could not read repo visibility")):
+            self.gh.visibility = visibility
+            with mock.patch.object(notes_backup, "net", net):
+                self.assertEqual(self.reason(), reason)
+            self.assertEqual(sent, [], visibility)  # nothing fetched, nothing pushed
+            self.assertEqual(self.head(self.bare, "main"), old)
+
+    def test_killed_adoption_is_finished_next_run(self):
+        old = self.lose_the_clone()
+        self.git(self.root, "init", "--quiet", str(self.clone))  # a run killed after git init, before the fetch
+        self.assertEqual(self.push(), "no change")
+        self.assertEqual(self.head(self.clone), old)
+
+    def test_clone_with_its_own_commit_never_adopts(self):
+        old = self.lose_the_clone()
+        self.git(self.root, "init", "--quiet", "--initial-branch", "main", str(self.clone))
+        put(self.clone / "mine.md", "a commit the remote lacks\n")
+        self.git(self.clone, "add", "-A")
+        self.git(self.clone, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "local only")
+        real, sent = notes_backup.net, []
+
+        def net(clone, *args, **kw):
+            sent.append(args[0])
+            return real(clone, *args, **kw)
+
+        with mock.patch.object(notes_backup, "net", net):
+            self.assertEqual(self.reason(), "remote has commits this Mac did not write")
+        self.assertEqual(sent, ["ls-remote"])  # the remote's commits are never fetched into a clone with its own
+        self.assertEqual(self.head(self.bare, "main"), old)
+        self.assertEqual(self.git(self.clone, "log", "--format=%s").splitlines()[-1], "local only")
 
     def test_second_run_waits_out(self):
         import fcntl
@@ -529,13 +620,24 @@ class PushTest(Base):
         self.assertEqual(tree[PRICING], b"pricing v1\n")
         self.assertNotIn("failing_since", notes_backup.read_state())
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
     def test_unreadable_source_skipped(self):
+        import builtins
         shut = put(self.acme / "docs" / "shut.md", "no read bit\n")
         shut.chmod(0)
         self.addCleanup(shut.chmod, 0o644)
-        self.assertEqual(self.push(), "pushed")
-        self.assertNotIn("notes/Developer/repos/acme/docs/shut.md", self.tree())
+        real_open = builtins.open
+
+        def refuse(f, *a, **k):  # root reads a mode 0 file, so the refusal is made the same for every user
+            if isinstance(f, (str, os.PathLike)) and os.path.realpath(f) == str(shut):
+                raise PermissionError(13, "Permission denied")
+            return real_open(f, *a, **k)
+
+        with mock.patch("builtins.open", refuse):
+            self.assertEqual(self.push(), "pushed")
+        tree = self.tree()
+        self.assertNotIn("notes/Developer/repos/acme/docs/shut.md", tree)
+        self.assertEqual(tree[PRICING], b"pricing v1\n")
+        self.assertNotIn("failing_since", notes_backup.read_state())
 
 
 class RestoreTest(Base):

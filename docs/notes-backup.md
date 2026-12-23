@@ -31,7 +31,8 @@ Once an hour the Mac copies Trevor's Claude notes to the private GitHub repo `<o
 - Before every push the script asks GitHub for the repo's visibility and pushes only when the answer is `PRIVATE`. A public repo, or an answer it cannot read, stops the push.
 - A missing repo is created private.
 - The script never pulls, merges, amends, resets or force pushes. Each change is one new commit, so GitHub keeps every older version of every note.
-- When the repo holds a commit the Mac's clone does not have, the run fails with `remote has commits this Mac did not write`. Nothing is overwritten. To fix it, move `~/.claude/trevskills-scrum/notes-backup` aside and clone the repo into that path; the next run adds its commit on top.
+- A Mac with no clone yet (its first run, or after the clone was lost) takes over a repo that already exists: once GitHub says the repo is private, the run fetches its history and adds its own commit on top. A repo that is not private is never fetched.
+- When the Mac's clone has commits of its own and the repo holds a commit the clone lacks, the run fails with `remote has commits this Mac did not write`. Nothing is overwritten. To fix it, move `~/.claude/trevskills-scrum/notes-backup` aside; the next run starts a new clone from the repo and adds its commit on top.
 - A run that has failed for a day adds one item to the scrum's manual checks and sends one text.
 
 ## Restore
