@@ -6,8 +6,8 @@ lines in ~/.config/secrets/spotify.env (SPOTIFY_ENV_FILE overrides), then `pytho
 once, which saves the refresh token to ~/.config/secrets/spotify-token.json (SPOTIFY_TOKEN_FILE overrides, mode 600).
 devices(), play(query, kind, device, shuffle), shuffle(on, device), transfer(device), transport(action, device),
 set_volume(level, device), now_playing() and save_current() are what the bridge calls; play with kind playlist and a
-name looks in Trevor's own and followed playlists before the public search; errors are mcp_bridge.ToolError. Neither the client secret
-nor a token is ever printed or kept in the repo.
+name looks in Trevor's own and followed playlists before the public search; errors are mcp_bridge.ToolError. Neither
+the client secret nor a token is ever printed or kept in the repo.
 """
 import base64
 import functools
