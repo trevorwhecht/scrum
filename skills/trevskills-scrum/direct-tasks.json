@@ -36,6 +36,7 @@
     "name": "spotify-play",
     "patterns": [
       "play (?:the )?(?:(?P<kind>track|album|playlist|artist)|song) (?P<query>.+?) on spotify(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?",
+      "play (?:the )?(?P<query>(?!(?:the|an?|my|this|that|some) (?:playlist|album) )(?:(?! (?:from|off) ).)+?) (?P<kind>playlist|album) on spotify(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?",
       "play (?P<query>.+?) on spotify(?: (?:on|in) (?:the )?(?P<device>[^,]+?))?"
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "spotify_play", "query={query}", "kind={kind?}", "device={device?}"],

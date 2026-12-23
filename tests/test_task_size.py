@@ -162,7 +162,15 @@ SAMPLES = [
     ("list my spotify devices", "spotify-devices", {}),
     ("play the album Animals on spotify", "spotify-play", {"kind": "album", "query": "Animals"}),
     ("move spotify to the Office", "spotify-transfer", {"device": "Office"}),
+    ("play the Chill playlist on spotify", "spotify-play", {"kind": "playlist", "query": "Chill"}),
+    ("play Chill playlist on spotify on the Office", "spotify-play",
+     {"kind": "playlist", "query": "Chill", "device": "Office"}),
+    ("play the Animals album on spotify", "spotify-play", {"kind": "album", "query": "Animals"}),
+    # a song named with its album is still a song, and a bare kind word is not a search for "the"
+    ("play Dogs from the Animals album on spotify", "spotify-play", {"query": "Dogs from the Animals album"}),
+    ("play the playlist on spotify", "spotify-play", {"query": "the playlist"}),
     ("pause spotify", "spotify-pause", {}),
+    ("please, pause spotify", "spotify-pause", {}),
     ("resume spotify", "spotify-resume", {}),
     ("skip this song on spotify", "spotify-next", {}),
     ("previous track on spotify", "spotify-previous", {}),
@@ -253,9 +261,11 @@ class BrokenTest(Base):
                 self.assertEqual(task_size.sort_ask(self.root, "go", ask_jev=False), ("build", None, {}))
         bad = [{**good, "name": "regex", "patterns": ["go", "("]}, "nope", {"name": "no-command", "patterns": ["go"]},
                {**good, "name": "str-command", "command": "x"}, {**good, "name": "int-pattern", "patterns": [4]},
-               {**good, "name": "int-part", "command": [4]}, good]
+               {**good, "name": "int-part", "command": [4]}, {**good, "name": 5},
+               {**good, "name": "str-patterns", "patterns": "go"}, good]
         reg.write_text(json.dumps(bad))
         self.assertEqual(task_size.sort_ask(self.root, "go")[1]["name"], "ok")
+        self.assertEqual(task_size.sort_ask(self.root, "g", ask_jev=False), ("build", None, {}))  # not one-letter patterns
 
     def test_empty_text(self):
         self.score = 0.99
@@ -375,7 +385,7 @@ class JobSizeTest(Base):
                            ("pause spotify\n\n## Notes\nSize: quick\n", "build"),
                            ("tidy the desk\nLane: task\n", "quick"), ("pause spotify\nLane: fast\n", "build"),
                            ("tidy the desk notes\n", "build"), ("check the refund\n", "build"), ("", "build"),
-                           ("Kind: ops. Move the items\nPoints: 2\n", "build")):
+                           ("Lane: task\n", "build"), ("Kind: ops. Move the items\nPoints: 2\n", "build")):
             with self.subTest(text=text):
                 self.assertEqual(self.job(text), want)
         self.assertEqual(task_size.job_size(self.root, "002-none"), "build")
