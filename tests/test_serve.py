@@ -11147,7 +11147,9 @@ class AutoResumeTest(unittest.TestCase):
         self.serve.board.note_limit("main", reset)
         job = {"id": "124-h", "stage": "build", "limitResetAt": reset, "account": "main", "runlog": "runs/h.log"}
         self.assertEqual(self.held_sweep([job]), [("124-h", str(self.owa))])
-        self.assertNotIn("limitResetAt", json.loads((self.root / "board.json").read_text())["jobs"][0])
+        live = json.loads((self.root / "board.json").read_text())["jobs"][0]
+        self.assertNotIn("limitResetAt", live)
+        self.assertTrue(live.get("stalled"), "no hold left, so the resume needs stalled to be accepted")
 
     def test_limit_re_ignores_prose_and_reads_the_cli_line_before_a_hook_line(self):
         log, job = self.root / "runs" / "prose.log", {"runlog": "runs/prose.log"}
@@ -15347,7 +15349,8 @@ class AutoContinueTest(unittest.TestCase):
         with mock.patch.object(self.board, "projects", return_value=self.projects), \
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive) as scan, \
                 mock.patch.object(self.board, "heavy_counted", return_value=([], 0)), \
-                mock.patch.object(s, "running", side_effect=running), mock.patch.object(s, "spawn") as spawn:
+                mock.patch.object(s, "running", side_effect=running), mock.patch.object(s, "spawn") as spawn, \
+                mock.patch.object(s, "auto_answer_bg", return_value=False):  # its thread answers a parked stall with Resume after the tick returns: AutoResumeTest's leaked 001-x resume
             s.watchdog_tick()
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
             for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)  # job 2115: prune_worktrees' thread
