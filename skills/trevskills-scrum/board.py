@@ -11106,8 +11106,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                 if built.setdefault(o["id"], not unbuilt(root, o))]
         # Critical kids first, so they take the first ram_room slots; sorted is stable, so the rest keep plan order
         for k in sorted(kids, key=lambda j: not critical(j)) if go and not machine else []:
-            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or only and k["id"] != only \
-                    or shop and k["id"] != shop:
+            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
+                    or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -14229,6 +14229,25 @@ def cmd_migrate_paused(root) -> list[str]:
     return ids
 
 
+def pause_in_progress(board, job):
+    """Pause `job` and its children in progress inside an open locked board: each keeps its stage, gets `paused` and a
+    stalled reason naming its stage, and every other field is kept. Returns the paused ids."""
+    by_id = {j["id"]: j for j in board["jobs"]}
+    hit = [job] + [by_id[k] for k in job.get("children") or []
+                   if k in by_id and by_id[k]["stage"] in PAUSABLE and not by_id[k].get("paused")]
+    for j in hit:
+        j.update(paused=True, reason=f"{STALLED}{j['stage']}: {PAUSED}. Fix: click Play.", updatedAt=now())
+        j.pop("limitResetAt", None)
+        j.pop("play_queued", None)  # a pause cancels a queued Play
+        j.pop("play_queued_manual", None)
+        j.pop("queued_launch", None)
+        j.pop("ram_hold", None)
+        j.pop("machine_hold", None)
+        if j.get("autoPlayed"):
+            j["holdPause"] = True  # re-paused after an auto-play: deliberate, so the watchdog leaves it paused
+    return [j["id"] for j in hit]
+
+
 def cmd_pause(root, job_id):
     """Pause a job in progress (and its children in progress): it keeps its stage, gets `paused` and a stalled reason
     naming its stage. Every other field is kept, so resume picks up where it stopped. Returns the paused ids; plays no
@@ -14239,20 +14258,81 @@ def cmd_pause(root, job_id):
             raise SystemExit(f"job {job_id} is {job['stage']}; only a job in progress can be paused")
         if job.get("paused"):
             raise SystemExit(f"job {job_id} is already paused; click Play to restart it")
-        by_id = {j["id"]: j for j in board["jobs"]}
-        hit = [job] + [by_id[k] for k in job.get("children") or []
-                       if k in by_id and by_id[k]["stage"] in PAUSABLE and not by_id[k].get("paused")]
-        for j in hit:
-            j.update(paused=True, reason=f"{STALLED}{j['stage']}: {PAUSED}. Fix: click Play.", updatedAt=now())
-            j.pop("limitResetAt", None)
-            j.pop("play_queued", None)  # a pause cancels a queued Play
-            j.pop("play_queued_manual", None)
-            j.pop("queued_launch", None)
-            j.pop("ram_hold", None)
-            j.pop("machine_hold", None)
-            if j.get("autoPlayed"):
-                j["holdPause"] = True  # re-paused after an auto-play: deliberate, so the watchdog leaves it paused
-        return [j["id"] for j in hit]
+        return pause_in_progress(board, job)
+
+
+REPLACE_STAGES_REFUSED = ("merging", "deploying", "done")  # already merging, shipping or shipped: nothing to replace
+SENT_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:Step \d+:\s*)?sent\b", re.I | re.M)  # a send line of report.md; "Nothing sent" and "Not sent" do not match
+PR_NOT_MERGED_RE = re.compile(r"not done: PR \S+ is \w+, not merged")
+
+
+def replaced_hold(job) -> bool:
+    """True for a needs-human or waiting job that cmd_replace holds: `paused` on a stage cmd_pause refuses, so only a
+    replace can have set it."""
+    return bool(job and job.get("paused") and job.get("stage") in ("needs-human", "waiting"))
+
+
+def replace_find(jobs, ref):
+    """The one job `ref` names: its full id, or its leading number when exactly one job matches. SystemExit otherwise."""
+    ref = str(ref).strip()
+    hit = [j for j in jobs if j["id"] == ref]
+    if not hit and ref.isdigit():
+        hit = [j for j in jobs if j["id"].split("-", 1)[0].isdigit() and int(j["id"].split("-", 1)[0]) == int(ref)]
+    if not ref or len(hit) != 1:
+        raise SystemExit(f"cannot replace job {ref!r}: " + ("no such job on this project's board" if not hit
+                                                             else "that number matches several jobs; use the full id"))
+    return hit[0]
+
+
+def replace_refusal(root, job):
+    """Why `job` may not be replaced (it is merging, deploying or done, or report.md records a send), or None."""
+    if job["stage"] in REPLACE_STAGES_REFUSED:
+        return f"job {job['id']} is {job['stage']}; it can no longer be replaced"
+    if job["stage"] != "aborted" and job["stage"] not in PAUSABLE and job["stage"] not in ("needs-human", "waiting"):
+        return f"job {job['id']} is {job['stage']}; it cannot be paused to replace it"
+    try:
+        report = (Path(root) / "jobs" / job["id"] / "report.md").read_text(errors="replace")
+    except OSError:
+        report = ""
+    if SENT_LINE_RE.search(report):
+        return f"job {job['id']} already sent a message (report.md says so); it cannot be replaced"
+    return None
+
+
+def cmd_replace(root, job_id) -> dict:
+    """The phone connector's replace (job 3134): stop the job a new one replaces. A job in progress (PAUSABLE) and its
+    children in progress are paused, as cmd_pause does; a needs-human or waiting job is held (`paused`, stage and question
+    kept). Refused (SystemExit naming the job, nothing changed) when the id is unknown or ambiguous, the job is merging,
+    deploying or done, its PR is merged or cannot be confirmed either way, or report.md has a send line. An aborted job
+    is returned as is. Returns {"id", "title", "stage", "held", "paused": the ids paused now}."""
+    ref = str(job_id if job_id is not None else "").strip()
+    first = replace_find(read_board(root)["jobs"], ref)
+    if first["stage"] == "aborted":
+        return {"id": first["id"], "title": first.get("title"), "stage": "aborted", "held": False, "paused": []}
+    if why := replace_refusal(root, first):
+        raise SystemExit(why)
+    if first.get("pr"):  # outside the lock: gh can take 15 s. Only a PR confirmed open or closed unmerged may be replaced
+        why = merge_refusal(first)
+        if why is None or not PR_NOT_MERGED_RE.fullmatch(why):
+            raise SystemExit(f"job {first['id']} has a PR that is merged or could not be checked ({why or 'merged'}); it cannot be replaced")
+    with locked_board(root) as board:
+        job = replace_find(board["jobs"], first["id"])  # a fresh read
+        if job["stage"] == "aborted":
+            return {"id": job["id"], "title": job.get("title"), "stage": "aborted", "held": False, "paused": []}
+        if why := replace_refusal(root, job):
+            raise SystemExit(why)
+        held = job["stage"] in ("needs-human", "waiting")
+        if held:
+            job.update(paused=True, updatedAt=now())
+            for k in ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold"):
+                job.pop(k, None)  # a queued Play would start it past the hold (play_queue_tick)
+            ids = []
+        else:
+            ids = [] if job.get("paused") else pause_in_progress(board, job)
+        job["holdPause"] = True  # the watchdog's auto-play and the weekly reset leave a replaced job paused until Trevor's Play
+        for k in ids:
+            find(board, k)["holdPause"] = True
+        return {"id": job["id"], "title": job.get("title"), "stage": job["stage"], "held": held, "paused": ids}
 
 
 def _is_claude(command):
