@@ -187,17 +187,20 @@ class InputCheckTest(MacCase):
             ({"order": "", "mac": "shop"}, "order is blank. Give an order number or a customer name."),
             ({"order": "   ", "mac": "shop"}, "order is blank. Give an order number or a customer name."),
             ({"mac": "shop"}, "order is blank. Give an order number or a customer name."),
-            ({"order": 560, "mac": "shop"}, "order must be text: an order number or a customer name."),
             ({"order": "560"}, "mac is required: main or shop."),
             ({"order": "560", "mac": ""}, "mac is required: main or shop."),
             ({"order": "560", "mac": "kitchen"}, "mac must be main or shop, not 'kitchen'."),
-            ({"order": "560", "mac": ["shop"]}, "mac must be main or shop, not ['shop']."),
         ]
         for args, text in cases:
             with self.subTest(args):
                 r = mcp_bridge.call_tool("open_order", args)
                 self.assertEqual((r["isError"], r["content"][0]["text"]), (True, text))
                 self.assertEqual(self.refused(args.get("order"), args.get("mac")), text)
+        # The connector reads 560 as "560" and refuses a list before open_order runs (job 3144); open_order itself refuses both.
+        self.assertEqual(self.refused(560, "shop"), "order must be text: an order number or a customer name.")
+        self.assertEqual(self.refused("560", ["shop"]), "mac must be main or shop, not ['shop'].")
+        r = mcp_bridge.call_tool("open_order", {"order": "560", "mac": ["shop"]})
+        self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "mac must be text"))
         self.assert_nothing_ran()
         self.assertEqual(self.mac_state()["opened"], [])
 
