@@ -10895,6 +10895,7 @@ def overlap_gate(holder, mine, theirs):
 
 CURRENT_GATES = "current-gates.json"  # {gate head: {"at": epoch seconds last hit, "text": why, "held": secs held, "spans": [[start, end], ...]}} (a bare epoch number is the old shape); serve.py gate_heads reads it (job 1408)
 GATE_HELD_GAP_SECS = 600  # note_current_gate: a hit this soon after the head's last one adds the gap to its "held" secs (job 1485)
+GATE_RESTAMP_SECS = 60  # note_current_gate: a repeat of the same head and text this soon after its last write writes nothing (job 3203)
 
 
 STALL_GATES = "stall-gates.json"  # note_queue_gate's stall-holds.txt heads in current-gates.json's shape; _timing_row's Stalls cell prints their held time
@@ -10908,7 +10909,8 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, n
     (job 1485). Read, set and os.replace run under one
     flock on jobs/<id>/.current-gates.lock, so a board.py and a serve.py writer never drop each other's entry. A
     malformed record starts over; a write error never blocks the queue. `name` is the file written (stall-gates.json
-    for stall holds), with its own lock."""
+    for stall holds), with its own lock. A repeat of the head with the same text under GATE_RESTAMP_SECS after its last
+    write leaves the file as it is (job 3203); the next write adds the whole gap since that one."""
     folder = Path(root) / "jobs" / job_id
     path = folder / name
     try:
@@ -10935,6 +10937,8 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, n
             if near and head == "sweep_turn":  # job 2611: sweep_turn is not a hold; time another head was stamped in between was held by that gate
                 near = not any(h != head and type(v.get("at") if isinstance(v, dict) else v) in (int, float)
                                and last < (v.get("at") if isinstance(v, dict) else v) <= now for h, v in seen.items())
+            if near and now - last < GATE_RESTAMP_SECS and isinstance(prior, dict) and prior.get("text") == (reason or gate):
+                return
             if near:
                 held += now - last
             if near and spans and spans[-1][1] == last:
