@@ -612,11 +612,14 @@ def slim_prompt(root, job, action, prompt):
     """Job 1869: the prompt board.spawn runs. A `start` of a board job that board._simple_verdict calls fit (no parent or
     a Run-all parent, board.simple_read() found its anchors) gets a slim prompt that loads lanes/simple.md and only the
     read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B simple-fit` itself (writes
-    simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. Any other prompt,
-    and the queued launch (which keeps the plain prompt), stay as given."""
+    simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false. A note-less
+    `resume` goes to board.simple_resume_prompt (job 3127), which slims a held lane `simple` job. Any other prompt stays
+    as given; queued_launch keeps the plain one and is slimmed when it launches."""
     job_id = job.get("id")
     if action == "cloud-home" and prompt == f"/trevskills-scrum cloud-home {job_id}":
         return cloud_home_prompt(root, job_id, prompt)
+    if action == "resume" and prompt == f"/trevskills-scrum resume {job_id}":
+        return board.simple_resume_prompt(root, job)
     if action != "start" or prompt != f"/trevskills-scrum start {job_id}":
         return prompt
     return board.simple_prompt(root, job)

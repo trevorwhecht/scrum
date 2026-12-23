@@ -1464,6 +1464,73 @@ class ServeTest(unittest.TestCase):
                              "/trevskills-scrum cloud-home 7-x")
         self.assertEqual(serve.slim_prompt(self.root, {"id": "7-x"}, "cloud-home", "other"), "other")
 
+    def resume_prompt_run(self, fields, note="", parent_lane=None):
+        """The prompt serve.spawn hands board.spawn for a `resume` of a board job carrying `fields`."""
+        b = self.serve.board
+        job_id = self.gate_job("Slim resume", stage="spec")
+        parent = self.gate_job("Slim resume parent", stage="running") if parent_lane else None
+        with b.locked_board(self.root) as data:
+            job = b.find(data, job_id)
+            job.update({"lane": "simple", "stage": "build", "stalled": True, "base": "origin/main",
+                        "worktree": "/r/.claude/worktrees/scrum-x", **fields})
+            if parent:
+                b.find(data, parent)["lane"] = parent_lane
+                job["parent"] = parent
+        cmd = f"/trevskills-scrum resume {job_id}{note}"
+        with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
+                mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                mock.patch.object(b, "live_sessions", return_value=0), \
+                mock.patch.object(self.serve, "stop_live_idle"), \
+                mock.patch.object(b, "spawn", return_value=(mock.Mock(), f"runs/{job_id}-resume.log")) as bspawn:
+            self.serve.spawn("repo", self.root, job_id, "resume", cmd)
+        return job_id, cmd, bspawn.call_args.args[3]
+
+    def test_resume_of_a_stalled_simple_job_gets_the_slim_prompt(self):
+        job_id, _, prompt = self.resume_prompt_run({})
+        self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
+        self.assertIn(f"/trevskills-scrum resume {job_id} ", prompt)
+        self.assertIn("never read SKILL.md", prompt)
+        self.assertIn(f"ID={job_id}; WT=/r/.claude/worktrees/scrum-x; BASE=origin/main; DEFAULT=main; ", prompt)
+        self.assertIn("`B set --unpause $ID stage=build reason=`", prompt)
+        self.assertIn("**Resume**", prompt)
+        self.assertIn(f"with the argument `resume {job_id}`", prompt)
+        cmds = [prompt[prompt.index(f"({n}) `") + 5:].split("`")[0] for n in (1, 2, 3)]
+        out = [subprocess.run(["sh", "-c", c], capture_output=True, text=True).stdout for c in cmds]
+        self.assertTrue(out[0].startswith("# Simple scrum lane"), out[0][:100])
+        self.assertTrue(out[1].startswith("## Merge"), out[1][:100])
+        self.assertTrue(out[2].startswith("**Headless sessions block.**"), out[2][:100])
+
+    def test_resume_slim_prompt_covers_every_held_simple_state(self):
+        for fields, stage in (({"stalled": False, "paused": True, "stage": "check"}, "check"),
+                              ({"stalled": False, "limitResetAt": 1, "stage": "merging"}, "merging"),
+                              ({"stalled": False, "reason": "stalled in build: x"}, "build"),
+                              ({"stage": "spec", "pr": "https://x/pull/1"}, "spec")):
+            with self.subTest(fields=fields):
+                _, cmd, prompt = self.resume_prompt_run(fields)
+                self.assertNotEqual(prompt, cmd)
+                self.assertIn(f"`B set --unpause $ID stage={stage} reason=`", prompt)
+        _, cmd, prompt = self.resume_prompt_run({}, parent_lane="runall")
+        self.assertNotEqual(prompt, cmd)
+
+    def test_resume_keeps_the_plain_prompt(self):
+        """Every resume simple.md's Resume paragraph does not cover, another lane, or a note stays on the full skill."""
+        cases = ({"lane": "fast"}, {"lane": "standard"}, {"lane": None}, {"stage": "needs-human", "stalled": False},
+                 {"stage": "deploying"}, {"stage": "spec"}, {"stalled": False}, {"worktree": None}, {"base": None}, {"parent": "999-gone"})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                _, cmd, prompt = self.resume_prompt_run(fields)
+                self.assertEqual(prompt, cmd)
+        _, cmd, prompt = self.resume_prompt_run({}, note=' "Trevor picked it"')
+        self.assertEqual(prompt, cmd)
+        _, cmd, prompt = self.resume_prompt_run({}, parent_lane="bigboy")
+        self.assertEqual(prompt, cmd)
+
+    def test_a_slim_resume_session_still_counts_as_a_session(self):
+        """The session cap and RAM estimate read ps with board.SESSION_RE, so a slim resume must match it."""
+        _, _, prompt = self.resume_prompt_run({})
+        self.assertTrue(self.serve.board.SESSION_RE.match(f"/usr/local/bin/claude -p {prompt} --model sonnet"))
+
     def test_a_non_start_action_keeps_the_full_prompt(self):
         """An approve of a simple-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.simple_prompt)."""
         job_id, prompt = self.slim_prompt_run("Slim approve", "# x\nLane: simple\n\nChange README.md\n", "approve")
@@ -28330,7 +28397,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "digest_alerts",
             "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
-            "cached_board"] + ["stored_runs_on", "held_by", "cpu_held", "routing_log", "resumable", "running", "waiting_on"] * 2))
+            "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):
