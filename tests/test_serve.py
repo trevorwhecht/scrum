@@ -14527,6 +14527,57 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.serve.note_held(self.root, "swap", ["003-third"], why)  # the next tick names the holders
         self.assertEqual(self.current_gates("003-third")["swap"]["text"], f"{why} {self.MEM_TAIL}")
 
+    def test_note_held_skips_repeat_stamp_under_30s(self):
+        """Job 3148: the same gate and Memory: presence on a job stamped under 30 s ago is not stamped again."""
+        self.waiting_pair()
+        other = self.root.parent / "other" / "scrum"
+        (other / "jobs" / "003-third").mkdir(parents=True)
+        s, t = self.serve, [1_000_000.0]
+        self.addCleanup(s.PULSE_HOLDS.clear)
+
+        def note(reason, why, holders=(), root=None):
+            """The note_queue_gate calls one note_held made."""
+            with self.holders(list(holders)), mock.patch.object(self.board, "note_queue_gate") as stamp:
+                s.note_held(root or self.root, reason, ["003-third"], why)
+            return stamp.call_count
+        with mock.patch.object(s.time, "time", side_effect=lambda: t[0]):
+            self.assertEqual(note("cpu_load(612%)", "cpu high"), 1)
+            t[0] += 10
+            self.assertEqual(note("cpu_load(640%)", "cpu higher"), 0, "same gate, new reading")
+            self.assertEqual(s.PULSE_HOLDS[self.root.resolve()]["cpu_load(640%)"], 1_000_010.0, "note_hold still runs")
+            self.assertEqual(note("cpu_load(640%)", "cpu high", root=other), 1, "another project root")
+            self.assertEqual(note("swap", "swap used 9 GB"), 1, "another gate")
+            self.assertEqual(note("cpu_load(612%)", "cpu high"), 1, "and back")
+            self.assertEqual(note("swap", "swap used 9 GB"), 1)
+            self.assertEqual(note("swap", "swap used 9 GB", self.HOLDERS), 1, "a Memory: clause appeared")
+            self.assertEqual(note("swap", "swap used 9 GB", self.HOLDERS), 0)
+            t[0] += 29
+            self.assertEqual(note("swap", "swap used 9 GB", self.HOLDERS), 0, "29 s after the last stamp")
+            t[0] += 1
+            self.assertEqual(note("swap", "swap used 9 GB", self.HOLDERS), 1, "30 s after the last stamp")
+            t[0] -= 100
+            self.assertEqual(note("swap", "swap used 9 GB", self.HOLDERS), 1, "the clock went backwards")
+
+    def test_note_held_held_time_adds_up_across_skips(self):
+        """Job 3148: the same hold noted at 0, 10, 31 and 62 s is held 62 s, under the hold's reason."""
+        self.waiting_pair()
+        t = [1_000_000.0]
+        with mock.patch.object(self.serve.time, "time", side_effect=lambda: t[0]):
+            for at in (0, 10, 31, 62):
+                t[0] = 1_000_000.0 + at
+                self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
+        entry = self.current_gates("003-third")["finish_first"]
+        self.assertEqual((entry.get("held"), entry["text"]), (62, "finish 009-x first"))
+
+    def test_note_held_failed_write_is_retried(self):
+        """Job 3148: a call whose note_queue_gate raised is not remembered as stamped."""
+        self.waiting_pair()
+        with mock.patch.object(self.board, "note_queue_gate", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
+        self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
+        self.assertEqual(self.current_gates("003-third")["finish_first"]["text"], "finish 009-x first")
+
     def test_cpu_held_ignores_stale_gate_in_current_record(self):
         """Job 1408: cpu_load last hit 20 min ago is no CPU hold, even with ram_room fresh in the same record."""
         d = self.root / "jobs" / "002-second"
@@ -16725,6 +16776,31 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
         slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
         self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="sweep_parents",
                                           call="respawn_orphans.resume_refusal", project="p", secs=40, n=1, total=40)])
+
+    def sweep_real_note_held(self, owner, name):
+        """One claim=False pass of the real note_held in which `owner`.`name` takes 35 s: the slow step lines."""
+        self.now = [1000.0]
+
+        def slow(*a, **kw):
+            self.now[0] += 35.0
+            return ""
+        with mock.patch.object(self.serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(owner, name, side_effect=slow), \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]):
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                "p", self.root, self.jobs, alive=lambda: (lambda j: True), claim=False)
+        return [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_slow_held_memory_clause_names_itself(self):
+        self.assertEqual(self.sweep_real_note_held(self.serve, "held_memory_clause"), [mock.call(
+            "Watchdog", "slow step", step="sweep_parents", call="note_held.held_memory_clause", project="p",
+            secs=35, n=1, total=35)])
+
+    def test_slow_note_queue_gate_names_itself(self):
+        self.assertEqual(self.sweep_real_note_held(self.board, "note_queue_gate"), [mock.call(
+            "Watchdog", "slow step", step="sweep_parents", call="note_held.note_queue_gate", project="p",
+            secs=35, n=1, total=35)])
 
     def test_slow_note_held_names_it(self):
         slow = self.sweep_slow(note_held=35.0)
@@ -22536,7 +22612,7 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s, "cpu_hot", return_value=False), mock.patch.object(s, "spawn"), \
                 mock.patch.object(s, "note_held") as nh:
             s.start_ready("app", root, "p")
-        nh.assert_called_once_with(root, "runs_on_shop", ["007-wait"])
+        nh.assert_called_once_with(root, "runs_on_shop", ["007-wait"], timed=mock.ANY)
 
     def test_start_ready_notes_heavy_cap_not_runs_on_shop(self):
         """Job 1623: children cmd_ready returns under `heavy` are noted heavy_cap with the cap text, never runs_on_shop."""
@@ -22549,7 +22625,7 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s, "cpu_hot", return_value=False), mock.patch.object(s, "ready_waiting", return_value=[]), \
                 mock.patch.object(s, "note_held") as nh:
             s.start_ready("app", root, "p")
-        nh.assert_called_once_with(root, "heavy_cap", ["007-wait"], why)
+        nh.assert_called_once_with(root, "heavy_cap", ["007-wait"], why, timed=mock.ANY)
 
     def test_pulse_records_serve_starts(self):
         """Job 906: a launched non-manual start of a board job is logged with its gate's CPU reading as the next tick's
