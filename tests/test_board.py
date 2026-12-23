@@ -23094,6 +23094,11 @@ class TaskLaneTest(unittest.TestCase):
     def test_task_job_has_no_pr_and_nothing_resumes_it(self):
         job = {"id": self.id, "lane": "task", "stage": "spec"}
         self.assertTrue(board.no_pr_job(job))
+        bare = {"id": self.id, "stage": "needs-human"}  # job 3107: no board lane, feature.md's header says Lane: task
+        self.assertFalse(board.no_pr_job(bare, self.root))
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        self.assertTrue(board.no_pr_job(bare, self.root))
+        self.assertFalse(board.no_pr_job(bare))
         self.assertIsNone(board.merge_refusal(job))
         self.assertFalse(board.simple_in_checkout(job))
         self.assertEqual(board.merge_refusal({"id": self.id, "lane": "fast"}), board.NO_PR_REFUSAL)
