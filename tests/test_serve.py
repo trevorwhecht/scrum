@@ -753,6 +753,154 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(path.read_text(), before)
         self.assertEqual(approvals(), had_approvals)
 
+    def old_job(self, title="Old job", stage="build", **fields):
+        """A job on the shared board at `stage`, aborted again when the test ends."""
+        b = self.serve.board
+        job_id = b.cmd_new(self.root, title)
+        self.edit_job(job_id, stage=stage, **fields)
+
+        def clean():
+            try:
+                b.cmd_abort(self.root, job_id, False)
+            except SystemExit:  # already done or aborted, or renamed by the test
+                pass
+        self.addCleanup(clean)
+        return job_id
+
+    def add_replacing(self, old, **body):
+        return self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "New one", "replaces": old, **body})
+
+    def test_backlog_add_replaces_pauses_old_first(self):
+        """Job 3134: `replaces` pauses the old job (and a child in progress), stops its session and data run, and does it
+        before the new job or backlog line exists, at every urgency, async included."""
+        self.keep_backlog()
+        s = self.serve
+        order = []
+        for urgency, extra in (("now", {}), ("next", {}), ("later", {}), ("later", {"async": True})):
+            with self.subTest(urgency=urgency, extra=extra):
+                kid = self.old_job("Kid", stage="check")
+                old = self.old_job(children=[kid])
+                order.clear()
+                paused_then = lambda *a, **k: order.append(("new", self.stage_of(old).get("paused"), self.stage_of(kid).get("paused")))
+                with mock.patch.object(s, "spawn", side_effect=lambda *a, **k: paused_then()), \
+                        mock.patch.object(s, "estimate"), mock.patch.object(s, "spool_backlog_add", side_effect=paused_then), \
+                        mock.patch.object(s.board, "backlog_op", side_effect=lambda *a, **k: paused_then() or [{"id": "ab12", "text": "x", "points": 3}]), \
+                        mock.patch.object(s, "kill_session", side_effect=lambda p, r, i: order.append(("kill", i))), \
+                        mock.patch.object(s, "stop_data_run", side_effect=lambda r, i: order.append(("data", i))):
+                    code, out = self.add_replacing(old.split("-")[0], urgency=urgency, **extra)
+                self.assertIn(code, (200, 202), out)
+                self.assertEqual(order[-1], ("new", True, True))  # both were paused before the new item was made
+                self.assertIn(("kill", old), order)
+                self.assertIn(("kill", kid), order)
+                self.assertIn(("data", old), order)
+                replaced = out["replaced"]
+                self.assertEqual((replaced["id"], replaced["held"], replaced["stage"]), (old, False, "build"))
+                self.assertEqual(self.stage_of(old)["stage"], "build")
+                self.assertIn("paused", self.stage_of(old)["reason"])
+        with mock.patch.object(s.board, "backlog_op", return_value=[{"id": "ab12", "text": "x", "points": 3}]), mock.patch.object(s, "estimate"):
+            self.assertEqual(self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "Plain", "urgency": "later"})[1],
+                             [{"id": "ab12", "text": "x", "points": 3}])  # no `replaces`: the list reply as before
+
+    def test_backlog_add_replaces_refusals(self):
+        """Job 3134: a replace the old job cannot take files nothing and leaves it as it was; so does an add refused for
+        another reason; an aborted old job is no error."""
+        self.keep_backlog()
+        s = self.serve
+        before = (self.root / "backlog.md").read_text()
+        jobs = lambda: {j["id"] for j in s.board.read_board(self.root)["jobs"]}
+        a, b = self.old_job("Dup a"), self.old_job("Dup b")
+        self.edit_job(b, id=a.split("-")[0] + "-twin")  # two jobs with one leading number
+        with mock.patch.object(s, "spawn") as spawn, mock.patch.object(s, "kill_session") as kill, mock.patch.object(s, "estimate"):
+            def refused(old, why, **fields):
+                with self.subTest(old=old, why=why):
+                    had = jobs()
+                    snap = self.stage_of(old) if old in had else None
+                    code, out = self.add_replacing(old, urgency="now")
+                    self.assertEqual(code, 400, out)
+                    self.assertIn(why, out["error"])
+                    self.assertEqual(jobs(), had)
+                    if snap:
+                        self.assertEqual(self.stage_of(old), snap)
+            refused("999999-nope", "no such job")
+            refused(a.split("-")[0], "matches several")
+            for stage in ("merging", "deploying", "done"):
+                refused(self.old_job(stage=stage), stage)
+            pr = self.old_job("Has pr", stage="review", pr="https://github.com/o/r/pull/1")
+            for why in (None, "not done: could not confirm PR x is merged: boom"):
+                with mock.patch.object(s.board, "merge_refusal", return_value=why):
+                    refused(pr, "PR")
+            for line in ("Sent text to Nick: hi", "- sent text", "  * Step 2: Sent email to Dana", "SENT Nick, iMessage: hi"):
+                job = self.old_job("Sender")
+                (self.root / "jobs" / job / "report.md").write_text(f"- Step 1: drafted\n{line}\n")
+                refused(job, "already sent")
+            for bad in ({"urgency": "soon"}, {"text": ""}, {"text": "x" * 20000}, {"text": "Lane: task. Read my Gmail inbox"},
+                        {"urgency": "now", "approved_by_trevor": "Nick"}, {"urgency": "later", "approved_by_trevor": {}}):
+                with self.subTest(bad=bad):
+                    job = self.old_job("Stays")
+                    snap = self.stage_of(job)
+                    code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "New one", "replaces": job, **bad})
+                    self.assertGreaterEqual(code, 400, out)
+                    self.assertEqual(self.stage_of(job), snap)
+            job = self.old_job("Cooling")
+            snap = self.stage_of(job)
+            with mock.patch.object(s.board, "cooling_down", return_value=True):
+                self.assertEqual(self.add_replacing(job, urgency="now")[0], 409)
+            self.assertEqual(self.stage_of(job), snap)
+            spawn.assert_not_called()
+            self.assertEqual((self.root / "backlog.md").read_text(), before)
+            # not refused: a PR confirmed open, and "Nothing sent" / "Not sent" lines
+            kept = [(self.old_job("Open pr", stage="review", pr="https://github.com/o/r/pull/2"), "not done: PR x is OPEN, not merged")]
+            for line in ("Nothing sent", "Not sent: no number"):
+                job = self.old_job("Quiet")
+                (self.root / "jobs" / job / "report.md").write_text(f"{line}\n")
+                kept.append((job, None))
+            for job, why in kept:
+                with self.subTest(job=job), mock.patch.object(s.board, "merge_refusal", return_value=why):
+                    code, out = self.add_replacing(job, urgency="later", **{"async": True})
+                    self.assertEqual(code, 202, out)
+                    self.assertTrue(self.stage_of(job)["paused"])
+            gone = self.old_job("Gone")
+            s.board.cmd_abort(self.root, gone, False)
+            code, out = self.add_replacing(gone, urgency="later", **{"async": True})
+            self.assertEqual((code, out["replaced"]["aborted"]), (202, True))
+            kill.assert_called()  # the paused ones, never the aborted one
+            self.assertNotIn(gone, [c.args[2] for c in kill.call_args_list])
+
+    def test_backlog_add_replaces_holds_parked_job(self):
+        """Job 3134: a needs-human job a replace holds keeps its stage and question, and answers, approve, rework and
+        discuss say it was replaced until Play clears the hold, which starts nothing."""
+        self.keep_backlog()
+        s = self.serve
+        opts = lambda i: [{"key": "a", "label": "Approve", "command": f"approve {i}"},
+                          {"key": "b", "label": "Rework", "command": f'rework {i} "x"'},
+                          {"key": "c", "label": "Remove", "command": f"abort {i}"}]
+        old = self.old_job("Parked", stage="needs-human", reason="Which?", question="Which?", stopTitle="ASK")
+        self.edit_job(old, options=opts(old))
+        with mock.patch.object(s, "spawn") as spawn, mock.patch.object(s, "kill_session") as kill, mock.patch.object(s, "estimate"):
+            code, out = self.add_replacing(old, urgency="later", **{"async": True})
+            self.assertEqual((code, out["replaced"]["held"]), (202, True), out)
+            held = self.stage_of(old)
+            self.assertEqual((held["stage"], held["paused"], held["question"]), ("needs-human", True, "Which?"))
+            kill.assert_not_called()
+            for key in ("a", "b"):
+                code, out = self.post_raw(f"/api/p/repo/jobs/{old}/answer", {"key": key, "manual": True})
+                self.assertEqual(code, 409)
+                self.assertIn("replaced", out["error"])
+            for action, body in (("approve", {}), ("rework", {"feedback": "again"}), ("discuss", {})):
+                with mock.patch.object(s, "run_terminal") as term:
+                    code, out = self.post_raw(f"/api/p/repo/jobs/{old}/{action}", body)
+                self.assertEqual(code, 409, action)
+                self.assertIn("replaced", out["error"], action)
+                term.assert_not_called()
+            with mock.patch.object(s, "answer_job", wraps=s.answer_job), mock.patch.object(s.board, "cmd_answer", side_effect=SystemExit("reached")):
+                code, out = self.post_raw(f"/api/p/repo/jobs/{old}/answer", {"key": "c", "manual": True})
+            self.assertNotIn("replaced", str(out))  # an abort option still goes through
+            code, out = self.post_raw(f"/api/p/repo/jobs/{old}/resume", {"manual": True})
+            self.assertEqual((code, out.get("released")), (200, True), out)
+            freed = self.stage_of(old)
+            self.assertEqual((freed["stage"], freed.get("paused"), freed["question"]), ("needs-human", None, "Which?"))
+            spawn.assert_not_called()
+
     def test_add_with_points_skips_estimate(self):
         self.keep_backlog()
         with mock.patch.object(self.serve, "estimate") as est:

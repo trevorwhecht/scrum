@@ -1913,6 +1913,20 @@ def rework_job(project, root, job_id, feedback):
     return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}")
 
 
+REPLACED_MSG = "job was replaced by a newer job and is on hold; click Play to release it first"
+
+
+def replace_job(project, root, ref):
+    """The old job a phone `scrum_add replaces=<id>` supersedes (job 3134): board.cmd_replace pauses it (or holds a
+    needs-human or waiting one) under the board lock, then its data run and session are stopped as the Pause action
+    does. Returns {"id", "title", "stage", "held", "paused": ids, "aborted": bool}; SystemExit when refused."""
+    out = board.cmd_replace(root, ref)
+    for i in out["paused"]:
+        stop_data_run(root, i)
+        kill_session(project, root, i)
+    return {**out, "aborted": out["stage"] == "aborted"}
+
+
 def abort_job(project, root, job_id, requeue, cascade=False):
     """The Abort job button, and an `abort` answer: stop its run, then mark it aborted. With cascade, its waiting
     dependents are aborted too (board.cmd_abort) and each one's run is stopped. Every aborted job's worktree dev
@@ -2186,6 +2200,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     option's text, into every tagged place and closes the card; the typed-answer option with no note is a 400."""
     opts = job.get("options") if job else None
     opt = next((o for o in opts or [] if isinstance(o, dict) and isinstance(key, str) and o.get("key") == key), None)
+    if board.replaced_hold(job) and not (opt and (option_command(opt.get("command")) or ("",))[0] == "abort"):
+        return 409, {"error": REPLACED_MSG}  # job 3134: only an abort option still works on a replaced job
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
         return 409, {"error": "job isn't waiting on that answer, or is already running"}
     if job.get("stopTitle") == "CONFIRM" and job.get("confirm"):
@@ -16249,6 +16265,19 @@ class Handler(BaseHTTPRequestHandler):
                     approval = board.approval_record(body["approved_by_trevor"])
                     if urgency != "now":
                         raise SystemExit("approved_by_trevor needs urgency now")
+                replaced = None
+                if body.get("replaces") is not None:  # job 3134: every check that can refuse the add runs first, then the old job stops
+                    if urgency == "now" and (why := cooldown_refusal(body)):
+                        return 409, {"error": why}
+                    board.check_item_length(body.get("text") or "")
+                    if not board.clean(body.get("text") or "", board.ITEM_MAX):
+                        raise SystemExit("backlog item text is empty")
+                    replaced = replace_job(project, root, body["replaces"])
+
+                def replied(code, out):  # a `replaced` key only when the body had `replaces`; a list reply is wrapped
+                    if replaced is None:
+                        return code, out
+                    return code, ({"items": out, "replaced": replaced} if isinstance(out, list) else {**out, "replaced": replaced})
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
                     if why := cooldown_refusal(body):
                         return 409, {"error": why}
@@ -16277,8 +16306,8 @@ class Handler(BaseHTTPRequestHandler):
                         if only:
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
-                        return 202, out
-                    return 202, {"id": job_id, "feature": text}
+                        return replied(202, out)
+                    return replied(202, {"id": job_id, "feature": text})
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
                     board.check_item_length(body.get("text") or "")
@@ -16290,13 +16319,13 @@ class Handler(BaseHTTPRequestHandler):
                         board.check_points(body["points"])
                         entry["points"] = body["points"]
                     spool_backlog_add(root, entry)
-                    return 202, {"queued": True, "id": entry["id"]}
+                    return replied(202, {"queued": True, "id": entry["id"]})
                 items = board.backlog_op(root, "add", text=body.get("text"), top=top, by="t",  # Trevor's own item
                                          **({"points": body["points"]} if "points" in body else {}))
                 new = items[0] if top else items[-1]
                 if new["points"] is None:
                     threading.Thread(target=estimate, args=(root, new["text"]), daemon=True).start()
-                return 200, items
+                return replied(200, items)
             kwargs = {"index": body.get("index")}
             if op == "priority":  # by {#id}, so a list that changed since the client read it cannot hit the wrong item
                 kwargs = {"id": body.get("id"), "priority": body.get("priority")}
@@ -16381,6 +16410,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "answer":
             return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
                               cooldown_bypass=body.get("cooldown_bypass") is True)
+        if action == "resume" and board.replaced_hold(job):  # job 3134: Play on a replaced needs-human or waiting job only clears the hold
+            with board.locked_board(root) as b:
+                if board.replaced_hold(live := board.find(b, job_id)):
+                    live.pop("paused", None)
+                    live["updatedAt"] = board.now()
+            return 200, {"id": job_id, "action": action, "released": True}
         if action == "resume":  # a paused job (Play), one stopped for a reason whose card offers Resume (RESUMABLE), or a queued one (Start now)
             if (body.get("manual") is True and job and job.get("children") and job["stage"] == "running"
                     and not job.get("paused") and job.get("reason") == board.MACHINE_WAIT + board.COOLING):
@@ -16422,6 +16457,8 @@ class Handler(BaseHTTPRequestHandler):
             return 202, {"id": job_id, "action": action, **queued(started)}
         if not job or job["stage"] != "needs-human" or running(project, job_id):
             return 409, {"error": "job isn't waiting on you, or is already running"}
+        if board.replaced_hold(job):  # job 3134: approve, rework and discuss wait for Play
+            return 409, {"error": REPLACED_MSG}
         if action == "approve":
             started = approve_job(project, root, job_id, bool(body.get("migrated")))
         elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS

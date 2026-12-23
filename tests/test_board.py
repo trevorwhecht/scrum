@@ -1717,6 +1717,16 @@ class BoardTest(unittest.TestCase):
         self.raw_set(parent, childSpecs="not a time")
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
+    def test_ready_never_claims_a_held_child(self):
+        """Job 3134: a waiting child a replace holds (`paused`) is left in waiting, and claimed again once Play clears it."""
+        parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
+        c1, _ = board.cmd_plan_apply(self.root, parent)["children"]
+        self.raw_set(parent, childSpecs=None)
+        self.raw_set(c1, stage="waiting", paused=True)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [])
+        self.raw_set(c1, paused=None)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
+
     def test_runall_start_marks_child_specs_until_ready_specs_done(self):
         """runall-start marks its parent too, and the CLI's `ready <id> --specs-done` (BigBoy step 3) drops the mark."""
         self.root.mkdir(parents=True)
