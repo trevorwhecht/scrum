@@ -13937,10 +13937,97 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertTrue(seen)  # 002's own state changed: it reads again, while 003 stays cached
             self.assertFalse([x for x in seen if "003-third" in x[1]])
             seen.clear()
-            began = self.serve.HELD_BY_CACHE[str(self.root)][0]
+            began = self.serve.HELD_BY_CACHE[str(self.root)]["003-third"][0]
             with mock.patch.object(self.serve.time, "time", return_value=began + self.serve.HELD_BY_TTL + 1):
                 self.serve.job_states(self.root, None)
             self.assertTrue([x for x in seen if "003-third" in x[1]])  # past the TTL both re-read
+
+    def _held_by_job(self, jid, text):
+        d = self.root / "jobs" / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "current-gates.json").write_text(json.dumps({text.split("(")[0]: {"at": time.time(), "text": text}}))
+        return {"id": jid, "stage": "waiting", "title": jid}
+
+    def test_held_by_entries_age_one_by_one(self):
+        """Job 3128: each HELD_BY_CACHE entry has its own time, so one job's expiry leaves a younger job's entry in place."""
+        self.serve.HELD_BY_CACHE.clear()
+        self.addCleanup(self.serve.HELD_BY_CACHE.clear)
+        old, young = self._held_by_job("021-old", "heavy_cap(1/2)"), self._held_by_job("022-young", "heavy_cap(1/2)")
+        now = time.time()
+        with mock.patch.object(self.serve.time, "time", return_value=now):
+            self.serve.held_by_cached(self.root, old, {})
+        with mock.patch.object(self.serve.time, "time", return_value=now + 10):
+            self.serve.held_by_cached(self.root, young, {})
+        self._held_by_job("021-old", "heavy_cap(2/2)")
+        self._held_by_job("022-young", "heavy_cap(2/2)")
+        with mock.patch.object(self.serve.time, "time", return_value=now + 16):
+            self.assertEqual(self.serve.held_by_cached(self.root, old, {}), "heavy_cap(2/2)")
+            self.assertEqual(self.serve.held_by_cached(self.root, young, {}), "heavy_cap(1/2)")
+
+    def test_held_by_stale_entry_reused_only_for_the_same_state(self):
+        """Job 3128: stale_ok reuses an entry of any age for an unchanged state; a changed state or no entry still reads."""
+        self.serve.HELD_BY_CACHE.clear()
+        self.addCleanup(self.serve.HELD_BY_CACHE.clear)
+        job = self._held_by_job("023-stale", "heavy_cap(1/2)")
+        now = time.time()
+        self.assertEqual(self.serve.held_by_cached(self.root, job, {}), "heavy_cap(1/2)")
+        self._held_by_job("023-stale", "heavy_cap(2/2)")
+        new = self._held_by_job("024-new", "cpu_load(9)")
+        with mock.patch.object(self.serve.time, "time", return_value=now + 600):
+            self.assertEqual(self.serve.held_by_cached(self.root, job, {}, stale_ok=True), "heavy_cap(1/2)")
+            self.assertEqual(self.serve.held_by_cached(self.root, new, {}, stale_ok=True), "cpu_load(9)")
+            self.assertEqual(self.serve.held_by_cached(self.root, {**job, "paused": True}, {}, stale_ok=True), "heavy_cap(2/2)")
+
+    def _held_by_build(self, held_by_secs):
+        """One board_with_activity build of two waiting jobs, 025 with no entry and 026 with an expired one, where each
+        held_by read takes held_by_secs; returns 026's heldBy."""
+        s = self.serve
+        s.HELD_BY_CACHE.clear()
+        self.addCleanup(s.HELD_BY_CACHE.clear)
+        first, second = self._held_by_job("025-first", "cpu_load(9)"), self._held_by_job("026-second", "heavy_cap(1/2)")
+        with mock.patch.object(s.time, "time", return_value=time.time() - 600):
+            s.held_by_cached(self.root, second, {})
+        self._held_by_job("026-second", "heavy_cap(2/2)")
+        clock, real = [0.0], s.held_by
+
+        def timed_held_by(*a):
+            clock[0] += held_by_secs
+            return real(*a)
+        with mock.patch.object(s, "cached_board", return_value={"jobs": [first, second]}), \
+                mock.patch.object(s, "held_by", timed_held_by), \
+                mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]):
+            return s.board_with_activity(self.root, "repo")["jobs"][1]["heldBy"]
+
+    def test_board_past_held_by_budget_reuses_stale_entry(self):
+        self.assertEqual(self._held_by_build(2.0), "heavy_cap(1/2)")
+
+    def test_board_under_held_by_budget_reads_fresh(self):
+        self.assertEqual(self._held_by_build(0.1), "heavy_cap(2/2)")
+
+    def test_board_held_by_budget_reaches_every_job_in_turn(self):
+        """Job 3128 review: each build spends its budget on the oldest entries, so a job low on the board is not left on
+        its first gate read when every build runs past the budget and starts after the TTL."""
+        s = self.serve
+        s.HELD_BY_CACHE.clear()
+        self.addCleanup(s.HELD_BY_CACHE.clear)
+        jobs = [self._held_by_job("027-top", "heavy_cap(1/2)"), self._held_by_job("028-low", "heavy_cap(1/2)")]
+        clock, real, now = [0.0], s.held_by, time.time()
+
+        def slow_held_by(*a):
+            clock[0] += 2.0
+            return real(*a)
+
+        def build(at):
+            with mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                    mock.patch.object(s, "held_by", slow_held_by), \
+                    mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(s.time, "time", return_value=at):
+                return [j["heldBy"] for j in s.board_with_activity(self.root, "repo")["jobs"]]
+        self.assertEqual(build(now), ["heavy_cap(1/2)", "heavy_cap(1/2)"])
+        for jid in ("027-top", "028-low"):
+            self._held_by_job(jid, "heavy_cap(2/2)")
+        self.assertEqual(build(now + 20), ["heavy_cap(2/2)", "heavy_cap(1/2)"])  # one read spends the budget
+        self.assertEqual(build(now + 40), ["heavy_cap(2/2)", "heavy_cap(2/2)"])
 
     def test_current_gates_cache_survives_mtime_change_between_calls(self):
         """Job 2964 review: many threads reading while the file changes each get a value, never a KeyError or a stale one."""
