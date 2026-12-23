@@ -1708,6 +1708,27 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("never a new tool name", rule(45))
         self.assertLessEqual(len([ln for ln in lines if re.match(r"\d+\. ", ln) and "Message Helper" in ln]), 3)
 
+    def test_phone_chat_handoff_parts(self):
+        """Job 3100: the short text for each place a Claude app chat can see, ready to paste."""
+        text = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-handoff.md").read_text()
+        heads = re.findall(r"^## (.+)$", text, re.M)
+        self.assertEqual(heads, ["Claude app personal preferences", "Claude app memory", "Connector opening text"])
+        prefs, memory, opening = (text.split(f"## {h}\n", 1)[1].split("\n## ", 1)[0] for h in heads)
+        block = re.search(r"```text\n(.*?)\n```", prefs, re.S).group(1)
+        self.assertLessEqual(len(block), 1400)
+        self.assertIn("Message Helper", block[:200])
+        for check, phrase in (("scope", "When the Scrum phone connector is connected"),
+                              ("note", "read scrum_map note phone rules first"), ("a", "line to Scrum"),
+                              ("c", "which also writes the wording"), ("e", "only as the connector's reply says it"),
+                              ("l", '"not yet, Scrum has it"')):
+            self.assertIn(phrase, block, check)
+        self.assertNotRegex(block, r"\w-\w|—|–")  # texted to Trevor whole: no dashes, no hyphenated words
+        pointer = re.search(r"```text\n(.*?)\n```", memory, re.S).group(1)
+        self.assertEqual(len(re.findall(r"[.!?](\s|$)", pointer)), 1, pointer)
+        self.assertIn("phone rules", pointer)
+        self.assertIn("mcp_bridge.py", opening)
+        self.assertIn("needs no paste", opening)
+
 
 if __name__ == "__main__":
     unittest.main()
