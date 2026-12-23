@@ -1071,7 +1071,7 @@ def t_status(_a):
     usage = {"u5h": num(last.get("u5h")), "u7d": num(last.get("u7d"))}
     mu = machine.get("usage")
     if isinstance(mu, dict):
-        usage["accounts"] = [{k: a.get(k) for k in ("name", "seven_day_pct", "resets_at", "stale")}
+        usage["accounts"] = [{k: a.get(k) for k in ("name", "seven_day_pct", "resets_at", "stale", "pace_pct", "hours_left")}
                              for a in mu.get("accounts") or [] if isinstance(a, dict)]
         for k in ("allowance", "hold_until"):
             if mu.get(k) is not None:

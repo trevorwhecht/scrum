@@ -1564,8 +1564,22 @@ class BridgeTest(unittest.TestCase):
                           shop["cooldown"], shop["cooldown_eta_at"]), ("shopmac", 71, 22, None, 1, True, 1700))
         self.assertEqual([(r["project"], r["id"], r["stage"], r["mac"]) for r in out["running"]],
                          [("alpha", "1", "build", "shopmac"), ("alpha", "2", "check", "main"), ("alpha", "7", "build", "main")])
-        self.assertEqual(out["usage"]["accounts"], [{"name": "a", "seven_day_pct": 30, "resets_at": 99, "stale": False}])
+        self.assertEqual(out["usage"]["accounts"], [{"name": "a", "seven_day_pct": 30, "resets_at": 99, "stale": False,
+                                                     "pace_pct": None, "hours_left": None}])
         self.assertEqual((out["usage"]["allowance"], out["usage"]["hold_until"]), (50, 123))
+
+    def test_status_accounts_carry_pace(self):
+        """Job 3129: each account's pace_pct (share of its week gone) and hours_left, as the dashboard sent them."""
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        accounts = [{"name": "main", "seven_day_pct": 100, "resets_at": 500, "stale": False, "pace_pct": 48.2, "hours_left": 87, "max_pct": 98},
+                    {"name": "owa", "seven_day_pct": 18, "resets_at": 200, "stale": True, "pace_pct": 94.3, "hours_left": 9.5},
+                    {"name": "old", "seven_day_pct": None, "resets_at": None, "stale": False, "pace_pct": None, "hours_left": None}]
+        with unittest.mock.patch.dict(MACHINE, {"usage": {"accounts": accounts}}):
+            out = self.status()
+        self.assertEqual(out["usage"]["accounts"], [
+            {"name": "main", "seven_day_pct": 100, "resets_at": 500, "stale": False, "pace_pct": 48.2, "hours_left": 87},
+            {"name": "owa", "seven_day_pct": 18, "resets_at": 200, "stale": True, "pace_pct": 94.3, "hours_left": 9.5},
+            {"name": "old", "seven_day_pct": None, "resets_at": None, "stale": False, "pace_pct": None, "hours_left": None}])
 
     def test_status_machine_usage_unknown_string(self):
         self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))

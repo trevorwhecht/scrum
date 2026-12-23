@@ -3321,6 +3321,13 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(set(disk), {ROOT / "skills" / "trevskills-scrum"}, "disk is read on serve.py's own volume")
         self.assertEqual(self.req("GET", "/api/machine", headers={"Host": "evil.example"})[0], 403)
 
+    def assert_pace(self, account):
+        """Takes pace_pct and hours_left off an /api/machine account read 3 days before its weekly reset: the server
+        reads its own clock, so the two are pinned within 6 minutes (57.1 % of the week gone, 72 hours left)."""
+        pace, hours = account.pop("pace_pct"), account.pop("hours_left")
+        self.assertAlmostEqual(pace, 57.14, delta=0.1)
+        self.assertAlmostEqual(hours, 72.0, delta=0.1)
+
     def test_api_machine_usage(self):
         usage = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "usage.json"
         now = time.time()
@@ -3330,6 +3337,7 @@ class ServeTest(unittest.TestCase):
         with mock.patch.dict(os.environ, SCRUM_USAGE=str(usage)):
             code, out = self.req("GET", "/api/machine")
             self.assertEqual(code, 200)
+            self.assert_pace(out["usage"]["accounts"][0])
             self.assertEqual(out["usage"], {"accounts": [{"name": "main", "seven_day_pct": 40, "resets_at": now + 3 * 86400,
                                                           "as_of": now, "stale": False, "max_pct": 98, "free_reset_at": None}],
                                             "allowance": 0, "fable": "paused", "hold_until": now + 3600, "fable_account": "main"})  # 93 % 5h: held
@@ -3337,7 +3345,9 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(out["verdict"], None, "the existing keys are unchanged")
             fresh["written_at"] = stale_at = time.time() - 301  # stale: the weekly reading stays, the allowance and holds go
             usage.write_text(json.dumps(fresh))
-            self.assertEqual(self.req("GET", "/api/machine")[1]["usage"], {
+            out = self.req("GET", "/api/machine")[1]
+            self.assert_pace(out["usage"]["accounts"][0])  # a stale reading still carries the pace
+            self.assertEqual(out["usage"], {
                 "accounts": [{"name": "main", "seven_day_pct": 40, "resets_at": now + 3 * 86400, "as_of": stale_at, "stale": True, "max_pct": 98, "free_reset_at": None}],
                 "allowance": None, "fable": "unknown", "hold_until": None, "fable_account": "main"})
             fresh["rate_limits"]["seven_day"]["resets_at"] = now - 60  # a past reset reads null, as claude_usage
@@ -3354,7 +3364,7 @@ class ServeTest(unittest.TestCase):
         base = Path(tempfile.mkdtemp(dir=self.tmp.name))
         (base / "main").mkdir()
         (base / "owa").mkdir()
-        now = time.time()
+        now = int(time.time())  # whole seconds, so hours_left is exact
         (base / "main" / "usage.json").write_text(json.dumps({"written_at": now - 86400, "rate_limits": {
             "seven_day": {"used_percentage": 49, "resets_at": now + 86400}}}))
         (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now, "rate_limits": {
@@ -3362,8 +3372,10 @@ class ServeTest(unittest.TestCase):
         accounts = json.dumps([["main", str(base / "main"), None], ["owa", str(base / "owa"), [80, 90]]])
         with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts, SCRUM_USAGE=str(base / "main" / "usage.json")):
             self.assertEqual(self.serve.machine_usage(now), {
-                "accounts": [{"name": "main", "seven_day_pct": 49, "resets_at": now + 86400, "as_of": now - 86400, "stale": True, "max_pct": 98, "free_reset_at": None},
-                             {"name": "owa", "seven_day_pct": 90, "resets_at": now + 2 * 86400, "as_of": now, "stale": False, "max_pct": 90, "free_reset_at": None}],
+                "accounts": [{"name": "main", "seven_day_pct": 49, "resets_at": now + 86400, "as_of": now - 86400, "stale": True, "max_pct": 98, "free_reset_at": None,
+                              "pace_pct": 85.71428571428571, "hours_left": 24.0},  # 6 of 7 days gone
+                             {"name": "owa", "seven_day_pct": 90, "resets_at": now + 2 * 86400, "as_of": now, "stale": False, "max_pct": 90, "free_reset_at": None,
+                              "pace_pct": 71.42857142857143, "hours_left": 48.0}],  # 5 of 7 days gone
                 "allowance": None, "fable": "unknown", "hold_until": None, "fable_account": "main"})
             (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now - 5 * 3600, "rate_limits": {
                 "seven_day": {"used_percentage": 4, "resets_at": now + 2 * 86400}}}))  # job 1589: a 5-hour-old reading
@@ -3383,9 +3395,39 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(self.serve.machine_usage(now)["accounts"][1]["max_pct"], 100, "a free reset ends the week early")
             (base / "owa" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1],
-                             {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90, "free_reset_at": None})
+                             {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90, "free_reset_at": None,
+                              "pace_pct": None, "hours_left": None})
             (base / "main" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now), "unknown")
+
+    def test_machine_usage_pace_per_account(self):
+        """Job 3129: each account's pace_pct (the share of its own week gone) and hours_left (to its own weekly reset)."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        now = int(time.time())
+
+        def write(name, written_ago, secs_left):
+            (base / name).mkdir(exist_ok=True)
+            (base / name / "usage.json").write_text(json.dumps({"written_at": now - written_ago, "rate_limits": {
+                "seven_day": {"used_percentage": 100 if name == "main" else 18, "resets_at": now + secs_left}}}))
+
+        def pace():
+            return [(a["name"], a["pace_pct"] if a["pace_pct"] is None else round(a["pace_pct"], 1), a["hours_left"], a["stale"])
+                    for a in self.serve.machine_usage(now)["accounts"]]
+
+        write("main", 0, 3 * 86400)
+        write("owa", 0, 12 * 3600)
+        accounts = json.dumps([["main", str(base / "main"), None], ["owa", str(base / "owa"), None]])
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts, SCRUM_USAGE=str(base / "main" / "usage.json")):
+            self.assertEqual(pace(), [("main", 57.1, 72.0, False), ("owa", 92.9, 12.0, False)])
+            write("owa", 86400, 9.5 * 3600)  # the audit's reading, a day old: a stale reading still carries both
+            self.assertEqual(pace(), [("main", 57.1, 72.0, False), ("owa", 94.3, 9.5, True)])
+            write("owa", 0, -60)  # its weekly reset has passed
+            self.assertEqual(pace(), [("main", 57.1, 72.0, False), ("owa", None, None, False)])
+            (base / "owa" / "usage.json").unlink()  # no weekly reset at all
+            self.assertEqual(pace(), [("main", 57.1, 72.0, False), ("owa", None, None, False)])
+            (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now, "rate_limits": {
+                "seven_day": {"used_percentage": 18, "resets_at": "soon"}}}))  # a reset that is not a number
+            self.assertEqual(pace(), [("main", 57.1, 72.0, False), ("owa", None, None, False)])
 
     def test_machine_usage_fable_account(self):
         """Job 1589: fable_account is the account whose dir holds usage_path(); "main" when none does."""

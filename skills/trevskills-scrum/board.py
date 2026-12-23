@@ -8829,6 +8829,13 @@ def held_windows(usage, now):
             and w["used_percentage"] >= USAGE_HOLD_PCT]
 
 
+def elapsed_pct(key, resets_at, now):
+    """The share of the `key` window (five_hour or seven_day) already gone at `now`, 0 to 100, from its reset epoch:
+    usage_allowance's pace hold and the dashboard's pace line (serve.py machine_usage pace_pct) both read it."""
+    span = WINDOW_SECS[key]
+    return min(100, max(0, (span - (resets_at - now)) / span * 100))
+
+
 def usage_allowance(usage, now, live, windows=WINDOWS):
     """How many live headless sessions automated claims may run under the 5h and 7d budgets (an Allowance), or None
     for no taper. Each window's remaining % picks a rung of USAGE_STEPS; a reset within USAGE_RELAX_SECS relaxes
@@ -8846,8 +8853,7 @@ def usage_allowance(usage, now, live, windows=WINDOWS):
     for key, label in windows:  # five_hour first, so its reason wins when both are over the lead
         w = usage["rate_limits"].get(key)
         if isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at")) and w["resets_at"] > now:
-            span = WINDOW_SECS[key]
-            elapsed = min(100, max(0, (span - (w["resets_at"] - now)) / span * 100))
+            elapsed = elapsed_pct(key, w["resets_at"], now)
             if w["used_percentage"] - elapsed >= PACE_LEAD_PCT:
                 return Allowance(0, f"pace {label} {round(w['used_percentage'])}% used at {round(elapsed)}% elapsed, "
                                     f"resets {datetime.fromtimestamp(w['resets_at']):%H:%M} (lead {PACE_LEAD_PCT}+ points)")
