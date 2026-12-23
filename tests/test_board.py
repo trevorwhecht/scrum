@@ -23487,6 +23487,65 @@ class ConfirmTagTest(unittest.TestCase):
         long_card = next(c for c in self.cards() if c["title"].startswith("Confirm: word0"))
         self.assertIn(long_q, self.stop_md(long_card["id"]))
 
+    def small_lines(self, n):
+        return [f"- [ ] Buy item {i} {{#a{i}b{i}}} {{confirm: Which item {i}? | safe {i} | other {i}}}" for i in range(n)]
+
+    def test_small_questions_share_one_card(self):
+        """Job 3088: three small questions are one stop, not three; two stay separate cards."""
+        self.backlog(*self.small_lines(2))
+        self.assertEqual(len(board.cmd_confirm_scan(self.root)["new"]), 2)
+        self.backlog(*self.small_lines(3), "- [ ] Paint {#zz99} {confirm: What colour?}")  # no safe choice: its own card
+        for c in self.cards():
+            with board.locked_board(self.root) as b:
+                board.find(b, c["id"]).update(stage="aborted")
+        out = board.cmd_confirm_scan(self.root)
+        self.assertEqual(len(out["new"]), 2)
+        titles = sorted(c["title"] for c in self.cards())
+        self.assertEqual(titles, ["Confirm: 3 small questions", "Confirm: What colour?"])
+        batch = next(c for c in self.cards() if c["title"].startswith("Confirm: 3"))
+        self.assertEqual([o["label"] for o in batch["options"]], ["Keep the safe option for all 3", "Ask each on its own card"])
+        self.assertEqual(batch["recommend"]["key"], "a")
+        self.assertLessEqual(len(batch["question"].split()), 40)
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # a re-scan adds nothing
+        self.assertIn("Which item 2?", self.stop_md(batch["id"]))
+
+    def test_batch_card_takes_a_new_small_question(self):
+        self.backlog(*self.small_lines(3))
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        self.backlog(*self.small_lines(4))
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": [batch]})
+        card = board.find(board.read_board(self.root), batch)
+        self.assertEqual(len(card["confirm"]["batch"]), 4)
+        self.assertEqual(card["options"][0]["label"], "Keep the safe option for all 4")
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_batch_answer_keeps_every_safe_option(self):
+        self.backlog(*self.small_lines(3))
+        self.feature("050-x", "Use {confirm: which ITEM 1? | safe 1 | other 1} here.\n")
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, batch, "c")
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, batch, "a", literal=True)
+        out = board.cmd_confirm_answer(self.root, batch, "a")
+        self.assertEqual(len(out["places"]), 4)
+        text = (self.root / "backlog.md").read_text()
+        self.assertIn("Buy item 0 safe 0", text)
+        self.assertIn("Buy item 2 safe 2", text)
+        self.assertNotIn("{confirm:", text)
+        self.assertEqual((self.root / "jobs" / "050-x" / "feature.md").read_text(), "Use safe 1 here.\n")
+        self.assertEqual(board.find(board.read_board(self.root), batch)["stage"], "done")
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_batch_answer_split_makes_one_card_each(self):
+        self.backlog(*self.small_lines(3))
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        board.cmd_confirm_answer(self.root, batch, "b")
+        self.assertEqual(sorted(c["title"] for c in self.cards() if c["stage"] == "needs-human"),
+                         [f"Confirm: Which item {i}?" for i in range(3)])
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # the new cards hold the questions
+        self.assertIn("{confirm:", (self.root / "backlog.md").read_text())
+
     def test_tagged_item_still_claimable(self):
         self.backlog(self.LINE)
         card = board.cmd_confirm_scan(self.root)["new"][0]

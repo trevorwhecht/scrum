@@ -1668,8 +1668,10 @@ function keepPreview(old, box) {
 const specAnswer = (job, opt) => ["SPEC_QUESTION", "PRODUCT_QUESTION", "PICK"].includes(job.stopTitle) && /^resume /.test(opt?.command || "")
   || job.stopTitle === "CONFIRM" && !!opt && job.confirm?.answers?.[opt.key] === null;
 // Where a CONFIRM card's {confirm:} tag sits (board.py confirm.places, the list its stop.md holds).
+// A batch card (job 3088, board.py confirm.batch) lists each small question with the safe option it keeps.
 const confirmPlaces = job => job.stopTitle === "CONFIRM" && job.confirm?.places?.length
-  ? `<p class="note" data-agent-hint="Every place carrying this {confirm:} tag; the answer replaces the tag in each.">From: ${job.confirm.places.map(esc).join(", ")}</p>` : "";
+  ? (job.confirm.batch?.length ? `<ul class="note" data-agent-hint="Each small question and the safe option Keep the safe option keeps.">${job.confirm.batch.map(m => `<li>${esc(m.question)} <b>${esc(m.choices?.[0] || "")}</b></li>`).join("")}</ul>` : "")
+    + `<p class="note" data-agent-hint="Every place carrying this {confirm:} tag; the answer replaces the tag in each.">From: ${job.confirm.places.map(esc).join(", ")}</p>` : "";
 // esc() first, then each http(s) URL becomes a link; a trailing . , or ) stays outside it.
 function linkify(text) {
   return esc(text).replace(/https?:\/\/(?:(?!&quot;|&#39;|&lt;|&gt;)\S)+/g, m => {

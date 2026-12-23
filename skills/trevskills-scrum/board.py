@@ -12499,6 +12499,7 @@ CONFIRM_SCAN_RE = re.compile(r"(```.*?```|`[^`\n]*`)|\{confirm:\s*([^{};]*)\}", 
 CONFIRM_TYPED = "Type my own answer"  # the typed-answer option; its answers entry is None, so a note must come with it
 CONFIRM_SAFE = "Keep the safe option"  # the safe option of a tag with no choices
 CONFIRM_Q_WORDS = 30  # words of the tag's question the ask keeps; the rest of the 40-word cap is the tail it adds
+CONFIRM_BATCH_MIN = 3  # job 3088: this many small questions (a safe choice named, a short question) share one card
 
 
 def confirm_key(question):
@@ -12556,6 +12557,75 @@ def confirm_ask_question(question):
     return f"{question} Until you answer, work goes on with the recommended option."
 
 
+def confirm_open_card(board, key):
+    """The open CONFIRM card that holds key: the card of that question, or a batch card listing it (job 3088)."""
+    return next((j for j in board["jobs"] if (c := j.get("confirm")) and j.get("stage") not in ("done", "aborted")
+                 and (c.get("key") == key or any(m["key"] == key for m in c.get("batch") or []))), None)
+
+
+def confirm_small(group):
+    """A question a batch card may carry: its tag names a safe choice and its question fits the card's ask."""
+    return bool(group["choices"]) and len(group["question"].split()) <= CONFIRM_Q_WORDS
+
+
+def confirm_batch_question(members):
+    return f"{len(members)} small questions, each with its safe option in the stop.md tab. Until you answer, work goes on with the safe options."
+
+
+def _confirm_batch_stop_md(members):
+    return ("# Confirm: small questions\n\n`{confirm:}` tags ask these. Work goes on with each safe option (its first choice) "
+            "until they are answered; Keep the safe option for all fills every tag below with it.\n\n"
+            + "".join(f"## {m['question']}\n\n" + "".join(f"- {c}\n" for c in m["choices"])
+                      + "\nPlaces:\n" + "".join(f"- {p}\n" for p in m["places"]) + "\n" for m in members))
+
+
+def _confirm_write_stop(root, card):
+    conf = card["confirm"]
+    text = (_confirm_batch_stop_md(conf["batch"]) if conf.get("batch") is not None
+            else _confirm_stop_md(conf["question"], conf["choices"], conf["places"]))
+    (Path(root) / "jobs" / card["id"] / "stop.md").write_text(text)
+
+
+def _confirm_new_card(root, board, key, g):
+    """One CONFIRM card for the question group g ({question, choices, places}), made and parked in this board write."""
+    job_id = add_job(root, board, short_title(f"Confirm: {g['question']}"), started_by="confirm")
+    choices = g["choices"]
+    labels = choices[:3] if choices else [CONFIRM_SAFE]
+    answers = dict(zip("abc", choices[:3] if choices else [f"not confirmed: {g['question']}"]))
+    if len(labels) < 3:
+        answers["abc"[len(labels)]] = None
+        labels = labels + [CONFIRM_TYPED]
+    (Path(root) / "jobs" / job_id / "stop.md").write_text(_confirm_stop_md(g["question"], choices, g["places"]))
+    card = find(board, job_id)
+    card["files"] = job_files(Path(root) / "jobs" / job_id)  # the dashboard's stop.md tab
+    card["confirm"] = {"key": key, "question": g["question"], "choices": choices, "places": g["places"], "answers": answers}
+    parsed = [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"}
+              for k, label in zip("abc", labels)]
+    why = "it is the safe choice the tag names first" if choices else "work already goes on this way"
+    park(root, card, confirm_ask_question(g["question"]), parsed, "CONFIRM", recommend={"key": "a", "why": why})
+    return job_id
+
+
+def _confirm_batch_options(job_id, n):
+    labels = {"a": f"Keep the safe option for all {n}", "b": "Ask each on its own card"}
+    return [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"} for k, label in labels.items()]
+
+
+def _confirm_new_batch(root, board, groups):
+    """Job 3088: one CONFIRM card for several small questions. `confirm.batch` lists each {key, question, choices, places}."""
+    members = [{k: g[k] for k in ("question", "choices", "places")} | {"key": confirm_key(g["question"])} for g in groups]
+    job_id = add_job(root, board, short_title(f"Confirm: {len(members)} small questions"), started_by="confirm")
+    card = find(board, job_id)
+    card["confirm"] = {"key": f"batch:{job_id}", "question": f"{len(members)} small questions", "choices": [],
+                       "places": [p for m in members for p in m["places"]], "batch": members,
+                       "answers": {"a": "the safe option of each question", "b": "each question on its own card"}}
+    _confirm_write_stop(root, card)
+    card["files"] = job_files(Path(root) / "jobs" / job_id)
+    park(root, card, confirm_batch_question(members), _confirm_batch_options(job_id, len(members)), "CONFIRM",
+         recommend={"key": "a", "why": "each tag names its safe choice first"})
+    return job_id
+
+
 def _confirm_stop_md(question, choices, places):
     return (f"# Confirm: {question}\n\nA `{{confirm:}}` tag asks this. Work goes on with the safe option (the first choice) "
             "until it is answered; the answer replaces the tag in every place below.\n\n## Question\n\n" + question
@@ -12571,7 +12641,9 @@ def cmd_confirm_scan(root):
     question, every choice and every place. Its options are the tag's first 3 choices (the first, the safe one,
     recommended) plus CONFIRM_TYPED when there is room, or CONFIRM_SAFE and CONFIRM_TYPED for a tag with no choices.
     Each option runs `shell: board.py confirm-answer <id> <key>`; `confirm.answers` maps a key to the text the answer
-    writes (None: his typed note). Returns {"new": [ids], "updated": [ids]}."""
+    writes (None: his typed note). Job 3088: CONFIRM_BATCH_MIN or more new small questions (confirm_small: a safe choice
+    named, a short question) share one batch card (`confirm.batch`), and an open batch card takes every later small one.
+    Returns {"new": [ids], "updated": [ids]}."""
     groups = {}
     for place in confirm_places(root):
         g = groups.setdefault(confirm_key(place["question"]), {"question": place["question"], "choices": [], "places": []})
@@ -12579,33 +12651,40 @@ def cmd_confirm_scan(root):
         if place["where"] not in g["places"]:
             g["places"].append(place["where"])
     new, updated = [], []
-    for key, g in groups.items():
-        with locked_board(root) as board:
-            card = next((j for j in board["jobs"] if (j.get("confirm") or {}).get("key") == key
-                         and j.get("stage") not in ("done", "aborted")), None)
-            if card:
-                if more := [p for p in g["places"] if p not in card["confirm"]["places"]]:
-                    card["confirm"]["places"] = card["confirm"]["places"] + more
-                    (Path(root) / "jobs" / card["id"] / "stop.md").write_text(
-                        _confirm_stop_md(card["confirm"]["question"], card["confirm"]["choices"], card["confirm"]["places"]))
-                    updated.append(card["id"])
+    with locked_board(root) as board:
+        pending = {}
+        for key, g in groups.items():
+            card = confirm_open_card(board, key)
+            if not card:
+                pending[key] = g
                 continue
-            job_id = add_job(root, board, short_title(f"Confirm: {g['question']}"), started_by="confirm")
-            choices = g["choices"]
-            labels = choices[:3] if choices else [CONFIRM_SAFE]
-            answers = dict(zip("abc", choices[:3] if choices else [f"not confirmed: {g['question']}"]))
-            if len(labels) < 3:
-                answers["abc"[len(labels)]] = None
-                labels = labels + [CONFIRM_TYPED]
-            (Path(root) / "jobs" / job_id / "stop.md").write_text(_confirm_stop_md(g["question"], choices, g["places"]))
-            card = find(board, job_id)
-            card["files"] = job_files(Path(root) / "jobs" / job_id)  # the dashboard's stop.md tab
-            card["confirm"] = {"key": key, "question": g["question"], "choices": choices, "places": g["places"], "answers": answers}
-            parsed = [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"}
-                      for k, label in zip("abc", labels)]
-            why = "it is the safe choice the tag names first" if choices else "work already goes on this way"
-            park(root, card, confirm_ask_question(g["question"]), parsed, "CONFIRM", recommend={"key": "a", "why": why})
-            new.append(job_id)
+            conf = card["confirm"]
+            member = next((m for m in conf.get("batch") or [] if m["key"] == key), conf)
+            if more := [p for p in g["places"] if p not in member["places"]]:
+                member["places"] = member["places"] + more
+                conf["places"] = conf["places"] + [p for p in more if p not in conf["places"]]
+                _confirm_write_stop(root, card)
+                updated.append(card["id"])
+        small = {k: g for k, g in pending.items() if confirm_small(g)}
+        batch = next((j for j in board["jobs"] if (j.get("confirm") or {}).get("batch") is not None
+                      and j.get("stage") not in ("done", "aborted")), None)
+        if batch and small:  # an open batch card takes every new small question
+            conf = batch["confirm"]
+            for k, g in small.items():
+                conf["batch"].append({"key": k, "question": g["question"], "choices": g["choices"], "places": g["places"]})
+                conf["places"] = conf["places"] + [p for p in g["places"] if p not in conf["places"]]
+            conf["question"] = f"{len(conf['batch'])} small questions"
+            _confirm_write_stop(root, batch)
+            batch["title"] = short_title(f"Confirm: {conf['question']}")
+            park(root, batch, confirm_batch_question(conf["batch"]), _confirm_batch_options(batch["id"], len(conf["batch"])),
+                 "CONFIRM", recommend=batch.get("recommend"))
+            updated.append(batch["id"])
+            pending = {k: g for k, g in pending.items() if k not in small}
+        elif len(small) >= CONFIRM_BATCH_MIN:
+            new.append(_confirm_new_batch(root, board, list(small.values())))
+            pending = {k: g for k, g in pending.items() if k not in small}
+        for key, g in pending.items():
+            new.append(_confirm_new_card(root, board, key, g))
     if new:
         play(sound("needs-human"))
     return {"new": new, "updated": updated}
@@ -12646,6 +12725,8 @@ def cmd_confirm_answer(root, job_id, answer, literal=False):
             raise SystemExit(f"job {job_id} is not a confirm card")
         if job["stage"] in ("done", "aborted"):
             raise SystemExit(f"job {job_id} is already {job['stage']}")
+        if conf.get("batch") is not None:
+            return _confirm_answer_batch(root, board, job, answer, literal)
         answers = conf.get("answers") or {}
         raw = answer if literal or answer not in answers else answers.get(answer)
         if raw is None:
@@ -12654,45 +12735,76 @@ def cmd_confirm_answer(root, job_id, answer, literal=False):
         text = clean(str(raw).replace("{", "").replace("}", ""), ITEM_MAX)
         if not text:
             raise SystemExit("confirm-answer needs the answer text")
-        key = conf["key"]
-        lines, items = read_backlog(root)
-        moves = []
-        for item in items:
-            had = item["text"]
-            rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
-            tagged = len(rest) < len(item["confirm"])
-            inline = _confirm_fill(had, key, text)
-            if not tagged and inline == had:
-                continue
-            new_text = f"{inline} {text}" if tagged else inline
-            check_item_length(new_text)  # never cut the item's text to fit the answer, marker or inline tag alike
-            item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
-            lines[item["line"]] = format_item(item)
-            filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
-            if not item["done"]:
-                moves.append((had, item["text"]))
-        if filled:
-            write_backlog(root, lines)
-        for had, new_text in moves:  # only once every item fit and backlog.md is written
-            if spec_path(root, had).is_file() and not spec_path(root, new_text).exists():
-                os.replace(spec_path(root, had), spec_path(root, new_text))  # the pre-written spec follows its item
-        for path in confirm_features(root, board):
-            try:
-                before = path.read_text()
-            except OSError:
-                continue
-            if (after := _confirm_fill(before, key, text)) != before:
-                tmp = path.with_name(f"feature.md.{os.getpid()}.tmp")
-                tmp.write_text(after)
-                os.replace(tmp, path)
-                filled.append(path.relative_to(root).as_posix())
-        if (root / "project.md").is_file() and _rewrite_project_md(
-                root, "confirm-answer", lambda t: None if (a := _confirm_fill(t, key, text)) == t else a):
-            filled.append("project.md")
+        filled = _confirm_fill_places(root, board, conf["key"], text)
         job.update(stage="done", reason=clean(f"confirmed: {text}"), updatedAt=now())
         questions_log(root, {"date": now(), "project": root.resolve().parent.name, "job": job["id"], "pick": text,
                              "stopTitle": "CONFIRM", "question": conf.get("question"), "places": filled})
     return {"id": job["id"], "answer": text, "places": filled}
+
+
+def _confirm_answer_batch(root, board, job, answer, literal):
+    """Job 3088: a batch card's option a fills every question's tags with its own safe (first) choice and closes the card;
+    option b makes one card of its own for each question and closes the batch. Nothing else is an answer."""
+    members = job["confirm"]["batch"]
+    if literal or answer not in ("a", "b"):
+        raise SystemExit("a batch card takes option a (keep the safe options) or b (ask each on its own card)")
+    filled = []
+    if answer == "b":
+        for m in members:
+            if not confirm_open_card({"jobs": [j for j in board["jobs"] if j is not job]}, m["key"]):
+                _confirm_new_card(root, board, m["key"], m)
+        text = f"asked as {len(members)} cards"
+    else:
+        for m in members:
+            safe = clean(str(m["choices"][0]).replace("{", "").replace("}", ""), ITEM_MAX)
+            check_item_length(safe)
+            filled += [p for p in _confirm_fill_places(root, board, m["key"], safe) if p not in filled]
+        text = f"the safe option of {len(members)} questions"
+    job.update(stage="done", reason=clean(f"confirmed: {text}"), updatedAt=now())
+    questions_log(root, {"date": now(), "project": root.resolve().parent.name, "job": job["id"], "pick": text,
+                         "stopTitle": "CONFIRM", "question": job["confirm"]["question"], "places": filled})
+    return {"id": job["id"], "answer": text, "places": filled}
+
+
+def _confirm_fill_places(root, board, key, text):
+    """Fill every place carrying the question key with text (backlog.md, open jobs' feature.md, project.md); the
+    places filled. A refusal (an item too long) raises before backlog.md is written."""
+    root, filled = Path(root), []
+    lines, items = read_backlog(root)
+    moves = []
+    for item in items:
+        had = item["text"]
+        rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
+        tagged = len(rest) < len(item["confirm"])
+        inline = _confirm_fill(had, key, text)
+        if not tagged and inline == had:
+            continue
+        new_text = f"{inline} {text}" if tagged else inline
+        check_item_length(new_text)  # never cut the item's text to fit the answer, marker or inline tag alike
+        item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
+        lines[item["line"]] = format_item(item)
+        filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
+        if not item["done"]:
+            moves.append((had, item["text"]))
+    if filled:
+        write_backlog(root, lines)
+    for had, new_text in moves:  # only once every item fit and backlog.md is written
+        if spec_path(root, had).is_file() and not spec_path(root, new_text).exists():
+            os.replace(spec_path(root, had), spec_path(root, new_text))  # the pre-written spec follows its item
+    for path in confirm_features(root, board):
+        try:
+            before = path.read_text()
+        except OSError:
+            continue
+        if (after := _confirm_fill(before, key, text)) != before:
+            tmp = path.with_name(f"feature.md.{os.getpid()}.tmp")
+            tmp.write_text(after)
+            os.replace(tmp, path)
+            filled.append(path.relative_to(root).as_posix())
+    if (root / "project.md").is_file() and _rewrite_project_md(
+            root, "confirm-answer", lambda t: None if (a := _confirm_fill(t, key, text)) == t else a):
+        filled.append("project.md")
+    return filled
 
 
 def cmd_project_note(root, line) -> dict:

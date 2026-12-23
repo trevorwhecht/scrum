@@ -35,6 +35,15 @@ class ConfirmCard(unittest.TestCase):
         self.assertEqual(box.count("Recommended</span>"), 1)
         self.assertEqual(asks, [False, False, True])  # only the typed option opens the answer box
 
+    def test_batch_card_lists_each_question_and_its_safe_option(self):
+        batch = {**CARD, "confirm": {**CARD["confirm"], "key": "batch:031-confirm", "answers": {"a": "x", "b": "y"},
+                                      "batch": [{"key": "q1", "question": "Which glue?", "choices": ["wood glue", "epoxy"], "places": []},
+                                                {"key": "q2", "question": "Which tape?", "choices": ["blue"], "places": []}]}}
+        box, _ = self.render(batch)
+        self.assertIn("<li>Which glue? <b>wood glue</b></li><li>Which tape? <b>blue</b></li>", box)
+        self.assertIn("From: backlog.md {#ab12}", box)
+        self.assertNotIn("<li>", self.render(CARD)[0])
+
     def test_other_stops_show_no_places(self):
         other = {**CARD, "stopTitle": "BUILDER_BLOCKED"}
         box, asks = self.render(other)
